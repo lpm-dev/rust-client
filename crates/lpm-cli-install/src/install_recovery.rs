@@ -439,7 +439,13 @@ impl Recovery {
         Ok(())
     }
 
-    fn write(&mut self, path: &Path, expected: &str, contents: &[u8]) -> io::Result<()> {
+    fn write_with_verified_hook(
+        &mut self,
+        path: &Path,
+        expected: &str,
+        contents: &[u8],
+        on_verified_before_write: impl FnOnce(),
+    ) -> io::Result<()> {
         self.ensure_not_finished()?;
         let canonical_parent = path
             .parent()
@@ -502,6 +508,7 @@ impl Recovery {
             .ok_or_else(|| invalid("missing install recovery directory"))?;
         // Persist the intended bytes before replacement so interruption in either write is recoverable.
         write_record(&state, OsStr::new(&name), &bytes)?;
+        on_verified_before_write();
         lpm_common::write_file_atomic_in_dir_with(&parent, OsStr::new("package.json"), |file| {
             file.write_all(contents)
         })
@@ -533,15 +540,52 @@ fn invalidate_hash(parent: &Dir) -> io::Result<()> {
     }
 }
 
+/// Returns `true` when no install recovery scope is active, or when `path`
+/// lies within the active recovery scope's locked project root.
+pub fn is_manifest_within_active_scope(path: &Path) -> bool {
+    ACTIVE
+        .try_with(|recovery| {
+            let recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+                return false;
+            };
+            let canonical = parent.join(path.file_name().unwrap_or_default());
+            canonical.strip_prefix(&recovery.root).is_ok()
+        })
+        .unwrap_or(true)
+}
+
 pub fn write_manifest(path: &Path, expected: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    write_manifest_with_verified_hook(path, expected, contents, || {})
+}
+
+/// Write `contents` to `path` via install recovery, invoking
+/// `on_verified_before_write` strictly after recovery confirms the on-disk
+/// manifest still equals `expected` and persists its recovery record.
+pub fn write_manifest_with_verified_hook(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    on_verified_before_write: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_verified_before_write);
     match ACTIVE.try_with(|recovery| {
         recovery
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write(path, expected, contents.as_ref())
+            .write_with_verified_hook(path, expected, contents.as_ref(), || {
+                if let Some(callback) = hook.take() {
+                    callback();
+                }
+            })
     }) {
         Ok(result) => result,
-        Err(_) => lpm_common::write_file_atomic(path, contents),
+        Err(_) => {
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            lpm_common::write_file_atomic(path, contents)
+        }
     }
 }
 

@@ -317,6 +317,27 @@ impl ReleaseAgeResolver {
         )
     }
 
+    pub(crate) fn resolve_config_with_context_with_effective(
+        effective_authorized: &crate::security_approval::EffectiveAuthorizedPosture,
+        global: &lpm_cli_config::GlobalConfig,
+        package: Option<&lpm_workspace::PackageJson>,
+        project_dir: &Path,
+        cli_override: Option<u64>,
+        cli_exclude: &[String],
+        json_output: bool,
+    ) -> Result<ReleaseAgeConfig, LpmError> {
+        Self::resolve_for_with_effective(
+            effective_authorized,
+            Versions::ToPick,
+            global,
+            package,
+            project_dir,
+            cli_override,
+            cli_exclude,
+            json_output,
+        )
+    }
+
     /// [`Self::resolve_config_with_context`] for an install that takes every
     /// version from the lockfile.
     pub fn resolve_config_for_locked_versions(
@@ -338,7 +359,52 @@ impl ReleaseAgeResolver {
         )
     }
 
+    pub(crate) fn resolve_config_for_locked_versions_with_effective(
+        effective_authorized: &crate::security_approval::EffectiveAuthorizedPosture,
+        global: &lpm_cli_config::GlobalConfig,
+        package: Option<&lpm_workspace::PackageJson>,
+        project_dir: &Path,
+        cli_override: Option<u64>,
+        cli_exclude: &[String],
+        json_output: bool,
+    ) -> Result<ReleaseAgeConfig, LpmError> {
+        Self::resolve_for_with_effective(
+            effective_authorized,
+            Versions::Locked,
+            global,
+            package,
+            project_dir,
+            cli_override,
+            cli_exclude,
+            json_output,
+        )
+    }
+
     fn resolve_for(
+        versions: Versions,
+        global: &lpm_cli_config::GlobalConfig,
+        package: Option<&lpm_workspace::PackageJson>,
+        project_dir: &Path,
+        cli_override: Option<u64>,
+        cli_exclude: &[String],
+        json_output: bool,
+    ) -> Result<ReleaseAgeConfig, LpmError> {
+        let effective_authorized = crate::security_approval::load_effective_authorized_posture()?;
+        Self::resolve_for_with_effective(
+            &effective_authorized,
+            versions,
+            global,
+            package,
+            project_dir,
+            cli_override,
+            cli_exclude,
+            json_output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_for_with_effective(
+        effective_authorized: &crate::security_approval::EffectiveAuthorizedPosture,
         versions: Versions,
         global: &lpm_cli_config::GlobalConfig,
         package: Option<&lpm_workspace::PackageJson>,
@@ -349,7 +415,6 @@ impl ReleaseAgeResolver {
     ) -> Result<ReleaseAgeConfig, LpmError> {
         use crate::security_approval::{AuthorityDecision, AuthorityFloors, ReleaseAgeSecs};
 
-        let effective_authorized = crate::security_approval::load_effective_authorized_posture()?;
         if let Some(policy) = effective_authorized.managed_policy.as_ref() {
             crate::security_approval::emit_managed_policy_warnings_once(policy, json_output);
         }
@@ -421,7 +486,7 @@ impl ReleaseAgeResolver {
                 )
             };
         let effective_policy = enforce_release_age_policy_posture(
-            &effective_authorized,
+            effective_authorized,
             project_dir,
             json_output,
             force_security_floor,
@@ -473,7 +538,7 @@ impl ReleaseAgeResolver {
             .max(cli_override.unwrap_or(0))
             .max(package_manager_age.as_ref().map_or(0, |age| age.secs));
         let managed_cooldown_active =
-            managed_cooldown_is_active(&effective_authorized, active_age_for_managed);
+            managed_cooldown_is_active(effective_authorized, active_age_for_managed);
 
         let mut minimum_release_age_exclude = effective_authorized
             .managed_floors
@@ -481,7 +546,7 @@ impl ReleaseAgeResolver {
             .clone();
 
         authorize_release_age_exclusions(
-            &effective_authorized,
+            effective_authorized,
             project_dir,
             json_output,
             ExclusionSource::Project,
@@ -502,7 +567,7 @@ impl ReleaseAgeResolver {
                 .is_empty()
         {
             authorize_release_age_exclusions(
-                &effective_authorized,
+                effective_authorized,
                 project_dir,
                 json_output,
                 ExclusionSource::WorkspaceRoot(
@@ -522,7 +587,7 @@ impl ReleaseAgeResolver {
 
         if let Some(ref global_cfg) = global_release_age_config {
             authorize_release_age_exclusions(
-                &effective_authorized,
+                effective_authorized,
                 project_dir,
                 json_output,
                 ExclusionSource::GlobalConfig,
@@ -539,7 +604,7 @@ impl ReleaseAgeResolver {
         }
 
         authorize_release_age_exclusions(
-            &effective_authorized,
+            effective_authorized,
             project_dir,
             json_output,
             ExclusionSource::CliFlag,
@@ -574,7 +639,7 @@ impl ReleaseAgeResolver {
                     .minimum_release_age_secs
                     .map_or_else(|| "strict".to_string(), |secs| format!("{secs}s"));
                 return Err(managed_cooldown_denied(
-                    &effective_authorized,
+                    effective_authorized,
                     GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
                     enforced,
                     disallowed.join(", "),
@@ -638,7 +703,7 @@ impl ReleaseAgeResolver {
                 && secs < managed.0
             {
                 return Err(managed_cooldown_denied(
-                    &effective_authorized,
+                    effective_authorized,
                     GLOBAL_KEY,
                     format!("{}s", managed.0),
                     format!("{secs}s"),
@@ -705,7 +770,7 @@ impl ReleaseAgeResolver {
                         "package.json"
                     };
                     return Err(managed_cooldown_denied(
-                        &effective_authorized,
+                        effective_authorized,
                         GLOBAL_KEY,
                         format!("{}s", enforced.0),
                         format!("{secs}s"),
@@ -762,7 +827,7 @@ impl ReleaseAgeResolver {
                 && secs < managed.0
             {
                 return Err(managed_cooldown_denied(
-                    &effective_authorized,
+                    effective_authorized,
                     GLOBAL_KEY,
                     format!("{}s", managed.0),
                     format!("{secs}s"),

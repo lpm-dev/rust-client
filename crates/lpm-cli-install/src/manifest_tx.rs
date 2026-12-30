@@ -76,6 +76,7 @@ pub struct ManifestTransaction {
     invalidate: Vec<PathBuf>,
     rollback_dirs: Vec<PathBuf>,
     rollback_actions: Vec<Box<dyn FnOnce() + Send>>,
+    invalidation_armed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     committed: bool,
 }
 
@@ -83,6 +84,7 @@ struct SnapshotEntry {
     path: PathBuf,
     original: Option<SnapshotContent>,
     restore_guard: Option<PathFingerprint>,
+    deferred_write_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl SnapshotEntry {
@@ -160,7 +162,7 @@ impl PathFingerprint {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
     len: u64,
     sha256: [u8; 32],
@@ -471,6 +473,7 @@ impl ManifestTransaction {
                     &mut in_memory_snapshot_bytes,
                 )?),
                 restore_guard: None,
+                deferred_write_flag: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
             folded_snapshot_indices
@@ -543,6 +546,7 @@ impl ManifestTransaction {
                     &mut in_memory_snapshot_bytes,
                 )?),
                 restore_guard: None,
+                deferred_write_flag: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
             folded_snapshot_indices
@@ -559,6 +563,7 @@ impl ManifestTransaction {
             invalidate,
             rollback_dirs: Vec::new(),
             rollback_actions: Vec::new(),
+            invalidation_armed: None,
             committed: false,
         })
     }
@@ -587,6 +592,7 @@ impl ManifestTransaction {
             invalidate: invalidate.iter().map(|p| p.to_path_buf()).collect(),
             rollback_dirs: Vec::new(),
             rollback_actions: Vec::new(),
+            invalidation_armed: None,
             committed: false,
         })
     }
@@ -612,6 +618,7 @@ impl ManifestTransaction {
                 path: path.to_path_buf(),
                 original,
                 restore_guard: None,
+                deferred_write_flag: None,
             });
             snapshot_indices.insert(path.to_path_buf(), idx);
             folded_snapshot_indices
@@ -636,6 +643,7 @@ impl ManifestTransaction {
             path: path.to_path_buf(),
             original,
             restore_guard: None,
+            deferred_write_flag: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -660,6 +668,7 @@ impl ManifestTransaction {
                 .map(|bytes| SnapshotContent::from_bytes(bytes, &mut self.in_memory_snapshot_bytes))
                 .transpose()?,
             restore_guard: None,
+            deferred_write_flag: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -724,6 +733,7 @@ impl ManifestTransaction {
             path: path.to_path_buf(),
             original: None,
             restore_guard: Some(PathFingerprint::Missing),
+            deferred_write_flag: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -759,6 +769,7 @@ impl ManifestTransaction {
             path: path.to_path_buf(),
             original: Some(SnapshotContent::File(original)),
             restore_guard: None,
+            deferred_write_flag: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -904,6 +915,31 @@ impl ManifestTransaction {
         self.rollback_actions.push(Box::new(action));
     }
 
+    /// Gate invalidation-file deletion (such as `.lpm/install-hash`) behind
+    /// `armed` so a pre-mutation failure (e.g. HTTP 404 before any disk write)
+    /// leaves cached install state completely untouched.
+    pub fn arm_invalidation_flag(&mut self, armed: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.invalidation_armed = Some(armed);
+    }
+
+    /// Gate rollback restoration of a snapshotted path behind `written` so a
+    /// deferred manifest that was never published to disk is never overwritten
+    /// on rollback (preserving any concurrent user edits).
+    pub fn defer_restore_until_written(
+        &mut self,
+        path: &Path,
+        written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<()> {
+        let idx = *self.snapshot_indices.get(path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("transaction does not snapshot {}", path.display()),
+            )
+        })?;
+        self.snapshots[idx].deferred_write_flag = Some(written);
+        Ok(())
+    }
+
     /// Mark the transaction as successful. The `Drop` impl will not
     /// restore or invalidate anything after this is called. Consumes
     /// `self` so the guard is unambiguously released.
@@ -926,6 +962,15 @@ impl Drop for ManifestTransaction {
 
         // (1) Restore snapshotted paths.
         for entry in &mut self.snapshots {
+            if entry
+                .deferred_write_flag
+                .as_ref()
+                .is_some_and(|written| !written.load(std::sync::atomic::Ordering::Acquire))
+            {
+                // This transaction never wrote this path to disk, so rollback
+                // must never overwrite it (preserving concurrent user edits).
+                continue;
+            }
             if !crate::install_recovery::may_restore(&entry.path) {
                 continue;
             }
@@ -986,16 +1031,23 @@ impl Drop for ManifestTransaction {
             }
         }
 
-        // (2) Invalidate cache paths.
-        for path in &self.invalidate {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    tracing::error!(
-                        "manifest transaction rollback: failed to invalidate {}: {e}",
-                        path.display()
-                    );
+        // (2) Invalidate cache paths (skipped when gated by an unarmed flag
+        // because no disk state was mutated yet).
+        let should_invalidate = self
+            .invalidation_armed
+            .as_ref()
+            .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if should_invalidate {
+            for path in &self.invalidate {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::error!(
+                            "manifest transaction rollback: failed to invalidate {}: {e}",
+                            path.display()
+                        );
+                    }
                 }
             }
         }

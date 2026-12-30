@@ -6,11 +6,25 @@ use std::path::{Path, PathBuf};
 const TEMP_CREATE_ATTEMPTS: usize = 32;
 const TEMP_RANDOM_BYTES: usize = 12;
 
+/// Crash-durability level for an atomic file replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// Atomic rename visibility only; no fsync or barrier flushes.
+    #[default]
+    Atomic,
+    /// Ordered data/metadata barrier before rename without forcing a full media
+    /// flush (`F_BARRIERFSYNC` on macOS, `sync_data` on other platforms).
+    Ordered,
+    /// Full crash-durable flush of both file data and parent directory.
+    Full,
+}
+
 /// Permission and synchronization policy for an atomic file replacement.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AtomicWriteOptions {
     unix_mode: Option<u32>,
     sync_file: bool,
+    barrier_file: bool,
     sync_parent: bool,
     owner_only: bool,
 }
@@ -22,9 +36,32 @@ impl AtomicWriteOptions {
         Self {
             unix_mode: None,
             sync_file: false,
+            barrier_file: false,
             sync_parent: false,
             owner_only: false,
         }
+    }
+
+    /// Set the crash-durability level for this atomic write.
+    pub const fn durability(mut self, durability: Durability) -> Self {
+        match durability {
+            Durability::Atomic => {
+                self.sync_file = false;
+                self.barrier_file = false;
+                self.sync_parent = false;
+            }
+            Durability::Ordered => {
+                self.sync_file = false;
+                self.barrier_file = true;
+                self.sync_parent = false;
+            }
+            Durability::Full => {
+                self.sync_file = true;
+                self.barrier_file = false;
+                self.sync_parent = true;
+            }
+        }
+        self
     }
 
     /// Set the exact final Unix mode. This is ignored on non-Unix platforms.
@@ -46,6 +83,7 @@ impl AtomicWriteOptions {
     /// Synchronize the file contents before replacing the destination.
     pub const fn sync_file(mut self) -> Self {
         self.sync_file = true;
+        self.barrier_file = false;
         self
     }
 
@@ -56,6 +94,61 @@ impl AtomicWriteOptions {
     pub const fn sync_parent(mut self) -> Self {
         self.sync_parent = true;
         self
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn barrier_fsync_raw_fd(
+    fd: std::os::fd::RawFd,
+    fallback: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open file descriptor for the duration of this call.
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY)
+    ) {
+        return fallback();
+    }
+    Err(error)
+}
+
+fn sync_std_file(file: &File, options: AtomicWriteOptions) -> io::Result<()> {
+    if options.sync_file {
+        file.sync_all()
+    } else if options.barrier_file {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+            barrier_fsync_raw_fd(file.as_raw_fd(), || file.sync_all())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            file.sync_data()
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn sync_cap_file(file: &cap_std::fs::File, options: AtomicWriteOptions) -> io::Result<()> {
+    if options.sync_file {
+        file.sync_all()
+    } else if options.barrier_file {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+            barrier_fsync_raw_fd(file.as_raw_fd(), || file.sync_all())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            file.sync_data()
+        }
+    } else {
+        Ok(())
     }
 }
 
@@ -107,13 +200,7 @@ where
     if let Some(mode) = exact_mode {
         set_file_mode(temporary.file().map_err(E::from)?, mode).map_err(E::from)?;
     }
-    if options.sync_file {
-        temporary
-            .file()
-            .map_err(E::from)?
-            .sync_all()
-            .map_err(E::from)?;
-    }
+    sync_std_file(temporary.file().map_err(E::from)?, options).map_err(E::from)?;
     temporary
         .commit(path, options.sync_file || options.sync_parent)
         .map_err(E::from)?;
@@ -167,9 +254,7 @@ where
         if let Some(mode) = exact_mode {
             set_capability_file_mode(&temporary, mode).map_err(E::from)?;
         }
-        if options.sync_file {
-            temporary.sync_all().map_err(E::from)?;
-        }
+        sync_cap_file(&temporary, options).map_err(E::from)?;
         replace_capability_file(directory, &temporary_name, destination, temporary)
             .map_err(E::from)?;
         #[cfg(unix)]
@@ -219,9 +304,7 @@ where
         if let Some(mode) = exact_mode {
             set_capability_file_mode(&temporary, mode).map_err(E::from)?;
         }
-        if options.sync_file {
-            temporary.sync_all().map_err(E::from)?;
-        }
+        sync_cap_file(&temporary, options).map_err(E::from)?;
         replace_capability_file(directory, &temporary_name, &destination, temporary)
             .map_err(E::from)?;
         #[cfg(unix)]
@@ -286,9 +369,7 @@ where
         if let Some(mode) = options.unix_mode {
             set_capability_file_mode(&temporary, mode).map_err(E::from)?;
         }
-        if options.sync_file {
-            temporary.sync_all().map_err(E::from)?;
-        }
+        sync_cap_file(&temporary, options).map_err(E::from)?;
         // On macOS APFS, `renameatx_np(..., RENAME_EXCL)` publishes the temp
         // file atomically in a single metadata transaction (no follow-up
         // `unlinkat`), ~2.4x faster than `linkat` + `unlinkat`. Fall back to
@@ -394,9 +475,7 @@ fn copy_into_new_file(
         }
         let mut source = directory.open(temporary_name)?;
         simulated::copy(&mut source, &mut created)?;
-        if options.sync_file {
-            created.sync_all()?;
-        }
+        sync_cap_file(&created, options)?;
         Ok(())
     })();
     if let Err(error) = copied {
@@ -2506,6 +2585,44 @@ mod tests {
                 !super::no_replace_rename_unsupported(io::Error::from_raw_os_error(libc::EPERM))
                     .unwrap(),
                 "EPERM must fall back instead of hard failing"
+            );
+        }
+    }
+
+    #[test]
+    fn durability_levels_write_atomically_across_path_and_capability_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        for (idx, durability) in [
+            super::Durability::Atomic,
+            super::Durability::Ordered,
+            super::Durability::Full,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("path-{idx}.txt"));
+            let payload = format!("payload-{durability:?}");
+            super::write_file_atomic_with_options(
+                &path,
+                payload.as_bytes(),
+                AtomicWriteOptions::new().durability(durability),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), payload);
+
+            let cap_name = std::ffi::OsString::from(format!("cap-{idx}.txt"));
+            super::write_file_atomic_in_dir_with_options(
+                &cap_dir,
+                &cap_name,
+                AtomicWriteOptions::new().durability(durability),
+                |file| file.write_all(payload.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join(format!("cap-{idx}.txt"))).unwrap(),
+                payload
             );
         }
     }

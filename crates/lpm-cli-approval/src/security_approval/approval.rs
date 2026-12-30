@@ -2223,11 +2223,25 @@ pub fn ensure_runtime_typosquat_guard_config_authorized(
     requested: lpm_cli_config::typosquat_config::TyposquatGuardSelection,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
+    ensure_runtime_typosquat_guard_config_authorized_with_effective(
+        &effective,
+        project_dir,
+        json_output,
+        requested,
+    )
+}
+
+pub fn ensure_runtime_typosquat_guard_config_authorized_with_effective(
+    effective: &EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    requested: lpm_cli_config::typosquat_config::TyposquatGuardSelection,
+) -> Result<(), LpmError> {
     let approved = effective.posture.typosquat_guard();
     if !requested.loosens(approved) {
         return Ok(());
     }
-    if let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::TyposquatDisable) {
+    if let Some(err) = managed_policy_blocks_scope(effective, ApprovalScope::TyposquatDisable) {
         record_audit_event(
             AuditRecord::new(
                 "guarded-attempt",

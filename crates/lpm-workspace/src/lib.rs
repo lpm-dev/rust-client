@@ -26,7 +26,7 @@ pub use audit_config::{
 };
 pub use catalog::{
     CatalogReferences, collect_catalog_references, prune_unused_package_json_catalogs,
-    prune_unused_pnpm_workspace_catalogs,
+    prune_unused_package_json_catalogs_str, prune_unused_pnpm_workspace_catalogs,
 };
 pub use compat::{
     ENGINES_BUN_IGNORED_META, ENGINES_NPM_IGNORED_META, ENGINES_PNPM_IGNORED_META,

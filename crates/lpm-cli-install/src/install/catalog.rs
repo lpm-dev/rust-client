@@ -95,7 +95,24 @@ pub(super) fn catalog_save_policy_for_project(
     Ok(CatalogSavePolicy::from_package(&pkg, forced_catalog))
 }
 
+pub(super) fn same_manifest_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Result<bool, LpmError> {
+    cleanup_unused_catalogs_after_install_with_hook(project_dir, |_| {})
+}
+
+pub(super) fn cleanup_unused_catalogs_after_install_with_hook(
+    project_dir: &Path,
+    on_root_manifest_written: impl FnOnce(&Path),
+) -> Result<bool, LpmError> {
     let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
         .map_err(|e| LpmError::Workspace(format!("failed to discover workspace catalogs: {e}")))?;
 
@@ -122,8 +139,12 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
         return Ok(false);
     }
 
-    let mut references = lpm_workspace::CatalogReferences::new();
     let root_pkg_path = root_dir.join("package.json");
+    if !crate::install_recovery::is_manifest_within_active_scope(&root_pkg_path) {
+        return Ok(false);
+    }
+
+    let mut references = lpm_workspace::CatalogReferences::new();
     let root_pkg = lpm_workspace::read_workspace_root_package(&root_dir)
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     lpm_workspace::collect_catalog_references(&root_pkg, &mut references);
@@ -139,14 +160,43 @@ pub(super) fn cleanup_unused_catalogs_after_install(project_dir: &Path) -> Resul
         lpm_workspace::collect_catalog_references(&member_pkg, &mut references);
     }
 
-    let package_json_changed =
-        lpm_workspace::prune_unused_package_json_catalogs(&root_pkg_path, &references).map_err(
-            |e| {
-                LpmError::PackageJson(format!(
-                    "failed to cleanup unused package.json catalog entries: {e}"
-                ))
-            },
-        )?;
+    let package_json_changed = if std::fs::symlink_metadata(&root_pkg_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        tracing::warn!(
+            path = %root_pkg_path.display(),
+            "skipping unused package.json catalog cleanup because the root manifest is a symlink"
+        );
+        false
+    } else {
+        let original_root_content = lpm_common::read_text_file_capped(
+            &root_pkg_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(|e| {
+            LpmError::PackageJson(format!("failed to read {}: {e}", root_pkg_path.display()))
+        })?;
+        let updated = lpm_workspace::prune_unused_package_json_catalogs_str(
+            &original_root_content,
+            &references,
+        )
+        .map_err(|e| {
+            LpmError::PackageJson(format!(
+                "failed to cleanup unused package.json catalog entries: {e}"
+            ))
+        })?;
+        if let Some(updated) = updated {
+            crate::install_recovery::write_manifest_with_verified_hook(
+                &root_pkg_path,
+                &original_root_content,
+                updated,
+                || on_root_manifest_written(&root_pkg_path),
+            )?;
+            true
+        } else {
+            false
+        }
+    };
     let pnpm_workspace_changed = lpm_workspace::prune_unused_pnpm_workspace_catalogs(
         &root_dir.join("pnpm-workspace.yaml"),
         &references,

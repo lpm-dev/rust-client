@@ -1989,11 +1989,11 @@ fn adaptive_in_memory_tarball_tiers_follow_host_memory_limit() {
         crate::client::tarball::effective_max_in_memory_tarball_bytes_for_memory_limit(Some(
             4 * GIB
         )),
-        12 * 1024 * 1024
+        8 * 1024 * 1024
     );
     assert_eq!(
         crate::client::tarball::effective_max_in_memory_tarball_bytes_for_memory_limit(None),
-        12 * 1024 * 1024
+        8 * 1024 * 1024
     );
     assert_eq!(
         crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(Some(
@@ -2005,10 +2005,10 @@ fn adaptive_in_memory_tarball_tiers_follow_host_memory_limit() {
         crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(Some(
             4 * GIB
         )),
-        48 * 1024 * 1024
+        24 * 1024 * 1024
     );
     assert_eq!(
         crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(None),
-        48 * 1024 * 1024
+        24 * 1024 * 1024
     );
 }

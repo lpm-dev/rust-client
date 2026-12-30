@@ -4,8 +4,197 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument as _;
 
-use super::ready_file_admission::{ReadyClass, ReadyFileAdmission};
 use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadyClass {
+    Large,
+    Ordinary,
+}
+
+impl ReadyClass {
+    fn for_unpacked_size(size: Option<std::num::NonZeroU64>) -> Self {
+        if size.is_some_and(|size| size.get() >= STREAMING_V2_ROLLING_MIN_BYTES) {
+            Self::Large
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+type LptReply = tokio::sync::oneshot::Sender<tokio::sync::OwnedSemaphorePermit>;
+
+/// Largest-first (LPT) priority admission queue over the extract permit
+/// semaphore. Larger packages jump ahead of tiny queued tarballs to minimize
+/// tail makespan, while equal sizes preserve FIFO ticket order and cancelled
+/// waiters clean up their entry without losing permits.
+struct LptExtractState {
+    waiters: std::collections::BTreeMap<(std::cmp::Reverse<u64>, u64), LptReply>,
+    next_ticket: u64,
+    running: bool,
+}
+
+pub(super) struct LptExtractAdmission {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    contention: Arc<ExtractContention>,
+    state: std::sync::Mutex<LptExtractState>,
+    changed: tokio::sync::Notify,
+}
+
+impl LptExtractAdmission {
+    fn new(semaphore: Arc<tokio::sync::Semaphore>, contention: Arc<ExtractContention>) -> Self {
+        Self {
+            semaphore,
+            contention,
+            state: std::sync::Mutex::new(LptExtractState {
+                waiters: std::collections::BTreeMap::new(),
+                next_ticket: 0,
+                running: false,
+            }),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LptExtractState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        priority_bytes: u64,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, LpmError> {
+        let (receiver, mut ticket, dispatcher) = {
+            let mut state = self.state();
+            if !state.running && state.waiters.is_empty() {
+                match self.semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => return Ok(permit),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {}
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        return Err(LpmError::Internal(
+                            "fetch extract limiter closed unexpectedly".into(),
+                        ));
+                    }
+                }
+            }
+            let id = state.next_ticket;
+            state.next_ticket = id.checked_add(1).ok_or_else(|| {
+                LpmError::Internal("fetch extract limiter ticket overflow".into())
+            })?;
+            let key = (std::cmp::Reverse(priority_bytes), id);
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            state.waiters.insert(key, sender);
+            let dispatcher = if state.running {
+                None
+            } else {
+                state.running = true;
+                Some(LptExtractDispatcher {
+                    admission: Arc::clone(self),
+                    armed: true,
+                })
+            };
+            (
+                receiver,
+                LptTicket {
+                    admission: Arc::clone(self),
+                    key: Some(key),
+                },
+                dispatcher,
+            )
+        };
+        if let Some(dispatcher) = dispatcher {
+            tokio::spawn(dispatcher.run());
+        }
+        let _waiting = self.contention.waiting();
+        self.changed.notify_one();
+        let permit = receiver
+            .await
+            .map_err(|_| LpmError::Internal("fetch extract limiter closed unexpectedly".into()))?;
+        ticket.key = None;
+        Ok(permit)
+    }
+}
+
+struct LptTicket {
+    admission: Arc<LptExtractAdmission>,
+    key: Option<(std::cmp::Reverse<u64>, u64)>,
+}
+
+impl Drop for LptTicket {
+    fn drop(&mut self) {
+        if let Some(key) = self.key {
+            let sender = self.admission.state().waiters.remove(&key);
+            drop(sender);
+            self.admission.changed.notify_one();
+        }
+    }
+}
+
+struct LptExtractDispatcher {
+    admission: Arc<LptExtractAdmission>,
+    armed: bool,
+}
+
+impl LptExtractDispatcher {
+    async fn run(mut self) {
+        loop {
+            let acquire = self.admission.semaphore.clone().acquire_owned();
+            tokio::pin!(acquire);
+            let permit = loop {
+                let changed = self.admission.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let mut state = self.admission.state();
+                    if state.waiters.is_empty() {
+                        state.running = false;
+                        self.armed = false;
+                        self.admission.changed.notify_waiters();
+                        return;
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut acquire => break result,
+                    () = &mut changed => {}
+                }
+            };
+            let Ok(mut permit) = permit else {
+                return;
+            };
+            loop {
+                let next = self
+                    .admission
+                    .state()
+                    .waiters
+                    .pop_first()
+                    .map(|(_, reply)| reply);
+                let Some(reply) = next else {
+                    break;
+                };
+                match reply.send(permit) {
+                    Ok(()) => break,
+                    Err(returned) => permit = returned,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LptExtractDispatcher {
+    fn drop(&mut self) {
+        if self.armed {
+            let waiters = {
+                let mut state = self.admission.state();
+                state.running = false;
+                std::mem::take(&mut state.waiters)
+            };
+            drop(waiters);
+            self.admission.changed.notify_waiters();
+        }
+    }
+}
 
 pub(super) type FetchLock = Arc<AsyncMutex<()>>;
 pub(super) type FetchExtractLimiter = Option<Arc<FetchExtractCapacity>>;
@@ -24,7 +213,7 @@ pub(super) struct FetchExtractCapacity {
     /// Ensures at most one critical-path streaming extraction pins a
     /// supplemental permit when `permits == 4` and 2 streaming lanes are active.
     critical_stream_pinned: Arc<std::sync::atomic::AtomicBool>,
-    ready_files: Option<Arc<ReadyFileAdmission>>,
+    ready_files: Option<Arc<LptExtractAdmission>>,
     contention: Arc<ExtractContention>,
     #[cfg(test)]
     worker_gate: Option<Arc<super::test_support::BlockingExtractGate>>,
@@ -104,7 +293,7 @@ impl FetchExtractCapacity {
         let contention = Arc::new(ExtractContention::default());
         let ready_files =
             (std::env::var("LPM_INTERNAL_READY_FILE_ADMISSION").as_deref() != Ok("0")).then(|| {
-                Arc::new(ReadyFileAdmission::new(
+                Arc::new(LptExtractAdmission::new(
                     Arc::clone(&semaphore),
                     Arc::clone(&contention),
                 ))
@@ -130,12 +319,12 @@ impl FetchExtractCapacity {
         }
     }
 
-    /// Capacity whose ready files always queue through the admission queue,
+    /// Capacity whose ready files always queue through the LPT priority queue,
     /// whatever `LPM_INTERNAL_READY_FILE_ADMISSION` says.
     #[cfg(test)]
     fn with_ready_file_admission(permits: usize) -> Self {
         let mut capacity = Self::new(permits);
-        capacity.ready_files = Some(Arc::new(ReadyFileAdmission::new(
+        capacity.ready_files = Some(Arc::new(LptExtractAdmission::new(
             Arc::clone(&capacity.semaphore),
             Arc::clone(&capacity.contention),
         )));
@@ -148,7 +337,7 @@ impl FetchExtractCapacity {
         gate: Arc<super::test_support::BlockingExtractGate>,
     ) -> Self {
         let mut capacity = Self::new(permits);
-        capacity.ready_files = Some(Arc::new(ReadyFileAdmission::new(
+        capacity.ready_files = Some(Arc::new(LptExtractAdmission::new(
             Arc::clone(&capacity.semaphore),
             Arc::clone(&capacity.contention),
         )));
@@ -682,8 +871,8 @@ async fn acquire_ready_file_extract_permit(
             .as_ref()
             .and_then(|limiter| limiter.ready_files.as_ref())
     {
-        let class = ReadyClass::for_unpacked_size(unpacked_size);
-        return admission.acquire(class).await.map(Some);
+        let priority_bytes = unpacked_size.map_or(0, std::num::NonZeroU64::get);
+        return admission.acquire(priority_bytes).await.map(Some);
     }
     acquire_fetch_extract_permit(limiter).await
 }
@@ -4912,7 +5101,7 @@ mod tests {
         let semaphore = Arc::new(Semaphore::new(1));
         let held = semaphore.clone().acquire_owned().await.unwrap();
         let mut capacity = FetchExtractCapacity::with_semaphore(semaphore.clone(), 1);
-        capacity.ready_files = Some(Arc::new(ReadyFileAdmission::new(
+        capacity.ready_files = Some(Arc::new(LptExtractAdmission::new(
             semaphore.clone(),
             Arc::clone(&capacity.contention),
         )));
@@ -4946,6 +5135,79 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn lpt_extract_queue_admits_largest_waiters_first_with_fifo_tie_breaking() {
+        use futures::poll;
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let held = semaphore.clone().acquire_owned().await.unwrap();
+        let mut capacity = FetchExtractCapacity::with_semaphore(semaphore.clone(), 1);
+        capacity.ready_files = Some(Arc::new(LptExtractAdmission::new(
+            semaphore.clone(),
+            Arc::clone(&capacity.contention),
+        )));
+        let limiter = Some(Arc::new(capacity));
+
+        let small =
+            acquire_ready_file_extract_permit(&limiter, std::num::NonZeroU64::new(50 * 1024), true);
+        let medium = acquire_ready_file_extract_permit(
+            &limiter,
+            std::num::NonZeroU64::new(4 * 1024 * 1024),
+            true,
+        );
+        let large = acquire_ready_file_extract_permit(
+            &limiter,
+            std::num::NonZeroU64::new(12 * 1024 * 1024),
+            true,
+        );
+        let medium_second = acquire_ready_file_extract_permit(
+            &limiter,
+            std::num::NonZeroU64::new(4 * 1024 * 1024),
+            true,
+        );
+        tokio::pin!(small, medium, large, medium_second);
+        assert!(poll!(&mut small).is_pending());
+        assert!(poll!(&mut medium).is_pending());
+        assert!(poll!(&mut large).is_pending());
+        assert!(poll!(&mut medium_second).is_pending());
+
+        // Release initial permit -> largest (12 MiB) must win first.
+        drop(held);
+        let p_large = tokio::time::timeout(std::time::Duration::from_secs(2), &mut large)
+            .await
+            .expect("largest queued package must be admitted first")
+            .unwrap();
+        assert!(poll!(&mut medium).is_pending());
+        assert!(poll!(&mut small).is_pending());
+
+        // Next -> first 4 MiB waiter (FIFO tie-break over second 4 MiB waiter).
+        drop(p_large);
+        let p_medium = tokio::time::timeout(std::time::Duration::from_secs(2), &mut medium)
+            .await
+            .expect("first 4 MiB package must be admitted second")
+            .unwrap();
+        assert!(poll!(&mut medium_second).is_pending());
+        assert!(poll!(&mut small).is_pending());
+
+        // Next -> second 4 MiB waiter.
+        drop(p_medium);
+        let p_medium_second =
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut medium_second)
+                .await
+                .expect("second 4 MiB package must be admitted third")
+                .unwrap();
+        assert!(poll!(&mut small).is_pending());
+
+        // Finally -> 50 KiB waiter.
+        drop(p_medium_second);
+        let p_small = tokio::time::timeout(std::time::Duration::from_secs(2), &mut small)
+            .await
+            .expect("smallest package must be admitted last")
+            .unwrap();
+        drop(p_small);
         assert_eq!(semaphore.available_permits(), 1);
     }
 
@@ -7826,11 +8088,11 @@ async fn store_downloaded_registry_tarball(
     also_verify_pins: &[String],
 ) -> Result<RegistryFetchOutcome, LpmError> {
     // For ordinary in-memory tarballs, bound how many downloaded archives queue
-    // ahead of extractors BEFORE dropping `download_permit` so 48 concurrent
-    // downloads never overflow the 48 MiB in-memory tarball budget and spill
+    // ahead of extractors BEFORE dropping `download_permit` so concurrent
+    // downloads never overflow the 24 MiB in-memory tarball budget and spill
     // hundreds of archives to `TMPDIR`. `ReadyClass::Large` bypasses this FIFO
     // queue (it is already bounded by `large_in_memory_tarball_slot` and must
-    // preserve priority overtaking in `ReadyFileAdmission`).
+    // preserve largest-first priority overtaking in `LptExtractAdmission`).
     let queue_slot_wait_start = std::time::Instant::now();
     let is_large_ready = ReadyClass::for_unpacked_size(p.unpacked_size) == ReadyClass::Large;
     let in_memory_queue_slot = if !is_large_ready

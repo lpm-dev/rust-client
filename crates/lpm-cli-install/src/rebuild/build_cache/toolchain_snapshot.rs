@@ -4,7 +4,6 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -167,19 +166,15 @@ fn entry_hash(snapshot: &ToolchainFingerprintSnapshot) -> String {
 }
 
 fn write_snapshot(path: &Path, snapshot: &ToolchainFingerprintSnapshot) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("toolchain snapshot has no parent directory"))?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".native-toolchain-")
-        .tempfile_in(parent)?;
-    serde_json::to_writer(temporary.as_file_mut(), snapshot)?;
-    temporary.as_file_mut().write_all(b"\n")?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .map(|_| ())
+    let mut bytes = serde_json::to_vec(snapshot)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    bytes.push(b'\n');
+    lpm_common::write_file_atomic_with_options(
+        path,
+        &bytes,
+        lpm_common::AtomicWriteOptions::new()
+            .durability(lpm_common::atomic_write::Durability::Atomic),
+    )
 }
 
 fn validation_hash(

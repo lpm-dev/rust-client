@@ -10,13 +10,13 @@ pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
 /// Maximum compressed tarball size eligible for in-memory buffering on
 /// memory-constrained hosts (< 4 GiB) before falling back to a temporary file spool.
 pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
-const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 12 * 1024 * 1024;
-/// Single-slot in-memory ceiling on >=8 GiB hosts so 12–36 MiB native/framework
+const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 8 * 1024 * 1024;
+/// Single-slot in-memory ceiling on >=8 GiB hosts so 8–36 MiB native/framework
 /// tarballs (`@next/swc`, `@turbo`, `react-native`) stay off temporary disk
 /// spools and decode with `libdeflate` while keeping at most one resident.
 const LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES: u64 = 36 * 1024 * 1024;
 const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
-const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
+const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
 
 pub(super) fn effective_large_slot_in_memory_tarball_bytes_for_memory_limit(
@@ -61,9 +61,9 @@ pub(super) fn effective_max_in_memory_tarball_bytes_for_memory_limit(
 
 /// Effective compressed tarball ceiling eligible for in-memory buffering.
 ///
-/// Hosts with at least 4 GiB of effective memory buffer tarballs up to 12 MiB
-/// directly in RAM (keeping packages like `typescript`, `next`, and `@swc/*`
-/// off the temporary spool file), while constrained hosts stay at 2 MiB.
+/// Hosts with at least 4 GiB of effective memory buffer tarballs up to 8 MiB
+/// directly in RAM while larger archives stream or use the single-slot fast
+/// lane, and constrained hosts stay at 2 MiB.
 pub fn effective_max_in_memory_tarball_bytes() -> u64 {
     effective_max_in_memory_tarball_bytes_for_memory_limit(
         lpm_common::resources::effective_memory_limit_bytes(),
@@ -537,7 +537,7 @@ impl RegistryClient {
             Some(_) => effective_max_in_memory_tarball_bytes().min(max_compressed_size),
             // Chunked responses have no declared Content-Length; cap their
             // upfront in-memory reservation at 2 MiB so concurrent chunked
-            // downloads don't exhaust the shared 48 MiB memory budget.
+            // downloads don't exhaust the shared 24 MiB memory budget.
             None => MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size),
         };
         let large_slot_cap =
@@ -1292,7 +1292,7 @@ mod large_in_memory_slot_tests {
         let first = try_reserve_large_in_memory_tarball().expect("slot should start free");
         assert!(
             try_reserve_large_in_memory_tarball().is_none(),
-            "second concurrent >12 MiB download must spill to disk while slot is held"
+            "second concurrent >8 MiB download must spill to disk while slot is held"
         );
         drop(first);
         assert!(
@@ -1326,7 +1326,7 @@ mod large_in_memory_slot_tests {
         let client = RegistryClient::new().with_cache_dir(None);
         let url = format!("{}/large.tgz", server.uri());
 
-        // 1. First >12 MiB download acquires the single large slot and stays in memory.
+        // 1. First >8 MiB download acquires the single large slot and stays in memory.
         let resp1 = reqwest::get(&url).await.unwrap();
         let first = client
             .spool_tarball_response_adaptive(resp1)
@@ -1334,10 +1334,10 @@ mod large_in_memory_slot_tests {
             .expect("first large download should succeed");
         assert!(
             matches!(first, AdaptiveDownloadedTarball::InMemory(_)),
-            "first >12 MiB download should stay in memory via the large slot"
+            "first >8 MiB download should stay in memory via the large slot"
         );
 
-        // 2. While `first` holds the large slot permit, a second concurrent >12 MiB
+        // 2. While `first` holds the large slot permit, a second concurrent >8 MiB
         //    download must spill cleanly to a temp file spool.
         let resp2 = reqwest::get(&url).await.unwrap();
         let second = client

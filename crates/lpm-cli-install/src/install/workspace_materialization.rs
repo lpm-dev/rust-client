@@ -835,7 +835,7 @@ impl WorkspaceMaterializationCoordinator {
         let _ = self.workspace_root.set(root);
     }
 
-    pub(super) fn workspace_root(&self) -> Option<&std::path::Path> {
+    pub(crate) fn workspace_root(&self) -> Option<&std::path::Path> {
         self.workspace_root.get().map(std::path::PathBuf::as_path)
     }
 
@@ -1262,22 +1262,6 @@ impl WorkspaceMaterializationCoordinator {
             self.invalidate_validation_sri_all_policies(&validation_sri);
         }
         result
-    }
-
-    pub(super) fn shared_v2_store(
-        &self,
-        lpm_root: &lpm_common::LpmRoot,
-        store_version: lpm_store::StoreVersion,
-        object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
-        security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
-    ) -> Arc<lpm_store::v2::Store> {
-        self.shared_v2_store_with_import_method(
-            lpm_root,
-            store_version,
-            object_integrity_policy,
-            security_analysis_policy,
-            lpm_common::PackageImportMethod::Auto,
-        )
     }
 
     pub(super) fn shared_v2_store_with_import_method(
@@ -2251,6 +2235,124 @@ impl WorkspaceMaterializationCoordinator {
         }
         Ok(handles)
     }
+
+    /// Materialize a deduplicated union of virtual-store link entries across
+    /// all selected workspace targets in a single LPT-ordered parallel pass.
+    pub(super) async fn materialize_union_warm_links(
+        &self,
+        mut items: Vec<UnionWarmLinkWorkItem>,
+        store: Arc<lpm_store::v2::Store>,
+    ) -> Result<
+        HashMap<(std::path::PathBuf, Arc<lpm_store::v2::GraphKey>), LinkMaterialization>,
+        LpmError,
+    > {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Largest-first (LPT) scheduling so heavy packages start at t=0.
+        items.sort_by(|left, right| {
+            right
+                .unpacked_size
+                .cmp(&left.unpacked_size)
+                .then_with(|| left.graph_key.dir_name().cmp(right.graph_key.dir_name()))
+        });
+        for item in &items {
+            if item.plan.is_shared_workspace_store {
+                self.record_shared_fallback_entry(item.graph_key.dir_name(), &item.target);
+            }
+        }
+        let worker_count = super::concurrency::v2_cached_link_task_concurrency(items.len())
+            .min(items.len())
+            .max(1);
+        let work_queue = Arc::new(StdMutex::new(items.into_iter()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let links_cancelled = Arc::clone(&self.links_cancelled);
+        let semaphore = Arc::clone(&self.v2_link_task_semaphore);
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work_queue = Arc::clone(&work_queue);
+            let cancel = Arc::clone(&cancel);
+            let links_cancelled = Arc::clone(&links_cancelled);
+            let semaphore = Arc::clone(&semaphore);
+            let store = Arc::clone(&store);
+            workers.push(async move {
+                let _permit = semaphore.acquire_owned().await.map_err(|_| {
+                    LpmError::Internal("virtual-store link semaphore closed".into())
+                })?;
+                tokio::task::spawn_blocking(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) || links_cancelled.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let next = work_queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next();
+                        let Some(item) = next else {
+                            break;
+                        };
+                        let started = std::time::Instant::now();
+                        match lpm_linker::v2::link_v2_one_with_timings(
+                            &item.plan,
+                            &item.target,
+                            &store,
+                        ) {
+                            Ok((materialized, freshly_populated, timings)) => {
+                                let (
+                                    materialized_import_method,
+                                    copy_verified,
+                                    full_detach_verified,
+                                ) = effective_materialized_import_method(
+                                    &item.plan,
+                                    &item.target,
+                                    freshly_populated,
+                                );
+                                local.push((
+                                    (item.plan.virtual_store_root.clone(), item.graph_key),
+                                    LinkMaterialization {
+                                        materialized,
+                                        freshly_populated,
+                                        materialized_import_method,
+                                        copy_verified,
+                                        full_detach_verified,
+                                        ms: started.elapsed().as_millis(),
+                                        timings,
+                                        waits: super::timing::LinkTaskWaits::default(),
+                                    },
+                                ));
+                            }
+                            Err(error) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok::<_, LpmError>(local)
+                })
+                .await
+                .map_err(|error| {
+                    LpmError::Internal(format!("virtual-store union link task panicked: {error}"))
+                })?
+            });
+        }
+        let batches = futures::future::join_all(workers).await;
+        let mut results = HashMap::new();
+        for batch in batches {
+            for (key, mat) in batch? {
+                results.insert(key, mat);
+            }
+        }
+        Ok(results)
+    }
+}
+
+pub(super) struct UnionWarmLinkWorkItem {
+    pub(super) unpacked_size: u64,
+    pub(super) plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    pub(super) target: Arc<lpm_linker::v2::V2Target>,
+    pub(super) graph_key: Arc<lpm_store::v2::GraphKey>,
 }
 
 fn shared_link_waits(

@@ -395,19 +395,43 @@ fn typosquat_guard_disabled(project_dir: &Path, json_output: bool) -> Result<boo
     Ok(resolve_typosquat_guard_runtime(project_dir, json_output)?.disabled)
 }
 
+pub(crate) fn authorize_typosquat_guard_runtime_with_effective(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let _ = resolve_typosquat_guard_runtime_with_effective(
+        effective,
+        global,
+        project_dir,
+        json_output,
+    )?;
+    Ok(())
+}
+
 fn resolve_typosquat_guard_runtime(
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<TyposquatGuardRuntime, LpmError> {
+    let global = lpm_cli_config::GlobalConfig::load_checked()?;
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    resolve_typosquat_guard_runtime_with_effective(&effective, &global, project_dir, json_output)
+}
+
+fn resolve_typosquat_guard_runtime_with_effective(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
     project_dir: &Path,
     json_output: bool,
 ) -> Result<TyposquatGuardRuntime, LpmError> {
     use crate::security_approval::{AuthorityDecision, AuthorityFloors};
     use lpm_cli_config::TyposquatGuardSelection;
 
-    let global = lpm_cli_config::GlobalConfig::load_checked()?;
-    let effective = crate::security_approval::load_effective_authorized_posture()?;
     if let Some(policy) = effective.managed_policy.as_ref() {
         crate::security_approval::emit_managed_policy_warnings_once(policy, json_output);
     }
-    let force_security_floor = crate::security_floor::force_security_floor_enabled(&global);
+    let force_security_floor = crate::security_floor::force_security_floor_enabled(global);
 
     let managed_mode = effective.managed_floors.typosquat_guard;
     let managed_enabled = matches!(managed_mode, Some(TyposquatGuardSelection::On));
@@ -475,7 +499,8 @@ fn resolve_typosquat_guard_runtime(
             .is_some();
 
     if let Some(selection) = config_selection {
-        crate::security_approval::ensure_runtime_typosquat_guard_config_authorized(
+        crate::security_approval::ensure_runtime_typosquat_guard_config_authorized_with_effective(
+            effective,
             project_dir,
             json_output,
             selection,

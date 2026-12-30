@@ -1141,10 +1141,10 @@ async fn run_selected_workspace_install(
             .then(|| client.clone_with_metadata_memory_cache());
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
-        // Start build-state signing secret creation once before prefetch or
-        // member extraction writes dirty pages into ext4, avoiding a mid-extract
-        // `fsync` flushing the entire `jbd2` transaction.
-        let _workspace_signing_secret = (!dedupe_skip_workspace_mutation)
+        // Defer build-state signing secret preparation on cold/online resolves
+        // until resolution succeeds inside each member so a 404/network failure
+        // leaves `~/.lpm/build-state-secret.hex` untouched.
+        let _workspace_signing_secret = (lockfile_replay_ready && !dedupe_skip_workspace_mutation)
             .then(crate::build_state::SigningSecretPreparation::start);
         materialization_coordinator.set_workspace_root(workspace_root.clone());
         let shared_root_route_table =
@@ -1307,6 +1307,33 @@ async fn run_selected_workspace_install(
             }
         };
         let scheduler = async {
+            if lockfile_replay_ready
+                && targets_need_materialization
+                && !dedupe_skip_workspace_mutation
+                && let Some(consolidated_outcomes) = try_run_consolidated_workspace_warm_replay(
+                    &workspace,
+                    &targets,
+                    &options,
+                    concurrency,
+                    client,
+                    &lpm_root,
+                    locked_integrities.as_deref(),
+                    &materialization_coordinator,
+                    &workspace_lockfile_coordinator,
+                    &workspace_project_state_coordinator,
+                    &workspace_freshness_cache,
+                    root_provider_fingerprint.as_ref().map(Arc::clone),
+                    shared_root_route_table.as_ref(),
+                )
+                .await?
+            {
+                return Ok((
+                    Arc::clone(&workspace),
+                    consolidated_outcomes,
+                    None,
+                    InstallCompletion::confirmed(),
+                ));
+            }
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
                 // onto the shared fetch semaphore before member replays flood it.
@@ -2409,6 +2436,1447 @@ async fn run_workspace_target_install(
     })
 }
 
+/// Workspace-wide configuration, security posture, routing, engine policy, and
+/// store handles computed once for consolidated workspace warm replay.
+struct SharedWorkspaceSetup {
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+    store_version: lpm_store::StoreVersion,
+    linker_mode: lpm_linker::LinkerMode,
+    package_import_method: lpm_common::PackageImportMethod,
+    strict_hoist: bool,
+    auto_install_peers: bool,
+    force_security_floor: bool,
+    release_age_policy_key: Option<String>,
+    recorded_security_verification_key: String,
+    route_table: RouteTable,
+    dependency_engine_policy: Arc<crate::engine_check::DependencyEnginePolicy>,
+    store: lpm_store::PackageStore,
+    store_v2: Arc<lpm_store::v2::Store>,
+    target_security_json: serde_json::Value,
+    no_deps_security_json: serde_json::Value,
+}
+
+fn target_has_custom_policy_for_consolidated_replay(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    is_root: bool,
+) -> bool {
+    if !package.engines.is_empty()
+        || !package.overrides.is_empty()
+        || !package.resolutions.is_empty()
+        || !package.pnpm_overrides_map().is_empty()
+        || package.pnpm_package_extensions_value().is_some()
+        || package.dependencies_meta.values().any(|meta| meta.injected)
+        || package.publish_config.directory.is_some()
+        || project_dir.join("Package.swift").exists()
+        || crate::install_recovery::pending(project_dir)
+    {
+        return true;
+    }
+    if is_root {
+        if package.inject_workspace_packages() || cleanup_unused_catalogs_enabled(package) {
+            return true;
+        }
+    } else if project_dir.join("lpm.toml").exists()
+        || project_dir.join("pnpm-workspace.yaml").exists()
+        || project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
+    {
+        return true;
+    }
+    let Some(lpm) = package.lpm.as_ref() else {
+        return false;
+    };
+    if !lpm.patched_dependencies.is_empty()
+        || !lpm.overrides.is_empty()
+        || !lpm.unshared_packages.is_empty()
+        || !lpm.trusted_dependencies.is_empty()
+        || lpm.package_extensions.is_some()
+        || lpm.workspace_yaml_package_extensions.is_some()
+        || !lpm.peer_dependency_rules.ignore_missing.is_empty()
+        || !lpm.peer_dependency_rules.allowed_versions.is_empty()
+        || !lpm.peer_dependency_rules.allow_any.is_empty()
+        || lpm.strict_deps.as_deref() == Some("strict")
+        || lpm
+            .scripts
+            .as_ref()
+            .is_some_and(|value| value.as_object().is_none_or(|object| !object.is_empty()))
+        || crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(Some(lpm))
+            .map_or(true, |cfg| {
+                cfg != crate::script_policy_config::ScriptPolicyConfig::default()
+            })
+    {
+        return true;
+    }
+    if !is_root
+        && (lpm.auto_install_peers.is_some()
+            || lpm.dedupe_peer_dependents.is_some()
+            || lpm.strict_peer_dependencies.is_some()
+            || lpm.minimum_release_age.is_some()
+            || !lpm.minimum_release_age_exclude.is_empty()
+            || lpm.resolution_mode.is_some())
+    {
+        return true;
+    }
+    false
+}
+
+fn consolidated_warm_replay_basic_gate(
+    workspace: &lpm_workspace::Workspace,
+    targets: &[WorkspaceInstallTarget],
+    options: &RecursiveInstallOptions,
+    locked_integrities: Option<&super::LockedIntegrities>,
+    lockfile_replay_ready: bool,
+) -> bool {
+    if !lockfile_replay_ready
+        || options.force
+        || options.offline
+        || options.allow_new
+        || options.strict_integrity
+        || !options.omit_policy.is_default()
+        || !matches!(
+            options.verify_policy.enforce,
+            crate::provenance_fetch::EnforceMode::Deny
+        )
+        || !matches!(
+            options.verify_policy.skip,
+            crate::provenance_fetch::SkipPolicy::None
+        )
+        || !matches!(
+            options.drift_ignore_policy,
+            crate::provenance_fetch::DriftIgnorePolicy::EnforceAll
+        )
+        || targets.len() <= 1
+        || targets.iter().any(|target| target.lifecycle.has_scripts())
+        || matches!(
+            options.script_policy_override,
+            Some(
+                crate::script_policy_config::ScriptPolicy::Allow
+                    | crate::script_policy_config::ScriptPolicy::Triage
+            )
+        )
+        || options.advisor_override.is_some()
+        || options.firewall_bypass_report.is_some()
+        || locked_integrities.is_some_and(super::LockedIntegrities::is_migrated)
+        || std::env::var("LPM_SERIAL_LINK").as_deref() == Ok("1")
+        || workspace
+            .root
+            .join(lpm_lockfile::OBSOLETE_BINARY_LOCKFILE_NAME)
+            .exists()
+    {
+        return false;
+    }
+    // Always check workspace root policies even when `--filter` omits the root
+    // from `targets`, since root-level overrides, packageExtensions, catalog
+    // cleanup, and trustedDependencies apply workspace-wide.
+    if target_has_custom_policy_for_consolidated_replay(
+        &workspace.root,
+        &workspace.root_package,
+        true,
+    ) {
+        return false;
+    }
+    let mut packages_by_path = HashMap::with_capacity(workspace.members.len() + 1);
+    packages_by_path.insert(workspace.root.as_path(), &workspace.root_package);
+    for member in &workspace.members {
+        packages_by_path.insert(member.path.as_path(), &member.package);
+    }
+    let node_env_prod = super::is_node_env_production();
+    targets.iter().all(|target| {
+        let is_root = target.kind == "root";
+        if !is_root && member_has_nested_npmrc(&target.path, &workspace.root) {
+            return false;
+        }
+        let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
+            return false;
+        };
+        if node_env_prod && !pkg.dev_dependencies.is_empty() {
+            return false;
+        }
+        !target_has_custom_policy_for_consolidated_replay(&target.path, pkg, is_root)
+    })
+}
+
+fn try_prepare_shared_workspace_setup(
+    workspace: &lpm_workspace::Workspace,
+    targets: &[WorkspaceInstallTarget],
+    options: &RecursiveInstallOptions,
+    client: &RegistryClient,
+    lpm_root: &lpm_common::LpmRoot,
+    materialization_coordinator: &workspace_materialization::WorkspaceMaterializationCoordinator,
+    shared_root_route_table: Option<&RouteTable>,
+) -> Result<Option<SharedWorkspaceSetup>, LpmError> {
+    // First, evaluate side-effect-free bailouts before any unlock or approval
+    // checks so non-eligible installs fall back without triggering prompts or
+    // audit records.
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let store_version = lpm_store::StoreVersion::from_env();
+    if !store_version.uses_virtual_store() {
+        return Ok(None);
+    }
+    let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
+    lpm_cli_config::project_config::validate_project_toml_dir(&workspace.root)?;
+    if global_config
+        .table()
+        .get("script-read-allow")
+        .is_some_and(|value| value.as_array().is_none_or(|entries| !entries.is_empty()))
+    {
+        return Ok(None);
+    }
+    let object_integrity_policy = lpm_cli_config::resolve_object_integrity_policy(&global_config)?;
+    if registry_signature_verification_enabled(&global_config) {
+        return Ok(None);
+    }
+    if global_config.get_sigstore_verify().is_some()
+        || global_config.get_sigstore_scope().is_some()
+        || global_config.get_sigstore_availability().is_some()
+        || std::env::var_os("LPM_PROVENANCE_ENFORCE").is_some()
+    {
+        return Ok(None);
+    }
+    let policy_extension_configs = load_policy_extension_configs(&global_config)?;
+    if !policy_extension_configs.is_empty() {
+        return Ok(None);
+    }
+    let no_skills = !options.lpm_skills_preference.resolve(&global_config)?;
+    if !no_skills {
+        return Ok(None);
+    }
+    if resolve_strict_peer_dependencies(
+        options.strict_peer_dependencies_override,
+        &workspace.root_package,
+        &global_config,
+    ) {
+        return Ok(None);
+    }
+    let before_cutoff_nanos =
+        crate::before_config::resolve_effective_before_cutoff_nanos(options.before_cutoff_nanos)?;
+    if before_cutoff_nanos.is_some() {
+        return Ok(None);
+    }
+
+    let effective_linker_override = options
+        .linker_override
+        .or_else(crate::linker_config::current_linker_override);
+    let cli_strict_hoist_override = crate::linker_config::current_strict_hoist_override();
+    let (linker_mode, _) = crate::linker_config::resolve_effective_linker_with_source(
+        effective_linker_override,
+        &workspace.root_package,
+        &global_config,
+        &workspace.root,
+    )
+    .map_err(LpmError::Config)?;
+    if linker_mode == lpm_linker::LinkerMode::Hoisted {
+        return Ok(None);
+    }
+    crate::linker_config::validate_linker_strict_hoist_combination(
+        linker_mode,
+        cli_strict_hoist_override,
+        Some(&workspace.root_package),
+    )
+    .map_err(LpmError::Config)?;
+    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        linker_mode,
+        cli_strict_hoist_override,
+        Some(&workspace.root_package),
+        &global_config,
+        &workspace.root,
+    );
+
+    let mut packages_by_path = HashMap::with_capacity(workspace.members.len() + 1);
+    packages_by_path.insert(workspace.root.as_path(), &workspace.root_package);
+    for member in &workspace.members {
+        packages_by_path.insert(member.path.as_path(), &member.package);
+    }
+    for target in targets {
+        // If a dependency-bearing target already has a current `node_modules`
+        // directory, defer to the per-target freshness path so up-to-date
+        // targets fast-exit cleanly with `"up_to_date": true`.
+        if target.dependency_count > 0
+            && target.path.join("node_modules").is_dir()
+            && lpm_common::read_text_file_capped(
+                &target.path.join(".lpm").join("install-hash"),
+                lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+            )
+            .is_ok_and(|cached| {
+                crate::install_state::virtual_store_current_for_project_with_config(
+                    &cached,
+                    &target.path,
+                    &global_config,
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
+            return Ok(None);
+        };
+        let target_linker = crate::linker_config::resolve_effective_linker(
+            effective_linker_override,
+            pkg,
+            &global_config,
+            &target.path,
+        )
+        .map_err(LpmError::Config)?;
+        if target_linker != linker_mode {
+            return Ok(None);
+        }
+        let target_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+            target_linker,
+            cli_strict_hoist_override,
+            Some(pkg),
+            &global_config,
+            &target.path,
+        );
+        if target_strict_hoist != strict_hoist {
+            return Ok(None);
+        }
+        if needs_virtual_store_migration(&target.path)
+            || lpm_linker::LayoutPaths::for_project(&target.path).needs_layout_migration()
+        {
+            return Ok(None);
+        }
+    }
+
+    let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
+        &workspace.root,
+        Some(&workspace.root_package),
+        None,
+        options.resolution_mode_override,
+        Some(&global_config),
+    )?;
+    let route_table = match shared_root_route_table {
+        Some(table) => table.clone(),
+        None => super::source_resolution::load_install_route_table(&workspace.root, client)?,
+    };
+    let Ok(dependency_engine_policy) = crate::engine_check::prepare_dependency_policy_in_context(
+        &workspace.root,
+        &workspace.root,
+        options.no_engine_strict,
+        options.json_output,
+        crate::engine_check::NodeVersionReuse::recorded(
+            super::state::observed_node_from_install_state(&workspace.root),
+        ),
+    ) else {
+        return Ok(None);
+    };
+
+    // Next, authorize ONLY the selected `targets` reusing a single loaded
+    // posture and global config, propagating security/approval errors directly
+    // instead of swallowing declines into a duplicate per-target fallback.
+    let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
+    let firewall_mode_request = crate::npm_firewall_config::runtime_request_mode(&global_config)?;
+    let firewall_policy_request =
+        crate::npm_firewall_config::runtime_policy_request(&global_config, &effective_posture)?;
+    let root_firewall_mode = firewall_mode_request
+        .map_or_else(|| effective_posture.posture.firewall_mode(), |r| r.mode());
+    if root_firewall_mode.is_enabled() {
+        return Ok(None);
+    }
+    let frozen_lockfile_active = match options.frozen_lockfile {
+        FrozenLockfileMode::Always => true,
+        FrozenLockfileMode::Never => false,
+        FrozenLockfileMode::Auto => super::install_running_in_ci(),
+    };
+    let security_analysis_policy = lpm_store::SecurityAnalysisPolicy::Disabled;
+
+    let mut shared_trust_policy: Option<crate::trust_policy_config::ResolvedTrustPolicyConfig> =
+        None;
+    let mut shared_release_age: Option<crate::release_age_config::ReleaseAgeConfig> = None;
+
+    for target in targets {
+        let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
+            return Ok(None);
+        };
+        let _ = crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
+            &effective_posture,
+            &global_config,
+            &target.path,
+            options.json_output,
+        )?;
+        crate::typosquat_guard::authorize_typosquat_guard_runtime_with_effective(
+            &effective_posture,
+            &global_config,
+            &target.path,
+            options.json_output,
+        )?;
+        if crate::source_analysis_config::resolve_install_time_source_analysis_with_effective(
+            &effective_posture,
+            &global_config,
+            &target.path,
+            options.json_output,
+        )? {
+            return Ok(None);
+        }
+        let target_script_policy_cfg =
+            crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(pkg.lpm.as_ref())?;
+        if crate::script_policy_config::resolve_script_policy_with_security(
+            &target.path,
+            options.script_policy_override,
+            &target_script_policy_cfg,
+            options.json_output,
+        )? != crate::script_policy_config::ScriptPolicy::Deny
+        {
+            return Ok(None);
+        }
+        crate::security_approval::ensure_runtime_npm_firewall_config_authorized_with_effective(
+            &effective_posture,
+            &target.path,
+            options.json_output,
+            firewall_mode_request,
+            firewall_policy_request.as_ref(),
+        )?;
+        if super::socket_firewall::SocketFirewall::authorize_with_effective(
+            &effective_posture,
+            &global_config,
+            &target.path,
+            options.json_output,
+        )? {
+            return Ok(None);
+        }
+        let target_trust_policy =
+            crate::trust_policy_config::resolve_runtime_trust_policy_config_with_effective(
+                &effective_posture,
+                &global_config,
+                &target.path,
+                options.json_output,
+            )?;
+        if target_trust_policy.mode.is_no_downgrade() {
+            return Ok(None);
+        }
+        match &shared_trust_policy {
+            Some(first)
+                if target_trust_policy.mode != first.mode
+                    || target_trust_policy.ignore_after_secs != first.ignore_after_secs
+                    || target_trust_policy.excludes != first.excludes =>
+            {
+                return Ok(None);
+            }
+            None => shared_trust_policy = Some(target_trust_policy),
+            _ => {}
+        }
+        let target_release_age = if frozen_lockfile_active {
+            crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions_with_effective(
+                &effective_posture,
+                &global_config,
+                Some(pkg),
+                &target.path,
+                options.min_release_age_override,
+                &options.min_release_age_exclude,
+                options.json_output,
+            )?
+        } else {
+            crate::release_age_config::ReleaseAgeResolver::resolve_config_with_context_with_effective(
+                &effective_posture,
+                &global_config,
+                Some(pkg),
+                &target.path,
+                options.min_release_age_override,
+                &options.min_release_age_exclude,
+                options.json_output,
+            )?
+        };
+        if target_release_age.checks_locked_versions
+            && target_release_age.minimum_release_age_secs > 0
+        {
+            return Ok(None);
+        }
+        match &shared_release_age {
+            Some(first)
+                if target_release_age.minimum_release_age_secs
+                    != first.minimum_release_age_secs
+                    || target_release_age.checks_locked_versions
+                        != first.checks_locked_versions
+                    || target_release_age.minimum_release_age_exclude
+                        != first.minimum_release_age_exclude
+                    || target_release_age.allow_unverifiable_registries
+                        != first.allow_unverifiable_registries =>
+            {
+                return Ok(None);
+            }
+            None => shared_release_age = Some(target_release_age),
+            _ => {}
+        }
+    }
+    let Some(trust_policy_config) = shared_trust_policy else {
+        return Ok(None);
+    };
+    let Some(release_age_config) = shared_release_age else {
+        return Ok(None);
+    };
+
+    let auto_install_peers = resolve_auto_install_peers(&workspace.root_package, &global_config);
+    let force_security_floor = crate::security_floor::force_security_floor_enabled(&global_config);
+    let release_age_policy_key = crate::install_state::release_age_freshness_key(
+        release_age_config.minimum_release_age_secs,
+        release_age_config.checks_locked_versions,
+        &release_age_config.minimum_release_age_exclude,
+        &release_age_config.allow_unverifiable_registries,
+        options.allow_new,
+        resolution_mode,
+        before_cutoff_nanos,
+    );
+    let security_verification_freshness =
+        crate::install_state::build_security_verification_freshness(
+            &effective_posture,
+            &global_config,
+            false,
+            trust_policy_config.mode,
+            trust_policy_config.ignore_after_secs,
+            &trust_policy_config.excludes,
+            false,
+        )?;
+    let recorded_security_verification_key =
+        if crate::install_state::security_verification_proof_withheld_for_exceptions(
+            &effective_posture,
+            &options.verify_policy,
+            &options.drift_ignore_policy,
+        ) {
+            crate::install_state::security_verification_withheld_key(
+                &security_verification_freshness.key,
+            )
+        } else {
+            security_verification_freshness.key
+        };
+    let package_import_method = crate::linker_config::resolve_effective_package_import_method(
+        &workspace.root,
+        &global_config,
+        Some(&effective_posture),
+    )?;
+    for target in targets {
+        let recorded_import_method =
+            crate::linker_config::recorded_install_hash_package_import_method(&target.path);
+        if crate::linker_config::package_import_method_tightened(
+            recorded_import_method,
+            package_import_method,
+        ) {
+            return Ok(None);
+        }
+    }
+    let store = lpm_store::PackageStore::from_root_with_security_analysis_policy(
+        lpm_root,
+        security_analysis_policy,
+    );
+    let store_v2 = materialization_coordinator.shared_v2_store_with_import_method(
+        lpm_root,
+        store_version,
+        object_integrity_policy,
+        security_analysis_policy,
+        package_import_method,
+    );
+    let firewall_stats = NpmFirewallPreflightStats {
+        mode: root_firewall_mode,
+        lookup_mode: NpmFirewallLookupMode::from_env(),
+        ..NpmFirewallPreflightStats::default()
+    };
+    let socket_verdicts = super::socket_firewall::SocketVerdicts::skipped(
+        &super::socket_firewall::SocketFirewall::Off,
+    );
+    let policy_extension_stats = PolicyExtensionStats::default();
+    let target_security_json = serde_json::json!({
+        "firewall": firewall_stats.to_security_json(),
+        "socket_firewall": socket_verdicts.to_json(),
+        "policy_extensions": policy_extension_stats.to_json(),
+    });
+    let no_deps_security_json = serde_json::json!({
+        "policy_extensions": policy_extension_stats.to_json(),
+    });
+    Ok(Some(SharedWorkspaceSetup {
+        object_integrity_policy,
+        security_analysis_policy,
+        store_version,
+        linker_mode,
+        package_import_method,
+        strict_hoist,
+        auto_install_peers,
+        force_security_floor,
+        release_age_policy_key,
+        recorded_security_verification_key,
+        route_table,
+        dependency_engine_policy: Arc::new(dependency_engine_policy),
+        store,
+        store_v2,
+        target_security_json,
+        no_deps_security_json,
+    }))
+}
+
+struct PreparedConsolidatedTarget {
+    index: usize,
+    name: String,
+    importer: String,
+    path: PathBuf,
+    kind: &'static str,
+    package_name: Option<String>,
+    no_dependencies: bool,
+    packages: Vec<InstallPackage>,
+    unified_optional_peer_ids: HashSet<lpm_common::PackageInstanceId>,
+    workspace_member_deps: Vec<WorkspaceMemberLink>,
+    own_workspace_peers: workspace::OwnWorkspacePeers,
+    authoritative_peer_context: bool,
+}
+
+struct PlannedConsolidatedTarget {
+    prepared: PreparedConsolidatedTarget,
+    plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    target_keys: Vec<(
+        lpm_common::PackageInstanceId,
+        PathBuf,
+        Arc<lpm_store::v2::GraphKey>,
+    )>,
+}
+
+/// Consolidated workspace warm replay: computes workspace setup once, validates
+/// the union of objects once, materializes every unique virtual-store
+/// `GraphKey` in a single parallel pass, and wires per-target symlinks,
+/// ownership manifests, `om:` stamps, and `.lpm/install-hash` files in
+/// parallel.
+///
+/// Returns `Ok(None)` before mutating any project directory whenever any
+/// target or package requires the full per-target install pipeline (cold
+/// cache, scripts, custom policy, non-uniform linker, etc.).
+#[allow(clippy::too_many_arguments)]
+async fn try_run_consolidated_workspace_warm_replay(
+    workspace: &Arc<lpm_workspace::Workspace>,
+    targets: &[WorkspaceInstallTarget],
+    options: &Arc<RecursiveInstallOptions>,
+    concurrency: usize,
+    client: &RegistryClient,
+    lpm_root: &lpm_common::LpmRoot,
+    locked_integrities: Option<&super::LockedIntegrities>,
+    materialization_coordinator: &Arc<
+        workspace_materialization::WorkspaceMaterializationCoordinator,
+    >,
+    workspace_lockfile_coordinator: &Arc<workspace_lockfile::WorkspaceLockfileCoordinator>,
+    workspace_project_state_coordinator: &Arc<
+        workspace_project_state::WorkspaceProjectStateCoordinator,
+    >,
+    workspace_freshness_cache: &Arc<crate::workspace_discovery_cache::WorkspaceFreshnessCache>,
+    root_provider_fingerprint: Option<Arc<workspace_resolution::RootProviderFingerprintSource>>,
+    shared_root_route_table: Option<&RouteTable>,
+) -> Result<Option<Vec<WorkspaceInstallOutcome>>, LpmError> {
+    if !consolidated_warm_replay_basic_gate(workspace, targets, options, locked_integrities, true) {
+        return Ok(None);
+    }
+    let Some(existing_lockfile) = workspace_lockfile_coordinator.existing_lockfile() else {
+        return Ok(None);
+    };
+    if existing_lockfile.upgradable_version() > existing_lockfile.metadata.lockfile_version
+        || existing_lockfile.libc_upgrade_pending()
+        || !existing_lockfile.provenance.is_empty()
+        || existing_lockfile
+            .importers
+            .values()
+            .any(|importer| !importer.provenance.is_empty())
+        || !targets
+            .iter()
+            .all(|target| existing_lockfile.importers.contains_key(&target.importer))
+    {
+        return Ok(None);
+    }
+
+    let Some(setup) = crate::workspace_discovery_cache::with_discovery(
+        Arc::clone(workspace),
+        Arc::clone(workspace_freshness_cache),
+        || {
+            try_prepare_shared_workspace_setup(
+                workspace,
+                targets,
+                options,
+                client,
+                lpm_root,
+                materialization_coordinator,
+                shared_root_route_table,
+            )
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let setup = Arc::new(setup);
+
+    // Step 1 (read-only): extract replay packages for every target from the
+    // already-loaded workspace manifests and lockfile projections, then
+    // validate the union of all object SRIs against `store_v2` once.
+    let mut packages_by_path = HashMap::with_capacity(workspace.members.len() + 1);
+    packages_by_path.insert(workspace.root.as_path(), &workspace.root_package);
+    for member in &workspace.members {
+        packages_by_path.insert(member.path.as_path(), &member.package);
+    }
+
+    let gate_stats = GateStats::default();
+    let empty_overrides = OverrideSet::empty();
+    let workspace_member_names: HashSet<String> = workspace
+        .members
+        .iter()
+        .filter_map(|member| member.package.name.clone())
+        .collect();
+    let optional_peer_index = (!setup.strict_hoist)
+        .then(|| materialization_coordinator.optional_peer_index())
+        .flatten();
+
+    let mut prepared_targets = Vec::with_capacity(targets.len());
+    let mut union_sris: HashSet<String> = HashSet::new();
+
+    for (index, target) in targets.iter().enumerate() {
+        let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
+            return Ok(None);
+        };
+        let mut deps = manifest_install_deps(pkg);
+        if normalize_jsr_manifest_deps(&mut deps).is_err()
+            || validate_workspace_self_dependencies(pkg, &mut deps).is_err()
+        {
+            return Ok(None);
+        }
+        let ws_ctx = crate::workspace_discovery_cache::with_discovery(
+            Arc::clone(workspace),
+            Arc::clone(workspace_freshness_cache),
+            || {
+                prepare_workspace_install_context(
+                    &target.path,
+                    pkg,
+                    &mut deps,
+                    true,
+                    options.omit_policy,
+                    options.json_output,
+                )
+            },
+        )?;
+        if !ws_ctx.member_copy_folders.is_empty()
+            || !ws_ctx.own_workspace_peers.warnings.is_empty()
+            || !collect_own_required_registry_peers(
+                pkg,
+                &deps,
+                &ws_ctx.own_workspace_peers,
+                Some(workspace.as_ref()),
+            )
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        if deps.values().any(|spec| {
+            let s = spec.trim();
+            s.starts_with("file:")
+                || s.starts_with("link:")
+                || s.starts_with("git+")
+                || s.starts_with("github:")
+                || s.starts_with("http://")
+                || s.starts_with("https://")
+        }) {
+            return Ok(None);
+        }
+
+        let no_dependencies = deps.is_empty()
+            && ws_ctx.workspace_member_deps.is_empty()
+            && ws_ctx.own_workspace_peers.links.is_empty();
+
+        let (mut packages, authoritative_peer_context) = if deps.is_empty() {
+            (Vec::new(), true)
+        } else {
+            let root_optional_names: HashSet<String> =
+                pkg.optional_dependencies.keys().cloned().collect();
+            let lockfile_path = target.path.join(lpm_lockfile::LOCKFILE_NAME);
+            let importer = Arc::<str>::from(target.importer.as_str());
+            let fast = workspace_lockfile::scope(
+                Arc::clone(workspace_lockfile_coordinator),
+                importer,
+                async {
+                    try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
+                        lockfile_path: &lockfile_path,
+                        deps: &deps,
+                        optional_root_names: &root_optional_names,
+                        catalog_resolutions: lockfile::CatalogResolutions::new(
+                            &ws_ctx.catalog_resolutions,
+                            ws_ctx.catalog_resolutions.len(),
+                        ),
+                        workspace: Some(workspace.as_ref()),
+                        route_table: &setup.route_table,
+                        client,
+                        gate_stats: &gate_stats,
+                        accept_unsafe_sources: false,
+                        allow_cold_unverified_empty_tarball: true,
+                        overrides: Some(&empty_overrides),
+                        auto_install_peers: setup.auto_install_peers,
+                        store_context: Some((lpm_root, setup.store_version)),
+                        linked_member_dirs: &|| Arc::new(HashSet::new()),
+                    })
+                },
+            )
+            .await;
+            let Some(fast) = fast else {
+                return Ok(None);
+            };
+            if fast.obsolete_binary_lockfile
+                || !fast.linked_member_copies.is_empty()
+                || !fast.unverified_empty_deps_remote_tarballs.is_empty()
+            {
+                return Ok(None);
+            }
+            let authoritative = fast.lockfile.metadata.lockfile_version
+                >= MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE;
+            if !authoritative {
+                return Ok(None);
+            }
+            let mut pkgs = fast.packages;
+            if filter_platform_packages_for_install_with_force(
+                &mut pkgs,
+                &[],
+                false,
+                options.json_output,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            // Bail to the full path if any package declares `engines.node`,
+            // is non-registry, is an LPM package (needs quality/attribution),
+            // or lacks a canonical sha512 store integrity.
+            if pkgs.iter().any(|p| {
+                p.node_engine.is_some()
+                    || p.is_lpm
+                    || !matches!(p.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }))
+                    || p.instance_id.is_none()
+                    || !p
+                        .integrity
+                        .as_deref()
+                        .is_some_and(super::linking::names_stored_object)
+            }) {
+                return Ok(None);
+            }
+            (pkgs, authoritative)
+        };
+
+        let mut unified_optional_peer_ids = HashSet::new();
+        if !packages.is_empty()
+            && let Some(index) = optional_peer_index.as_deref()
+            && lpm_linker::v2::resolve_virtual_store_root(&target.path).1
+        {
+            let mut unused_lockfile_pkgs = None;
+            let applied = index.apply_to_importer(
+                &target.path,
+                &mut packages,
+                &mut unused_lockfile_pkgs,
+                &workspace_member_names,
+            );
+            unified_optional_peer_ids = applied.injected_provider_ids;
+        }
+
+        for pkg_row in &packages {
+            if let Some(sri) = pkg_row.integrity.as_deref() {
+                union_sris.insert(sri.to_string());
+            }
+        }
+
+        prepared_targets.push(PreparedConsolidatedTarget {
+            index,
+            name: target.name.clone(),
+            importer: target.importer.clone(),
+            path: target.path.clone(),
+            kind: target.kind,
+            package_name: pkg.name.clone(),
+            no_dependencies,
+            packages,
+            unified_optional_peer_ids,
+            workspace_member_deps: ws_ctx.workspace_member_deps,
+            own_workspace_peers: ws_ctx.own_workspace_peers,
+            authoritative_peer_context,
+        });
+    }
+
+    // Hold the shared store lock across union validation, union virtual-store
+    // materialization, and per-target wiring.
+    let store_lock_path = lpm_root.store_lock();
+    let workspace_for_run = Arc::clone(workspace);
+    let freshness_for_run = Arc::clone(workspace_freshness_cache);
+    let mat_coord = Arc::clone(materialization_coordinator);
+    let lock_coord = Arc::clone(workspace_lockfile_coordinator);
+    let state_coord = Arc::clone(workspace_project_state_coordinator);
+    let options_for_run = Arc::clone(options);
+
+    lpm_common::with_shared_lock_async_readonly_fallback(store_lock_path, async move {
+        let sri_refs: Vec<&str> = union_sris.iter().map(String::as_str).collect();
+        let validation = mat_coord
+            .validate_objects(&sri_refs, Arc::clone(&setup.store_v2))
+            .await?;
+
+        // Every unique object across the workspace must be a warm scriptless
+        // cache hit; otherwise bail before any disk mutation so the normal
+        // scheduler fetches missing tarballs or handles lifecycle scripts
+        // (blocked-script notices, build-state approvals, auto-build, etc.).
+        for sri in &union_sris {
+            let Some(reusable) = validation.reusable(sri) else {
+                return Ok(None);
+            };
+            if !reusable.no_lifecycle_scripts {
+                return Ok(None);
+            }
+        }
+
+        // Step 2: enter rollback transactions for every selected target and
+        // build all LinkPlanV2s + deduplicated union GraphKey worklist.
+        for prepared in &prepared_targets {
+            state_coord
+                .enter_target(prepared.index, &prepared.path)
+                .map_err(|error| {
+                    LpmError::Io(std::io::Error::other(format!(
+                        "failed to begin workspace project-state transaction for {}: {error}",
+                        prepared.path.display()
+                    )))
+                })?;
+        }
+
+        let target_platform = lpm_common::platform::TargetPlatform::effective();
+        let mut planned_targets = Vec::with_capacity(prepared_targets.len());
+        let mut union_work_items: Vec<workspace_materialization::UnionWarmLinkWorkItem> =
+            Vec::new();
+        let mut seen_union_keys: HashSet<(PathBuf, Arc<lpm_store::v2::GraphKey>)> = HashSet::new();
+
+        for prepared in prepared_targets {
+            let source_index = Arc::new(source_dependency_index(&prepared.packages));
+            let original_link_target_len = prepared
+                .packages
+                .len()
+                .saturating_sub(prepared.unified_optional_peer_ids.len());
+            let mut link_targets: Vec<Arc<LinkTarget>> = prepared
+                .packages
+                .iter()
+                .map(|p| -> Result<Arc<LinkTarget>, LpmError> {
+                    Ok(Arc::new(LinkTarget {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        store_path: PathBuf::new(),
+                        dependencies: link_dependencies_for_package(p, &source_index)?,
+                        aliases: p.aliases.clone(),
+                        is_direct: p.is_direct,
+                        root_link_names: p.root_link_names.clone(),
+                        wrapper_id: p.wrapper_id_for_source(),
+                        materialization: lpm_linker::Materialization::CasBacked,
+                        peers: p.peers.clone(),
+                        patch_fingerprint: None,
+                    }))
+                })
+                .collect::<Result<_, _>>()?;
+            super::linking::apply_pnpm_public_hoist_patterns_to_link_targets(
+                &workspace_for_run.root,
+                &mut link_targets[..original_link_target_len],
+                prepared.package_name.as_deref(),
+            );
+            let mut v2_targets =
+                super::linking::build_v2_targets(&prepared.path, &prepared.packages, &link_targets)?;
+            for v2t in &mut v2_targets {
+                if let Some(reusable) = validation.reusable(&v2t.source_sri) {
+                    v2t.verified_object_integrity = Some(reusable.object_integrity.clone());
+                    v2t.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
+                        readonly_files: reusable.readonly_files,
+                        clean_package_root: reusable.clean_package_root,
+                        no_optional_peers: reusable.no_optional_peers,
+                        no_lifecycle_scripts: reusable.no_lifecycle_scripts,
+                        source_dir: Some(reusable.path.clone()),
+                        published_record_identity: reusable.published_record_identity,
+                        expected_file_count: reusable.expected_file_count,
+                        expected_total_bytes: reusable.expected_total_bytes,
+                    });
+                }
+            }
+            let unpacked_by_instance: HashMap<lpm_common::PackageInstanceId, u64> = prepared
+                .packages
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.instance_id?,
+                        p.unpacked_size.map_or(0, std::num::NonZeroU64::get),
+                    ))
+                })
+                .collect();
+
+            let plan_dir = prepared.path.clone();
+            let store_v2_for_plan = Arc::clone(&setup.store_v2);
+            let mat_coord_for_plan = Arc::clone(&mat_coord);
+            let linker_mode = setup.linker_mode;
+            let package_import_method = setup.package_import_method;
+            let strict_hoist = setup.strict_hoist;
+            let authoritative_peer_context = prepared.authoritative_peer_context;
+            let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
+                let base_plan = if authoritative_peer_context {
+                    lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
+                        &plan_dir,
+                        v2_targets,
+                        &store_v2_for_plan,
+                        linker_mode,
+                        &[],
+                        mat_coord_for_plan.graph_key_cache(),
+                    )?
+                } else {
+                    lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names_and_graph_key_cache(
+                        &plan_dir,
+                        v2_targets,
+                        &store_v2_for_plan,
+                        linker_mode,
+                        &[],
+                        mat_coord_for_plan.graph_key_cache(),
+                    )?
+                };
+                let trust_local_store = crate::linker_config::should_trust_existing_local_store(
+                    &plan_dir,
+                    &base_plan.virtual_store_root,
+                    base_plan.is_shared_workspace_store,
+                );
+                let (single_flight_shared, shared_created_fresh, shared_store_index) =
+                    if base_plan.is_shared_workspace_store {
+                        (
+                            true,
+                            mat_coord_for_plan.is_shared_virtual_store_created_fresh(
+                                &base_plan.virtual_store_root,
+                            ),
+                            Some(
+                                mat_coord_for_plan
+                                    .shared_store_index_for(&base_plan.virtual_store_root),
+                            ),
+                        )
+                    } else {
+                        (false, false, None)
+                    };
+                let mut configured = base_plan
+                    .with_package_import_method(package_import_method)
+                    .with_strict_hoist(strict_hoist)
+                    .with_trust_existing_local_store(trust_local_store)
+                    .with_deferred_store_pruning(true)
+                    .with_defer_script_detach(true)
+                    .with_defer_hidden_fallback(mat_coord_for_plan.allow_defer_hidden_fallback())
+                    .with_shared_store_direct_stage(single_flight_shared, shared_created_fresh);
+                if let Some(shared_index) = shared_store_index {
+                    configured = configured.with_shared_store_index(shared_index);
+                }
+                Ok::<_, LpmError>(Arc::new(configured))
+            })?;
+
+            let mut target_keys = Vec::with_capacity(plan.augmented_targets.len());
+            for v2t in &plan.augmented_targets {
+                let graph_key = plan.graph_key_for(v2t)?;
+                let union_key = (plan.virtual_store_root.clone(), Arc::clone(&graph_key));
+                if seen_union_keys.insert(union_key) {
+                    union_work_items.push(workspace_materialization::UnionWarmLinkWorkItem {
+                        unpacked_size: unpacked_by_instance
+                            .get(&v2t.instance_id)
+                            .copied()
+                            .unwrap_or(0),
+                        plan: Arc::clone(&plan),
+                        target: Arc::clone(v2t),
+                        graph_key: Arc::clone(&graph_key),
+                    });
+                }
+                target_keys.push((v2t.instance_id, plan.virtual_store_root.clone(), graph_key));
+            }
+            planned_targets.push(PlannedConsolidatedTarget {
+                prepared,
+                plan,
+                target_keys,
+            });
+        }
+
+        // Single union virtual-store materialization pass over deduplicated GraphKeys.
+        let union_materialized = Arc::new(
+            mat_coord
+                .materialize_union_warm_links(union_work_items, Arc::clone(&setup.store_v2))
+                .await?,
+        );
+
+        // Step 3: per-target wiring bounded by workspace concurrency,
+        // preserving exact write order:
+        // ownership manifest -> `.lpm/install-hash`
+        // (workspace-sync-noop.json is written once after all targets complete).
+        // Each freshly populated union GraphKey is attributed to the first
+        // target that references it so top-level `linked` matches the
+        // deduplicated per-target count.
+        let mut first_union_key_owner: HashMap<(PathBuf, Arc<lpm_store::v2::GraphKey>), usize> =
+            HashMap::with_capacity(union_materialized.len());
+        for planned in &planned_targets {
+            for (_, vstore_root, graph_key) in &planned.target_keys {
+                first_union_key_owner
+                    .entry((vstore_root.clone(), Arc::clone(graph_key)))
+                    .or_insert(planned.prepared.index);
+            }
+        }
+        let first_union_key_owner = Arc::new(first_union_key_owner);
+
+        let finalize_sem = mat_coord.link_finalize_semaphore();
+        let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
+        let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
+        let linker_override_scope = options_for_run
+            .linker_override
+            .or_else(crate::linker_config::current_linker_override);
+        let recorded_install_options = super::replay::ReplayedInstallOptions {
+            no_engine_strict: options_for_run.no_engine_strict,
+            strict_peer_dependencies: options_for_run.strict_peer_dependencies_override,
+            script_policy: options_for_run.script_policy_override,
+            no_sandbox: options_for_run.no_sandbox,
+            strict_sandbox: options_for_run.strict_sandbox,
+        };
+        let target_count = planned_targets.len();
+        let wire_concurrency = concurrency.max(1);
+        let mut pending_targets = planned_targets.into_iter();
+        let mut wire_tasks: tokio::task::JoinSet<Result<(usize, WorkspaceInstallOutcome), LpmError>> =
+            tokio::task::JoinSet::new();
+        let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
+            (0..target_count).map(|_| None).collect();
+        let mut first_error: Option<LpmError> = None;
+
+        let spawn_wire = |wire_tasks: &mut tokio::task::JoinSet<
+            Result<(usize, WorkspaceInstallOutcome), LpmError>,
+        >,
+                          planned: PlannedConsolidatedTarget| {
+            let setup = Arc::clone(&setup);
+            let union_materialized = Arc::clone(&union_materialized);
+            let first_union_key_owner = Arc::clone(&first_union_key_owner);
+            let finalize_sem = Arc::clone(&finalize_sem);
+            let lock_coord = Arc::clone(&lock_coord);
+            let workspace_for_target = Arc::clone(&workspace_for_run);
+            let freshness_for_target = Arc::clone(&freshness_for_run);
+            let root_provider_fp = root_provider_fingerprint.clone();
+            let trust_scope = trust_snapshot_scope.clone();
+            let options_for_target = Arc::clone(&options_for_run);
+            let recorded_options = recorded_install_options.clone();
+            wire_tasks.spawn(lpm_common::platform::scope_target_platform(
+                target_platform,
+                crate::linker_config::scope_linker_override(
+                    linker_override_scope,
+                    crate::linker_config::scope_strict_hoist_override(
+                        strict_hoist_scope,
+                        super::replay::with_install_options(recorded_options, async move {
+                            let target_started = Instant::now();
+                            let PreparedConsolidatedTarget {
+                                index,
+                                name,
+                                importer,
+                                path,
+                                kind,
+                                package_name,
+                                no_dependencies,
+                                packages,
+                                unified_optional_peer_ids,
+                                workspace_member_deps,
+                                own_workspace_peers,
+                                ..
+                            } = planned.prepared;
+                            let plan = planned.plan;
+                            let target_keys = planned.target_keys;
+
+                            let _permit = finalize_sem.acquire_owned().await.map_err(|_| {
+                                LpmError::Internal("workspace finalize semaphore closed".into())
+                            })?;
+
+                            let path_for_wire = path.clone();
+                            let package_name_for_wire = package_name.clone();
+                            let setup_for_wire = Arc::clone(&setup);
+                            let ws_for_wire = Arc::clone(&workspace_for_target);
+                            let freshness_for_wire = Arc::clone(&freshness_for_target);
+                            let json_output = options_for_target.json_output;
+                            let emit_timing = crate::json_contract::install_timing_requested(
+                                options_for_target.timing,
+                            );
+                            let packages_count = packages.len();
+
+                            let (
+                                finalize_result,
+                                linked_count,
+                                skipped_count,
+                                blocked_capture,
+                            ) = tokio::task::spawn_blocking(move || {
+                                lpm_common::platform::with_sync_target_platform(
+                                    target_platform,
+                                    || {
+                                        let mut target_materialized =
+                                            Vec::with_capacity(target_keys.len());
+                                        let mut linked_count = 0usize;
+                                        let mut skipped_count = 0usize;
+                                        for (instance_id, vstore_root, graph_key) in &target_keys {
+                                            let key =
+                                                (vstore_root.clone(), Arc::clone(graph_key));
+                                            let entry = union_materialized
+                                                .get(&key)
+                                                .ok_or_else(|| {
+                                                    LpmError::Internal(format!(
+                                                        "missing union materialized entry for {}",
+                                                        graph_key.dir_name()
+                                                    ))
+                                                })?;
+                                            let mut mat = entry.materialized.clone();
+                                            mat.instance_id = Some(*instance_id);
+                                            let owns_fresh = entry.freshly_populated
+                                                && first_union_key_owner.get(&key) == Some(&index);
+                                            if owns_fresh {
+                                                linked_count += 1;
+                                            } else {
+                                                skipped_count += 1;
+                                            }
+                                            target_materialized.push(mat);
+                                        }
+
+                                        // 1. Write relative root symlinks, `.bin` shims, and `.manifest.json`.
+                                        let finalize_result =
+                                            lpm_linker::v2::link_v2_finalize_with_flush(
+                                                &path_for_wire,
+                                                &plan,
+                                                setup_for_wire.store_v2.as_ref(),
+                                                package_name_for_wire.as_deref(),
+                                                false,
+                                            )?;
+                                        if !unified_optional_peer_ids.is_empty() {
+                                            target_materialized.retain(|mat| {
+                                                mat.instance_id.is_none_or(|id| {
+                                                    !unified_optional_peer_ids.contains(&id)
+                                                })
+                                            });
+                                        }
+
+                                        // 2. Link workspace member dependencies & member bin shims.
+                                        let ws_links = link_workspace_members(
+                                            &path_for_wire,
+                                            &workspace_member_deps,
+                                            &own_workspace_peers,
+                                        )?;
+                                        ws_links.report(
+                                            package_name_for_wire.as_deref(),
+                                            &path_for_wire,
+                                            json_output,
+                                        );
+
+                                        // 3. Persist per-target build-state.json using verified
+                                        //    scriptless store fast path (unsynced atomic write).
+                                        let blocked_capture =
+                                            crate::workspace_discovery_cache::with_discovery(
+                                                Arc::clone(&ws_for_wire),
+                                                Arc::clone(&freshness_for_wire),
+                                                || {
+                                                    if no_dependencies {
+                                                        crate::build_state::write_empty_build_state(
+                                                            &path_for_wire,
+                                                        )?;
+                                                        Ok(None)
+                                                    } else {
+                                                        let capture_packages =
+                                                            resolve_blocked_capture_packages(
+                                                                &path_for_wire,
+                                                                &setup_for_wire.store,
+                                                                &packages,
+                                                                &target_materialized,
+                                                                true,
+                                                            )?;
+                                                        let policy =
+                                                            security_policy_with_workspace_denials(
+                                                                &path_for_wire,
+                                                            );
+                                                        let registry_packages =
+                                                            super::lifecycle::registry_packages(
+                                                                &packages,
+                                                            );
+                                                        let capture =
+                                                            crate::build_state::capture_blocked_set_after_install_with_options(
+                                                                &path_for_wire,
+                                                                &capture_packages,
+                                                                &policy,
+                                                                &crate::build_state::BlockedSetMetadata::default(),
+                                                                &crate::capability::CapabilitySet::default(),
+                                                                &crate::capability::UserBound::default(),
+                                                                crate::build_state::BlockedSetCaptureOptions {
+                                                                    advisor_approvals: None,
+                                                                    execution_exclusions: None,
+                                                                    registry_packages: Some(&registry_packages),
+                                                                    scriptless_pkg_dirs: None,
+                                                                    scriptless_store: Some(setup_for_wire.store_v2.as_ref()),
+                                                                    record_unbuilt_trusted: true,
+                                                                },
+                                                            )?;
+                                                        Ok::<_, LpmError>(Some(capture))
+                                                    }
+                                                },
+                                            )?;
+
+                                        Ok::<_, LpmError>((
+                                            finalize_result,
+                                            linked_count,
+                                            skipped_count,
+                                            blocked_capture,
+                                        ))
+                                    },
+                                )
+                            })
+                            .await
+                            .map_err(|error| {
+                                LpmError::Internal(format!(
+                                    "workspace target wiring panicked: {error}"
+                                ))
+                            })??;
+
+                            // 4. Stage trust snapshot for every target (unsynced atomic write).
+                            crate::trust_snapshot::with_spawned_scope(trust_scope, async {
+                                let snap = crate::trust_snapshot::TrustSnapshot::capture_current(
+                                    &lpm_workspace::TrustedDependencies::Legacy(Vec::new()),
+                                );
+                                if let Err(error) =
+                                    crate::trust_snapshot::stage_install_snapshot(&path, snap)
+                                {
+                                    tracing::warn!("failed to write trust-snapshot.json: {error}");
+                                }
+                            })
+                            .await;
+
+                            // 5. Write per-member `.lpm/install-hash` (with `om:`, arch/libc,
+                            //    hoist, and `o:` lines from the active task-local scopes).
+                            let importer_arc = Arc::<str>::from(importer.as_str());
+                            let path_for_hash = path.clone();
+                            let setup_for_hash = Arc::clone(&setup);
+                            crate::workspace_discovery_cache::scope(
+                                Arc::clone(&workspace_for_target),
+                                root_provider_fp,
+                                Arc::clone(&freshness_for_target),
+                                workspace_lockfile::scope(
+                                    Arc::clone(&lock_coord),
+                                    importer_arc,
+                                    async move {
+                                        super::state::write_post_install_hash_with_proof(
+                                            &path_for_hash,
+                                            setup_for_hash.linker_mode,
+                                            setup_for_hash.object_integrity_policy,
+                                            setup_for_hash.security_analysis_policy,
+                                            setup_for_hash.dependency_engine_policy.as_ref(),
+                                            setup_for_hash.release_age_policy_key.as_deref(),
+                                            Some(
+                                                setup_for_hash
+                                                    .recorded_security_verification_key
+                                                    .as_str(),
+                                            ),
+                                            None,
+                                        );
+                                        crate::install_state::remove_omit_install_state(
+                                            &path_for_hash,
+                                        );
+                                    },
+                                ),
+                            )
+                            .await;
+
+                            lock_coord.release_projection_content(&importer);
+
+                            let duration = duration_ms(target_started.elapsed());
+                            let report = options_for_target.json_output.then(|| {
+                                let mut json = if no_dependencies {
+                                    serde_json::json!({
+                                        "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+                                        "success": true,
+                                        "no_dependencies": true,
+                                        "duration_ms": duration,
+                                        "counts": InstallCountSemantics::default().to_json(),
+                                        "security": setup.no_deps_security_json.clone(),
+                                        "warnings": [],
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+                                        "success": true,
+                                        "count": packages_count,
+                                        "downloaded": 0usize,
+                                        "cached": packages_count,
+                                        "linked": linked_count,
+                                        "symlinked": finalize_result.symlinked,
+                                        "counts": InstallCountSemantics {
+                                            resolved_package_row_count: packages_count,
+                                            authoritative_fetch_candidate_count: 0,
+                                            store_reuse_observation_count: packages_count,
+                                            linker_entry_created_count: linked_count,
+                                            linker_entry_reused_count: skipped_count,
+                                            project_root_symlink_created_count: finalize_result.symlinked,
+                                            bin_link_created_count: finalize_result.bin_count,
+                                        }
+                                        .to_json(),
+                                        "used_lockfile": true,
+                                        "duration_ms": duration,
+                                        "blocked_count": blocked_capture
+                                            .as_ref()
+                                            .map_or(0, |c| c.state.blocked_packages.len()),
+                                        "security": setup.target_security_json.clone(),
+                                        "warnings": [],
+                                    })
+                                };
+                                if emit_timing {
+                                    json["timing"] = serde_json::json!({
+                                        "resolve_ms": 0u64,
+                                        "fetch_ms": 0u64,
+                                        "link_ms": duration,
+                                        "total_ms": duration,
+                                    });
+                                }
+                                crate::security_floor::attach_security_posture(
+                                    &mut json,
+                                    setup.force_security_floor,
+                                );
+                                json
+                            });
+
+                            Ok::<_, LpmError>((
+                                index,
+                                WorkspaceInstallOutcome {
+                                    name,
+                                    importer,
+                                    path,
+                                    kind,
+                                    duration_ms: duration,
+                                    report,
+                                },
+                            ))
+                        }),
+                    ),
+                ),
+            ));
+        };
+
+        while wire_tasks.len() < wire_concurrency {
+            let Some(planned) = pending_targets.next() else {
+                break;
+            };
+            spawn_wire(&mut wire_tasks, planned);
+        }
+
+        while let Some(res) = wire_tasks.join_next().await {
+            match res {
+                Ok(Ok((index, outcome))) => {
+                    outcomes[index] = Some(outcome);
+                    if first_error.is_none()
+                        && let Some(planned) = pending_targets.next()
+                    {
+                        spawn_wire(&mut wire_tasks, planned);
+                    }
+                }
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(LpmError::Internal(format!(
+                            "workspace target wiring task panicked: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        tracing::debug!(
+            target: "lpm_workspace_replay",
+            targets = target_count,
+            "consolidated_workspace_warm_replay_used"
+        );
+        Ok(Some(outcomes.into_iter().flatten().collect()))
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_workspace_replay_prefetch(
     lockfile_replay_ready: bool,
@@ -2511,11 +3979,12 @@ fn maybe_spawn_workspace_replay_prefetch(
         lpm_root,
         security_analysis_policy,
     );
-    let store_v2 = materialization_coordinator.shared_v2_store(
+    let store_v2 = materialization_coordinator.shared_v2_store_with_import_method(
         lpm_root,
         setup.store_version,
         setup.object_integrity_policy,
         security_analysis_policy,
+        setup.package_import_method,
     );
     let gate_stats = Arc::new(super::GateStats::default());
     let Ok(effective_before) =
@@ -6369,5 +7838,814 @@ mod tests {
             !member_dir.join("node_modules/.lpm").exists(),
             "hoisted member's deferred node_modules/.lpm must be cleaned even when shared_store_created_fresh is true"
         );
+    }
+
+    #[test]
+    fn consolidated_warm_replay_gate_accepts_uniform_scriptless_workspace_and_rejects_exceptions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(workspace_of(
+            tmp.path(),
+            &[("app", &["lib"], false), ("lib", &[], false)],
+        ));
+        let targets =
+            select_workspace_install_targets(&workspace, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+        let options = test_options();
+
+        assert!(
+            consolidated_warm_replay_basic_gate(&workspace, &targets, &options, None, true),
+            "uniform scriptless lockfile-replay-ready workspace must qualify"
+        );
+        assert!(
+            !consolidated_warm_replay_basic_gate(&workspace, &targets, &options, None, false),
+            "non-replay-ready workspace must fall back"
+        );
+
+        let mut force_opts = options.clone();
+        force_opts.force = true;
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace,
+            &targets,
+            &force_opts,
+            None,
+            true
+        ));
+
+        let mut offline_opts = options.clone();
+        offline_opts.offline = true;
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace,
+            &targets,
+            &offline_opts,
+            None,
+            true
+        ));
+
+        let mut allow_new_opts = options.clone();
+        allow_new_opts.allow_new = true;
+        assert!(
+            !consolidated_warm_replay_basic_gate(&workspace, &targets, &allow_new_opts, None, true),
+            "--allow-new must bail out of consolidated warm replay"
+        );
+
+        let mut omit_opts = options.clone();
+        omit_opts.omit_policy = InstallOmitPolicy {
+            dev: true,
+            optional: false,
+        };
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace, &targets, &omit_opts, None, true
+        ));
+
+        // Nested member .npmrc disqualifies consolidated replay.
+        let nested_npmrc = tmp.path().join("packages/app/.npmrc");
+        std::fs::write(&nested_npmrc, "registry=https://custom.example\n").unwrap();
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace, &targets, &options, None, true
+        ));
+        std::fs::remove_file(&nested_npmrc).unwrap();
+
+        // Scripted member disqualifies consolidated replay.
+        let scripted_dir = tempfile::tempdir().unwrap();
+        let scripted_ws = Arc::new(workspace_of(
+            scripted_dir.path(),
+            &[("app", &["lib"], true), ("lib", &[], false)],
+        ));
+        let scripted_targets = select_workspace_install_targets(
+            &scripted_ws,
+            EVERYTHING,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+        assert!(!consolidated_warm_replay_basic_gate(
+            &scripted_ws,
+            &scripted_targets,
+            &options,
+            None,
+            true
+        ));
+        // Non-default verify_policy, drift_ignore_policy, and strict_integrity disqualify replay.
+        let mut strict_integrity_opts = options.clone();
+        strict_integrity_opts.strict_integrity = true;
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace,
+            &targets,
+            &strict_integrity_opts,
+            None,
+            true
+        ));
+
+        let mut verify_opts = options.clone();
+        verify_opts.verify_policy.enforce = crate::provenance_fetch::EnforceMode::Warn;
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace,
+            &targets,
+            &verify_opts,
+            None,
+            true
+        ));
+
+        let mut drift_opts = options.clone();
+        drift_opts.drift_ignore_policy = crate::provenance_fetch::DriftIgnorePolicy::IgnoreAll;
+        assert!(!consolidated_warm_replay_basic_gate(
+            &workspace,
+            &targets,
+            &drift_opts,
+            None,
+            true
+        ));
+
+        // packageExtensions and peerDependencyRules disqualify consolidated replay.
+        let mut ext_pkg = workspace.members[0].package.clone();
+        ext_pkg.lpm = Some(lpm_workspace::LpmConfig {
+            package_extensions: Some(
+                serde_json::json!({ "foo@1": { "dependencies": { "bar": "^1.0.0" } } }),
+            ),
+            ..Default::default()
+        });
+        assert!(target_has_custom_policy_for_consolidated_replay(
+            &workspace.members[0].path,
+            &ext_pkg,
+            false
+        ));
+
+        let mut peer_rules_pkg = workspace.members[0].package.clone();
+        peer_rules_pkg.lpm = Some(lpm_workspace::LpmConfig {
+            peer_dependency_rules: lpm_workspace::PeerDependencyRules {
+                ignore_missing: vec!["react".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(target_has_custom_policy_for_consolidated_replay(
+            &workspace.members[0].path,
+            &peer_rules_pkg,
+            false
+        ));
+
+        // pnpm.packageExtensions and root cleanupUnusedCatalogs disqualify replay,
+        // even when `--filter` omits the root from `targets`.
+        let member_only_targets: Vec<WorkspaceInstallTarget> = targets
+            .into_iter()
+            .filter(|target| target.kind != "root")
+            .collect();
+        assert_eq!(member_only_targets.len(), 2);
+        assert!(consolidated_warm_replay_basic_gate(
+            &workspace,
+            &member_only_targets,
+            &options,
+            None,
+            true
+        ));
+
+        let mut root_overrides_ws = (*workspace).clone();
+        root_overrides_ws
+            .root_package
+            .overrides
+            .insert("left-pad".to_string(), "1.3.0".to_string());
+        assert!(
+            !consolidated_warm_replay_basic_gate(
+                &root_overrides_ws,
+                &member_only_targets,
+                &options,
+                None,
+                true
+            ),
+            "filtered replay omitting root must still bail when root declares overrides"
+        );
+
+        let mut root_pnpm_ext_ws = (*workspace).clone();
+        root_pnpm_ext_ws.root_package.pnpm = Some(
+            serde_json::from_value(serde_json::json!({
+                "packageExtensions": {
+                    "foo@1": { "dependencies": { "bar": "^1.0.0" } }
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(
+            !consolidated_warm_replay_basic_gate(
+                &root_pnpm_ext_ws,
+                &member_only_targets,
+                &options,
+                None,
+                true
+            ),
+            "filtered replay omitting root must still bail when root declares pnpm.packageExtensions"
+        );
+
+        let mut root_catalog_cleanup_ws = (*workspace).clone();
+        root_catalog_cleanup_ws.root_package.lpm = Some(lpm_workspace::LpmConfig {
+            cleanup_unused_catalogs: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            !consolidated_warm_replay_basic_gate(
+                &root_catalog_cleanup_ws,
+                &member_only_targets,
+                &options,
+                None,
+                true
+            ),
+            "filtered replay omitting root must still bail when root enables cleanupUnusedCatalogs"
+        );
+
+        // Capability-widening `lpm.scripts` fields (passEnv, readProject, etc.)
+        // must disqualify consolidated replay so project policy authorization runs.
+        let mut pass_env_pkg = workspace.members[0].package.clone();
+        pass_env_pkg.lpm = Some(lpm_workspace::LpmConfig {
+            scripts: Some(serde_json::json!({ "passEnv": ["CUSTOM_TOKEN"] })),
+            ..Default::default()
+        });
+        assert!(
+            target_has_custom_policy_for_consolidated_replay(
+                &workspace.members[0].path,
+                &pass_env_pkg,
+                false
+            ),
+            "member declaring lpm.scripts.passEnv must bail out of consolidated replay"
+        );
+
+        let mut read_project_pkg = workspace.members[0].package.clone();
+        read_project_pkg.lpm = Some(lpm_workspace::LpmConfig {
+            scripts: Some(serde_json::json!({ "readProject": "full" })),
+            ..Default::default()
+        });
+        assert!(
+            target_has_custom_policy_for_consolidated_replay(
+                &workspace.members[0].path,
+                &read_project_pkg,
+                false
+            ),
+            "member declaring lpm.scripts.readProject must bail out of consolidated replay"
+        );
+
+        let mut empty_scripts_pkg = workspace.members[0].package.clone();
+        empty_scripts_pkg.lpm = Some(lpm_workspace::LpmConfig {
+            scripts: Some(serde_json::json!({})),
+            ..Default::default()
+        });
+        assert!(
+            !target_has_custom_policy_for_consolidated_replay(
+                &workspace.members[0].path,
+                &empty_scripts_pkg,
+                false
+            ),
+            "empty lpm.scripts object should remain eligible for consolidated replay"
+        );
+    }
+
+    #[test]
+    fn unauthorized_block_exotic_subdeps_false_bails_out_of_consolidated_warm_replay() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some("file".into())),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
+
+        let ws = Arc::new(workspace_of(
+            tmp.path(),
+            &[("app", &[], false), ("lib", &[], false)],
+        ));
+        std::fs::write(
+            ws.root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        for member in &ws.members {
+            std::fs::create_dir_all(&member.path).unwrap();
+            std::fs::write(
+                member.path.join("package.json"),
+                format!(
+                    r#"{{"name":"{}","version":"1.0.0"}}"#,
+                    member.package.name.as_deref().unwrap_or("member")
+                ),
+            )
+            .unwrap();
+        }
+        let targets =
+            select_workspace_install_targets(&ws, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+        let mut options = test_options();
+        options.json_output = true;
+        options.lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+
+        let client = RegistryClient::new();
+        let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+        let materialization =
+            workspace_materialization::WorkspaceMaterializationCoordinator::default();
+
+        assert!(
+            try_prepare_shared_workspace_setup(
+                &ws,
+                &targets,
+                &options,
+                &client,
+                &lpm_root,
+                &materialization,
+                None,
+            )
+            .unwrap()
+            .is_some(),
+            "default config should prepare consolidated warm replay"
+        );
+
+        std::fs::write(
+            home.path().join("config.toml"),
+            "block-exotic-subdeps = false\n",
+        )
+        .unwrap();
+        assert!(
+            try_prepare_shared_workspace_setup(
+                &ws,
+                &targets,
+                &options,
+                &client,
+                &lpm_root,
+                &materialization,
+                None,
+            )
+            .is_err(),
+            "unauthorized block-exotic-subdeps = false must propagate authorization error directly"
+        );
+    }
+
+    #[test]
+    fn unapproved_typosquat_guard_off_and_script_read_allow_bail_out_of_consolidated_warm_replay() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some("file".into())),
+            ("LPM_PROVENANCE_ENFORCE", None),
+            ("LPM_TYPOSQUAT_GUARD", None),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into()),
+            ),
+        ]);
+
+        let ws = Arc::new(workspace_of(
+            tmp.path(),
+            &[("app", &[], false), ("lib", &[], false)],
+        ));
+        std::fs::write(
+            ws.root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        for member in &ws.members {
+            std::fs::create_dir_all(&member.path).unwrap();
+            std::fs::write(
+                member.path.join("package.json"),
+                format!(
+                    r#"{{"name":"{}","version":"1.0.0"}}"#,
+                    member.package.name.as_deref().unwrap_or("member")
+                ),
+            )
+            .unwrap();
+        }
+        let targets =
+            select_workspace_install_targets(&ws, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+        let mut options = test_options();
+        options.json_output = true;
+        options.lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+
+        let client = RegistryClient::new();
+        let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+        let materialization =
+            workspace_materialization::WorkspaceMaterializationCoordinator::default();
+
+        assert!(
+            try_prepare_shared_workspace_setup(
+                &ws,
+                &targets,
+                &options,
+                &client,
+                &lpm_root,
+                &materialization,
+                None,
+            )
+            .unwrap()
+            .is_some(),
+            "default config should prepare consolidated warm replay"
+        );
+
+        let posture = crate::security_approval::AuthorizedPosture {
+            typosquat_guard: "on".to_string(),
+            ..Default::default()
+        };
+        crate::security_approval::persist_authorized_posture(&posture).unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "typosquat-guard = \"off\"\n",
+        )
+        .unwrap();
+        assert!(
+            try_prepare_shared_workspace_setup(
+                &ws,
+                &targets,
+                &options,
+                &client,
+                &lpm_root,
+                &materialization,
+                None,
+            )
+            .is_err(),
+            "unapproved typosquat-guard = \"off\" must propagate authorization error directly"
+        );
+
+        crate::security_approval::persist_authorized_posture(
+            &crate::security_approval::AuthorizedPosture::default(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "script-read-allow = [\"/tmp\"]\n",
+        )
+        .unwrap();
+        assert!(
+            try_prepare_shared_workspace_setup(
+                &ws,
+                &targets,
+                &options,
+                &client,
+                &lpm_root,
+                &materialization,
+                None,
+            )
+            .unwrap()
+            .is_none(),
+            "global script-read-allow must cleanly bail out with Ok(None)"
+        );
+    }
+
+    #[test]
+    fn root_only_project_unlock_does_not_authorize_member_for_consolidated_warm_replay() {
+        let cases: &[(&str, &str, crate::security_approval::ApprovalScope, &str)] = &[
+            (
+                "block-exotic-subdeps",
+                "block-exotic-subdeps = false\n",
+                crate::security_approval::ApprovalScope::ExoticSubdepsDisable,
+                "exotic-subdeps-disable",
+            ),
+            (
+                "typosquat-guard",
+                "typosquat-guard = \"off\"\n",
+                crate::security_approval::ApprovalScope::TyposquatDisable,
+                "typosquat-disable",
+            ),
+            (
+                "trust-policy",
+                "trust-policy = \"off\"\n",
+                crate::security_approval::ApprovalScope::TrustPolicyDisable,
+                "trust-policy-disable",
+            ),
+            (
+                "npm-firewall",
+                "[firewall]\nmode = \"off\"\n",
+                crate::security_approval::ApprovalScope::FirewallDisable,
+                "firewall-disable",
+            ),
+            (
+                "socket-firewall",
+                "[socket]\nfirewall = false\n",
+                crate::security_approval::ApprovalScope::SocketFirewallDisable,
+                "socket-firewall-disable",
+            ),
+        ];
+
+        for &(label, config_toml, scope, command_name) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = Arc::new(workspace_of(
+                tmp.path(),
+                &[("app", &[], false), ("lib", &[], false)],
+            ));
+            std::fs::write(
+                ws.root.join("package.json"),
+                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            for member in &ws.members {
+                std::fs::create_dir_all(&member.path).unwrap();
+                std::fs::write(
+                    member.path.join("package.json"),
+                    format!(
+                        r#"{{"name":"{}","version":"1.0.0"}}"#,
+                        member.package.name.as_deref().unwrap_or("member")
+                    ),
+                )
+                .unwrap();
+            }
+            let targets =
+                select_workspace_install_targets(&ws, EVERYTHING, InstallOmitPolicy::default())
+                    .unwrap();
+            let mut options = test_options();
+            options.json_output = true;
+            options.lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+
+            let _env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                ("LPM_TYPOSQUAT_GUARD", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", Some("approve".into())),
+            ]);
+
+            let mut posture = crate::security_approval::AuthorizedPosture::default();
+            match label {
+                "typosquat-guard" => posture.typosquat_guard = "on".to_string(),
+                "trust-policy" => posture.trust_policy = "no-downgrade".to_string(),
+                "npm-firewall" => posture.firewall_mode = "enforce".to_string(),
+                "socket-firewall" => posture.socket_firewall = true,
+                _ => {}
+            }
+            crate::security_approval::persist_authorized_posture(&posture).unwrap();
+            std::fs::write(home.path().join("config.toml"), config_toml).unwrap();
+
+            // Grant the unlock ONLY to the workspace root, leaving members unauthorized.
+            crate::security_approval::unlock_scopes_command(
+                command_name,
+                &[scope],
+                &ws.root,
+                crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+                true,
+                None,
+                &[],
+            )
+            .unwrap();
+            drop(_env);
+
+            let _eval_env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                ("LPM_TYPOSQUAT_GUARD", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", None),
+            ]);
+
+            let client = RegistryClient::new();
+            let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+            let materialization =
+                workspace_materialization::WorkspaceMaterializationCoordinator::default();
+
+            assert!(
+                try_prepare_shared_workspace_setup(
+                    &ws,
+                    &targets,
+                    &options,
+                    &client,
+                    &lpm_root,
+                    &materialization,
+                    None,
+                )
+                .is_err(),
+                "root-only project unlock for {label} must propagate authorization error for unauthorized members"
+            );
+            drop(_eval_env);
+
+            // Once all workspace members also hold the project unlock, the
+            // consolidated warm replay setup succeeds.
+            let _member_env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                ("LPM_TYPOSQUAT_GUARD", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", Some("approve".into())),
+            ]);
+            for member in &ws.members {
+                crate::security_approval::unlock_scopes_command(
+                    command_name,
+                    &[scope],
+                    &member.path,
+                    crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+                    true,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            drop(_member_env);
+
+            let _eval_all_env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                ("LPM_TYPOSQUAT_GUARD", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", None),
+            ]);
+            assert!(
+                try_prepare_shared_workspace_setup(
+                    &ws,
+                    &targets,
+                    &options,
+                    &client,
+                    &lpm_root,
+                    &materialization,
+                    None,
+                )
+                .unwrap()
+                .is_some(),
+                "consolidated warm replay should proceed once root and every member hold the {label} unlock"
+            );
+        }
+    }
+
+    #[test]
+    fn non_frozen_unapproved_release_age_exclude_and_filtered_target_unlock_scoping() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Arc::new(workspace_of(
+            tmp.path(),
+            &[("app", &[], false), ("lib", &[], false)],
+        ));
+        std::fs::write(
+            ws.root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        for member in &ws.members {
+            std::fs::create_dir_all(&member.path).unwrap();
+            std::fs::write(
+                member.path.join("package.json"),
+                format!(
+                    r#"{{"name":"{}","version":"1.0.0"}}"#,
+                    member.package.name.as_deref().unwrap_or("member")
+                ),
+            )
+            .unwrap();
+        }
+        let all_targets =
+            select_workspace_install_targets(&ws, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap();
+        let member_only_targets: Vec<WorkspaceInstallTarget> =
+            select_workspace_install_targets(&ws, EVERYTHING, InstallOmitPolicy::default())
+                .unwrap()
+                .into_iter()
+                .filter(|target| target.kind != "root")
+                .collect();
+        let mut options = test_options();
+        options.json_output = true;
+        options.frozen_lockfile = FrozenLockfileMode::Never;
+        options.lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+
+        let client = RegistryClient::new();
+        let materialization =
+            workspace_materialization::WorkspaceMaterializationCoordinator::default();
+
+        // 1. Non-frozen install must enforce unapproved `minimum-release-age-exclude`
+        // (matching `Versions::ToPick` in `setup.rs`), propagating the auth error directly.
+        {
+            let _env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", None),
+            ]);
+            let posture = crate::security_approval::AuthorizedPosture {
+                minimum_release_age_secs: 3600,
+                ..Default::default()
+            };
+            crate::security_approval::persist_authorized_posture(&posture).unwrap();
+            std::fs::write(
+                home.path().join("config.toml"),
+                "minimum-release-age-secs = 3600\nminimum-release-age-exclude = [\"left-pad\"]\n",
+            )
+            .unwrap();
+            let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+            assert!(
+                try_prepare_shared_workspace_setup(
+                    &ws,
+                    &all_targets,
+                    &options,
+                    &client,
+                    &lpm_root,
+                    &materialization,
+                    None,
+                )
+                .is_err(),
+                "non-frozen consolidated warm replay must reject unapproved minimum-release-age-exclude"
+            );
+        }
+
+        // 2. Filtered install omitting root must authorize ONLY the selected
+        // member targets and must NOT require an unlock on the excluded root.
+        {
+            let _approve_env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", Some("approve".into())),
+            ]);
+            crate::security_approval::persist_authorized_posture(
+                &crate::security_approval::AuthorizedPosture::default(),
+            )
+            .unwrap();
+            std::fs::write(
+                home.path().join("config.toml"),
+                "block-exotic-subdeps = false\n",
+            )
+            .unwrap();
+            for member in &ws.members {
+                crate::security_approval::unlock_scopes_command(
+                    "exotic-subdeps-disable",
+                    &[crate::security_approval::ApprovalScope::ExoticSubdepsDisable],
+                    &member.path,
+                    crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+                    true,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            }
+            drop(_approve_env);
+
+            let _eval_env = crate::test_env::ScopedEnv::update([
+                ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+                ("LPM_KEY_STORAGE", Some("file".into())),
+                ("LPM_PROVENANCE_ENFORCE", None),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into()),
+                ),
+                ("LPM_TEST_SECURITY_AUTH_RESULT", None),
+            ]);
+            let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+            assert!(
+                try_prepare_shared_workspace_setup(
+                    &ws,
+                    &member_only_targets,
+                    &options,
+                    &client,
+                    &lpm_root,
+                    &materialization,
+                    None,
+                )
+                .unwrap()
+                .is_some(),
+                "filtered consolidated warm replay omitting root must NOT require an unlock on the excluded root"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scriptless_workspace_member_writes_empty_build_state_and_trust_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Arc::new(workspace_of(
+            tmp.path(),
+            &[("app", &[], false), ("lib", &[], false)],
+        ));
+        let root_dir = ws.root.clone();
+        let app_dir = ws.members[0].path.clone();
+        let lib_dir = ws.members[1].path.clone();
+
+        let freshness =
+            Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
+        crate::workspace_discovery_cache::scope(Arc::clone(&ws), None, freshness, async {
+            crate::build_state::write_empty_build_state(&root_dir).unwrap();
+            crate::build_state::write_empty_build_state(&app_dir).unwrap();
+            crate::build_state::write_empty_build_state(&lib_dir).unwrap();
+        })
+        .await;
+
+        for dir in [&root_dir, &app_dir, &lib_dir] {
+            let state: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(".lpm/build-state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                state["state_version"].as_u64(),
+                Some(crate::build_state::BUILD_STATE_VERSION as u64),
+                "every workspace project must persist an authenticated v2 build-state.json"
+            );
+        }
     }
 }

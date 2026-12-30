@@ -437,7 +437,7 @@ fn runtime_worker_threads(
     {
         return None;
     }
-    Some(available_parallelism.clamp(1, 4))
+    Some(available_parallelism.clamp(1, 2))
 }
 
 #[cfg(test)]
@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn install_runtime_limits_default_workers_to_available_cpus_or_four() {
+    fn install_runtime_limits_default_workers_to_available_cpus_or_two() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("package.json"), "{}").unwrap();
         for args in [vec!["lpm", "install"], vec!["lpm", "i"], vec!["lpm", "ci"]] {
@@ -546,7 +546,7 @@ mod tests {
                         available,
                         Some(project.path())
                     ),
-                    Some(available.min(4)),
+                    Some(available.min(2)),
                 );
             }
         }
@@ -559,7 +559,7 @@ mod tests {
         let cli = Cli::try_parse_from(["lpm", "install"]).unwrap();
         assert_eq!(
             runtime_worker_threads(cli.command.as_ref(), false, 18, Some(project.path())),
-            Some(4),
+            Some(2),
         );
     }
 

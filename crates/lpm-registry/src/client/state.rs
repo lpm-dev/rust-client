@@ -573,7 +573,9 @@ pub struct FanOutStats {
     pub halve_events: usize,
 }
 
-const MAX_CONCURRENT_BACKGROUND_ARC_WRITES: usize = 8;
+fn max_concurrent_background_arc_writes() -> usize {
+    lpm_common::resources::effective_cpu_count().clamp(8, 16)
+}
 
 /// Tracks in-flight asynchronous metadata cache writes without retaining
 /// completed `JoinHandle`s across long-lived clients.
@@ -589,7 +591,7 @@ impl Default for PendingCacheWrites {
             active: std::sync::atomic::AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
             arc_write_slots: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_BACKGROUND_ARC_WRITES,
+                max_concurrent_background_arc_writes(),
             )),
         }
     }
@@ -703,7 +705,7 @@ where
 }
 
 pub(super) const SELECTIVE_RAW_BODY_MAX_ENTRIES: usize = 8;
-pub(super) const SELECTIVE_RAW_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const SELECTIVE_RAW_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct SelectiveRawBodyEntry {
     pub(super) complete_key: String,
@@ -714,7 +716,7 @@ pub(super) struct SelectiveRawBodyEntry {
 }
 
 /// Bounded in-process FIFO buffer holding the raw packument bytes of a recent
-/// selective range decode (`>= 256 KiB` and `<= 16 MiB`) so a second range
+/// selective range decode (`>= 256 KiB` and `<= 8 MiB`) so a second range
 /// spelling on the same package escalates to complete history from RAM with
 /// zero second HTTP GET.
 #[derive(Default)]
@@ -768,6 +770,16 @@ impl SelectiveRawBodyCache {
         {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
         }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 

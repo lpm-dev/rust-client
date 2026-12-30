@@ -1,9 +1,44 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use lpm_common::LpmError;
 use lpm_workspace::PackageJson;
+
+thread_local! {
+    static STAGED_DECLARED_DEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct StagedDeclaredDepsGuard {
+    previous: Vec<String>,
+}
+
+impl Drop for StagedDeclaredDepsGuard {
+    fn drop(&mut self) {
+        let previous = std::mem::take(&mut self.previous);
+        STAGED_DECLARED_DEPS.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Scope additional dependency names from an unpublished in-memory staged
+/// manifest so `strictDeps: "strict"` treats newly added packages as declared
+/// before `package.json` is written to disk.
+pub(super) fn with_staged_declared_deps<T>(names: &[String], f: impl FnOnce() -> T) -> T {
+    if names.is_empty() {
+        return f();
+    }
+    let previous = STAGED_DECLARED_DEPS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let prev = slot.clone();
+        slot.extend(names.iter().cloned());
+        prev
+    });
+    let _guard = StagedDeclaredDepsGuard { previous };
+    f()
+}
 
 pub(super) fn is_test_source_path(rel_path: &Path) -> bool {
     if rel_path.is_absolute() {
@@ -117,12 +152,14 @@ pub(super) fn check(
                 ),
             ))
         })?;
+    let staged_declared: Vec<String> = STAGED_DECLARED_DEPS.with(|cell| cell.borrow().clone());
     let mut declared: HashSet<&str> = package
         .dependencies
         .keys()
         .chain(package.dev_dependencies.keys())
         .chain(package.optional_dependencies.keys())
         .chain(package.peer_dependencies.keys())
+        .chain(staged_declared.iter())
         .map(String::as_str)
         .collect();
     if package.engines.contains_key("vscode") {

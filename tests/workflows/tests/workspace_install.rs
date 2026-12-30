@@ -13364,3 +13364,638 @@ async fn locked_sibling_donor_borrowing_respects_recipient_overrides_and_release
         "recipient with --before time cutoff must not borrow post-cutoff rx-dom@19.1.0 from locked sibling m1"
     );
 }
+
+#[tokio::test]
+async fn consolidated_workspace_replay_json_matches_per_target_security_and_deduplicated_linked_count()
+ {
+    let mock = MockRegistry::start().await;
+    let shared_tgz = make_tarball("shared-replay-lib", "1.0.0");
+    let extra_tgz = make_tarball("extra-replay-lib", "1.0.0");
+    mock.with_package("shared-replay-lib", "1.0.0", &shared_tgz)
+        .await;
+    mock.with_package("extra-replay-lib", "1.0.0", &extra_tgz)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-json-parity-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "shared-replay-lib": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "shared-replay-lib": "1.0.0", "extra-replay-lib": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile and global CAS store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let clear_workspace_node_modules = |root: &std::path::Path| {
+        for rel in [
+            "node_modules",
+            "packages/a/node_modules",
+            "packages/b/node_modules",
+            ".lpm/install-hash",
+            "packages/a/.lpm/install-hash",
+            "packages/b/.lpm/install-hash",
+            "packages/a/.lpm/build-state.json",
+            "packages/b/.lpm/build-state.json",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = root.join(rel);
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    };
+
+    // Run 1: consolidated warm replay (under default config, proving the
+    // consolidated path actually ran via tracing target `lpm_workspace_replay`).
+    clear_workspace_node_modules(project.path());
+    let consolidated_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        consolidated_out.status.success(),
+        "consolidated warm replay failed:\n{}",
+        String::from_utf8_lossy(&consolidated_out.stderr)
+    );
+    let consolidated_stderr = String::from_utf8_lossy(&consolidated_out.stderr);
+    assert!(
+        consolidated_stderr.contains("consolidated_workspace_warm_replay_used"),
+        "default-config workspace warm replay must actually execute the consolidated replay path; stderr:\n{consolidated_stderr}"
+    );
+    let consolidated_json: serde_json::Value =
+        serde_json::from_slice(&consolidated_out.stdout).unwrap();
+
+    // Run 2: standard per-target warm replay (LPM_SERIAL_LINK=1 bypasses consolidated path).
+    clear_workspace_node_modules(project.path());
+    let per_target_out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_SERIAL_LINK", "1")
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        per_target_out.status.success(),
+        "per-target warm replay failed:\n{}",
+        String::from_utf8_lossy(&per_target_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&per_target_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "LPM_SERIAL_LINK=1 run must take the per-target path"
+    );
+    let per_target_json: serde_json::Value =
+        serde_json::from_slice(&per_target_out.stdout).unwrap();
+
+    assert_eq!(
+        consolidated_json["linked"].as_u64(),
+        per_target_json["linked"].as_u64(),
+        "top-level linked count must be deduplicated identically to per-target replay:\nconsolidated={consolidated_json}\nper_target={per_target_json}"
+    );
+    assert_eq!(
+        consolidated_json["linked"].as_u64(),
+        Some(2),
+        "2 unique packages (shared-replay-lib + extra-replay-lib) must report linked=2, not 3"
+    );
+
+    let c_targets = consolidated_json["targets"].as_array().unwrap();
+    let p_targets = per_target_json["targets"].as_array().unwrap();
+    assert_eq!(c_targets.len(), p_targets.len());
+    for (ct, pt) in c_targets.iter().zip(p_targets.iter()) {
+        assert_eq!(ct["name"], pt["name"]);
+        assert_eq!(
+            ct["used_lockfile"], pt["used_lockfile"],
+            "targets[].used_lockfile must match per-target output for {} (omitted on zero-dep targets)",
+            ct["name"]
+        );
+        assert_eq!(
+            ct["security"], pt["security"],
+            "targets[].security must match per-target output for {}",
+            ct["name"]
+        );
+    }
+
+    // Empty member build-state.json must still be written so `lpm approve-scripts --list` exits 0.
+    for dir in [
+        project.path().to_path_buf(),
+        project.path().join("packages/a"),
+        project.path().join("packages/b"),
+    ] {
+        let list = lpm(&project)
+            .current_dir(&dir)
+            .args(["approve-scripts", "--list"])
+            .output()
+            .unwrap();
+        assert!(
+            list.status.success(),
+            "approve-scripts --list must exit 0 in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&list.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidated_workspace_replay_bails_for_scripted_deps_and_global_script_policy() {
+    let mock = MockRegistry::start().await;
+    let marker_file = "postinstall-ran.txt";
+    let scripted_pkg_json = serde_json::json!({
+        "name": "scripted-ws-dep",
+        "version": "1.0.0",
+        "scripts": {
+            "postinstall": format!("node -e \"require('fs').writeFileSync('{marker_file}','ok')\"")
+        }
+    });
+    let scripted_tgz = make_tarball_from_pkg_json(scripted_pkg_json, &[]);
+    let plain_tgz = make_tarball("plain-ws-dep", "1.0.0");
+    mock.with_package("scripted-ws-dep", "1.0.0", &scripted_tgz)
+        .await;
+    mock.with_package("plain-ws-dep", "1.0.0", &plain_tgz).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-scripts-parity-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "scripted-ws-dep": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "plain-ws-dep": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let clear_workspace_node_modules = |root: &std::path::Path| {
+        for rel in [
+            "node_modules",
+            "packages/a/node_modules",
+            "packages/b/node_modules",
+            ".lpm/install-hash",
+            "packages/a/.lpm/install-hash",
+            "packages/b/.lpm/install-hash",
+            "packages/a/.lpm/build-state.json",
+            "packages/b/.lpm/build-state.json",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = root.join(rel);
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    };
+
+    // 1. Warm replay under default deny must bail to full path, print blocked-script
+    //    notice, and allow `lpm approve-scripts --list` to exit 0 in packages/a.
+    clear_workspace_node_modules(project.path());
+    let deny_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        deny_out.status.success(),
+        "warm replay under deny failed:\n{}",
+        String::from_utf8_lossy(&deny_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&deny_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "workspace with scripted dependency must bail out of consolidated replay"
+    );
+    let deny_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&deny_out.stdout),
+        String::from_utf8_lossy(&deny_out.stderr)
+    );
+    assert!(
+        deny_combined.contains("blocked") || deny_combined.contains("approve-scripts"),
+        "scripted dep under deny must emit blocked-script notice; got:\n{deny_combined}"
+    );
+    let list_out = lpm(&project)
+        .current_dir(project.path().join("packages/a"))
+        .args(["approve-scripts", "--list"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "approve-scripts --list must exit 0:\n{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&list_out.stdout).contains("scripted-ws-dep"),
+        "approve-scripts --list must list blocked scripted-ws-dep"
+    );
+
+    // 2. Warm replay with authorized global `script-policy = "allow"` must bail
+    //    out of consolidated replay and execute the package postinstall script.
+    let lpm_dir = project.home().join(".lpm");
+    let security_dir = lpm_dir.join("security");
+    std::fs::create_dir_all(&security_dir).unwrap();
+    let secret = [42u8; 32];
+    std::fs::write(security_dir.join("signing-secret.hex"), hex::encode(secret)).unwrap();
+    let posture_payload = serde_json::json!({
+        "schema_version": 1,
+        "updated_at": lpm_common::Timestamp::now().to_rfc3339(),
+        "script_policy": "allow",
+        "minimum_release_age_secs": 86400,
+        "minimum_release_age_exclude": [],
+        "release_age_policy": "direct",
+        "sandbox_mode": "none",
+        "sandbox_allow_degraded": false,
+        "sigstore_verify": "deny",
+        "typosquat_guard": "default",
+    });
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&secret).unwrap();
+    mac.update(&serde_json::to_vec(&posture_payload).unwrap());
+    let envelope = serde_json::json!({
+        "payload": posture_payload,
+        "signature": hex::encode(mac.finalize().into_bytes()),
+    });
+    std::fs::write(
+        security_dir.join("approved-posture.json"),
+        serde_json::to_string_pretty(&envelope).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "script-policy = \"allow\"\n").unwrap();
+    clear_workspace_node_modules(project.path());
+    let allow_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-sandbox",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        allow_out.status.success(),
+        "warm replay under global script-policy=allow failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&allow_out.stdout),
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&allow_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "global script-policy=allow must bail out of consolidated replay"
+    );
+    let ran_marker = project
+        .path()
+        .join("packages/a/node_modules/scripted-ws-dep")
+        .join(marker_file);
+    assert!(
+        ran_marker.is_file(),
+        "global script-policy = \"allow\" must execute scripted-ws-dep postinstall on warm replay"
+    );
+}
+
+#[tokio::test]
+async fn consolidated_workspace_replay_bails_and_enforces_no_downgrade_trust_policy() {
+    let mock = MockRegistry::start().await;
+    let dep_tgz = make_tarball("trust-checked-pkg", "1.0.0");
+    let plain_tgz = make_tarball("plain-sibling-pkg", "1.0.0");
+
+    // Publish 1.0.0 WITHOUT attestations while 0.9.0 had trusted publisher
+    // (provenance/attestations) so `trust-policy = "no-downgrade"` refuses 1.0.0.
+    let old_tgz = make_tarball("trust-checked-pkg", "0.9.0");
+    let dep_integrity = compute_integrity(&dep_tgz);
+    let old_integrity = compute_integrity(&old_tgz);
+    let uri = mock.url();
+    let full_packument = serde_json::json!({
+        "name": "trust-checked-pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "time": {
+            "0.9.0": "2024-01-01T00:00:00.000Z",
+            "1.0.0": "2025-01-01T00:00:00.000Z"
+        },
+        "versions": {
+            "0.9.0": {
+                "name": "trust-checked-pkg",
+                "version": "0.9.0",
+                "_npmUser": { "name": "GitHub Actions", "trustedPublisher": { "id": "github", "oidcConfigId": "oidc:1" } },
+                "dist": {
+                    "tarball": format!("{uri}/trust-checked-pkg/-/trust-checked-pkg-0.9.0.tgz"),
+                    "integrity": old_integrity,
+                    "attestations": {
+                        "url": format!("{uri}/-/npm/v1/attestations/trust-checked-pkg@0.9.0"),
+                        "provenance": { "predicateType": "https://slsa.dev/provenance/v1" }
+                    }
+                }
+            },
+            "1.0.0": {
+                "name": "trust-checked-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{uri}/trust-checked-pkg/-/trust-checked-pkg-1.0.0.tgz"),
+                    "integrity": dep_integrity
+                }
+            }
+        }
+    });
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    Mock::given(method("GET"))
+        .and(path("/trust-checked-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&full_packument))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trust-checked-pkg/-/trust-checked-pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(dep_tgz))
+        .mount(mock.server())
+        .await;
+    mock.with_package("plain-sibling-pkg", "1.0.0", &plain_tgz)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-trust-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "trust-checked-pkg": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "plain-sibling-pkg": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & warm store without trust-policy.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // First verify that BEFORE enabling trust-policy, warm replay actually takes
+    // the consolidated replay path (confirming trust-policy is what triggers bailout).
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let baseline = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        baseline.status.success(),
+        "baseline warm replay failed:\n{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&baseline.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "baseline workspace warm replay must use consolidated path before trust-policy is enabled"
+    );
+
+    // Enable `trust-policy = "no-downgrade"` and clear workspace node_modules.
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(
+        lpm_dir.join("config.toml"),
+        "trust-policy = \"no-downgrade\"\n",
+    )
+    .unwrap();
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&refused.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "trust-policy=no-downgrade must bail out of consolidated replay"
+    );
+    assert!(
+        !refused.status.success(),
+        "warm workspace replay must refuse downgraded package under trust-policy = no-downgrade:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        combined.to_ascii_lowercase().contains("trust")
+            || combined.to_ascii_lowercase().contains("downgrade"),
+        "refusal message should explain trust downgrade; got:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn filtered_workspace_replay_omitting_root_bails_when_root_has_cleanup_unused_catalogs() {
+    let mock = MockRegistry::start().await;
+    let dep_tgz = make_tarball("cat-dep-a", "1.0.0");
+    let dep_b_tgz = make_tarball("cat-dep-b", "1.0.0");
+    mock.with_package("cat-dep-a", "1.0.0", &dep_tgz).await;
+    mock.with_package("cat-dep-b", "1.0.0", &dep_b_tgz).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "filtered-root-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "cat-dep-a": "1.0.0",
+    "unused-cat-entry": "1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "cat-dep-a": "catalog:" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "cat-dep-b": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // Re-add an unused catalog entry to root, clear member node_modules, and run
+    // filtered install omitting root (`--filter './packages/*'`).
+    project.write_file(
+        "package.json",
+        r#"{
+  "name": "filtered-root-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "cat-dep-a": "1.0.0",
+    "unused-cat-entry": "1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}"#,
+    );
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args([
+            "install",
+            "--filter",
+            "./packages/*",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "filtered workspace replay failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("consolidated_workspace_warm_replay_used"),
+        "filtered replay omitting root must bail out of consolidated replay when root enables cleanupUnusedCatalogs"
+    );
+}

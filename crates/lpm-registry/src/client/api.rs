@@ -1,6 +1,6 @@
 use super::transport::{
     Answered, ExchangeDeadline, FailedResponse, MAX_RETRIES, backoff_delay,
-    publish_refusal_is_version_exists, version_exists_error,
+    connection_refused_retry_delay, publish_refusal_is_version_exists, version_exists_error,
 };
 use super::*;
 
@@ -742,8 +742,10 @@ impl RegistryClient {
             let timeout = tarball_upload_timeout(tarball.len());
             let body = bytes::Bytes::from_owner(SharedTarball(Arc::clone(tarball)));
 
-            let mut last_error = None;
-            for attempt in 0..=MAX_RETRIES {
+            let mut last_error;
+            let mut attempt = 0u32;
+            let mut conn_refused_attempts = 0u32;
+            loop {
                 let progress = UploadProgress::new();
                 let request = client
                     .put(url.clone())
@@ -759,13 +761,21 @@ impl RegistryClient {
                         Err(error) if lpm_http::is_permanent_tls_failure(&error) => {
                             return Err(tarball_upload_network_error(error));
                         }
-                        sent => sent.map_err(tarball_upload_network_error),
+                        Err(error) => {
+                            let conn_refused = lpm_http::is_connection_refused(&error);
+                            Err((tarball_upload_network_error(error), conn_refused))
+                        }
+                        Ok(response) => Ok(response),
                     },
-                    () = progress.stalled(TARBALL_UPLOAD_STALL) => Err(LpmError::Network(format!(
-                        "tarball upload stalled: nothing was sent or answered for {} s",
-                        TARBALL_UPLOAD_STALL.as_secs()
-                    ))),
+                    () = progress.stalled(TARBALL_UPLOAD_STALL) => Err((
+                        LpmError::Network(format!(
+                            "tarball upload stalled: nothing was sent or answered for {} s",
+                            TARBALL_UPLOAD_STALL.as_secs()
+                        )),
+                        false,
+                    )),
                 };
+                let mut conn_refused = false;
                 match sent {
                     Ok(response) => match response.status().as_u16() {
                         200..=299 | 412 => return Ok(()),
@@ -774,11 +784,26 @@ impl RegistryClient {
                         }
                         status => return Err(tarball_upload_refusal(status, response).await),
                     },
-                    Err(error) => last_error = Some(error),
+                    Err((error, refused)) => {
+                        conn_refused = refused;
+                        last_error = Some(error);
+                    }
+                }
+                if conn_refused {
+                    if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                        conn_refused_attempts += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    break;
                 }
                 if attempt < MAX_RETRIES {
-                    tokio::time::sleep(backoff_delay(attempt)).await;
+                    let delay = backoff_delay(attempt);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
+                break;
             }
             Err(last_error
                 .unwrap_or_else(|| LpmError::Network("tarball upload failed after retries".into())))

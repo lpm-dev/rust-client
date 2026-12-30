@@ -114,6 +114,24 @@ fn catalog_name_from_reference(reference: &str) -> Option<&str> {
     }
 }
 
+/// Prune unreferenced `package.json > catalogs` entries in memory, returning
+/// the formatted replacement JSON when any entry was removed.
+pub fn prune_unused_package_json_catalogs_str(
+    content: &str,
+    references: &CatalogReferences,
+) -> Result<Option<String>, WorkspaceError> {
+    let mut doc: serde_json::Value = serde_json::from_str(strip_utf8_bom_str(content))
+        .map_err(|e| WorkspaceError::Parse(format!("failed to parse package manifest: {e}")))?;
+
+    if !prune_json_catalogs(&mut doc, references) {
+        return Ok(None);
+    }
+
+    let updated = lpm_common::json_edit::format_json_like_original(content, &doc)
+        .map_err(|e| WorkspaceError::Parse(format!("failed to serialize package manifest: {e}")))?;
+    Ok(Some(updated))
+}
+
 /// Prune unreferenced `package.json > catalogs` entries.
 pub fn prune_unused_package_json_catalogs(
     path: &Path,
@@ -121,25 +139,16 @@ pub fn prune_unused_package_json_catalogs(
 ) -> Result<bool, WorkspaceError> {
     let content = read_text_file_capped(path, CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|error| WorkspaceError::Io(error.to_string()))?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(strip_utf8_bom_str(&content)).map_err(|e| {
-            WorkspaceError::Parse(format!(
-                "failed to parse package manifest {}: {e}",
-                path.display()
-            ))
-        })?;
-
-    if !prune_json_catalogs(&mut doc, references) {
+    let Some(updated) =
+        prune_unused_package_json_catalogs_str(&content, references).map_err(|err| match err {
+            WorkspaceError::Parse(msg) => {
+                WorkspaceError::Parse(format!("{msg} ({})", path.display()))
+            }
+            other => other,
+        })?
+    else {
         return Ok(false);
-    }
-
-    let updated =
-        lpm_common::json_edit::format_json_like_original(&content, &doc).map_err(|e| {
-            WorkspaceError::Parse(format!(
-                "failed to serialize package manifest {}: {e}",
-                path.display()
-            ))
-        })?;
+    };
     lpm_common::write_file_atomic(path, updated)
         .map_err(|e| WorkspaceError::Io(format!("failed to write {}: {e}", path.display())))?;
     Ok(true)
@@ -567,5 +576,36 @@ catalogs:
             .map(String::as_str)
             .collect();
         assert_eq!(keys, vec!["second", "third", "fourth"]);
+    }
+
+    #[test]
+    fn prune_unused_package_json_catalogs_str_prunes_in_memory_and_returns_none_when_unchanged() {
+        let input = r#"{
+  "name": "ws",
+  "catalog": {
+    "used": "^1.0.0",
+    "unused": "^2.0.0"
+  }
+}
+"#;
+        let mut references = CatalogReferences::new();
+        references
+            .entry("default".to_string())
+            .or_default()
+            .insert("used".to_string());
+
+        let pruned = prune_unused_package_json_catalogs_str(input, &references)
+            .unwrap()
+            .expect("unused entry should be pruned in memory");
+        let doc: serde_json::Value = serde_json::from_str(&pruned).unwrap();
+        assert_eq!(doc["catalog"]["used"], "^1.0.0");
+        assert!(doc["catalog"].get("unused").is_none());
+
+        assert!(
+            prune_unused_package_json_catalogs_str(&pruned, &references)
+                .unwrap()
+                .is_none(),
+            "second pass with no unused entries must return Ok(None)"
+        );
     }
 }

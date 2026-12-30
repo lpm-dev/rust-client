@@ -5155,9 +5155,9 @@ impl RegistryClient {
         };
         let cache_write_start = std::time::Instant::now();
         let (metadata, _written) = match self
-            .write_metadata_cache_entry_async(
+            .write_metadata_cache_entry_arc_async(
                 &cache_key,
-                metadata,
+                Arc::new(metadata),
                 etag.as_deref(),
                 cache_directive,
                 None,
@@ -5168,7 +5168,6 @@ impl RegistryClient {
             Err(error) => return finish!(Err(error)),
         };
         timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
-        let metadata = Arc::new(metadata);
         self.remember_release_times_for_command(
             &memory_cache_key,
             Arc::clone(&metadata),

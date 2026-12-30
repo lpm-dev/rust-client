@@ -61,6 +61,23 @@ fn ambiguous_publish_reconciliation_error(error: LpmError) -> LpmError {
 /// Maximum number of retries for transient failures.
 pub(super) const MAX_RETRIES: u32 = 3;
 
+/// Fast retry schedule for `ECONNREFUSED`: 2 retries (`100 ms`, `250 ms` = 350 ms total)
+/// so an unreachable local/private registry fails promptly while still surviving brief
+/// daemon restarts.
+pub(super) const CONNECTION_REFUSED_MAX_RETRIES: u32 = 2;
+pub(super) const CONNECTION_REFUSED_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(250)];
+
+pub(super) fn connection_refused_retry_delay(attempt: u32) -> Option<Duration> {
+    if attempt >= CONNECTION_REFUSED_MAX_RETRIES {
+        return None;
+    }
+    if let Some(delay) = backoff_override() {
+        return Some(delay);
+    }
+    Some(CONNECTION_REFUSED_RETRY_DELAYS[attempt as usize])
+}
+
 /// Base delay for exponential backoff (1 second).
 pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
@@ -946,8 +963,10 @@ impl RegistryClient {
 
         let mut last_error = None;
         let mut waited_long = false;
+        let mut attempt = 0u32;
+        let mut conn_refused_attempts = 0u32;
 
-        for attempt in 0..=MAX_RETRIES {
+        loop {
             let req = request_factory()?
                 .build()
                 .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
@@ -1043,6 +1062,7 @@ impl RegistryClient {
                             // Honor the test-only backoff override so
                             // 429-flood retry-exhaustion tests don't
                             // hang on the server-supplied Retry-After.
+                            attempt += 1;
                             tokio::time::sleep(backoff_override().unwrap_or(wait)).await;
                             continue;
                         }
@@ -1073,9 +1093,11 @@ impl RegistryClient {
                             }
                             if attempt < MAX_RETRIES {
                                 let delay = backoff_delay(attempt);
+                                attempt += 1;
                                 tokio::time::sleep(delay).await;
                                 continue;
                             }
+                            break;
                         }
 
                         // Other errors — fail immediately
@@ -1086,22 +1108,25 @@ impl RegistryClient {
                     }
                 }
                 Err(failure) => {
-                    let (error, permanent, redirected) = match failure {
+                    let (error, permanent, redirected, conn_refused) = match failure {
                         lpm_http::ReplayableRequestError::Client(error) => return Err(error),
                         lpm_http::ReplayableRequestError::Request(error) => (
                             LpmError::Network(lpm_http::error_chain(&error)),
                             lpm_http::is_permanent_tls_failure(&error),
                             false,
+                            lpm_http::is_connection_refused(&error),
                         ),
                         lpm_http::ReplayableRequestError::RequestAfterRedirect(error) => (
                             LpmError::Network(lpm_http::error_chain(&error)),
                             lpm_http::is_permanent_tls_failure(&error),
                             true,
+                            lpm_http::is_connection_refused(&error),
                         ),
                         // The deadline can run out between redirect hops,
                         // after the registry read the publish.
                         lpm_http::ReplayableRequestError::Timeout => (
                             LpmError::Network("publish request timed out".into()),
+                            false,
                             false,
                             false,
                         ),
@@ -1147,11 +1172,21 @@ impl RegistryClient {
                     if permanent {
                         break;
                     }
+                    if conn_refused {
+                        if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                            conn_refused_attempts += 1;
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        break;
+                    }
                     if attempt < MAX_RETRIES {
                         let delay = backoff_delay(attempt);
+                        attempt += 1;
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    break;
                 }
             }
         }
@@ -1292,13 +1327,15 @@ impl RegistryClient {
         self.validate_base_url()?;
         self.validate_request_url(request.url())?;
 
-        let mut last_error = None;
+        let mut last_error;
         let mut waited_long = false;
         let mut first_attempt_req = request.try_clone();
         let can_reselect_redirect_clients = first_attempt_req.is_some();
         let attempts_use_provider = client_override.is_none() && can_reselect_redirect_clients;
+        let mut attempt = 0u32;
+        let mut conn_refused_attempts = 0u32;
 
-        for attempt in 0..=MAX_RETRIES {
+        loop {
             tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
             let req = match first_attempt_req.take() {
                 Some(req) => req,
@@ -1390,6 +1427,7 @@ impl RegistryClient {
                                 tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
                                 tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                                attempt += 1;
                                 continue;
                             }
                             // Read only once the limit stands, for what it says.
@@ -1419,8 +1457,10 @@ impl RegistryClient {
                                 tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
                                 tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                                attempt += 1;
                                 continue;
                             }
+                            break;
                         }
 
                         // Other errors — fail immediately
@@ -1433,6 +1473,7 @@ impl RegistryClient {
                 Err(error) => {
                     tracing::event!(name: "request_failed", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                     let permanent = lpm_http::is_permanent_tls_failure(&error);
+                    let conn_refused = lpm_http::is_connection_refused(&error);
                     let error = LpmError::Network(lpm_http::error_chain(&error));
                     if permanent {
                         return Err(error);
@@ -1441,13 +1482,25 @@ impl RegistryClient {
                         provider.attempt_failed();
                     }
                     last_error = Some(error);
+                    if conn_refused {
+                        if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                            tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = conn_refused_attempts as u64);
+                            tokio::time::sleep(delay).await;
+                            tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = conn_refused_attempts as u64);
+                            conn_refused_attempts += 1;
+                            continue;
+                        }
+                        break;
+                    }
                     if attempt < MAX_RETRIES {
                         let delay = backoff_delay(attempt);
                         tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                         tokio::time::sleep(delay).await;
                         tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                        attempt += 1;
                         continue;
                     }
+                    break;
                 }
             }
         }

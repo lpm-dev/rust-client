@@ -59,7 +59,6 @@ mod package;
 mod patches;
 mod peer;
 pub mod policy_extensions;
-mod ready_file_admission;
 mod recursive;
 pub use recursive::explicit_workspace_install_concurrency;
 mod replay;
@@ -374,7 +373,13 @@ fn locked_versions(
                     .or_insert_with(|| Arc::clone(&computed)),
             ))
         }
-        _ => read_standalone(),
+        _ => match workspace_lockfile::with_existing_workspace_packages(
+            effective_path,
+            collect_from_packages,
+        ) {
+            Some(versions) => Ok(versions),
+            None => read_standalone(),
+        },
     }
 }
 
@@ -1654,6 +1659,17 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                     )
                 })
                 .await?;
+                let had_unpublished_staged_manifest = caller_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.manifest_finalizer.as_ref())
+                    .is_some_and(|fin| {
+                        fin.staged.has_unpublished_changes()
+                            && !fin.finalized.load(std::sync::atomic::Ordering::Acquire)
+                    });
+                let staged_finalized_flag = caller_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.manifest_finalizer.as_ref())
+                    .map(|fin| fin.finalized);
                 let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
                     run_install_pipeline(
                         client,
@@ -1695,6 +1711,20 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                 }));
                 if dependency_skills_deferred() {
                     let result = pipeline.await;
+                    if result.is_ok()
+                        && had_unpublished_staged_manifest
+                        && staged_finalized_flag
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        boxed_future(|| {
+                            member_closure::install_workspace_dependency_members(
+                                client,
+                                project_dir,
+                                closure_options.clone(),
+                            )
+                        })
+                        .await?;
+                    }
                     return boxed_future(|| {
                         install_graph_linked_members_after(
                             client,
@@ -1709,6 +1739,20 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                 let capture = report_capture::new_capture();
                 let result = report_capture::scope(capture.clone(), pipeline).await;
                 let installed = result.is_ok();
+                if installed
+                    && had_unpublished_staged_manifest
+                    && staged_finalized_flag
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    boxed_future(|| {
+                        member_closure::install_workspace_dependency_members(
+                            client,
+                            project_dir,
+                            closure_options.clone(),
+                        )
+                    })
+                    .await?;
+                }
                 let result = boxed_future(|| {
                     install_graph_linked_members_after(
                         client,
@@ -2715,6 +2759,27 @@ async fn run_with_options_under_store_lock_inner(
 ) -> Result<InstallCompletion, LpmError> {
     let start = Instant::now();
     let install_accounting = ManagedInstallAccounting;
+    let has_unpublished_staged_manifest = manifest_finalizer.as_ref().is_some_and(|finalizer| {
+        finalizer.staged.has_unpublished_changes()
+            && !finalizer
+                .finalized
+                .load(std::sync::atomic::Ordering::Acquire)
+    });
+    let staged_declared_names: Vec<String> = if has_unpublished_staged_manifest {
+        manifest_finalizer
+            .as_ref()
+            .map(|finalizer| {
+                finalizer
+                    .staged
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let InstallSetupContext {
         timing_detail_mode,
         emit_timing,
@@ -2732,7 +2797,7 @@ async fn run_with_options_under_store_lock_inner(
         pkg_json_path,
         lockfile_path,
         frozen_lockfile_active,
-        pkg,
+        mut pkg,
         npm_firewall_mode,
         socket_firewall,
         effective_min_age_secs,
@@ -2759,25 +2824,52 @@ async fn run_with_options_under_store_lock_inner(
         auto_isolated_peer_conflicts,
         linker_mode,
         store_version,
-        manifest_deps,
+        mut manifest_deps,
         mut root_optional_dependency_names,
-        production_dependency_names,
+        mut production_dependency_names,
         strict_deps_imports,
-    } = prepare_install_setup_context(InstallSetupInput {
-        project_dir,
-        policy_project_dir,
-        firewall_bypass_root: expectations.firewall_bypass_root.as_deref(),
-        json_output,
-        frozen_lockfile,
-        allow_new,
-        strict_peer_dependencies_override,
-        linker_override,
-        min_release_age_override,
-        min_release_age_exclude,
-        resolution_mode_override,
-        timing,
-        extra_declared_deps: &expectations.extra_declared_deps,
+    } = strict_deps::with_staged_declared_deps(&staged_declared_names, || {
+        prepare_install_setup_context(InstallSetupInput {
+            project_dir,
+            policy_project_dir,
+            firewall_bypass_root: expectations.firewall_bypass_root.as_deref(),
+            json_output,
+            frozen_lockfile,
+            allow_new,
+            strict_peer_dependencies_override,
+            linker_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            resolution_mode_override,
+            timing,
+            extra_declared_deps: &expectations.extra_declared_deps,
+        })
     })?;
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && has_unpublished_staged_manifest
+    {
+        finalizer.staged.overlay_staged_package(&mut pkg)?;
+        manifest_deps = manifest::manifest_install_deps(&pkg);
+        manifest::normalize_jsr_manifest_deps(&mut manifest_deps)?;
+        root_optional_dependency_names = pkg.optional_dependencies.keys().cloned().collect();
+        production_dependency_names = pkg
+            .dependencies
+            .keys()
+            .chain(pkg.optional_dependencies.keys())
+            .chain(pkg.peer_dependencies.keys().filter(|name| {
+                !pkg.dev_dependencies.contains_key(*name)
+                    && !pkg
+                        .peer_dependencies_meta
+                        .get(*name)
+                        .is_some_and(|meta| meta.optional)
+            }))
+            .cloned()
+            .collect();
+        reject_remote_tarball_url_deps_with_policy_extensions(
+            &policy_extension_configs,
+            &manifest_deps,
+        )?;
+    }
     if frozen_lockfile_active {
         workspace_lockfile::mark_active_install_frozen();
     }
@@ -2897,7 +2989,10 @@ async fn run_with_options_under_store_lock_inner(
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
         policy_extension_configs: &policy_extension_configs,
-        force: force || bypass_lockfile_reuse || skip_node_modules_mutation,
+        force: force
+            || bypass_lockfile_reuse
+            || skip_node_modules_mutation
+            || has_unpublished_staged_manifest,
         offline,
         frozen_lockfile: frozen_lockfile_active,
         no_skills,
@@ -3462,7 +3557,7 @@ async fn run_with_options_under_store_lock_inner(
     .with_package_extensions(Arc::clone(&package_extensions))
     .with_resolution_mode(resolution_mode)
     .with_before_cutoff_nanos(before_cutoff_nanos);
-    let resolver_policy = if let Some(preferred_versions) = expectations
+    let mut resolver_policy = if let Some(preferred_versions) = expectations
         .dedupe_options
         .as_ref()
         .and_then(|opts| opts.preferred_versions.as_ref())
@@ -3912,22 +4007,20 @@ async fn run_with_options_under_store_lock_inner(
         .await;
     }
 
-    let _signing_secret =
-        (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
     let fetch_coord: Arc<FetchCoordinator> = workspace_materialization::current()
         .map_or_else(FetchCoordinator::new_install_session, |coordinator| {
             coordinator.fetch_coordinator()
         });
 
-    let mut resolver_policy = resolver_policy;
     if lockfile_result.is_none() {
+        let has_lockfile = workspace_lockfile::exists(&lockfile_path);
         let needs_release_age_kept = release_age_setting.is_some()
             && resolver_min_age_secs > 0
             && !release_age_checks_locked_versions;
         let needs_implicit_locked_preferred = !force
             && !bypass_lockfile_reuse
             && !resolver_policy.has_preferred_versions()
-            && workspace_lockfile::exists(&lockfile_path)
+            && has_lockfile
             && locked_importer_resolution_mode_matches(project_dir, resolution_mode);
 
         if let Some(setting) = release_age_setting
@@ -4089,6 +4182,58 @@ async fn run_with_options_under_store_lock_inner(
         lazy_locked_integrities,
         unverified_empty_deps_remote_tarballs,
     } = online_resolution?;
+    let _signing_secret =
+        (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && finalizer.staged.has_deferred_buffer()
+        && !finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let mut direct_versions = packages_for_lockfile
+            .as_deref()
+            .map(collect_direct_versions)
+            .unwrap_or_default();
+        direct_versions.extend(collect_direct_versions(&packages));
+        direct_versions.extend(workspace::declared_member_versions(
+            &workspace_member_deps,
+            &own_workspace_peers.declared,
+        ));
+        let doc_mutated =
+            manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+                finalizer.staged,
+                &direct_versions,
+                finalizer.save_flags,
+                finalizer.save_config,
+                finalizer.catalog_policy,
+                || finalizer.mark_manifest_written(),
+            )?;
+        if doc_mutated {
+            manifest::refresh_finalized_manifest_lockfile_state(
+                client,
+                &route_table,
+                project_dir,
+                &pkg_json_path,
+                workspace.as_deref(),
+                false,
+                auto_install_peers,
+                packages_for_lockfile.as_deref().unwrap_or(&packages),
+                &applied_overrides,
+                &mut override_catalog_resolutions,
+                &mut current_importer_snapshot,
+                &mut catalog_resolutions,
+                &mut dependency_catalog_resolution_count,
+                &mut override_set,
+            )
+            .await?;
+        }
+        finalizer
+            .finalized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(finalizer) = manifest_finalizer.as_ref() {
+        finalizer.mark_disk_mutated();
+    }
     let active_locked_integrities = expectations
         .locked_integrities
         .as_deref()
@@ -5387,22 +5532,37 @@ async fn run_with_options_under_store_lock_inner(
         .await,
     );
 
-    let mut finalized_in_pipeline = false;
+    let mut finalized_in_pipeline = manifest_finalizer.as_ref().is_some_and(|finalizer| {
+        finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
     if let Some(finalizer) = manifest_finalizer {
-        let mut direct_versions = collect_direct_versions(&packages);
-        direct_versions.extend(workspace::declared_member_versions(
-            &workspace_member_deps,
-            &own_workspace_peers.declared,
-        ));
-        let doc_mutated = manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
-            finalizer.staged,
-            &direct_versions,
-            finalizer.save_flags,
-            finalizer.save_config,
-            finalizer.catalog_policy,
-        )?;
+        let doc_mutated = if !finalized_in_pipeline {
+            let mut direct_versions = collect_direct_versions(&packages);
+            direct_versions.extend(workspace::declared_member_versions(
+                &workspace_member_deps,
+                &own_workspace_peers.declared,
+            ));
+            manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+                finalizer.staged,
+                &direct_versions,
+                finalizer.save_flags,
+                finalizer.save_config,
+                finalizer.catalog_policy,
+                || finalizer.mark_manifest_written(),
+            )?
+        } else {
+            false
+        };
         let cleaned = if finalizer.cleanup_unused_catalogs {
-            cleanup_unused_catalogs_after_install(project_dir)?
+            cleanup_unused_catalogs_after_install_with_hook(project_dir, |written_path| {
+                if catalog::same_manifest_path(written_path, &finalizer.staged.pkg_json_path) {
+                    finalizer.mark_manifest_written();
+                } else {
+                    finalizer.mark_disk_mutated();
+                }
+            })?
         } else {
             false
         };

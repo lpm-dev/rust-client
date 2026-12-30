@@ -1740,19 +1740,14 @@ fn recreate_records_directory(directory: &Path) -> Result<(), LpmError> {
     }
 }
 
-#[cfg(unix)]
-fn sync_directory(directory: &Path) -> std::io::Result<()> {
-    std::fs::File::open(directory)?.sync_all()
-}
-
-#[cfg(not(unix))]
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "matches the Unix implementation, which syncs the directory"
+    reason = "matches injected directory-sync hooks used by rollback tests"
 )]
 fn sync_directory(_directory: &Path) -> std::io::Result<()> {
-    // Windows cannot open directories as files for fsync. The staged record
-    // is already flushed by write_file_atomic, matching its directory policy.
+    // Dev session records are ephemeral PID-scoped files; atomic rename already
+    // guarantees whole-record visibility without forcing an APFS/ext4 directory
+    // flush on every dev launch or teardown.
     Ok(())
 }
 
@@ -3838,7 +3833,9 @@ fn write_private_record(path: &Path, bytes: &[u8]) -> Result<(), LpmError> {
     lpm_common::write_file_atomic_with_options(
         path,
         bytes,
-        lpm_common::AtomicWriteOptions::new().owner_only(),
+        lpm_common::AtomicWriteOptions::new()
+            .owner_only()
+            .durability(lpm_common::atomic_write::Durability::Atomic),
     )?;
     Ok(())
 }

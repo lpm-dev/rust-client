@@ -122,7 +122,7 @@ pub(super) const MAX_PENDING_METADATA_CACHE_BYTES: usize = 128 * 1024 * 1024;
 // other `0xc1`-prefixed payloads are JSON fallback entries (valid JSON never starts with 0x28).
 pub(super) const METADATA_CACHE_JSON_MARKER: u8 = 0xc1;
 pub(super) const ZSTD_FRAME_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
-const ZSTD_COMPRESS_THRESHOLD: usize = 4096;
+const ZSTD_COMPRESS_THRESHOLD: usize = 32 * 1024;
 const ZSTD_COMPRESS_LEVEL: i32 = 1;
 pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
@@ -2001,6 +2001,10 @@ impl RegistryClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
+        self.selective_raw_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(super) fn read_release_time_memory_cache(
@@ -2567,7 +2571,7 @@ impl RegistryClient {
     /// skip the synchronous Tokio-worker `symlink_metadata` probe so warm hits
     /// avoid a redundant VM/network round-trip and never stall async workers.
     #[inline]
-    fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
+    pub(super) fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
         let dir = self.cache_dir.as_ref()?;
         let path = self.cache_path(key)?;
         if cache_dir_avoids_inline_stat(dir) {
@@ -4719,7 +4723,7 @@ mod pending_write_budget_tests {
         let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
         let mut versions = HashMap::new();
         let mut time = HashMap::new();
-        for patch in 0..80 {
+        for patch in 0..200 {
             let version = format!("1.0.{patch}");
             versions.insert(
                 version.clone(),
@@ -4746,7 +4750,7 @@ mod pending_write_budget_tests {
             name: "compressible".to_owned(),
             description: Some("compressible test package".to_owned()),
             modified: Some("2025-01-02T00:00:00Z".to_owned()),
-            dist_tags: HashMap::from([("latest".to_owned(), "1.0.79".to_owned())]),
+            dist_tags: HashMap::from([("latest".to_owned(), "1.0.199".to_owned())]),
             versions,
             time,
             downloads: None,
@@ -4785,7 +4789,7 @@ mod pending_write_budget_tests {
         let decoded_slice =
             RegistryClient::deserialize_cached_metadata_as::<PackageMetadata>(&content.data)
                 .unwrap();
-        assert_eq!(decoded_slice.versions.len(), 80);
+        assert_eq!(decoded_slice.versions.len(), 200);
 
         let path = client.cache_path(key).unwrap();
         let mut opened = open_metadata_cache_entry(&path).unwrap();
@@ -6026,7 +6030,7 @@ mod timeline_tests {
             .with_synchronous_cache_writes(true);
 
         let mut versions = HashMap::new();
-        for i in 0..80 {
+        for i in 0..250 {
             let ver = format!("1.0.{i}");
             let mut deps = HashMap::new();
             deps.insert("dep-a".to_string(), "^1.0.0".to_string());
@@ -6051,7 +6055,7 @@ mod timeline_tests {
             );
         }
         let mut dist_tags = HashMap::new();
-        dist_tags.insert("latest".to_string(), "1.0.79".to_string());
+        dist_tags.insert("latest".to_string(), "1.0.249".to_string());
         let pkg = PackageMetadata {
             name: "sparse-pkg".to_string(),
             description: Some("middle field omitted elsewhere".to_string()),
@@ -6087,7 +6091,7 @@ mod timeline_tests {
             .read_metadata_cache_as::<PackageMetadata>("sparse-pkg")
             .unwrap();
         assert_eq!(decoded.name, "sparse-pkg");
-        assert_eq!(decoded.versions.len(), 80);
+        assert_eq!(decoded.versions.len(), 250);
         assert_eq!(decoded.versions["1.0.0"].quality_score, Some(95));
         assert_eq!(decoded.versions["1.0.1"].description, None);
         assert_eq!(decoded.ecosystem.as_deref(), Some("npm"));
@@ -6096,7 +6100,7 @@ mod timeline_tests {
         let legacy_named = rmp_serde::to_vec_named(&pkg).unwrap();
         let from_legacy: PackageMetadata = rmp_serde::from_slice(&legacy_named).unwrap();
         assert_eq!(from_legacy.name, "sparse-pkg");
-        assert_eq!(from_legacy.versions.len(), 80);
+        assert_eq!(from_legacy.versions.len(), 250);
         assert_eq!(from_legacy.ecosystem.as_deref(), Some("npm"));
     }
 

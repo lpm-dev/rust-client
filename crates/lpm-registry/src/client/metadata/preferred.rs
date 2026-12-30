@@ -141,6 +141,29 @@ struct PreferredMetadata {
     covered_ranges: Vec<String>,
 }
 
+struct PreferredMetadataArc {
+    metadata: Arc<PackageMetadata>,
+    versions_complete: bool,
+    covered_ranges: Vec<String>,
+}
+
+impl serde::Serialize for PreferredMetadataArc {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let field_count = if self.covered_ranges.is_empty() { 2 } else { 3 };
+        let mut state = serializer.serialize_struct("PreferredMetadata", field_count)?;
+        state.serialize_field("metadata", self.metadata.as_ref())?;
+        state.serialize_field("versions_complete", &self.versions_complete)?;
+        if !self.covered_ranges.is_empty() {
+            state.serialize_field("covered_ranges", &self.covered_ranges)?;
+        }
+        state.end()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ResolverPreferred {
     metadata: resolver_cache::ResolverMetadata,
@@ -1146,6 +1169,8 @@ impl RegistryClient {
         let mut timings = PackageMetadataFetchTimings::default();
         crate::timing::record_metadata_request(name);
         let read_start = std::time::Instant::now();
+        let complete_key = self.npm_direct_metadata_cache_key(name, access);
+        let flight_token = metadata_fetch_flight_token(&complete_key);
         if let Some(cached) = self
             .read_preferred_cache_for_use::<false, NoProjection>(name, &cache_key)
             .await
@@ -1164,7 +1189,6 @@ impl RegistryClient {
             self.invalidate_metadata_cache_key(&cache_key);
             return Ok((complete, true));
         }
-        let complete_key = self.npm_direct_metadata_cache_key(name, access);
         if let Some(cached) = self
             .read_complete_cache_for_use::<false, NoProjection>(name, &complete_key)
             .await
@@ -1176,22 +1200,76 @@ impl RegistryClient {
         }
         timings.cache_read_ms = read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
-        self.fetch_npm_preferred_history::<_, false, NoProjection>(
-            name, access, None, accepts, timings,
+        self.fetch_npm_preferred_history_with_token::<_, false, NoProjection>(
+            name,
+            access,
+            None,
+            accepts,
+            timings,
+            flight_token,
         )
         .await
         .map(into_document_result)
     }
 
-    /// Fetch preferred history after the caller has recorded the request and its cache miss.
-    /// The flight re-checks both history caches so concurrent callers share one response.
+    #[cfg(test)]
     pub(super) async fn fetch_npm_preferred_history<F, const RESOLVER: bool, P>(
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,
         range_raw: Option<String>,
         accepts: F,
+        timings: PackageMetadataFetchTimings,
+    ) -> Result<TimedPreferredResolution<P>, LpmError>
+    where
+        F: Fn(&str) -> bool + Send + 'static,
+        P: MetadataProjection,
+    {
+        let complete_key = self.npm_direct_metadata_cache_key(name, access);
+        let token = metadata_fetch_flight_token(&complete_key);
+        self.fetch_npm_preferred_history_inner::<F, RESOLVER, P>(
+            name, access, range_raw, accepts, timings, token, true,
+        )
+        .await
+    }
+
+    /// Fetch preferred history after the caller has recorded the request and its cache miss.
+    /// The flight re-checks history caches only when another concurrent flight ran.
+    pub(super) async fn fetch_npm_preferred_history_with_token<F, const RESOLVER: bool, P>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<String>,
+        accepts: F,
+        timings: PackageMetadataFetchTimings,
+        flight_token: MetadataFetchFlightToken,
+    ) -> Result<TimedPreferredResolution<P>, LpmError>
+    where
+        F: Fn(&str) -> bool + Send + 'static,
+        P: MetadataProjection,
+    {
+        self.fetch_npm_preferred_history_inner::<F, RESOLVER, P>(
+            name,
+            access,
+            range_raw,
+            accepts,
+            timings,
+            flight_token,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_npm_preferred_history_inner<F, const RESOLVER: bool, P>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<String>,
+        accepts: F,
         mut timings: PackageMetadataFetchTimings,
+        flight_token: MetadataFetchFlightToken,
+        force_recheck_disk: bool,
     ) -> Result<TimedPreferredResolution<P>, LpmError>
     where
         F: Fn(&str) -> bool + Send + 'static,
@@ -1202,26 +1280,28 @@ impl RegistryClient {
         // Share the abbreviated-packument flight key with complete-history
         // callers so concurrent preferred and complete demand for the same
         // package coalesces onto a single HTTP request.
-        let _flight = metadata_fetch_flight_guard(&complete_key).await;
-        let coalesced_start = std::time::Instant::now();
-        if let Some(cached) = self
-            .read_preferred_cache_for_use::<RESOLVER, P>(name, &cache_key)
-            .await
-            && cached.covers(range_raw.as_deref(), &accepts)
-        {
-            timings.cache_hit = true;
+        let flight = flight_token.lock().await;
+        if force_recheck_disk || flight.should_recheck_disk() {
+            let coalesced_start = std::time::Instant::now();
+            if let Some(cached) = self
+                .read_preferred_cache_for_use::<RESOLVER, P>(name, &cache_key)
+                .await
+                && cached.covers(range_raw.as_deref(), &accepts)
+            {
+                timings.cache_hit = true;
+                timings.cache_read_ms += coalesced_start.elapsed().as_millis();
+                return Ok(cached.with_timings(timings));
+            }
+            if let Some(cached) = self
+                .read_complete_cache_for_use::<RESOLVER, P>(name, &complete_key)
+                .await
+            {
+                timings.cache_hit = true;
+                timings.cache_read_ms += coalesced_start.elapsed().as_millis();
+                return Ok(cached.with_timings(timings));
+            }
             timings.cache_read_ms += coalesced_start.elapsed().as_millis();
-            return Ok(cached.with_timings(timings));
         }
-        if let Some(cached) = self
-            .read_complete_cache_for_use::<RESOLVER, P>(name, &complete_key)
-            .await
-        {
-            timings.cache_hit = true;
-            timings.cache_read_ms += coalesced_start.elapsed().as_millis();
-            return Ok(cached.with_timings(timings));
-        }
-        timings.cache_read_ms += coalesced_start.elapsed().as_millis();
         // If a sibling or earlier selective range fetch already downloaded the
         // full raw packument body in this process, promote it to complete
         // history from RAM with zero second HTTP GET.
@@ -1247,23 +1327,25 @@ impl RegistryClient {
         // actually covers `accepts`; otherwise a 304 would miss and force a
         // second unconditional GET. Fall back to the complete-history
         // validator (which covers every version) or an unconditional fetch.
-        let (preferred_validator, complete_validator) =
-            match (self.cache_path(&cache_key), self.cache_path(&complete_key)) {
-                (Some(preferred_path), Some(complete_path)) => {
-                    let target_name = name.to_owned();
-                    tokio::task::spawn_blocking(move || {
-                        let preferred = read_stale_preferred_validator_and_coverage(
-                            &preferred_path,
-                            &target_name,
-                        );
-                        let complete = Self::read_cache_validator_path(&complete_path);
-                        (preferred, complete)
-                    })
-                    .await
-                    .unwrap_or((None, None))
-                }
-                _ => (None, None),
-            };
+        let (preferred_validator, complete_validator) = match (
+            self.existing_cache_path(&cache_key),
+            self.existing_cache_path(&complete_key),
+        ) {
+            (None, None) => (None, None),
+            (preferred_path, complete_path) => {
+                let target_name = name.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let preferred = preferred_path.and_then(|path| {
+                        read_stale_preferred_validator_and_coverage(&path, &target_name)
+                    });
+                    let complete =
+                        complete_path.and_then(|path| Self::read_cache_validator_path(&path));
+                    (preferred, complete)
+                })
+                .await
+                .unwrap_or((None, None))
+            }
+        };
         let (validator, revalidates_complete) = match preferred_validator {
             Some((validator, coverage)) if coverage.covers(range_raw.as_deref(), &accepts) => {
                 (Some(validator), false)
@@ -1438,21 +1520,24 @@ impl RegistryClient {
                         .await?;
                     (metadata, true, Vec::new(), written)
                 } else {
-                    let (selected, written) = self
-                        .write_metadata_cache_entry_async(
+                    let metadata_arc = std::sync::Arc::new(selected.metadata);
+                    let versions_complete = selected.versions_complete;
+                    let covered_ranges = selected.covered_ranges;
+                    let entry_arc = std::sync::Arc::new(PreferredMetadataArc {
+                        metadata: std::sync::Arc::clone(&metadata_arc),
+                        versions_complete,
+                        covered_ranges: covered_ranges.clone(),
+                    });
+                    let (_entry, written) = self
+                        .write_metadata_cache_entry_arc_async(
                             &cache_key,
-                            selected,
+                            entry_arc,
                             etag.as_deref(),
                             directive,
                             None,
                         )
                         .await?;
-                    (
-                        std::sync::Arc::new(selected.metadata),
-                        selected.versions_complete,
-                        selected.covered_ranges,
-                        written,
-                    )
+                    (metadata_arc, versions_complete, covered_ranges, written)
                 };
             timings.cache_write_dispatch_ms = write_start.elapsed().as_millis();
             Ok(CachedHistory::<P>::document_arc(

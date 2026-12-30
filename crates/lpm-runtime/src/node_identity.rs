@@ -6,9 +6,11 @@
 //! print a different version without changing on disk, so they are always
 //! probed.
 //!
-//! The fingerprint also covers the version files and settings that version
-//! managers read. A native shim that passes the binary checks still changes
-//! its fingerprint when those inputs select a different version.
+//! Launchers and version-manager shims also include the version files and
+//! settings that version managers read in their fingerprint, so changes to
+//! those inputs invalidate launcher fingerprints. Verified native runtime
+//! binaries ignore project version files so their fingerprint is reusable
+//! across directories.
 
 use crate::detect::RuntimeKind;
 use sha2::{Digest, Sha256};
@@ -22,8 +24,9 @@ const FINGERPRINT_DOMAIN: &[u8] = b"lpm-node-runtime-fingerprint-v2\0script-path
 const MIN_NODE_BINARY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_SELECTOR_FILE_BYTES: u64 = 64 * 1024;
-const MANAGER_VARIABLE_PREFIXES: [&str; 6] =
-    ["ASDF_", "MISE_", "RTX_", "NODENV_", "VOLTA_", "PROTO_"];
+const MANAGER_VARIABLE_PREFIXES: [&str; 8] = [
+    "ASDF_", "MISE_", "RTX_", "NODENV_", "VOLTA_", "PROTO_", "VFOX_", "ANYENV_",
+];
 const DEFAULT_TOOL_VERSIONS_FILE: &str = ".tool-versions";
 
 /// Fingerprinted Node or Bun executable selected by a script's cwd and `PATH`.
@@ -53,7 +56,7 @@ pub(crate) fn script_node_identity(
     )
 }
 
-fn identity_with_environment(
+pub(crate) fn identity_with_environment(
     executable: &Path,
     cwd: &Path,
     path: &OsStr,
@@ -144,7 +147,7 @@ impl<'a> IdentityContext<'a> {
         hasher.bytes(runtime.as_str().as_bytes());
         hash_symlink_chain(&mut hasher, executable);
         hasher.os(canonical_executable.as_os_str());
-        crate::effective::update_with_file_metadata(&mut hasher.0, &metadata);
+        hash_file_metadata_with_ctime(&mut hasher, &metadata);
         if node_binary
             && let RuntimeBinaryMatch::DynamicLibnode(ref resolved) = binary_match
             && !hash_resolved_libnode(&mut hasher, resolved)
@@ -155,20 +158,19 @@ impl<'a> IdentityContext<'a> {
             // Each managed runtime is installed under its own version, so no
             // project input can change the version it reports.
             hasher.bytes(b"managed");
-        } else {
-            if !node_binary {
-                // A launcher can resolve helpers through the script PATH, read
-                // files relative to the working directory, or load libraries
-                // redirected by dynamic-loader environment variables.
-                hasher.bytes(b"launcher");
-                hasher.os(self.cwd.canonicalize().ok()?.as_os_str());
-                hasher.os(self.path);
-                if !self.environment.loader_overrides().is_empty() {
-                    hasher.bytes(b"loader-overrides");
-                    for (name, value) in self.environment.loader_overrides() {
-                        hasher.os(name);
-                        hasher.os(value);
-                    }
+        } else if !node_binary {
+            // A launcher or shim can resolve helpers through the script PATH,
+            // read files relative to the working directory, consult version
+            // manager selectors, or load libraries redirected by dynamic-loader
+            // environment variables.
+            hasher.bytes(b"launcher");
+            hasher.os(self.cwd.canonicalize().ok()?.as_os_str());
+            hasher.os(self.path);
+            if !self.environment.loader_overrides().is_empty() {
+                hasher.bytes(b"loader-overrides");
+                for (name, value) in self.environment.loader_overrides() {
+                    hasher.os(name);
+                    hasher.os(value);
                 }
             }
             let selectors = self.selectors.get_or_init(|| {
@@ -359,7 +361,9 @@ fn is_version_manager_shim(
         && canonical
             .file_stem()
             .and_then(OsStr::to_str)
-            .is_some_and(|stem| matches!(stem, "mise" | "rtx" | "volta-shim" | "proto-shim"))
+            .is_some_and(|stem| {
+                matches!(stem, "mise" | "rtx" | "volta-shim" | "proto-shim" | "vfox")
+            })
     {
         return true;
     }
@@ -387,6 +391,12 @@ fn is_version_manager_shim(
         environment
             .directory("PROTO_HOME", ".proto")
             .map(|root| root.join("shims")),
+        environment
+            .directory("VFOX_HOME", ".version-fox")
+            .map(|root| root.join("shims")),
+        environment
+            .directory("ANYENV_ROOT", ".anyenv")
+            .map(|root| root.join("envs/nodenv/shims")),
         environment.mise_shims(),
     ]
     .into_iter()
@@ -2064,6 +2074,8 @@ mod tests {
             ".nodenv/shims",
             ".volta/bin",
             ".proto/shims",
+            ".version-fox/shims",
+            ".anyenv/envs/nodenv/shims",
             ".local/share/mise/shims",
         ] {
             let node = shim(&format!("{shim_dir}/{NODE}"));
@@ -2507,17 +2519,23 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_changes_with_version_manager_selectors() {
-        let bin = tempfile::tempdir().unwrap();
+    fn shim_fingerprint_changes_with_version_manager_selectors() {
         let root = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         fs::create_dir(&project).unwrap();
-        let node = bin.path().join(NODE);
+        let shims = home.path().join(".local/share/mise/shims");
+        fs::create_dir_all(&shims).unwrap();
+        let node = shims.join(NODE);
         write_unrunnable_node_binary(&node);
         let mut environment = environment(home.path());
         let path = OsStr::new("");
-        let mut previous = identity(&node, &project, path, &environment).fingerprint;
+        let first = identity(&node, &project, path, &environment);
+        assert!(
+            !first.node_binary,
+            "shim directory binary must not be treated as a real runtime binary"
+        );
+        let mut previous = first.fingerprint;
         let mut assert_changed = |label: &str, environment: &SelectorEnvironment| {
             let next = identity(&node, &project, path, environment).fingerprint;
             assert_ne!(next, previous, "{label} did not change the fingerprint");
@@ -2564,6 +2582,91 @@ mod tests {
             identity(&node, &project, path, &environment).fingerprint,
             previous,
             "package.json fields that do not select Node changed the fingerprint"
+        );
+    }
+
+    #[test]
+    fn real_node_binary_fingerprint_is_identical_across_projects_with_selectors_while_shims_vary() {
+        let bin = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        fs::write(
+            project_a.path().join("package.json"),
+            r#"{"name":"a","volta":{"node":"20.11.0"}}"#,
+        )
+        .unwrap();
+        fs::write(project_a.path().join(".nvmrc"), "20\n").unwrap();
+        fs::write(
+            project_b.path().join("package.json"),
+            r#"{"name":"b","volta":{"node":"22.14.0"}}"#,
+        )
+        .unwrap();
+        fs::write(project_b.path().join(".nvmrc"), "22\n").unwrap();
+
+        let environment = environment(home.path());
+        let real_node = bin.path().join(NODE);
+        write_unrunnable_node_binary(&real_node);
+        let real_a = identity(&real_node, project_a.path(), OsStr::new(""), &environment);
+        let real_b = identity(&real_node, project_b.path(), OsStr::new(""), &environment);
+        assert!(real_a.node_binary && real_b.node_binary);
+        assert_eq!(
+            real_a.fingerprint, real_b.fingerprint,
+            "real node binary fingerprint must stay identical across projects with different package.json and .nvmrc"
+        );
+
+        let shim_dir = home.path().join(".version-fox/shims");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let shim_node = shim_dir.join(NODE);
+        write_unrunnable_node_binary(&shim_node);
+        let shim_a = identity(&shim_node, project_a.path(), OsStr::new(""), &environment);
+        let shim_b = identity(&shim_node, project_b.path(), OsStr::new(""), &environment);
+        assert!(!shim_a.node_binary && !shim_b.node_binary);
+        assert_ne!(
+            shim_a.fingerprint, shim_b.fingerprint,
+            "shim binary fingerprint must still vary across project directories"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_node_binary_fingerprint_invalidates_on_same_size_preserved_mtime_overwrite() {
+        let bin = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let environment = environment(home.path());
+        let node = bin.path().join(NODE);
+        write_unrunnable_node_binary(&node);
+        let first = identity(&node, project.path(), OsStr::new(""), &environment);
+        assert!(first.node_binary);
+
+        let orig_meta = fs::metadata(&node).unwrap();
+        let orig_mtime = orig_meta.modified().unwrap();
+        use std::os::unix::fs::MetadataExt as _;
+        let orig_ctime = (orig_meta.ctime(), orig_meta.ctime_nsec());
+        // Wait at least 15ms (and until ctime advances on coarse-tick kernels)
+        // before rewriting the executable with identical size and restored mtime
+        // so only ctime changes.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        use std::io::{Seek, SeekFrom, Write};
+        for _ in 0..5 {
+            let mut file = fs::File::options().write(true).open(&node).unwrap();
+            file.seek(SeekFrom::Start(4)).unwrap();
+            file.write_all(&[1, 2, 3, 4]).unwrap();
+            drop(file);
+            fs::set_times(&node, fs::FileTimes::new().set_modified(orig_mtime)).unwrap();
+            let updated = fs::metadata(&node).unwrap();
+            if (updated.ctime(), updated.ctime_nsec()) != orig_ctime {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let second = identity(&node, project.path(), OsStr::new(""), &environment);
+        assert!(second.node_binary);
+        assert_ne!(
+            first.fingerprint, second.fingerprint,
+            "same-size preserved-mtime binary overwrite must invalidate fingerprint via ctime"
         );
     }
 

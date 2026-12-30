@@ -1645,3 +1645,1144 @@ fn prod_and_omit_optional_bare_reinstall_keeps_optional_only_package_out_of_depe
         "optional-only package must not be promoted into required dependencies on bare --prod --omit=optional"
     );
 }
+
+#[test]
+fn deferred_manifest_publication_refuses_to_overwrite_concurrent_disk_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\"\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let prepared =
+        vec![crate::save_spec::PreparedPackageSpec::from_registry_spec("lodash").unwrap()];
+    let staged = super::super::manifest::stage_packages_in_memory_with_catalog_policy(
+        &pkg_path,
+        &prepared,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
+        InstallOmitPolicy::default(),
+    )
+    .unwrap();
+    // Staging in memory must not touch package.json on disk.
+    assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), initial);
+
+    // Simulate a concurrent user edit to package.json during resolution.
+    let edited = "{\n  \"name\": \"demo\",\n  \"version\": \"2.0.0\"\n}\n";
+    std::fs::write(&pkg_path, edited).unwrap();
+
+    let resolved = HashMap::from([(
+        "lodash".to_string(),
+        lpm_semver::Version::parse("4.17.21").unwrap(),
+    )]);
+    let err = super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
+        &staged,
+        &resolved,
+        crate::save_spec::SaveFlags::default(),
+        crate::save_spec::SaveConfig::default(),
+        &CatalogSavePolicy::manual(),
+    )
+    .expect_err("deferred publication must refuse to overwrite concurrent edits");
+    assert!(
+        err.to_string().contains("changed on disk"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        edited,
+        "concurrent user edit must stay intact on disk"
+    );
+}
+
+#[tokio::test]
+async fn http_404_during_add_leaves_manifest_lockfile_install_hash_and_signing_secret_untouched() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/definitely-missing-404-pkg"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/definitely-missing-404-pkg/latest"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+
+    let pkg_path = project.path().join("package.json");
+    let lock_path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let hash_path = project.path().join(".lpm/install-hash");
+    let secret_path = home.path().join("security/build-state-secret.hex");
+    let legacy_secret_path = home.path().join("build-state-secret.hex");
+
+    let initial_pkg = "{\n  \"name\": \"untouched-404\",\n  \"version\": \"1.0.0\"\n}\n";
+    let initial_lock = lpm_lockfile::Lockfile::new().to_toml().unwrap();
+    let initial_hash = "pre-existing-install-hash-marker\n";
+    std::fs::write(&pkg_path, initial_pkg).unwrap();
+    std::fs::write(&lock_path, &initial_lock).unwrap();
+    std::fs::write(
+        project.path().join(".npmrc"),
+        format!("registry={}\n", server.uri()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(hash_path.parent().unwrap()).unwrap();
+    std::fs::write(&hash_path, initial_hash).unwrap();
+    assert!(!secret_path.exists());
+    assert!(!legacy_secret_path.exists());
+
+    let client = lpm_registry::RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    let err = run_add_packages(
+        &client,
+        project.path(),
+        &["definitely-missing-404-pkg".to_string()],
+        false, // save_dev
+        true,  // json_output
+        false, // yes
+        false, // allow_new
+        false, // force
+        crate::save_spec::SaveFlags::default(),
+        None, // catalog_name_override
+        None, // script_policy_override
+        None, // advisor_override
+        None, // min_release_age_override
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,  // strict_peer_dependencies_override
+        false, // no_engine_strict
+        InstallOmitPolicy::default(),
+        false, // strict_sandbox
+        false, // no_sandbox
+        false, // verbose
+        false, // audit_after_install
+        false, // timing
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect_err("HTTP 404 package add must fail");
+    let received = server.received_requests().await.unwrap();
+    assert!(
+        received
+            .iter()
+            .any(|req| req.url.path().starts_with("/definitely-missing-404-pkg")),
+        "mock registry must have received the 404 metadata request; got error: {err}"
+    );
+    assert!(
+        err.is_not_found()
+            || err.to_string().contains("404")
+            || err.to_string().contains("not found"),
+        "expected 404 not-found error, got: {err}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial_pkg,
+        "package.json must remain untouched after HTTP 404"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        initial_lock,
+        "lpm.lock must remain untouched after HTTP 404"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hash_path).unwrap(),
+        initial_hash,
+        ".lpm/install-hash must remain untouched after HTTP 404"
+    );
+    assert!(
+        !secret_path.exists() && !legacy_secret_path.exists(),
+        "security/build-state-secret.hex must not be created before resolution succeeds"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_manifest_edit_during_add_is_preserved_across_transaction_drop() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct EditManifestResponder {
+        pkg_path: PathBuf,
+        edited_content: String,
+        body: serde_json::Value,
+    }
+
+    impl Respond for EditManifestResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            std::fs::write(&self.pkg_path, &self.edited_content).unwrap();
+            ResponseTemplate::new(200).set_body_json(&self.body)
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+
+    let pkg_path = project.path().join("package.json");
+    let hash_path = project.path().join(".lpm/install-hash");
+    let initial_pkg = "{\n  \"name\": \"concurrent-edit-add\",\n  \"version\": \"1.0.0\"\n}\n";
+    let concurrent_edit = "{\n  \"name\": \"concurrent-edit-add\",\n  \"version\": \"1.0.0\",\n  \"description\": \"user edited while resolving\"\n}\n";
+    let initial_hash = "pre-existing-hash-untouched\n";
+    std::fs::write(&pkg_path, initial_pkg).unwrap();
+    std::fs::create_dir_all(hash_path.parent().unwrap()).unwrap();
+    std::fs::write(&hash_path, initial_hash).unwrap();
+
+    let server = MockServer::start().await;
+    std::fs::write(
+        project.path().join(".npmrc"),
+        format!("registry={}\n", server.uri()),
+    )
+    .unwrap();
+    let tarball_url = format!("{}/concurrent-pkg/-/concurrent-pkg-1.0.0.tgz", server.uri());
+    let packument = serde_json::json!({
+        "name": "concurrent-pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "concurrent-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": tarball_url,
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                }
+            }
+        }
+    });
+    let latest_doc = packument["versions"]["1.0.0"].clone();
+    Mock::given(method("GET"))
+        .and(path("/concurrent-pkg"))
+        .respond_with(EditManifestResponder {
+            pkg_path: pkg_path.clone(),
+            edited_content: concurrent_edit.to_string(),
+            body: packument,
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/concurrent-pkg/latest"))
+        .respond_with(EditManifestResponder {
+            pkg_path: pkg_path.clone(),
+            edited_content: concurrent_edit.to_string(),
+            body: latest_doc,
+        })
+        .mount(&server)
+        .await;
+
+    let client = lpm_registry::RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    let err = run_add_packages(
+        &client,
+        project.path(),
+        &["concurrent-pkg".to_string()],
+        false,
+        true,
+        false,
+        false,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,
+        false,
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect_err("add must refuse to overwrite concurrent package.json edits");
+    assert!(
+        err.to_string()
+            .contains("refusing to overwrite concurrent edits"),
+        "expected concurrent-edit refusal, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        concurrent_edit,
+        "ManifestTransaction::Drop must preserve concurrent user edits when manifest was never written"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hash_path).unwrap(),
+        initial_hash,
+        ".lpm/install-hash must remain intact when manifest publication is refused"
+    );
+}
+
+#[tokio::test]
+async fn adding_imported_package_succeeds_under_strict_deps_mode() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+
+    let pkg_path = project.path().join("package.json");
+    std::fs::write(
+        &pkg_path,
+        "{\n  \"name\": \"strict-deps-add\",\n  \"version\": \"1.0.0\",\n  \"lpm\": { \"strictDeps\": \"strict\" }\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::write(
+        project.path().join("src/index.js"),
+        "import x from 'strict-added-pkg';\nconsole.log(x);\n",
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    std::fs::write(
+        project.path().join(".npmrc"),
+        format!("registry={}\n", server.uri()),
+    )
+    .unwrap();
+    let tarball = {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let pkg_bytes = br#"{"name":"strict-added-pkg","version":"1.0.0","main":"index.js"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_path("package/package.json").unwrap();
+            header.set_size(pkg_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &pkg_bytes[..]).unwrap();
+            let idx_bytes = b"module.exports = 42;\n";
+            let mut idx_header = tar::Header::new_gnu();
+            idx_header.set_path("package/index.js").unwrap();
+            idx_header.set_size(idx_bytes.len() as u64);
+            idx_header.set_mode(0o644);
+            idx_header.set_cksum();
+            builder.append(&idx_header, &idx_bytes[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &tar_buf).unwrap();
+        enc.finish().unwrap()
+    };
+    let integrity = lpm_common::integrity::Integrity::from_bytes(
+        lpm_common::integrity::HashAlgorithm::Sha512,
+        &tarball,
+    )
+    .to_string();
+    let tarball_url = format!(
+        "{}/strict-added-pkg/-/strict-added-pkg-1.0.0.tgz",
+        server.uri()
+    );
+    let packument = serde_json::json!({
+        "name": "strict-added-pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "strict-added-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": tarball_url,
+                    "integrity": integrity
+                }
+            }
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/strict-added-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/strict-added-pkg/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument["versions"]["1.0.0"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/strict-added-pkg/-/strict-added-pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball))
+        .mount(&server)
+        .await;
+
+    let client = lpm_registry::RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    run_add_packages(
+        &client,
+        project.path(),
+        &["strict-added-pkg".to_string()],
+        false,
+        true,
+        false,
+        false,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,
+        false,
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect("adding an imported package must succeed under strictDeps: strict");
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    assert_eq!(saved["dependencies"]["strict-added-pkg"], "^1.0.0");
+}
+
+#[tokio::test]
+async fn recovery_byte_mismatch_refuses_write_without_arming_transaction_rollback() {
+    let project = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(project.path()).unwrap();
+    std::fs::create_dir_all(root.join(".lpm")).unwrap();
+    let pkg_path = root.join("package.json");
+    let original = "{\n  \"name\": \"recovery-race\",\n  \"version\": \"1.0.0\"\n}\n";
+    let concurrent_user_edit =
+        "{\n  \"name\": \"recovery-race\",\n  \"version\": \"1.0.0\",\n  \"private\": true\n}\n";
+    std::fs::write(&pkg_path, original).unwrap();
+
+    let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
+        &[pkg_path.as_path()],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let manifest_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tx.defer_restore_until_written(&pkg_path, std::sync::Arc::clone(&manifest_written))
+        .unwrap();
+
+    // Simulate a concurrent edit arriving right before `install_recovery`
+    // validates the expected bytes.
+    std::fs::write(&pkg_path, concurrent_user_edit).unwrap();
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+    let write_res = crate::install_recovery::scope(&root, dir, async {
+        crate::install_recovery::write_manifest_with_verified_hook(
+            &pkg_path,
+            original,
+            "{\n  \"name\": \"recovery-race\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": { \"foo\": \"^1.0.0\" }\n}\n",
+            || manifest_written.store(true, std::sync::atomic::Ordering::Release),
+        )
+        .map_err(LpmError::Io)
+    })
+    .await;
+    let err =
+        write_res.expect_err("install_recovery must reject write when on-disk bytes diverged");
+    assert!(
+        err.to_string().contains("found later edits"),
+        "expected manifest conflict error from byte verification, got: {err}"
+    );
+    assert!(
+        !manifest_written.load(std::sync::atomic::Ordering::Acquire),
+        "verified hook must NOT fire when install_recovery rejects a concurrent edit"
+    );
+
+    // Dropping the uncommitted transaction must preserve the user's concurrent edit.
+    drop(tx);
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        concurrent_user_edit,
+        "ManifestTransaction::Drop must preserve concurrent user edit when recovery rejected publication"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_unused_catalogs_with_tarball_404_restores_manifest_and_allows_subsequent_install()
+{
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+
+    let server = MockServer::start().await;
+    std::fs::write(
+        project.path().join(".npmrc"),
+        format!("registry={}\n", server.uri()),
+    )
+    .unwrap();
+
+    let make_tarball = |name: &str, version: &str| {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let pkg_bytes = format!(r#"{{"name":"{name}","version":"{version}"}}"#).into_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("package/package.json").unwrap();
+            header.set_size(pkg_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &pkg_bytes[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &tar_buf).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let pa_tgz = make_tarball("pa", "1.0.0");
+    let pa_integrity = lpm_common::integrity::Integrity::from_bytes(
+        lpm_common::integrity::HashAlgorithm::Sha512,
+        &pa_tgz,
+    )
+    .to_string();
+    let pb_integrity = lpm_common::integrity::Integrity::from_bytes(
+        lpm_common::integrity::HashAlgorithm::Sha512,
+        b"pb-missing-tarball",
+    )
+    .to_string();
+
+    let pa_packument = serde_json::json!({
+        "name": "pa",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "pa",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/pa/-/pa-1.0.0.tgz", server.uri()),
+                    "integrity": pa_integrity
+                }
+            }
+        }
+    });
+    let pb_packument = serde_json::json!({
+        "name": "pb",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "pb",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}/pb/-/pb-1.0.0.tgz", server.uri()),
+                    "integrity": pb_integrity
+                }
+            }
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/pa"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pa_packument))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pa/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pa_packument["versions"]["1.0.0"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pa/-/pa-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(pa_tgz))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pb_packument))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pb/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pb_packument["versions"]["1.0.0"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pb/-/pb-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+
+    let pkg_path = project.path().join("package.json");
+    let initial_pkg = r#"{
+  "name": "catalog-404-rollback",
+  "version": "1.0.0",
+  "catalog": {
+    "unused-cat": "^1.0.0"
+  },
+  "dependencies": {
+    "pa": "^1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}
+"#;
+    std::fs::write(&pkg_path, initial_pkg).unwrap();
+
+    let client = lpm_registry::RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(None);
+
+    // 1. Adding `pb@^1.0.0` fails on tarball 404 -> must restore package.json
+    //    (including unused-cat), report the real 404 (not "later edits"), and
+    //    leave no stale install-recovery directory.
+    let err = run_add_packages(
+        &client,
+        project.path(),
+        &["pb@^1.0.0".to_string()],
+        false,
+        true,
+        false,
+        false,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,
+        false,
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect_err("pb tarball 404 must fail");
+    let err_msg = err.to_string();
+    assert!(
+        !err_msg.contains("later edits"),
+        "cleanupUnusedCatalogs must not break install recovery with false 'later edits': {err_msg}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial_pkg,
+        "failed add with cleanupUnusedCatalogs must restore original package.json including unused catalog entry"
+    );
+    assert!(
+        !crate::install_recovery::pending(project.path()),
+        "no stale install-recovery directory should remain after clean rollback"
+    );
+
+    // 2. Subsequent install of `pa` must succeed cleanly.
+    run_add_packages(
+        &client,
+        project.path(),
+        &["pa".to_string()],
+        false,
+        true,
+        false,
+        false,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,
+        false,
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect("subsequent install must succeed cleanly after 404 rollback");
+
+    // 3. Re-seed unused-cat and make `pa` tarball 404 for a no-op add (`pa` already declared):
+    //    must preserve unused-cat on failure!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/pa"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pa_packument))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pa/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&pa_packument["versions"]["1.0.0"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pa/-/pa-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&server)
+        .await;
+
+    drop(_env);
+    let fresh_home = tempfile::tempdir().unwrap();
+    let _fresh_env = crate::test_env::ScopedEnv::update([
+        (
+            "LPM_HOME",
+            Some(fresh_home.path().as_os_str().to_os_string()),
+        ),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+    std::fs::write(&pkg_path, initial_pkg).unwrap();
+    let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+    let _ = std::fs::remove_file(project.path().join(".lpm/install-hash"));
+    let _ = std::fs::remove_file(project.path().join(lpm_lockfile::LOCKFILE_NAME));
+
+    let noop_err = run_add_packages(
+        &client,
+        project.path(),
+        &["pa".to_string()],
+        false,
+        true,
+        false,
+        false,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        None,
+        false,
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        AddInstallOptions::default(),
+    )
+    .await
+    .expect_err("no-op add with missing tarball 404 must fail");
+    let _ = noop_err;
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial_pkg,
+        "no-op add failing on tarball 404 must preserve unused catalog entry in package.json"
+    );
+}
+
+#[tokio::test]
+async fn new_workspace_member_inherits_sibling_locked_release_age_exemption() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some("file".into())),
+    ]);
+
+    let server = MockServer::start().await;
+    let uri = server.uri();
+
+    let make_tarball = |name: &str, version: &str| {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let pkg_bytes = format!(r#"{{"name":"{name}","version":"{version}"}}"#).into_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("package/package.json").unwrap();
+            header.set_size(pkg_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &pkg_bytes[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &tar_buf).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let recent_tgz = make_tarball("fresh-sibling-dep", "1.0.0");
+    let recent_integrity = lpm_common::integrity::Integrity::from_bytes(
+        lpm_common::integrity::HashAlgorithm::Sha512,
+        &recent_tgz,
+    )
+    .to_string();
+    let now_rfc3339 = lpm_common::Timestamp::now().to_rfc3339();
+    let packument = serde_json::json!({
+        "name": "fresh-sibling-dep",
+        "dist-tags": { "latest": "1.0.0" },
+        "time": { "1.0.0": now_rfc3339 },
+        "versions": {
+            "1.0.0": {
+                "name": "fresh-sibling-dep",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{uri}/fresh-sibling-dep/-/fresh-sibling-dep-1.0.0.tgz"),
+                    "integrity": recent_integrity
+                }
+            }
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/fresh-sibling-dep"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fresh-sibling-dep/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument["versions"]["1.0.0"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fresh-sibling-dep/-/fresh-sibling-dep-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(recent_tgz))
+        .mount(&server)
+        .await;
+
+    // Workspace root initially has no cooldown so `packages/a` locks
+    // `fresh-sibling-dep@1.0.0`, then we enable `minimumReleaseAge: 86400`
+    // before adding new member `packages/b`.
+    std::fs::write(ws.path().join(".npmrc"), format!("registry={uri}\n")).unwrap();
+    std::fs::write(
+        ws.path().join("package.json"),
+        r#"{
+  "name": "release-age-sibling-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}
+"#,
+    )
+    .unwrap();
+    let member_a = ws.path().join("packages/a");
+    let member_b = ws.path().join("packages/b");
+    std::fs::create_dir_all(&member_a).unwrap();
+    std::fs::write(
+        member_a.join("package.json"),
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "fresh-sibling-dep": "1.0.0" }
+}
+"#,
+    )
+    .unwrap();
+
+    let client = lpm_registry::RegistryClient::new()
+        .with_npm_registry_url(uri.clone())
+        .with_cache_dir(None);
+    let _ = super::super::run_with_options(
+        &client,
+        &member_a,
+        true,
+        false,
+        FrozenLockfileMode::Never,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        true,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("initial install in packages/a must lock fresh-sibling-dep");
+
+    // Enable 1-day package-manager cooldown (`min-release-age=1` in `.npmrc`,
+    // which exempts locked versions) and create brand-new member `packages/b`
+    // (not yet in `lpm.lock`). Installing inside `packages/b` with
+    // `allow_new = false` must inherit the sibling's locked release-age
+    // exemption and succeed.
+    std::fs::write(
+        ws.path().join(".npmrc"),
+        format!("registry={uri}\nmin-release-age=1\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&member_b).unwrap();
+    std::fs::write(
+        member_b.join("package.json"),
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "fresh-sibling-dep": "1.0.0" }
+}
+"#,
+    )
+    .unwrap();
+    let _ = super::super::run_with_options(
+        &client,
+        &member_b,
+        true,
+        false,
+        FrozenLockfileMode::Never,
+        false,
+        false, // allow_new = false -> cooldown is active!
+        false,
+        false,
+        None,
+        None,
+        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+        true,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        crate::provenance_fetch::DriftIgnorePolicy::default(),
+        crate::provenance_fetch::VerifyPolicy::default(),
+        InstallOmitPolicy::default(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("new workspace member must inherit sibling-locked release-age exemption");
+
+    assert!(
+        member_b
+            .join("node_modules/fresh-sibling-dep/package.json")
+            .is_file(),
+        "fresh-sibling-dep@1.0.0 must be installed in new workspace member packages/b"
+    );
+}
+
+#[tokio::test]
+async fn nested_project_under_workspace_member_skips_out_of_scope_catalog_cleanup() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = std::fs::canonicalize(ws.path()).unwrap();
+    let member_a = ws_root.join("packages/a");
+    let nested_demo = member_a.join("examples/demo");
+    std::fs::create_dir_all(nested_demo.join(".lpm")).unwrap();
+
+    let root_manifest = r#"{
+  "name": "outer-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "unused-pkg": "^1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}
+"#;
+    std::fs::write(ws_root.join("package.json"), root_manifest).unwrap();
+    std::fs::write(
+        member_a.join("package.json"),
+        "{\n  \"name\": \"@ws/a\",\n  \"version\": \"1.0.0\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested_demo.join("package.json"),
+        "{\n  \"name\": \"nested-demo\",\n  \"version\": \"1.0.0\"\n}\n",
+    )
+    .unwrap();
+
+    let dir =
+        cap_std::fs::Dir::open_ambient_dir(&nested_demo, cap_std::ambient_authority()).unwrap();
+    let hook_called = std::sync::atomic::AtomicBool::new(false);
+    let cleaned = crate::install_recovery::scope(&nested_demo, dir, async {
+        super::super::catalog::cleanup_unused_catalogs_after_install_with_hook(&nested_demo, |_| {
+            hook_called.store(true, std::sync::atomic::Ordering::Release);
+        })
+    })
+    .await
+    .expect("nested standalone project must skip outer workspace catalog cleanup cleanly");
+
+    assert!(!cleaned);
+    assert!(!hook_called.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        std::fs::read_to_string(ws_root.join("package.json")).unwrap(),
+        root_manifest,
+        "outer workspace root manifest must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn member_noop_add_root_catalog_prune_preserves_member_concurrent_edit_on_rollback() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = std::fs::canonicalize(ws.path()).unwrap();
+    let member_a = ws_root.join("packages/a");
+    std::fs::create_dir_all(ws_root.join(".lpm")).unwrap();
+    std::fs::create_dir_all(&member_a).unwrap();
+
+    std::fs::write(
+        ws_root.join("package.json"),
+        r#"{
+  "name": "root-ws",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "unused-pkg": "^1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let member_pkg_path = member_a.join("package.json");
+    let member_original = "{\n  \"name\": \"@ws/a\",\n  \"version\": \"1.0.0\"\n}\n";
+    let member_concurrent_edit = "{\n  \"name\": \"@ws/a\",\n  \"version\": \"1.0.0\",\n  \"description\": \"user edit\"\n}\n";
+    std::fs::write(&member_pkg_path, member_original).unwrap();
+
+    let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
+        &[member_pkg_path.as_path()],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let member_manifest_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let disk_mutated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tx.defer_restore_until_written(
+        &member_pkg_path,
+        std::sync::Arc::clone(&member_manifest_written),
+    )
+    .unwrap();
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(&ws_root, cap_std::ambient_authority()).unwrap();
+    let cleaned = crate::install_recovery::scope(&ws_root, dir, async {
+        super::super::catalog::cleanup_unused_catalogs_after_install_with_hook(
+            &member_a,
+            |written_path| {
+                if super::super::catalog::same_manifest_path(written_path, &member_pkg_path) {
+                    member_manifest_written.store(true, std::sync::atomic::Ordering::Release);
+                }
+                disk_mutated.store(true, std::sync::atomic::Ordering::Release);
+            },
+        )
+    })
+    .await
+    .expect("root catalog cleanup from workspace member should succeed");
+
+    assert!(cleaned, "unused root catalog entry should be pruned");
+    assert!(
+        disk_mutated.load(std::sync::atomic::Ordering::Acquire),
+        "root catalog prune should mark disk_mutated"
+    );
+    assert!(
+        !member_manifest_written.load(std::sync::atomic::Ordering::Acquire),
+        "pruning root package.json must NOT arm manifest_written for an untouched member manifest"
+    );
+
+    // Concurrent edit to member manifest must survive if a later step fails
+    // and drops the uncommitted transaction.
+    std::fs::write(&member_pkg_path, member_concurrent_edit).unwrap();
+    drop(tx);
+    assert_eq!(
+        std::fs::read_to_string(&member_pkg_path).unwrap(),
+        member_concurrent_edit,
+        "rollback after root catalog prune must preserve concurrent edits to untouched member manifest"
+    );
+    let root_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ws_root.join("package.json")).unwrap())
+            .unwrap();
+    assert!(
+        root_after.get("catalog").is_none(),
+        "root unused catalog entry should have been removed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_root_manifest_skips_unused_catalog_cleanup_without_error() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = std::fs::canonicalize(ws.path()).unwrap();
+    std::fs::create_dir_all(ws_root.join(".lpm")).unwrap();
+
+    let target_manifest = ws_root.join("real-package.json");
+    let raw = r#"{
+  "name": "symlinked-root",
+  "private": true,
+  "catalog": {
+    "unused-pkg": "^1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}
+"#;
+    std::fs::write(&target_manifest, raw).unwrap();
+    std::os::unix::fs::symlink(&target_manifest, ws_root.join("package.json")).unwrap();
+
+    let dir = cap_std::fs::Dir::open_ambient_dir(&ws_root, cap_std::ambient_authority()).unwrap();
+    let cleaned = crate::install_recovery::scope(&ws_root, dir, async {
+        super::super::catalog::cleanup_unused_catalogs_after_install_with_hook(&ws_root, |_| {
+            panic!("symlinked root manifest should not invoke verified write hook");
+        })
+    })
+    .await
+    .expect("symlinked root package.json must skip catalog cleanup without failing");
+
+    assert!(!cleaned);
+    assert_eq!(std::fs::read_to_string(&target_manifest).unwrap(), raw);
+}

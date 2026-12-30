@@ -33,6 +33,20 @@ impl WorkspaceProjectStateCoordinator {
         }
     }
 
+    /// Begin a rollback transaction for target `index` directly without
+    /// entering a per-target task-local scope.
+    pub(super) fn enter_target(&self, index: usize, project_dir: &Path) -> std::io::Result<()> {
+        let mut slot = self.transactions[index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return Ok(());
+        }
+        let transaction = WorkspaceProjectStateTransaction::begin(project_dir)?;
+        *slot = Some(transaction);
+        Ok(())
+    }
+
     /// Whether any target began changing its project state, which an
     /// install that finds its project up to date never does.
     pub(super) fn any_target_changed(&self) -> bool {

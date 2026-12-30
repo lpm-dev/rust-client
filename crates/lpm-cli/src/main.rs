@@ -40,6 +40,24 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
     macos_allocator::SystemWithMappedLargeBlocks;
 
+#[cfg(any(
+    all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")),
+    test
+))]
+fn should_skip_allocator_cgroup_probe<'a>(
+    mut args: impl Iterator<Item = &'a std::ffi::OsStr>,
+) -> bool {
+    let _bin = args.next();
+    match args.next().and_then(std::ffi::OsStr::to_str) {
+        None => true,
+        Some(
+            "-V" | "--version" | "-h" | "--help" | "help" | "why" | "graph" | "whoami" | "config"
+            | "bin" | "root" | "completions",
+        ) => true,
+        Some(_) => false,
+    }
+}
+
 /// Bound glibc's per-thread arena proliferation and disable dynamic
 /// mmap/trim threshold escalation before worker threads start.
 ///
@@ -54,8 +72,14 @@ static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().take(2).collect();
     let low_memory =
-        lpm_common::resources::effective_memory_limit_bytes().is_some_and(|bytes| bytes <= ONE_GIB);
+        if should_skip_allocator_cgroup_probe(raw_args.iter().map(std::ffi::OsString::as_os_str)) {
+            false
+        } else {
+            lpm_common::resources::effective_memory_limit_bytes()
+                .is_some_and(|bytes| bytes <= ONE_GIB)
+        };
     let fixed_mmap_threshold_bytes: libc::c_int = if low_memory {
         256 * 1024
     } else {
@@ -495,6 +519,56 @@ mod panic_hook_tests {
                 "{message}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_cgroup_probe_tests {
+    use std::ffi::OsStr;
+
+    use super::should_skip_allocator_cgroup_probe;
+
+    #[test]
+    fn trivial_startup_commands_skip_eager_cgroup_probes_while_install_and_run_keep_them() {
+        for trivial in [
+            &["lpm"][..],
+            &["lpm", "--version"][..],
+            &["lpm", "-V"][..],
+            &["lpm", "--help"][..],
+            &["lpm", "-h"][..],
+            &["lpm", "help"][..],
+            &["lpm", "why", "react"][..],
+            &["lpm", "graph"][..],
+            &["lpm", "whoami"][..],
+        ] {
+            assert!(
+                should_skip_allocator_cgroup_probe(trivial.iter().copied().map(OsStr::new)),
+                "expected trivial command to skip cgroup probe: {trivial:?}"
+            );
+        }
+        for heavy in [
+            &["lpm", "install"][..],
+            &["lpm", "i"][..],
+            &["lpm", "ci"][..],
+            &["lpm", "run", "test"][..],
+            &["lpm", "exec", "node"][..],
+            &["lpm", "audit"][..],
+            &["lpm", "upgrade"][..],
+            &["lpm", "--cwd", "/tmp", "install"][..],
+        ] {
+            assert!(
+                !should_skip_allocator_cgroup_probe(heavy.iter().copied().map(OsStr::new)),
+                "expected non-trivial command to retain allocator cgroup probe: {heavy:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argv_does_not_panic_in_cgroup_probe_check() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let args = [OsStr::new("lpm"), OsStr::from_bytes(&[0xff, 0xfe])];
+        let _ = should_skip_allocator_cgroup_probe(args.into_iter());
     }
 }
 

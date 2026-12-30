@@ -2277,6 +2277,21 @@ impl fmt::Display for ErrorDisplay<'_> {
     }
 }
 
+/// Returns `true` when `error` or any error in its source chain is an OS
+/// `ConnectionRefused` I/O error (`ECONNREFUSED` / `WSAECONNREFUSED`).
+pub fn is_connection_refused(error: &reqwest::Error) -> bool {
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>()
+            && io_error.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
 /// Render a full error chain while redacting downgrade-refusal URLs and URL secrets.
 pub fn error_chain(error: &reqwest::Error) -> String {
     if let Some(message) = refusal_message(error) {
@@ -2352,6 +2367,40 @@ mod tests {
         let result = async { client.get(&url).send().await?.bytes().await }.await;
 
         assert!(result.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn is_connection_refused_matches_closed_loopback_port_and_not_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!("http://{addr}/ping"))
+            .send()
+            .await
+            .expect_err("closed loopback port should fail");
+        assert!(
+            is_connection_refused(&err),
+            "expected connection refused, got: {}",
+            error_chain(&err)
+        );
+
+        let url = serve_body_in_slow_chunks(2, std::time::Duration::from_millis(600)).await;
+        let timeout_client = artifact_download_client_builder_with(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(100),
+        )
+        .build()
+        .unwrap();
+        let timeout_err = async { timeout_client.get(&url).send().await?.bytes().await }
+            .await
+            .unwrap_err();
+        assert!(!is_connection_refused(&timeout_err));
     }
 
     #[derive(Clone)]
