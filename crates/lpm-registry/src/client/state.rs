@@ -530,7 +530,8 @@ pub(super) struct MetadataCacheEntry<T> {
 
 #[derive(Default)]
 pub(super) struct MetadataCacheOperationState {
-    pub(super) pending_projection: Option<super::projection::PendingProjection>,
+    pub(super) pending_projections:
+        std::collections::HashMap<&'static str, super::projection::PendingProjection>,
 }
 
 pub(super) struct MetadataCacheMutation {
@@ -539,7 +540,11 @@ pub(super) struct MetadataCacheMutation {
     pub(super) completed_revision: std::sync::atomic::AtomicU64,
     pub(super) completed_content_revision: std::sync::atomic::AtomicU64,
     pub(super) published_revision: std::sync::atomic::AtomicU64,
-    pub(super) projection_revision: std::sync::atomic::AtomicU64,
+    pub(super) projection_invalidation_epoch: std::sync::atomic::AtomicU64,
+    /// Short-lived lock for per-format projection revision counters. Never held
+    /// across disk I/O so async callers never block on `operation`. When both
+    /// locks are needed, always acquire `operation` before `projection_revisions`.
+    pub(super) projection_revisions: std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
     pub(super) operation: std::sync::Mutex<MetadataCacheOperationState>,
 }
 
@@ -551,9 +556,52 @@ impl MetadataCacheMutation {
             completed_revision: std::sync::atomic::AtomicU64::new(0),
             completed_content_revision: std::sync::atomic::AtomicU64::new(0),
             published_revision: std::sync::atomic::AtomicU64::new(0),
-            projection_revision: std::sync::atomic::AtomicU64::new(0),
+            projection_invalidation_epoch: std::sync::atomic::AtomicU64::new(0),
+            projection_revisions: std::sync::Mutex::new(std::collections::HashMap::new()),
             operation: std::sync::Mutex::new(MetadataCacheOperationState::default()),
         }
+    }
+
+    pub(super) fn sample_or_bump_projection_revision(
+        &self,
+        format: &'static str,
+        bump: bool,
+    ) -> (u64, u64) {
+        let mut revisions = self
+            .projection_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = self
+            .projection_invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let rev = if bump {
+            let entry = revisions.entry(format).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        } else {
+            revisions.get(format).copied().unwrap_or(0)
+        };
+        (rev, epoch)
+    }
+
+    pub(super) fn projection_revision_matches(
+        &self,
+        format: &'static str,
+        expected_revision: u64,
+        expected_epoch: u64,
+    ) -> bool {
+        if self
+            .projection_invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != expected_epoch
+        {
+            return false;
+        }
+        let revisions = self
+            .projection_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        revisions.get(format).copied().unwrap_or(0) == expected_revision
     }
 }
 

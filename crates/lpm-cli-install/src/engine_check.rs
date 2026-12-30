@@ -81,6 +81,37 @@ pub struct NodeEngineRequirement {
     pub source: String,
 }
 
+/// Three-state snapshot of `project_dir/package.json` for [`PreloadedProjectContext`].
+/// Distinguishes a genuinely absent manifest (`Absent`) from one that exists on
+/// disk but failed to read or parse (`Unprobed`), so downstream engine checks
+/// still surface malformed `package.json` errors instead of silently skipping.
+#[derive(Clone, Copy, Default)]
+pub enum PreloadedPackage<'a> {
+    #[default]
+    Unprobed,
+    Absent,
+    Parsed(&'a PackageJson),
+}
+
+/// Pre-parsed project manifest and workspace-discovery snapshot shared across a
+/// single command invocation (such as `lpm run`) to avoid repeated
+/// `package.json` reads and ancestor workspace probes. Must be dropped after
+/// any install and never carried across `--watch` iterations.
+#[derive(Clone, Copy, Default)]
+pub struct PreloadedProjectContext<'a> {
+    /// Raw text of `project_dir/package.json` (`Some(None)` only when confirmed
+    /// absent via NotFound; `None` if not yet probed or unreadable).
+    pub package_content: Option<Option<&'a str>>,
+    /// Parsed `project_dir/package.json`.
+    pub package: PreloadedPackage<'a>,
+    /// Enclosing workspace root and its parsed root manifest (`Some(None)` if
+    /// confirmed standalone; `None` if not yet probed).
+    pub workspace_root: Option<Option<(&'a Path, &'a PackageJson)>>,
+    /// Project-local `lpm.json` runtime specs `(node, bun)` when `lpm.json` has
+    /// already been loaded (`Some((None, None))` when checked and empty/absent).
+    pub lpm_json_runtime_specs: Option<(Option<&'a str>, Option<&'a str>)>,
+}
+
 /// Earlier `node --version` results a policy may use for an unchanged Node
 /// binary. It lives as long as its policy, so recording a new version does not
 /// hold up the command.
@@ -837,25 +868,56 @@ pub fn resolve_execution_node_engine_requirements_with_override(
     start_dir: &Path,
     cli_no_engine_strict: bool,
 ) -> Result<Vec<NodeEngineRequirement>, LpmError> {
-    let workspace = crate::workspace_discovery_cache::find_workspace_root_package(start_dir)
-        .map_err(|error| LpmError::Workspace(format!("could not discover workspace: {error}")))?;
-    let (root_dir, root_pkg) = match workspace.as_ref() {
-        Some((root, root_package)) => (root.as_path(), root_package),
+    resolve_execution_node_engine_requirements_with_context(
+        start_dir,
+        cli_no_engine_strict,
+        &PreloadedProjectContext::default(),
+    )
+}
+
+pub fn resolve_execution_node_engine_requirements_with_context(
+    start_dir: &Path,
+    cli_no_engine_strict: bool,
+    context: &PreloadedProjectContext<'_>,
+) -> Result<Vec<NodeEngineRequirement>, LpmError> {
+    let owned_workspace;
+    let workspace_ref: Option<(&Path, &PackageJson)> = match context.workspace_root {
+        Some(known) => known,
         None => {
-            let package_path = start_dir.join("package.json");
-            if !package_path.exists() {
-                return Ok(Vec::new());
-            }
-            let package = read_package_json(&package_path).map_err(|error| {
-                LpmError::Workspace(format!("could not read package.json: {error}"))
-            })?;
+            owned_workspace =
+                crate::workspace_discovery_cache::find_workspace_root_package(start_dir).map_err(
+                    |error| LpmError::Workspace(format!("could not discover workspace: {error}")),
+                )?;
+            owned_workspace
+                .as_ref()
+                .map(|(root, pkg)| (root.as_path(), pkg))
+        }
+    };
+    let (root_dir, root_pkg) = match workspace_ref {
+        Some((root, root_package)) => (root, root_package),
+        None => {
+            let owned_pkg;
+            let package: &PackageJson = match context.package {
+                PreloadedPackage::Parsed(pkg) => pkg,
+                PreloadedPackage::Absent => return Ok(Vec::new()),
+                PreloadedPackage::Unprobed => {
+                    let package_path = start_dir.join("package.json");
+                    if !package_path.exists() {
+                        return Ok(Vec::new());
+                    }
+                    owned_pkg = read_package_json(&package_path).map_err(|error| {
+                        LpmError::Workspace(format!("could not read package.json: {error}"))
+                    })?;
+                    &owned_pkg
+                }
+            };
             let Some(required) = package.engines.get("node") else {
                 return Ok(Vec::new());
             };
             let engine_strict = engine_strict_config::resolve_for_root_in_dir(
                 cli_no_engine_strict,
                 start_dir,
-                &package,
+                package,
             );
             return Ok(vec![NodeEngineRequirement {
                 required: required.clone(),
@@ -864,22 +926,30 @@ pub fn resolve_execution_node_engine_requirements_with_override(
             }]);
         }
     };
-    let member_package = if start_dir != root_dir {
-        let package_path = start_dir.join("package.json");
-        if package_path.exists() {
-            Some(read_package_json(&package_path).map_err(|error| {
-                LpmError::Workspace(format!("could not read package.json: {error}"))
-            })?)
+    let owned_member_package;
+    let member_package: Option<&PackageJson> =
+        if !lpm_workspace::is_same_directory(start_dir, root_dir) {
+            match context.package {
+                PreloadedPackage::Parsed(pkg) => Some(pkg),
+                PreloadedPackage::Absent => None,
+                PreloadedPackage::Unprobed => {
+                    let package_path = start_dir.join("package.json");
+                    if package_path.exists() {
+                        owned_member_package =
+                            read_package_json(&package_path).map_err(|error| {
+                                LpmError::Workspace(format!("could not read package.json: {error}"))
+                            })?;
+                        Some(&owned_member_package)
+                    } else {
+                        None
+                    }
+                }
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let has_node_engine = root_pkg.engines.contains_key("node")
-        || member_package
-            .as_ref()
-            .is_some_and(|pkg| pkg.engines.contains_key("node"));
+        || member_package.is_some_and(|pkg| pkg.engines.contains_key("node"));
     if !has_node_engine {
         return Ok(Vec::new());
     }
@@ -887,7 +957,7 @@ pub fn resolve_execution_node_engine_requirements_with_override(
         engine_strict_config::resolve_for_root_in_dir(cli_no_engine_strict, root_dir, root_pkg);
     Ok(workspace_node_engine_requirements(
         root_pkg,
-        member_package.as_ref(),
+        member_package,
         engine_strict,
     ))
 }
@@ -1980,5 +2050,26 @@ mod tests {
         assert!(!lockfile_has_dependency_node_engines(
             "# node-engine = \">=20\"\n[[package]]\nname = \"a\"\n"
         ));
+    }
+
+    #[test]
+    fn preloaded_context_propagates_malformed_package_json_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{ invalid json").unwrap();
+
+        let context = PreloadedProjectContext {
+            package_content: Some(Some("{ invalid json")),
+            package: PreloadedPackage::Unprobed,
+            workspace_root: Some(None),
+            lpm_json_runtime_specs: Some((None, None)),
+        };
+        let err =
+            resolve_execution_node_engine_requirements_with_context(dir.path(), false, &context)
+                .err()
+                .expect("malformed package.json must still fail engine check");
+        assert!(
+            err.to_string().contains("could not read package.json"),
+            "unexpected error: {err}"
+        );
     }
 }

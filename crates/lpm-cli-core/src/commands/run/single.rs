@@ -773,19 +773,42 @@ pub fn try_exec_sync(
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        let loaded_pkg = super::read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let discovered_ws = super::discover_workspace_root_for_run(project_dir)?;
+        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(super::DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Exec,
                 project_dir,
                 no_verify_deps,
-                None,
+                preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+        let runtime_ctx = super::build_preloaded_project_context(
+            pkg_content.as_deref(),
+            package.as_ref(),
+            loaded_pkg.confirmed_absent,
+            discovered_ws.as_ref(),
+            None,
+        );
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync_with_context(
+            project_dir,
+            false,
+            &runtime_ctx,
+        )?
+        else {
             return Ok(None);
         };
         exec_with_hint(
@@ -874,19 +897,42 @@ pub fn try_run_file_sync(
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         check_file_target_within_focus(project_dir, file_path)?;
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        let loaded_pkg = super::read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let discovered_ws = super::discover_workspace_root_for_run(project_dir)?;
+        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(super::DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 no_verify_deps,
-                None,
+                preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+        let runtime_ctx = super::build_preloaded_project_context(
+            pkg_content.as_deref(),
+            package.as_ref(),
+            loaded_pkg.confirmed_absent,
+            discovered_ws.as_ref(),
+            None,
+        );
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync_with_context(
+            project_dir,
+            false,
+            &runtime_ctx,
+        )?
+        else {
             return Ok(None);
         };
         lpm_runner::script::set_skip_env_validation(no_env_check);

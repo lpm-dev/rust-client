@@ -1,6 +1,12 @@
 use super::*;
 
-async fn mount_contract_metadata(server: &MockServer, name: &str, latest: &str, next: &str) {
+async fn mount_contract_metadata_with_cache_control(
+    server: &MockServer,
+    name: &str,
+    latest: &str,
+    next: &str,
+    cache_control: Option<&str>,
+) {
     let versions = [
         "1.0.0",
         "1.5.0",
@@ -26,12 +32,21 @@ async fn mount_contract_metadata(server: &MockServer, name: &str, latest: &str, 
             )
         })
         .collect::<serde_json::Map<_, _>>();
+    let mut response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "name": name, "dist-tags": { "latest": latest, "next": next }, "versions": versions, "time": times,
+    }));
+    if let Some(header) = cache_control {
+        response = response.insert_header("cache-control", header);
+    }
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "name": name, "dist-tags": { "latest": latest, "next": next }, "versions": versions, "time": times,
-        })))
+        .respond_with(response)
         .expect(1)
-        .mount(server).await;
+        .mount(server)
+        .await;
+}
+
+async fn mount_contract_metadata(server: &MockServer, name: &str, latest: &str, next: &str) {
+    mount_contract_metadata_with_cache_control(server, name, latest, next, None).await;
 }
 
 async fn check_latest_declaration(alias: bool, catalog: bool) {
@@ -129,7 +144,7 @@ async fn outdated_reports_newer_named_tag_when_latest_is_unchanged() {
     check_newer_wanted("1.9.0", "2.0.0").await;
 }
 
-async fn check_revalidation(route: &str) {
+async fn check_cache_reuse_and_short_cache_control(route: &str) {
     let name = if route == "lpm" {
         "@lpm.dev/owner.fresh-outdated"
     } else {
@@ -156,10 +171,58 @@ async fn check_revalidation(route: &str) {
             ),
         );
     }
+
+    // 1. Default 5-min freshness reuses the cached response without re-fetching.
+    mount_contract_metadata_with_cache_control(&server, name, "1.0.0", "2.0.0", None).await;
+    for _ in 0..2 {
+        let out = lpm_with_registry(&project, &server.uri())
+            .env(
+                "LPM_NPM_ROUTE",
+                if route == "public" { "direct" } else { "proxy" },
+            )
+            .args(["outdated", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            json["packages"][0]["latest"], "1.0.0",
+            "route={route}: {json}"
+        );
+    }
+    server.verify().await;
+
+    // 2. Shorter server `Cache-Control: no-cache` forces revalidation on each invocation.
+    let nocache_project = TempProject::empty(
+        &serde_json::json!({ "name": "outdated-nocache", "dependencies": { (name): "^1.0.0" } })
+            .to_string(),
+    );
+    write_minimal_lockfile_with_source(&nocache_project, name, "1.0.0", &source);
+    if route == "proxy" {
+        let lock = nocache_project.read_file("lpm.lock");
+        nocache_project.write_file(
+            "lpm.lock",
+            &format!(
+                "{lock}tarball = \"{}/tarballs/fresh-outdated-1.0.0.tgz\"\n",
+                server.uri()
+            ),
+        );
+    }
     for latest in ["1.0.0", "1.5.0"] {
         server.reset().await;
-        mount_contract_metadata(&server, name, latest, "2.0.0").await;
-        let out = lpm_with_registry(&project, &server.uri())
+        mount_contract_metadata_with_cache_control(
+            &server,
+            name,
+            latest,
+            "2.0.0",
+            Some("no-cache"),
+        )
+        .await;
+        let out = lpm_with_registry(&nocache_project, &server.uri())
             .env(
                 "LPM_NPM_ROUTE",
                 if route == "public" { "direct" } else { "proxy" },
@@ -181,14 +244,14 @@ async fn check_revalidation(route: &str) {
     }
 }
 #[tokio::test]
-async fn outdated_revalidates_lpm_metadata_on_each_invocation() {
-    check_revalidation("lpm").await;
+async fn outdated_reuses_fresh_lpm_cache_and_honors_no_cache_control() {
+    check_cache_reuse_and_short_cache_control("lpm").await;
 }
 #[tokio::test]
-async fn outdated_revalidates_public_npm_metadata_on_each_invocation() {
-    check_revalidation("public").await;
+async fn outdated_reuses_fresh_public_npm_cache_and_honors_no_cache_control() {
+    check_cache_reuse_and_short_cache_control("public").await;
 }
 #[tokio::test]
-async fn outdated_revalidates_proxy_metadata_on_each_invocation() {
-    check_revalidation("proxy").await;
+async fn outdated_reuses_fresh_proxy_cache_and_honors_no_cache_control() {
+    check_cache_reuse_and_short_cache_control("proxy").await;
 }

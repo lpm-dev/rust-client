@@ -3722,7 +3722,7 @@ pub fn active_lockfile_path(project_dir: &Path) -> PathBuf {
     {
         return path;
     }
-    lpm_lockfile::Lockfile::locate_for_project(project_dir)
+    lpm_lockfile::Lockfile::locate_path_for_project(project_dir)
         .unwrap_or_else(|_| project_dir.join(lpm_lockfile::LOCKFILE_NAME))
 }
 

@@ -7,7 +7,10 @@ use crate::npm_public_source::{
 };
 use futures::StreamExt;
 use lpm_common::{LpmError, PackageName};
-use lpm_registry::{PackageMetadata, RegistryClient};
+use lpm_registry::{
+    MetadataFreshness, MetadataProjection, PackageMetadata, ProjectionSlot, PublicNpmAccess,
+    RegistryClient, ResolutionMetadata, UpstreamRoute, VersionMetadata,
+};
 use lpm_resolver::specifier::Specifier;
 use lpm_semver::Version;
 use std::collections::{BTreeSet, HashMap};
@@ -15,8 +18,105 @@ use std::path::Path;
 use std::sync::Arc;
 
 const OUTDATED_JSON_SCHEMA_VERSION: u32 = 2;
-const OUTDATED_METADATA_CONCURRENCY: usize = 16;
+const OUTDATED_METADATA_CONCURRENCY: usize = 64;
+const OUTDATED_WARMUP_MIN_JOBS: usize = 8;
 const MAX_LOOKUP_FAILURE_DETAIL_BYTES: usize = 2 * 1024;
+const OFFLINE_CACHE_MAX_STALENESS: std::time::Duration =
+    std::time::Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Compact stored projection containing only the fields `lpm outdated` needs
+/// (`dist-tags`, version keys, `time`, and `modified`), persisted through
+/// `lpm-registry`'s native format-suffixed `ProjectionSlot` so it shares exact
+/// packument `content_id`, HTTP `Cache-Control`, `--prefer-offline`, and
+/// `--offline` semantics without touching the resolver's `.projection` file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct OutdatedProjection {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified: Option<String>,
+    #[serde(default)]
+    dist_tags: HashMap<String, String>,
+    #[serde(default)]
+    versions: Vec<String>,
+    #[serde(default)]
+    time: HashMap<String, String>,
+}
+
+impl OutdatedProjection {
+    fn from_metadata(metadata: &PackageMetadata) -> Self {
+        Self {
+            name: metadata.name.clone(),
+            modified: metadata.modified.clone(),
+            dist_tags: metadata.dist_tags.clone(),
+            versions: metadata.versions.keys().cloned().collect(),
+            time: metadata.time.clone(),
+        }
+    }
+
+    fn into_metadata(self) -> PackageMetadata {
+        let mut versions = HashMap::with_capacity(self.versions.len());
+        for version in self.versions {
+            versions.insert(
+                version.clone(),
+                VersionMetadata {
+                    name: self.name.clone(),
+                    version,
+                    ..Default::default()
+                },
+            );
+        }
+        PackageMetadata {
+            name: self.name,
+            description: None,
+            modified: self.modified,
+            dist_tags: self.dist_tags,
+            versions,
+            time: self.time,
+            downloads: None,
+            distribution_mode: None,
+            package_type: None,
+            latest_version: None,
+            latest_hint: Default::default(),
+            ecosystem: None,
+        }
+    }
+
+    fn encode(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(self).ok()
+    }
+}
+
+impl MetadataProjection for OutdatedProjection {
+    const FORMAT: &'static str = lpm_registry::OUTDATED_VERSIONS_PROJECTION_FORMAT;
+    type Query = ();
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+fn upstream_route_for_metadata_route(route: MetadataRoute) -> UpstreamRoute {
+    match route {
+        MetadataRoute::PublicNpm => UpstreamRoute::NpmDirect,
+        MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => UpstreamRoute::LpmWorker,
+    }
+}
+
+async fn job_has_warm_local_cache(client: &RegistryClient, job: &MetadataJob) -> bool {
+    match job.route {
+        MetadataRoute::PublicNpm => client
+            .read_direct_projected_if_fresh::<OutdatedProjection>(
+                &job.lookup_name,
+                PublicNpmAccess::ANONYMOUS,
+                (),
+            )
+            .await
+            .is_some(),
+        MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
+            client.is_metadata_fresh(&job.lookup_name)
+        }
+    }
+}
 
 struct ManifestDependencyEntry {
     name: String,
@@ -297,7 +397,7 @@ pub async fn run_sources(
                                 }
                             };
                             let mut meta = client_ref
-                                .revalidate_npm_metadata_routed(&name, upstream_route.clone())
+                                .get_npm_metadata_routed(&name, upstream_route.clone())
                                 .await?;
                             crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
                                 client_ref,
@@ -486,6 +586,7 @@ pub async fn run(
     project_dir: &Path,
     json_output: bool,
     include_npm: bool,
+    offline: bool,
 ) -> Result<(), LpmError> {
     let pkg_json_path = project_dir.join("package.json");
     if !pkg_json_path.exists() {
@@ -641,7 +742,14 @@ pub async fn run(
     // Outdated only renders compact version rows and never installs afterward;
     // disabling the command-wide memory cache drops each packument as soon as
     // its rows are computed.
-    let planning_client = client.clone_with_config().without_metadata_memory_cache();
+    let planning_client = if offline {
+        client
+            .clone_with_config()
+            .without_metadata_memory_cache()
+            .with_prefer_offline_max_staleness(Some(OFFLINE_CACHE_MAX_STALENESS))
+    } else {
+        client.clone_with_config().without_metadata_memory_cache()
+    };
 
     let mut outcomes: Vec<Option<LookupOutcome>> = std::iter::repeat_with(|| None)
         .take(dependencies.len())
@@ -650,44 +758,86 @@ pub async fn run(
         let planning_client_ref = &planning_client;
         let release_age_policy_ref = &release_age_policy;
         let dependencies_ref = &dependencies;
-        let fetches = futures::stream::iter(jobs.into_iter().map(|job| async move {
-            let result = async {
-                let mut metadata =
-                    fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
-                let specs: Vec<&str> = job
-                    .dependency_indices
-                    .iter()
-                    .map(|index| dependencies_ref[*index].version_range.as_str())
-                    .collect();
-                let need_version_list = specs.iter().any(|spec| {
-                    !metadata.dist_tags.contains_key(*spec)
-                        && !metadata.versions.contains_key(*spec)
-                });
-                let release_time_source = match job.route {
-                    MetadataRoute::PublicNpm => {
-                        crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
-                    }
-                    MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
-                        crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
+        let roots_ref = &roots;
+
+        let apply_job_result =
+            |job: MetadataJob,
+             metadata_result: Result<
+                (
+                    PackageMetadata,
+                    crate::release_age_selection::AllowedVersionLookup,
+                ),
+                LpmError,
+            >,
+             outcomes: &mut [Option<LookupOutcome>]| {
+                let (metadata, allowed_versions) = match metadata_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let reason: Arc<str> =
+                            truncate_lookup_failure_detail(&error.to_string()).into();
+                        let error_code = error.error_code();
+                        for dependency_index in job.dependency_indices {
+                            let dependency = &dependencies_ref[dependency_index];
+                            outcomes[dependency_index] = Some(Err(LookupFailure {
+                                name: dependency.name.clone(),
+                                section: dependency.section,
+                                reason: Arc::clone(&reason),
+                                error_code,
+                            }));
+                        }
+                        return;
                     }
                 };
-                crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
-                    planning_client_ref,
-                    &mut metadata,
-                    release_age_policy_ref,
-                    release_time_source,
-                    &specs,
-                    need_version_list,
-                )
-                .await?;
-                let allowed_versions =
-                    crate::release_age_selection::AllowedVersionLookup::for_specs(
-                        &metadata,
-                        release_age_policy_ref,
-                        need_version_list,
-                    )?;
-                Ok::<_, LpmError>((metadata, allowed_versions))
-            }
+
+                for dependency_index in job.dependency_indices {
+                    let dependency = &dependencies_ref[dependency_index];
+                    outcomes[dependency_index] = Some(
+                        plan_outdated_result(
+                            dependency,
+                            &metadata,
+                            &allowed_versions,
+                            roots_ref,
+                            release_age_policy_ref,
+                        )
+                        .map_err(|error| LookupFailure {
+                            name: dependency.name.clone(),
+                            section: dependency.section,
+                            reason: truncate_lookup_failure_detail(&error.to_string()).into(),
+                            error_code: error.error_code(),
+                        }),
+                    );
+                }
+            };
+
+        // On cold online runs with many packages, send one warmup lookup first
+        // so connection/TLS setup settles before opening 64 concurrent lookups.
+        // Skip warmup for small projects and when the first job is already warm
+        // in local cache so warm runs never serialize job 0.
+        let mut remaining_jobs = jobs;
+        if !offline
+            && remaining_jobs.len() >= OUTDATED_WARMUP_MIN_JOBS
+            && !job_has_warm_local_cache(planning_client_ref, &remaining_jobs[0]).await
+        {
+            let warmup_job = remaining_jobs.remove(0);
+            let warmup_res = execute_outdated_job(
+                planning_client_ref,
+                release_age_policy_ref,
+                dependencies_ref,
+                &warmup_job,
+                offline,
+            )
+            .await;
+            apply_job_result(warmup_job, warmup_res, &mut outcomes);
+        }
+
+        let fetches = futures::stream::iter(remaining_jobs.into_iter().map(|job| async move {
+            let result = execute_outdated_job(
+                planning_client_ref,
+                release_age_policy_ref,
+                dependencies_ref,
+                &job,
+                offline,
+            )
             .await;
             (job, result)
         }))
@@ -695,43 +845,7 @@ pub async fn run(
         futures::pin_mut!(fetches);
 
         while let Some((job, metadata_result)) = fetches.next().await {
-            let (metadata, allowed_versions) = match metadata_result {
-                Ok(result) => result,
-                Err(error) => {
-                    let reason: Arc<str> =
-                        truncate_lookup_failure_detail(&error.to_string()).into();
-                    let error_code = error.error_code();
-                    for dependency_index in job.dependency_indices {
-                        let dependency = &dependencies[dependency_index];
-                        outcomes[dependency_index] = Some(Err(LookupFailure {
-                            name: dependency.name.clone(),
-                            section: dependency.section,
-                            reason: Arc::clone(&reason),
-                            error_code,
-                        }));
-                    }
-                    continue;
-                }
-            };
-
-            for dependency_index in job.dependency_indices {
-                let dependency = &dependencies[dependency_index];
-                outcomes[dependency_index] = Some(
-                    plan_outdated_result(
-                        dependency,
-                        &metadata,
-                        &allowed_versions,
-                        &roots,
-                        &release_age_policy,
-                    )
-                    .map_err(|error| LookupFailure {
-                        name: dependency.name.clone(),
-                        section: dependency.section,
-                        reason: truncate_lookup_failure_detail(&error.to_string()).into(),
-                        error_code: error.error_code(),
-                    }),
-                );
-            }
+            apply_job_result(job, metadata_result, &mut outcomes);
         }
     }
 
@@ -938,11 +1052,172 @@ fn truncate_lookup_failure_detail(detail: &str) -> String {
     truncated
 }
 
+struct FetchedOutdatedMetadata {
+    metadata: PackageMetadata,
+    from_projection: bool,
+    projection_slot: Option<ProjectionSlot>,
+}
+
+async fn execute_outdated_job(
+    client: &RegistryClient,
+    release_age_policy: &lpm_resolver::ResolverPolicy,
+    dependencies: &[DependencyEntry],
+    job: &MetadataJob,
+    offline: bool,
+) -> Result<
+    (
+        PackageMetadata,
+        crate::release_age_selection::AllowedVersionLookup,
+    ),
+    LpmError,
+> {
+    let fetched = if offline {
+        FetchedOutdatedMetadata {
+            metadata: fetch_cached_metadata_offline(
+                client,
+                job.route,
+                &job.lookup_name,
+                release_age_policy,
+            )
+            .await?,
+            from_projection: true,
+            projection_slot: None,
+        }
+    } else {
+        fetch_metadata_with_projection(client, job.route, &job.lookup_name).await?
+    };
+    let mut metadata = fetched.metadata;
+
+    let specs: Vec<&str> = job
+        .dependency_indices
+        .iter()
+        .map(|index| dependencies[*index].version_range.as_str())
+        .collect();
+    let need_version_list = specs.iter().any(|spec| {
+        !metadata.dist_tags.contains_key(*spec) && !metadata.versions.contains_key(*spec)
+    });
+
+    if !offline {
+        let time_count_before = metadata.time.len();
+        let release_time_source = match job.route {
+            MetadataRoute::PublicNpm => {
+                crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
+            }
+            MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
+                crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
+            }
+        };
+        crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
+            client,
+            &mut metadata,
+            release_age_policy,
+            release_time_source,
+            &specs,
+            need_version_list,
+        )
+        .await?;
+        let hydrated_release_times = metadata.time.len() > time_count_before;
+
+        // Only write the projection on a document decode or when release times
+        // were newly hydrated so warm projected hits never rewrite disk.
+        // Encode off the Tokio worker via `store_metadata_projection_deferred`.
+        if let Some(slot) = fetched.projection_slot
+            && (!fetched.from_projection || hydrated_release_times)
+        {
+            let projection = OutdatedProjection::from_metadata(&metadata);
+            client.store_metadata_projection_deferred(slot, move || projection.encode());
+        }
+    }
+
+    let allowed_versions = crate::release_age_selection::AllowedVersionLookup::for_specs(
+        &metadata,
+        release_age_policy,
+        need_version_list,
+    )?;
+    Ok((metadata, allowed_versions))
+}
+
+async fn fetch_cached_metadata_offline(
+    client: &RegistryClient,
+    route: MetadataRoute,
+    name: &str,
+    release_age_policy: &lpm_resolver::ResolverPolicy,
+) -> Result<PackageMetadata, LpmError> {
+    let upstream_route = upstream_route_for_metadata_route(route);
+    let (mut metadata, loaded_from_full_packument) = if route == MetadataRoute::PublicNpm
+        && let Some((projected, _)) = client
+            .read_direct_projected_if_fresh::<OutdatedProjection>(
+                name,
+                PublicNpmAccess::ANONYMOUS,
+                (),
+            )
+            .await
+    {
+        (projected.into_metadata(), false)
+    } else if let Some(cached) = client.cached_package_metadata(name, &upstream_route).await {
+        (Arc::unwrap_or_clone(cached), false)
+    } else if let Some(full) = client
+        .cached_full_package_metadata(name, &upstream_route)
+        .await
+    {
+        (Arc::unwrap_or_clone(full), true)
+    } else {
+        return Err(LpmError::Network(format!(
+            "package '{name}' is not in the local metadata cache (--offline); run `lpm outdated` online first"
+        )));
+    };
+
+    let canonical = lpm_resolver::CanonicalKey::from_dep_name(name);
+    let missing_any_version_time = |meta: &PackageMetadata| {
+        meta.versions
+            .keys()
+            .any(|version| !meta.time.contains_key(version))
+    };
+    if missing_any_version_time(&metadata)
+        && release_age_policy
+            .metadata_may_need_release_times(&canonical, metadata.modified.as_deref())
+    {
+        // Consult the lightweight release-times cache first (fast, offline-TTL
+        // aware), then fall back to the full cached packument only if any
+        // version still lacks a timestamp and we did not already read it.
+        if let Some(release_times) = client.cached_release_times(name, &upstream_route).await {
+            for (version, timestamp) in release_times.time {
+                metadata.time.entry(version).or_insert(timestamp);
+            }
+        }
+        if !loaded_from_full_packument
+            && missing_any_version_time(&metadata)
+            && let Some(full) = client
+                .cached_full_package_metadata(name, &upstream_route)
+                .await
+        {
+            for (version, timestamp) in &full.time {
+                metadata
+                    .time
+                    .entry(version.clone())
+                    .or_insert_with(|| timestamp.clone());
+            }
+        }
+    }
+
+    Ok(metadata)
+}
+
 async fn fetch_metadata(
     client: &RegistryClient,
     route: MetadataRoute,
     name: &str,
 ) -> Result<PackageMetadata, LpmError> {
+    fetch_metadata_with_projection(client, route, name)
+        .await
+        .map(|fetched| fetched.metadata)
+}
+
+async fn fetch_metadata_with_projection(
+    client: &RegistryClient,
+    route: MetadataRoute,
+    name: &str,
+) -> Result<FetchedOutdatedMetadata, LpmError> {
     match route {
         MetadataRoute::Lpm => {
             let package = PackageName::parse(name).map_err(|error| {
@@ -950,19 +1225,44 @@ async fn fetch_metadata(
                     "invalid LPM dependency name `{name}`: {error}"
                 ))
             })?;
-            client
-                .revalidate_package_metadata_with_timings(&package)
-                .await
-                .map(|result| result.metadata)
+            let metadata = client.get_package_metadata(&package).await?;
+            Ok(FetchedOutdatedMetadata {
+                metadata,
+                from_projection: false,
+                projection_slot: None,
+            })
         }
-        MetadataRoute::PublicNpm => client
-            .revalidate_npm_metadata_direct_with_timings(name)
-            .await
-            .map(|result| result.metadata),
+        MetadataRoute::PublicNpm => {
+            let resolved = client
+                .get_npm_metadata_direct_resolution_with_timings::<OutdatedProjection>(
+                    name,
+                    PublicNpmAccess::ANONYMOUS,
+                    MetadataFreshness::Registry,
+                )
+                .await?;
+            match resolved.metadata {
+                ResolutionMetadata::Projected(projection) => Ok(FetchedOutdatedMetadata {
+                    metadata: projection.into_metadata(),
+                    from_projection: true,
+                    projection_slot: resolved.projection_slot,
+                }),
+                ResolutionMetadata::Document {
+                    metadata,
+                    projection,
+                } => Ok(FetchedOutdatedMetadata {
+                    metadata: Arc::unwrap_or_clone(metadata),
+                    from_projection: false,
+                    projection_slot: projection.or(resolved.projection_slot),
+                }),
+            }
+        }
         MetadataRoute::ConfiguredRegistry => {
-            client
-                .revalidate_npm_package_metadata_proxy_only(name)
-                .await
+            let metadata = client.get_npm_package_metadata_proxy_only(name).await?;
+            Ok(FetchedOutdatedMetadata {
+                metadata,
+                from_projection: false,
+                projection_slot: None,
+            })
         }
     }
 }
@@ -1125,5 +1425,507 @@ mod tests {
             up_to_date_message(0, 0, true).as_deref(),
             Some("No package.json dependency entries to check")
         );
+    }
+
+    #[test]
+    fn outdated_projection_roundtrips_dist_tags_versions_and_time() {
+        use super::{
+            MetadataProjection as _, OutdatedProjection, PackageMetadata, VersionMetadata,
+        };
+        use std::collections::HashMap;
+
+        let mut dist_tags = HashMap::new();
+        dist_tags.insert("latest".to_string(), "2.0.0".to_string());
+        let mut versions = HashMap::new();
+        versions.insert(
+            "1.0.0".to_string(),
+            VersionMetadata {
+                name: "demo".to_string(),
+                version: "1.0.0".to_string(),
+                ..Default::default()
+            },
+        );
+        versions.insert(
+            "2.0.0".to_string(),
+            VersionMetadata {
+                name: "demo".to_string(),
+                version: "2.0.0".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut time = HashMap::new();
+        time.insert("1.0.0".to_string(), "2024-01-01T00:00:00.000Z".to_string());
+        time.insert("2.0.0".to_string(), "2025-01-01T00:00:00.000Z".to_string());
+        let metadata = PackageMetadata {
+            name: "demo".to_string(),
+            description: None,
+            modified: Some("2025-01-01T00:00:00.000Z".to_string()),
+            dist_tags,
+            versions,
+            time,
+            downloads: None,
+            distribution_mode: None,
+            package_type: None,
+            latest_version: None,
+            latest_hint: Default::default(),
+            ecosystem: None,
+        };
+
+        let encoded = OutdatedProjection::from_metadata(&metadata)
+            .encode()
+            .expect("encode projection");
+        let decoded = OutdatedProjection::decode(&encoded).expect("decode projection");
+        let reconstructed = decoded.into_metadata();
+        assert_eq!(reconstructed.name, "demo");
+        assert_eq!(
+            reconstructed.dist_tags.get("latest").map(String::as_str),
+            Some("2.0.0")
+        );
+        assert!(reconstructed.versions.contains_key("1.0.0"));
+        assert!(reconstructed.versions.contains_key("2.0.0"));
+        assert_eq!(
+            reconstructed.time.get("2.0.0").map(String::as_str),
+            Some("2025-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            reconstructed.modified.as_deref(),
+            Some("2025-01-01T00:00:00.000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn outdated_projection_coexists_with_resolver_projection_and_is_not_rewritten_on_warm_hit()
+     {
+        use super::{DependencyEntry, MetadataJob, MetadataRoute, execute_outdated_job};
+        use axum::{Router, http::HeaderMap, http::header::CACHE_CONTROL, routing::get};
+        use lpm_registry::{
+            MetadataFreshness, MetadataProjection, PublicNpmAccess, RegistryClient,
+            ResolutionMetadata,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakeResolverProjection(Vec<u8>);
+        impl MetadataProjection for FakeResolverProjection {
+            const FORMAT: &'static str = "lpm-resolver-manifest/test/8";
+            type Query = ();
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Some(Self(bytes.to_vec()))
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/coexist-proj-pkg",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut headers = HeaderMap::new();
+                    headers.insert(CACHE_CONTROL, "public, max-age=300".parse().unwrap());
+                    (
+                        headers,
+                        axum::Json(serde_json::json!({
+                            "name": "coexist-proj-pkg",
+                            "dist-tags": { "latest": "2.0.0" },
+                            "versions": {
+                                "1.0.0": { "name": "coexist-proj-pkg", "version": "1.0.0" },
+                                "2.0.0": { "name": "coexist-proj-pkg", "version": "2.0.0" }
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_transport_url(format!("http://{addr}"))
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .without_metadata_memory_cache();
+        let policy = lpm_resolver::ResolverPolicy::default();
+        let deps = vec![DependencyEntry {
+            name: "coexist-proj-pkg".into(),
+            lookup_name: "coexist-proj-pkg".into(),
+            version_range: "^1.0.0".into(),
+            manifest_range: "^1.0.0".into(),
+            section: "dependencies",
+            route: MetadataRoute::PublicNpm,
+        }];
+        let job = MetadataJob {
+            lookup_name: "coexist-proj-pkg".into(),
+            route: MetadataRoute::PublicNpm,
+            dependency_indices: vec![0],
+        };
+
+        // 1. Seed the resolver projection first via `lpm-registry`.
+        let resolver_res = client
+            .get_npm_metadata_direct_resolution_with_timings::<FakeResolverProjection>(
+                "coexist-proj-pkg",
+                PublicNpmAccess::ANONYMOUS,
+                MetadataFreshness::Registry,
+            )
+            .await
+            .expect("resolver fetch");
+        let resolver_slot = match resolver_res.metadata {
+            ResolutionMetadata::Document { projection, .. } => {
+                projection.or(resolver_res.projection_slot).unwrap()
+            }
+            ResolutionMetadata::Projected(_) => panic!("expected cold document"),
+        };
+        client.store_metadata_projection(resolver_slot, b"resolver-manifest-bytes".to_vec());
+        client.flush_pending_cache_writes().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Run `lpm outdated` — reuses cached packument (0 HTTP) and stores
+        //    its own format-suffixed `.outdated-versions-1.projection` without
+        //    clobbering the resolver's `.projection`.
+        let _ = execute_outdated_job(&client, &policy, &deps, &job, false)
+            .await
+            .expect("first outdated job");
+        client.flush_pending_cache_writes().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let mut projection_files: Vec<std::path::PathBuf> = std::fs::read_dir(cache_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".projection"))
+            })
+            .collect();
+        projection_files.sort();
+        assert_eq!(
+            projection_files.len(),
+            2,
+            "resolver and outdated projections must coexist as separate files: {projection_files:?}"
+        );
+
+        let outdated_proj_path = projection_files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("outdated-versions-1"))
+            })
+            .expect("outdated-versions-1 projection file")
+            .clone();
+
+        // 3. Resolver projection must still read back intact!
+        let resolver_warm = client
+            .read_direct_projected_if_fresh::<FakeResolverProjection>(
+                "coexist-proj-pkg",
+                PublicNpmAccess::ANONYMOUS,
+                (),
+            )
+            .await
+            .expect("resolver projection must remain readable");
+        assert_eq!(
+            resolver_warm.0,
+            FakeResolverProjection(b"resolver-manifest-bytes".to_vec())
+        );
+
+        // 4. Backdate outdated projection mtime; warm `lpm outdated` hit must
+        //    NOT rewrite the projection file on disk.
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&outdated_proj_path)
+            .unwrap();
+        file.set_modified(past).unwrap();
+        drop(file);
+
+        let _ = execute_outdated_job(&client, &policy, &deps, &job, false)
+            .await
+            .expect("warm outdated job");
+        client.flush_pending_cache_writes().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let mtime_after = std::fs::metadata(&outdated_proj_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_after, past,
+            "warm projected hit must not rewrite its projection file on disk"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn outdated_honors_short_max_age_and_revalidates_expired_cache_without_prefer_offline() {
+        use super::{DependencyEntry, MetadataJob, MetadataRoute, execute_outdated_job};
+        use axum::{Router, http::HeaderMap, http::header::CACHE_CONTROL, routing::get};
+        use lpm_registry::RegistryClient;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/short-ttl-pkg",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let latest = if n == 1 { "1.1.0" } else { "1.2.0" };
+                    let mut headers = HeaderMap::new();
+                    headers.insert(CACHE_CONTROL, "public, max-age=60".parse().unwrap());
+                    (
+                        headers,
+                        axum::Json(serde_json::json!({
+                            "name": "short-ttl-pkg",
+                            "dist-tags": { "latest": latest },
+                            "versions": {
+                                "1.0.0": { "name": "short-ttl-pkg", "version": "1.0.0" },
+                                "1.1.0": { "name": "short-ttl-pkg", "version": "1.1.0" },
+                                "1.2.0": { "name": "short-ttl-pkg", "version": "1.2.0" }
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let online_client = RegistryClient::new()
+            .with_npm_transport_url(format!("http://{addr}"))
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .without_metadata_memory_cache();
+        let prefer_offline_client = online_client
+            .clone_with_config()
+            .with_prefer_offline_max_staleness(Some(Duration::from_secs(24 * 60 * 60)));
+
+        let policy = lpm_resolver::ResolverPolicy::default();
+        let deps = vec![DependencyEntry {
+            name: "short-ttl-pkg".into(),
+            lookup_name: "short-ttl-pkg".into(),
+            version_range: "^1.0.0".into(),
+            manifest_range: "^1.0.0".into(),
+            section: "dependencies",
+            route: MetadataRoute::PublicNpm,
+        }];
+        let job = MetadataJob {
+            lookup_name: "short-ttl-pkg".into(),
+            route: MetadataRoute::PublicNpm,
+            dependency_indices: vec![0],
+        };
+
+        // 1. Initial online fetch caches with `max-age=60`.
+        let (meta1, _) = execute_outdated_job(&online_client, &policy, &deps, &job, false)
+            .await
+            .unwrap();
+        online_client.flush_pending_cache_writes().await;
+        assert_eq!(
+            meta1.dist_tags.get("latest").map(String::as_str),
+            Some("1.1.0")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Immediate warm check reuses cached projection while fresh.
+        let (meta2, _) = execute_outdated_job(&online_client, &policy, &deps, &job, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            meta2.dist_tags.get("latest").map(String::as_str),
+            Some("1.1.0")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. Deterministically age the cache entry by 120s (past `max-age=60`,
+        //    yet well below the 300s default TTL) without real wall-clock sleeps.
+        lpm_registry::set_metadata_cache_validation_time(
+            cache_dir.path(),
+            SystemTime::now() - Duration::from_secs(120),
+        );
+
+        // 4. `--prefer-offline` still reuses the stale cached projection without
+        //    refreshing it for plain online callers.
+        let (meta_po, _) =
+            execute_outdated_job(&prefer_offline_client, &policy, &deps, &job, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            meta_po.dist_tags.get("latest").map(String::as_str),
+            Some("1.1.0")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 5. Plain online `lpm outdated` MUST revalidate over the network (not
+        //    trust the expired entry or stretch `max-age=60` to 300s).
+        let (meta3, _) = execute_outdated_job(&online_client, &policy, &deps, &job, false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            meta3.dist_tags.get("latest").map(String::as_str),
+            Some("1.2.0")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_stale_release_times_entry_does_not_mask_newer_full_packument_versions() {
+        use super::{
+            DependencyEntry, MetadataJob, MetadataRoute, OFFLINE_CACHE_MAX_STALENESS,
+            execute_outdated_job,
+        };
+        use axum::{
+            Router, extract::Query, http::HeaderMap, http::header::CACHE_CONTROL, routing::get,
+        };
+        use lpm_registry::{RegistryClient, UpstreamRoute};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mature_ts = "2024-01-01T00:00:00.000Z";
+        let hydrated_1_1_ts = "2024-06-15T00:00:00.000Z";
+        let recent_modified = jiff::Timestamp::now().to_string();
+        let serve_newer_packument = Arc::new(AtomicBool::new(false));
+        let newer_flag = Arc::clone(&serve_newer_packument);
+        let recent_for_route = recent_modified.clone();
+
+        let app = Router::new().route(
+            "/api/registry/@lpm.dev/owner.merge-times",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let newer_flag = Arc::clone(&newer_flag);
+                let recent_modified = recent_for_route.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(CACHE_CONTROL, "public, max-age=300".parse().unwrap());
+                    if params.get("release_times").map(String::as_str) == Some("1") {
+                        // Hydrated release-times cache covers 1.0.0 & 1.1.0 (with
+                        // a distinct timestamp for 1.1.0) but is missing 1.2.0.
+                        return (
+                            headers,
+                            axum::Json(serde_json::json!({
+                                "name": "@lpm.dev/owner.merge-times",
+                                "time": {
+                                    "1.0.0": mature_ts,
+                                    "1.1.0": hydrated_1_1_ts
+                                }
+                            })),
+                        );
+                    }
+                    if newer_flag.load(Ordering::SeqCst) {
+                        // Fresher full packument includes 1.2.0 with its mature timestamp.
+                        return (
+                            headers,
+                            axum::Json(serde_json::json!({
+                                "name": "@lpm.dev/owner.merge-times",
+                                "modified": recent_modified,
+                                "dist-tags": { "latest": "1.2.0" },
+                                "versions": {
+                                    "1.0.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.0.0" },
+                                    "1.1.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.1.0" },
+                                    "1.2.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.2.0" }
+                                },
+                                "time": {
+                                    "1.0.0": mature_ts,
+                                    "1.1.0": mature_ts,
+                                    "1.2.0": mature_ts
+                                }
+                            })),
+                        );
+                    }
+                    // Abbreviated packument lists 1.2.0 without inline `time`.
+                    (
+                        headers,
+                        axum::Json(serde_json::json!({
+                            "name": "@lpm.dev/owner.merge-times",
+                            "modified": recent_modified,
+                            "dist-tags": { "latest": "1.2.0" },
+                            "versions": {
+                                "1.0.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.0.0" },
+                                "1.1.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.1.0" },
+                                "1.2.0": { "name": "@lpm.dev/owner.merge-times", "version": "1.2.0" }
+                            }
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_base_url(format!("http://{addr}"))
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .without_metadata_memory_cache();
+
+        let pkg_name = "@lpm.dev/owner.merge-times";
+        // 1. Populate the older `npm-worker-release-times` cache (missing 1.2.0)
+        //    and the abbreviated packument (listing 1.2.0 without `time`).
+        let _ = client
+            .get_npm_release_times_routed_full(pkg_name, UpstreamRoute::LpmWorker)
+            .await
+            .unwrap();
+        let parsed = lpm_common::PackageName::parse(pkg_name).unwrap();
+        let _ = client.get_package_metadata(&parsed).await.unwrap();
+
+        // 2. Populate a fresher full cached packument containing 1.2.0's timestamp.
+        serve_newer_packument.store(true, Ordering::SeqCst);
+        let _ = client
+            .get_npm_package_metadata_full(pkg_name)
+            .await
+            .unwrap();
+        client.flush_pending_cache_writes().await;
+
+        // Shut down the server so the offline run cannot touch the network.
+        server.abort();
+
+        let offline_client = client
+            .clone_with_config()
+            .with_prefer_offline_max_staleness(Some(OFFLINE_CACHE_MAX_STALENESS));
+        let policy = lpm_resolver::ResolverPolicy::new(86_400, lpm_resolver::TrustPolicyMode::Off);
+        let deps = vec![DependencyEntry {
+            name: pkg_name.into(),
+            lookup_name: pkg_name.into(),
+            version_range: "^1.0.0".into(),
+            manifest_range: "^1.0.0".into(),
+            section: "dependencies",
+            route: MetadataRoute::Lpm,
+        }];
+        let job = MetadataJob {
+            lookup_name: pkg_name.into(),
+            route: MetadataRoute::Lpm,
+            dependency_indices: vec![0],
+        };
+
+        let (metadata, allowed) = execute_outdated_job(&offline_client, &policy, &deps, &job, true)
+            .await
+            .expect("offline outdated job should succeed using full packument + release times");
+        assert_eq!(
+            metadata.time.get("1.1.0").map(String::as_str),
+            Some(hydrated_1_1_ts),
+            "hydrated release-times timestamps should take precedence over full packument timestamps"
+        );
+        assert_eq!(
+            metadata.time.get("1.2.0").map(String::as_str),
+            Some(mature_ts),
+            "older release-times cache missing 1.2.0 must not mask 1.2.0 from the full cached packument"
+        );
+        assert_eq!(allowed.latest, "1.2.0");
     }
 }

@@ -372,7 +372,7 @@ fn read_signed_cache(path: &Path, secret: &[u8]) -> io::Result<ProjectAuditCache
     Ok(cache)
 }
 
-fn open_cache_file_nofollow(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn open_cache_file_nofollow(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -440,6 +440,33 @@ impl Write for PayloadWriter<'_, '_> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+fn audit_cache_secret_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    std::env::var_os("LPM_HOME")?;
+    let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+    Some(
+        lpm_root
+            .cache_metadata()
+            .join("audit")
+            .join("analysis-cache.key"),
+    )
+}
+
+pub(super) fn read_audit_cache_secret() -> Option<Vec<u8>> {
+    let path = audit_cache_secret_path()?;
+    read_cache_secret(&path)
+}
+
+pub(super) fn get_or_create_audit_cache_secret() -> io::Result<Vec<u8>> {
+    let path = audit_cache_secret_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "LPM_HOME is unavailable for audit cache",
+        )
+    })?;
+    get_or_create_cache_secret(&path)
 }
 
 fn read_cache_secret(path: &Path) -> Option<Vec<u8>> {

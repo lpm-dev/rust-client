@@ -736,7 +736,27 @@ pub fn prepare_runtime<'fut>(
     project_dir: &'fut Path,
     json_output: bool,
 ) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
-    Box::pin(async move { prepare_runtime_with_override(project_dir, json_output, false).await })
+    Box::pin(async move {
+        prepare_runtime_with_override_and_context(
+            project_dir,
+            json_output,
+            false,
+            crate::engine_check::PreloadedProjectContext::default(),
+        )
+        .await
+    })
+}
+
+/// [`prepare_runtime`] reusing a caller's already-loaded manifest and workspace
+/// discovery snapshot.
+pub fn prepare_runtime_with_context<'fut>(
+    project_dir: &'fut Path,
+    json_output: bool,
+    context: crate::engine_check::PreloadedProjectContext<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
+    Box::pin(async move {
+        prepare_runtime_with_override_and_context(project_dir, json_output, false, context).await
+    })
 }
 
 async fn prepare_runtime_with_override(
@@ -744,10 +764,29 @@ async fn prepare_runtime_with_override(
     json_output: bool,
     no_engine_strict: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
-    let ws_root = find_parent_workspace_root(project_dir);
-    let constraints =
-        detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
-    let detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+    prepare_runtime_with_override_and_context(
+        project_dir,
+        json_output,
+        no_engine_strict,
+        crate::engine_check::PreloadedProjectContext::default(),
+    )
+    .await
+}
+
+async fn prepare_runtime_with_override_and_context(
+    project_dir: &Path,
+    json_output: bool,
+    no_engine_strict: bool,
+    context: crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let ws_root = parent_workspace_root_from_context(project_dir, &context);
+    let constraints = detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root.as_deref(),
+        &context,
+    )?;
+    let detected =
+        detect_runtime_selectors_with_root_and_context(project_dir, ws_root.as_deref(), &context)?;
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = PathBunVersionCache::default();
     let hint = if detected.iter().any(|entry| entry.is_runtime_selector()) {
@@ -764,7 +803,7 @@ async fn prepare_runtime_with_override(
     } else {
         ManagedRuntimeHint::Absent
     };
-    validate_runtime_with_constraints_and_caches_with_override(
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
         project_dir,
         &hint,
         json_output,
@@ -772,6 +811,7 @@ async fn prepare_runtime_with_override(
         &mut bun_versions,
         &constraints,
         no_engine_strict,
+        &context,
     )?;
     Ok(hint)
 }
@@ -783,10 +823,28 @@ pub fn try_prepare_runtime_sync(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<Option<ManagedRuntimeHint>, LpmError> {
-    let ws_root = find_parent_workspace_root(project_dir);
-    let constraints =
-        detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
-    let raw_detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+    try_prepare_runtime_sync_with_context(
+        project_dir,
+        json_output,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+/// [`try_prepare_runtime_sync`] reusing a caller's already-loaded manifest and
+/// workspace discovery snapshot.
+pub fn try_prepare_runtime_sync_with_context(
+    project_dir: &Path,
+    json_output: bool,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Option<ManagedRuntimeHint>, LpmError> {
+    let ws_root = parent_workspace_root_from_context(project_dir, context);
+    let constraints = detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root.as_deref(),
+        context,
+    )?;
+    let raw_detected =
+        detect_runtime_selectors_with_root_and_context(project_dir, ws_root.as_deref(), context)?;
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = PathBunVersionCache::default();
     let statuses = if raw_detected.iter().any(|entry| entry.is_runtime_selector()) {
@@ -838,13 +896,15 @@ pub fn try_prepare_runtime_sync(
         return Ok(None);
     }
     let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
-    validate_runtime_with_constraints_and_caches(
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
         project_dir,
         &hint,
         json_output,
         &mut node_versions,
         &mut bun_versions,
         &constraints,
+        false,
+        context,
     )?;
     Ok(Some(hint))
 }
@@ -1040,6 +1100,19 @@ pub fn prepare_root_lifecycle_runtime_sync(
     }
 }
 
+fn parent_workspace_root_from_context(
+    project_dir: &Path,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Option<std::path::PathBuf> {
+    match context.workspace_root {
+        Some(Some((root, _))) => {
+            (!lpm_workspace::is_same_directory(root, project_dir)).then(|| root.to_path_buf())
+        }
+        Some(None) => None,
+        None => find_parent_workspace_root(project_dir),
+    }
+}
+
 /// The project's runtime selectors, with the workspace root's selector for
 /// each runtime the project doesn't select itself: workspace members inherit
 /// root pins. Both are read before anything installs, so a root runtime the
@@ -1048,7 +1121,39 @@ fn detect_runtime_selectors_with_root(
     project_dir: &Path,
     ws_root: Option<&Path>,
 ) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
-    let mut detected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
+    detect_runtime_selectors_with_root_and_context(
+        project_dir,
+        ws_root,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+fn detect_runtime_selectors_with_root_and_context(
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let preloaded_pkg_json = match context.package_content {
+        Some(Some(raw)) => Some(raw),
+        Some(None) => Some("{}"),
+        None => None,
+    };
+    let mut detected = match context.lpm_json_runtime_specs {
+        Some((node_spec, bun_spec)) => {
+            lpm_runtime::detect::detect_runtime_versions_with_lpm_json_specs_and_package_json(
+                project_dir,
+                node_spec,
+                bun_spec,
+                preloaded_pkg_json,
+            )?
+        }
+        None => match preloaded_pkg_json {
+            Some(raw) => {
+                lpm_runtime::detect::detect_runtime_versions_with_preloaded(project_dir, Some(raw))?
+            }
+            None => lpm_runtime::detect::detect_runtime_versions(project_dir)?,
+        },
+    };
     let Some(root) = ws_root else {
         return Ok(detected);
     };
@@ -1073,7 +1178,25 @@ fn detect_dev_engine_runtime_constraints_with_root(
     project_dir: &Path,
     ws_root: Option<&Path>,
 ) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
-    let own = lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?;
+    detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+fn detect_dev_engine_runtime_constraints_with_root_and_context(
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let own = match context.package_content {
+        Some(None) => Vec::new(),
+        Some(Some(raw)) => {
+            lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, Some(raw))?
+        }
+        None => lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?,
+    };
     if !own.is_empty() {
         return Ok(own);
     }
@@ -1295,10 +1418,34 @@ fn validate_runtime_with_constraints_and_caches_with_override(
     constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
     no_engine_strict: bool,
 ) -> Result<(), LpmError> {
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
+        project_dir,
+        hint,
+        json_output,
+        node_versions,
+        bun_versions,
+        constraints,
+        no_engine_strict,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_runtime_with_constraints_and_caches_with_override_and_context(
+    project_dir: &Path,
+    hint: &ManagedRuntimeHint,
+    json_output: bool,
+    node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
+    constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
+    no_engine_strict: bool,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<(), LpmError> {
     let requirements =
-        crate::engine_check::resolve_execution_node_engine_requirements_with_override(
+        crate::engine_check::resolve_execution_node_engine_requirements_with_context(
             project_dir,
             no_engine_strict,
+            context,
         )?;
     let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] =
         if dev_engine_constraints_require_probe(constraints) {

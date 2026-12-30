@@ -15,6 +15,54 @@ const VERSIONS_COMPLETE: u8 = 1;
 const LATEST_PRESENT: u8 = 1 << 1;
 const COVERED_RANGES_PRESENT: u8 = 1 << 2;
 
+/// Canonical format identifier for `lpm outdated` compact metadata projections.
+pub const OUTDATED_VERSIONS_PROJECTION_FORMAT: &str = "outdated-versions/1";
+
+/// All built-in (and retired) format-suffixed projection formats swept in O(1)
+/// during cache invalidation. Add any new or retired suffixed projection format
+/// here so cross-process invalidation removes its sidecar files without a
+/// directory scan.
+pub(super) const KNOWN_SUFFIXED_PROJECTION_FORMATS: &[&str] =
+    &[OUTDATED_VERSIONS_PROJECTION_FORMAT];
+
+/// Additional non-resolver, non-built-in projection format strings observed in
+/// this process so cache invalidation can unlink every known sibling in O(1)
+/// without scanning the metadata cache directory.
+static EXTRA_PROJECTION_FORMATS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashSet<&'static str>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn record_written_projection_format(format: &'static str) {
+    if format.is_empty()
+        || format.starts_with("lpm-resolver-")
+        || KNOWN_SUFFIXED_PROJECTION_FORMATS.contains(&format)
+    {
+        return;
+    }
+    let set = EXTRA_PROJECTION_FORMATS.get_or_init(Default::default);
+    if set
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(format)
+    {
+        return;
+    }
+    set.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(format);
+}
+
+pub(super) fn extra_written_projection_formats() -> Vec<&'static str> {
+    let Some(set) = EXTRA_PROJECTION_FORMATS.get() else {
+        return Vec::new();
+    };
+    set.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
+}
+
 /// Bounded random-access reader over a projection file's body bytes (after the
 /// validated `LPM-MP-V1` header).
 pub struct ProjectionBodyReader<'a> {
@@ -193,9 +241,11 @@ impl std::fmt::Debug for ProjectionSlot {
 
 /// Projection payload parked while its cold packument write is still in flight.
 pub(super) struct PendingProjection {
+    pub(super) format: &'static str,
     pub(super) packument_revision: u64,
     pub(super) content_revision: u64,
     pub(super) projection_revision: u64,
+    pub(super) invalidation_epoch: u64,
     pub(super) entry: std::path::PathBuf,
     pub(super) header: Vec<u8>,
     pub(super) body: Vec<u8>,
@@ -241,6 +291,64 @@ pub(super) fn projection_path(entry: &std::path::Path) -> std::path::PathBuf {
     entry.with_extension("projection")
 }
 
+/// Resolve the on-disk projection path for `format`.
+///
+/// Resolver manifest projections keep `<entry>.projection` for full backward
+/// compatibility with existing caches. Any other consumer format (such as
+/// `"outdated-versions/1"`) gets its own deterministic, collision-resistant
+/// `.projection`-ending sibling (`<entry>.<sanitized>-<sha256_8hex>.projection`)
+/// so distinct formats (even ones whose sanitized prefixes match, like `a/b`
+/// vs `a-b`) never collide on disk and cache invalidation sweeps all siblings.
+pub(super) fn projection_path_for_format(
+    entry: &std::path::Path,
+    format: &str,
+) -> std::path::PathBuf {
+    use sha2::{Digest as _, Sha256};
+
+    if format.is_empty() || format.starts_with("lpm-resolver-") {
+        return projection_path(entry);
+    }
+    let sanitized: String = format
+        .bytes()
+        .take(32)
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                char::from(byte)
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    let digest = hex::encode(Sha256::digest(format.as_bytes()));
+    let suffix = if trimmed.is_empty() {
+        format!("{}.projection", &digest[..8])
+    } else {
+        format!("{trimmed}-{}.projection", &digest[..8])
+    };
+    entry.with_extension(suffix)
+}
+
+fn projection_format_from_header(header: &[u8]) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut cursor = std::io::Cursor::new(header);
+    let mut magic = [0u8; PROJECTION_MAGIC.len()];
+    cursor.read_exact(&mut magic).ok()?;
+    if magic != *PROJECTION_MAGIC {
+        return None;
+    }
+    let mut skip_id = [0u8; 16];
+    cursor.read_exact(&mut skip_id).ok()?;
+    let mut flags = [0u8; 1];
+    cursor.read_exact(&mut flags).ok()?;
+    if flags[0] & LATEST_PRESENT != 0 {
+        let _ = read_text(&mut cursor)?;
+    }
+    let (format, _) = read_text(&mut cursor)?;
+    Some(format)
+}
+
 /// Read the projection bound to `content_id` in `format` using the default query.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn read_projection<P: MetadataProjection>(
@@ -270,7 +378,8 @@ pub(super) fn read_projection_with_query<P: MetadataProjection>(
     if P::FORMAT.is_empty() {
         return None;
     }
-    let (file, metadata) = cache::open_regular_cache_file(&projection_path(entry))?;
+    let (file, metadata) =
+        cache::open_regular_cache_file(&projection_path_for_format(entry, P::FORMAT))?;
     let file_len = metadata.len();
     if file_len > cache::METADATA_CACHE_FILE_CAP {
         return None;
@@ -451,7 +560,10 @@ pub(super) fn write_projection_file(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
     })?;
     cache::ensure_private_metadata_cache_dir_cached(parent)?;
-    let target = projection_path(entry);
+    let target = projection_format_from_header(header).map_or_else(
+        || projection_path(entry),
+        |format| projection_path_for_format(entry, &format),
+    );
     let write = || {
         lpm_common::write_file_atomic_with(
             &target,
@@ -483,11 +595,12 @@ impl RegistryClient {
 
     /// Encode and store a projection of the document `slot` names on the
     /// blocking pool so Tokio async workers are not stalled by projection
-    /// serialization.
+    /// serialization. Returning `None` from `encode` skips the write without
+    /// touching disk.
     pub fn store_metadata_projection_deferred(
         &self,
         slot: ProjectionSlot,
-        encode: impl FnOnce() -> Vec<u8> + Send + 'static,
+        encode: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
     ) {
         let Some(mut header) = projection_header(&slot) else {
             return;
@@ -503,6 +616,8 @@ impl RegistryClient {
         }
         let mutation = slot.mutation;
         let content_revision = slot.content_revision;
+        let format = slot.format;
+        record_written_projection_format(format);
         if mutation
             .content_revision
             .load(std::sync::atomic::Ordering::Acquire)
@@ -510,30 +625,24 @@ impl RegistryClient {
         {
             return;
         }
-        let projection_revision = if slot.write_revision.is_some() {
-            mutation
-                .projection_revision
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                + 1
-        } else {
-            mutation
-                .projection_revision
-                .load(std::sync::atomic::Ordering::Acquire)
-        };
+        let (projection_revision, invalidation_epoch) =
+            mutation.sample_or_bump_projection_revision(format, slot.write_revision.is_some());
         let pending_cache_write_bytes = Arc::clone(&self.pending_cache_write_bytes);
         let run = move || {
-            if mutation
-                .projection_revision
+            if !mutation.projection_revision_matches(
+                format,
+                projection_revision,
+                invalidation_epoch,
+            ) || mutation
+                .content_revision
                 .load(std::sync::atomic::Ordering::Acquire)
-                != projection_revision
-                || mutation
-                    .content_revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != content_revision
+                != content_revision
             {
                 return;
             }
-            let mut body = encode();
+            let Some(mut body) = encode() else {
+                return;
+            };
             let bytes = header.len().saturating_add(body.len());
             if bytes as u64 > cache::METADATA_CACHE_FILE_CAP {
                 return;
@@ -555,14 +664,14 @@ impl RegistryClient {
                 .operation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if mutation
-                .projection_revision
+            if !mutation.projection_revision_matches(
+                format,
+                projection_revision,
+                invalidation_epoch,
+            ) || mutation
+                .content_revision
                 .load(std::sync::atomic::Ordering::Acquire)
-                != projection_revision
-                || mutation
-                    .content_revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != content_revision
+                != content_revision
             {
                 return;
             }
@@ -572,15 +681,20 @@ impl RegistryClient {
                     .load(std::sync::atomic::Ordering::Acquire)
                     < packument_revision
                 {
-                    state.pending_projection = Some(PendingProjection {
-                        packument_revision,
-                        content_revision,
-                        projection_revision,
-                        entry: slot.entry,
-                        header,
-                        body,
-                        _reservation: reservation,
-                    });
+                    state.pending_projections.insert(
+                        format,
+                        PendingProjection {
+                            format,
+                            packument_revision,
+                            content_revision,
+                            projection_revision,
+                            invalidation_epoch,
+                            entry: slot.entry,
+                            header,
+                            body,
+                            _reservation: reservation,
+                        },
+                    );
                     return;
                 }
                 if mutation
@@ -657,6 +771,8 @@ impl RegistryClient {
         // publication, and delayed slots from superseded documents are dropped.
         let mutation = slot.mutation;
         let content_revision = slot.content_revision;
+        let format = slot.format;
+        record_written_projection_format(format);
         if mutation
             .content_revision
             .load(std::sync::atomic::Ordering::Acquire)
@@ -664,34 +780,26 @@ impl RegistryClient {
         {
             return;
         }
-        // Only write-originated projections advance `projection_revision` upfront;
-        // cache-read slots sample the current revision so a stale read from an
-        // older document cannot cancel an in-flight fresh projection write before
-        // discovering its disk `content_id` mismatch under the operation lock.
-        let projection_revision = if slot.write_revision.is_some() {
-            mutation
-                .projection_revision
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                + 1
-        } else {
-            mutation
-                .projection_revision
-                .load(std::sync::atomic::Ordering::Acquire)
-        };
+        // Only write-originated projections advance their per-format revision
+        // upfront; cache-read slots sample the current revision so a stale read
+        // from an older document cannot cancel an in-flight fresh write, and
+        // distinct formats never cancel or overwrite one another in flight.
+        let (projection_revision, invalidation_epoch) =
+            mutation.sample_or_bump_projection_revision(format, slot.write_revision.is_some());
         let write = move || {
             before_lock();
             let mut state = mutation
                 .operation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if mutation
-                .projection_revision
+            if !mutation.projection_revision_matches(
+                format,
+                projection_revision,
+                invalidation_epoch,
+            ) || mutation
+                .content_revision
                 .load(std::sync::atomic::Ordering::Acquire)
-                != projection_revision
-                || mutation
-                    .content_revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != content_revision
+                != content_revision
             {
                 return;
             }
@@ -701,15 +809,20 @@ impl RegistryClient {
                     .load(std::sync::atomic::Ordering::Acquire)
                     < packument_revision
                 {
-                    state.pending_projection = Some(PendingProjection {
-                        packument_revision,
-                        content_revision,
-                        projection_revision,
-                        entry: slot.entry,
-                        header,
-                        body,
-                        _reservation: reservation,
-                    });
+                    state.pending_projections.insert(
+                        format,
+                        PendingProjection {
+                            format,
+                            packument_revision,
+                            content_revision,
+                            projection_revision,
+                            invalidation_epoch,
+                            entry: slot.entry,
+                            header,
+                            body,
+                            _reservation: reservation,
+                        },
+                    );
                     return;
                 }
                 if mutation
@@ -801,7 +914,7 @@ mod tests {
         client.flush_pending_cache_writes().await;
 
         let entry_path = client.cache_path("proj-race").expect("cache path");
-        let proj_path = projection_path(&entry_path);
+        let proj_path = projection_path_for_format(&entry_path, "test/1");
         let mutation = client.metadata_cache_mutation(&entry_path);
         let content_revision = mutation
             .content_revision
@@ -873,7 +986,7 @@ mod tests {
         let slot = slot(Some("2.0.0"));
         let mut bytes = projection_header(&slot).unwrap();
         bytes.extend_from_slice(&[0xff; 64]);
-        std::fs::write(projection_path(&entry), bytes).unwrap();
+        std::fs::write(projection_path_for_format(&entry, slot.format), bytes).unwrap();
 
         assert!(read_projection::<PanicOnDecode>(&entry, slot.content_id + 1).is_none());
     }
@@ -1045,7 +1158,7 @@ mod tests {
             .and_then(|w| w.source)
             .expect("cold write must yield a projection source");
         let entry_path = source.entry.clone();
-        let proj_path = projection_path(&entry_path);
+        let proj_path = projection_path_for_format(&entry_path, RawBody::FORMAT);
         let slot = source
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
@@ -1268,6 +1381,289 @@ mod tests {
             projected.map(|(body, _)| body),
             Some(RawBody(b"v2-fresh-body".to_vec())),
             "stale cache-read slot must not cancel an in-flight fresh projection write"
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_projection_formats_coexist_without_clobbering_resolver_projection() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct ResolverProj(Vec<u8>);
+        impl MetadataProjection for ResolverProj {
+            const FORMAT: &'static str = "lpm-resolver-manifest/test/8";
+            type Query = ();
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Some(Self(bytes.to_vec()))
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct OutdatedProj(Vec<u8>);
+        impl MetadataProjection for OutdatedProj {
+            const FORMAT: &'static str = "outdated-versions/1";
+            type Query = ();
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Some(Self(bytes.to_vec()))
+            }
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+            .with_synchronous_cache_writes(true);
+        let (_meta, written) = client
+            .write_metadata_cache_entry_async(
+                "coexist-pkg",
+                serde_json::json!({"name": "coexist-pkg"}),
+                None,
+                cache::MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        let source = written.and_then(|w| w.source).expect("projection source");
+        let entry = source.entry.clone();
+        let content_id = source.content_id;
+
+        let resolver_path = projection_path_for_format(&entry, ResolverProj::FORMAT);
+        let outdated_path = projection_path_for_format(&entry, OutdatedProj::FORMAT);
+        assert_eq!(resolver_path, entry.with_extension("projection"));
+        assert_ne!(resolver_path, outdated_path);
+        assert!(
+            outdated_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".projection")
+        );
+
+        let resolver_slot = source
+            .clone()
+            .slot::<ResolverProj>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+        let outdated_slot = source
+            .slot::<OutdatedProj>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+
+        client.store_metadata_projection(resolver_slot, b"resolver-data".to_vec());
+        client.store_metadata_projection(outdated_slot, b"outdated-data".to_vec());
+
+        assert!(resolver_path.is_file());
+        assert!(outdated_path.is_file());
+        assert_eq!(
+            read_projection::<ResolverProj>(&entry, content_id).map(|(v, _)| v),
+            Some(ResolverProj(b"resolver-data".to_vec()))
+        );
+        assert_eq!(
+            read_projection::<OutdatedProj>(&entry, content_id).map(|(v, _)| v),
+            Some(OutdatedProj(b"outdated-data".to_vec()))
+        );
+    }
+
+    #[test]
+    fn distinct_projection_formats_with_same_sanitized_prefix_do_not_collide() {
+        let entry = std::path::PathBuf::from("/tmp/cache/0123456789abcdef");
+        let slash = projection_path_for_format(&entry, "a/b");
+        let dash = projection_path_for_format(&entry, "a-b");
+        assert_ne!(
+            slash, dash,
+            "formats that sanitize to the same prefix must still produce distinct paths"
+        );
+        assert!(
+            slash
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".projection")
+        );
+        assert!(
+            dash.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".projection")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_parked_projections_of_distinct_formats_both_publish_without_canceling() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct ResolverProj(Vec<u8>);
+        impl MetadataProjection for ResolverProj {
+            const FORMAT: &'static str = "lpm-resolver-manifest/test/8";
+            type Query = ();
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Some(Self(bytes.to_vec()))
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct OutdatedProj(Vec<u8>);
+        impl MetadataProjection for OutdatedProj {
+            const FORMAT: &'static str = "outdated-versions/1";
+            type Query = ();
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Some(Self(bytes.to_vec()))
+            }
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mut client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        let (packument_paused_tx, packument_paused_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_packument_tx, release_packument_rx) = std::sync::mpsc::sync_channel(1);
+
+        let (_meta, written) = client
+            .write_metadata_cache_entry_async_with_hook(
+                "multi-fmt-parked",
+                serde_json::json!({"name": "multi-fmt-parked"}),
+                None,
+                cache::MetadataCacheDirective::Unspecified,
+                None,
+                move || {
+                    let _ = packument_paused_tx.send(());
+                    let _ = release_packument_rx.recv();
+                },
+            )
+            .await
+            .unwrap();
+        packument_paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("packument writer must pause before publishing");
+
+        let source = written.and_then(|w| w.source).expect("projection source");
+        let entry = source.entry.clone();
+        let content_id = source.content_id;
+        let resolver_slot = source
+            .clone()
+            .slot::<ResolverProj>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+        let outdated_slot = source
+            .slot::<OutdatedProj>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+
+        client.synchronous_cache_writes = true;
+        client.store_metadata_projection(resolver_slot, b"resolver-parked".to_vec());
+        client.store_metadata_projection(outdated_slot, b"outdated-parked".to_vec());
+        client.synchronous_cache_writes = false;
+
+        release_packument_tx.send(()).unwrap();
+        client.flush_pending_cache_writes().await;
+
+        assert_eq!(
+            read_projection::<ResolverProj>(&entry, content_id).map(|(v, _)| v),
+            Some(ResolverProj(b"resolver-parked".to_vec()))
+        );
+        assert_eq!(
+            read_projection::<OutdatedProj>(&entry, content_id).map(|(v, _)| v),
+            Some(OutdatedProj(b"outdated-parked".to_vec()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_projection_does_not_block_caller_while_operation_lock_is_held() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+        let (_meta, written) = client
+            .write_metadata_cache_entry_async(
+                "nonblocking-proj",
+                serde_json::json!({"name": "nonblocking-proj"}),
+                None,
+                cache::MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        client.flush_pending_cache_writes().await;
+
+        let source = written.and_then(|w| w.source).expect("projection source");
+        let entry = source.entry.clone();
+        let content_id = source.content_id;
+        let mutation = Arc::clone(&source.mutation);
+        let slot = source
+            .slot::<RawBody>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder = std::thread::spawn(move || {
+            let _guard = mutation
+                .operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = locked_tx.send(());
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("test must release operation lock after deferred call returns");
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder thread must acquire operation lock");
+
+        // Must return while `mutation.operation` is actively held by `holder`.
+        // If this attempted to acquire `mutation.operation`, it would deadlock
+        // until `release_rx`'s timeout fired.
+        client.store_metadata_projection_deferred(slot, || Some(b"nonblocking-body".to_vec()));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        client.flush_pending_cache_writes().await;
+        assert_eq!(
+            read_projection::<RawBody>(&entry, content_id).map(|(v, _)| v),
+            Some(RawBody(b"nonblocking-body".to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_projection_skips_write_when_encoder_returns_none() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
+        let (_meta, written) = client
+            .write_metadata_cache_entry_async(
+                "skip-none-proj",
+                serde_json::json!({"name": "skip-none-proj"}),
+                None,
+                cache::MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        client.flush_pending_cache_writes().await;
+
+        let source = written.and_then(|w| w.source).expect("projection source");
+        let entry = source.entry.clone();
+        let proj_path = projection_path_for_format(&entry, RawBody::FORMAT);
+        let slot = source
+            .slot::<RawBody>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap();
+
+        client.store_metadata_projection_deferred(slot, || None);
+        client.flush_pending_cache_writes().await;
+        assert!(
+            !proj_path.exists(),
+            "returning None from deferred projection encoder must skip writing to disk"
         );
     }
 }

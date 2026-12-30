@@ -1151,6 +1151,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => !args.offline,
         Commands::Ci(args) => !args.offline,
+        Commands::Outdated(args) => !args.offline,
         Commands::Doctor(_)
         | Commands::Sessions(_)
         | Commands::InternalSessionTunnel(_)
@@ -1512,6 +1513,8 @@ mod tests {
             vec!["lpm", "i", "--offline"],
             vec!["lpm", "install", "--offline", "--json"],
             vec!["lpm", "ci", "--offline"],
+            vec!["lpm", "outdated", "--offline"],
+            vec!["lpm", "outdated", "--offline", "--json"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();
             assert!(
@@ -1522,6 +1525,7 @@ mod tests {
         for args in [
             vec!["lpm", "install"],
             vec!["lpm", "ci"],
+            vec!["lpm", "outdated"],
             vec!["lpm", "store", "path"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();

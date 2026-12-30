@@ -608,7 +608,11 @@ async fn fetch_metadata_for_resolver_inner(
         let proj_info = Arc::clone(&info);
         let proj_dist_tags = dist_tags.clone();
         client.store_metadata_projection_deferred(slot, move || {
-            ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+            Some(ManifestProjection::encode(
+                &proj_info,
+                &proj_dist_tags,
+                version_count,
+            ))
         });
     }
 
@@ -750,7 +754,11 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
         let proj_info = Arc::clone(&info);
         let proj_dist_tags = dist_tags.clone();
         client.store_metadata_projection_deferred(slot, move || {
-            ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+            Some(ManifestProjection::encode(
+                &proj_info,
+                &proj_dist_tags,
+                version_count,
+            ))
         });
     }
     let mut fetched =
@@ -877,7 +885,11 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
                 let proj_info = Arc::clone(&info);
                 let proj_dist_tags = dist_tags.clone();
                 client.store_metadata_projection_deferred(slot, move || {
-                    ManifestProjection::encode(&proj_info, &proj_dist_tags, version_count)
+                    Some(ManifestProjection::encode(
+                        &proj_info,
+                        &proj_dist_tags,
+                        version_count,
+                    ))
                 });
             }
             let mut fetched =

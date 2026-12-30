@@ -25,6 +25,7 @@ pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
     inherit_workspace_root_runtimes, load_locked_runtimes_for_project,
+    prepare_runtime_with_context, try_prepare_runtime_sync_with_context,
     validate_dev_engine_runtime_constraints,
     validate_runtime_requirements_with_cache_and_root_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
@@ -72,14 +73,17 @@ pub fn try_run_multi_sync(
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
         reject_direct_hidden_scripts(scripts)?;
-        let (pkg_content, package) = read_optional_package_with_content(project_dir);
-        let (lpm_config, workspace_root) =
-            read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
+        let loaded_pkg = read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let pkg_confirmed_absent = loaded_pkg.confirmed_absent;
+        let (lpm_config, discovered_ws) =
+            read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
         let plan = prepare_single_package_task_plan_with_loaded(
             project_dir,
             scripts,
             lpm_config,
-            package.clone(),
+            package,
         )?;
         // Remote task cache requires an authenticated SessionManager and async
         // background-upload drain (`finish_background_work`); fall back before
@@ -89,26 +93,44 @@ pub fn try_run_multi_sync(
             return Ok(None);
         }
         // Refreshing injected copies installs, which runs async.
-        if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
+        if sync_injected::may_follow(
+            discovered_ws.as_ref().map(|ws| &ws.root_package),
+            &plan.task_names(),
+        ) {
             return Ok(None);
         }
         // Authorize the project folder before probing project-local `node_modules/.bin/node`
         // or running dependency freshness checks.
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        let preloaded = pkg_content.as_deref().zip(plan.package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 no_verify_deps,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+        let runtime_ctx = build_preloaded_project_context(
+            pkg_content.as_deref(),
+            plan.package.as_ref(),
+            pkg_confirmed_absent,
+            discovered_ws.as_ref(),
+            Some(plan.config.as_ref()),
+        );
+        let Some(bin_hint) =
+            try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+        else {
             return Ok(None);
         };
         on_commit()?;
@@ -149,10 +171,23 @@ pub async fn run_multi(
         return list_scripts(project_dir, json_output);
     }
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let bin_hint = prepare_runtime(project_dir, json_output).await?;
+    let loaded_pkg = read_optional_package_with_content(project_dir);
+    let pkg_content = loaded_pkg.content;
+    let package = loaded_pkg.package;
+    let (lpm_config, discovered_ws) =
+        read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
+    let runtime_ctx = build_preloaded_project_context(
+        pkg_content.as_deref(),
+        package.as_ref(),
+        loaded_pkg.confirmed_absent,
+        discovered_ws.as_ref(),
+        Some(lpm_config.as_ref()),
+    );
+    let bin_hint = prepare_runtime_with_context(project_dir, json_output, runtime_ctx).await?;
     reject_direct_hidden_scripts(scripts)?;
 
-    let plan = prepare_single_package_task_plan(project_dir, scripts)?;
+    let plan =
+        prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)?;
     let run = run_single_package_plan_sync(
         project_dir,
         scripts,
@@ -544,21 +579,91 @@ fn read_local_and_root_tasks_lpm_json_for_project(
     merge_local_and_root_tasks_lpm_json(project_dir, member_config, package)
 }
 
-/// [`read_effective_lpm_json_for_project`], and the manifest of the root of
-/// the project's workspace, which finding the tasks reads.
-fn read_effective_lpm_json_and_root(
+pub(super) struct DiscoveredWorkspaceRoot {
+    pub root: std::path::PathBuf,
+    pub root_package: lpm_workspace::PackageJson,
+    pub is_undeclared: bool,
+}
+
+impl DiscoveredWorkspaceRoot {
+    pub(super) fn as_verify_info(&self) -> crate::verify_deps::PreloadedWorkspaceInfo<'_> {
+        crate::verify_deps::PreloadedWorkspaceInfo {
+            root: &self.root,
+            root_package: &self.root_package,
+            is_undeclared: self.is_undeclared,
+        }
+    }
+}
+
+pub(super) struct LoadedOptionalPackage {
+    pub content: Option<String>,
+    pub package: Option<lpm_workspace::PackageJson>,
+    pub confirmed_absent: bool,
+}
+
+pub(super) fn build_preloaded_project_context<'a>(
+    pkg_content: Option<&'a str>,
+    package: Option<&'a lpm_workspace::PackageJson>,
+    confirmed_absent: bool,
+    discovered_ws: Option<&'a DiscoveredWorkspaceRoot>,
+    loaded_lpm_config: Option<Option<&'a lpm_runner::lpm_json::LpmJsonConfig>>,
+) -> crate::engine_check::PreloadedProjectContext<'a> {
+    let lpm_json_runtime_specs = loaded_lpm_config.map(|cfg_opt| {
+        let node = cfg_opt.and_then(|cfg| cfg.runtime.get("node").map(String::as_str));
+        let bun = cfg_opt.and_then(|cfg| cfg.runtime.get("bun").map(String::as_str));
+        (node, bun)
+    });
+    let package_content = match pkg_content {
+        Some(raw) => Some(Some(raw)),
+        None if confirmed_absent => Some(None),
+        None => None,
+    };
+    let preloaded_package = match package {
+        Some(pkg) => crate::engine_check::PreloadedPackage::Parsed(pkg),
+        None if confirmed_absent => crate::engine_check::PreloadedPackage::Absent,
+        None => crate::engine_check::PreloadedPackage::Unprobed,
+    };
+    crate::engine_check::PreloadedProjectContext {
+        package_content,
+        package: preloaded_package,
+        workspace_root: Some(discovered_ws.map(|ws| (ws.root.as_path(), &ws.root_package))),
+        lpm_json_runtime_specs,
+    }
+}
+
+pub(super) fn discover_workspace_root_for_run(
+    project_dir: &Path,
+) -> Result<Option<DiscoveredWorkspaceRoot>, LpmError> {
+    let Some((location, root_package)) =
+        lpm_workspace::find_workspace_location_with_package(project_dir).map_err(|error| {
+            LpmError::Workspace(format!("could not discover workspace: {error}"))
+        })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(DiscoveredWorkspaceRoot {
+        root: location.root,
+        root_package,
+        is_undeclared: location.undeclared_project.is_some(),
+    }))
+}
+
+/// [`read_effective_lpm_json_for_project`], and the enclosing workspace root
+/// discovery snapshot read while resolving inherited tasks.
+fn read_effective_lpm_json_and_workspace(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<
     (
         Option<lpm_runner::lpm_json::LpmJsonConfig>,
-        Option<lpm_workspace::PackageJson>,
+        Option<DiscoveredWorkspaceRoot>,
     ),
     LpmError,
 > {
     let member_config = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
-    let Some((location, root)) = lpm_workspace::find_workspace_location_with_package(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    let Some((location, root_package)) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
     else {
         return Ok((member_config, None));
     };
@@ -570,7 +675,12 @@ fn read_effective_lpm_json_and_root(
     } else {
         merged
     };
-    Ok((effective, Some(root)))
+    let discovered = DiscoveredWorkspaceRoot {
+        root: location.root,
+        root_package,
+        is_undeclared: location.undeclared_project.is_some(),
+    };
+    Ok((effective, Some(discovered)))
 }
 
 fn merge_local_and_root_tasks_lpm_json(
@@ -665,6 +775,7 @@ pub(super) fn merge_effective_lpm_json_for_project(
     }
 }
 
+#[cfg(test)]
 fn prepare_single_package_task_plan(
     project_dir: &Path,
     scripts: &[String],
@@ -682,20 +793,32 @@ fn prepare_single_package_task_plan(
     prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)
 }
 
-fn read_optional_package_with_content(
-    project_dir: &Path,
-) -> (Option<String>, Option<lpm_workspace::PackageJson>) {
+pub(super) fn read_optional_package_with_content(project_dir: &Path) -> LoadedOptionalPackage {
     let pkg_json_path = project_dir.join("package.json");
-    let Ok(content) =
-        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    else {
-        return (None, None);
-    };
-    let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
-        lpm_common::strip_utf8_bom_str(&content),
-    )
-    .ok();
-    (Some(content), parsed)
+    match lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    {
+        Ok(content) => {
+            let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
+                lpm_common::strip_utf8_bom_str(&content),
+            )
+            .ok();
+            LoadedOptionalPackage {
+                content: Some(content),
+                package: parsed,
+                confirmed_absent: false,
+            }
+        }
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => LoadedOptionalPackage {
+            content: None,
+            package: None,
+            confirmed_absent: true,
+        },
+        Err(_) => LoadedOptionalPackage {
+            content: None,
+            package: None,
+            confirmed_absent: false,
+        },
+    }
 }
 
 fn prepare_single_package_task_plan_with_config(
@@ -1110,32 +1233,47 @@ fn try_run_external_shortcut_sync_inner(
     let in_pkg_scripts = package
         .as_ref()
         .is_some_and(|pkg| pkg.scripts.contains_key(command_name));
-    let (lpm_config, workspace_root) =
-        read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
+    let (lpm_config, discovered_ws) =
+        read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
     let in_lpm_tasks = lpm_config
         .as_ref()
         .and_then(|config| config.tasks.get(command_name))
         .is_some_and(|task| task.command.is_some() || !task.depends_on.is_empty());
 
     let preloaded = pkg_content.as_deref().zip(package.as_ref());
+    let preloaded_ws = Some(
+        discovered_ws
+            .as_ref()
+            .map(DiscoveredWorkspaceRoot::as_verify_info),
+    );
+    let runtime_ctx = build_preloaded_project_context(
+        pkg_content.as_deref(),
+        package.as_ref(),
+        pkg_content.is_none(),
+        discovered_ws.as_ref(),
+        Some(lpm_config.as_ref()),
+    );
     if in_pkg_scripts || in_lpm_tasks {
         if crate::commands::remote_cache::remote_cache_requested(lpm_config.as_ref()) {
             return Ok(None);
         }
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 false,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+        let Some(bin_hint) =
+            try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+        else {
             return Ok(None);
         };
         let scripts = std::slice::from_ref(command_name);
@@ -1145,7 +1283,10 @@ fn try_run_external_shortcut_sync_inner(
             lpm_config,
             package,
         )?;
-        if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
+        if sync_injected::may_follow(
+            discovered_ws.as_ref().map(|ws| &ws.root_package),
+            &plan.task_names(),
+        ) {
             return Ok(None);
         }
         run_single_package_plan_sync(
@@ -1172,9 +1313,10 @@ fn try_run_external_shortcut_sync_inner(
             && package
                 .as_ref()
                 .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
-            && crate::verify_deps::shortcut_missing_bin_needs_install(
+            && crate::verify_deps::shortcut_missing_bin_needs_install_with_workspace(
                 project_dir,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?
         {
@@ -1186,11 +1328,12 @@ fn try_run_external_shortcut_sync_inner(
 
     crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
     if matches!(
-        crate::verify_deps::verify_deps_sync(
+        crate::verify_deps::verify_deps_sync_with_workspace(
             crate::verify_deps_config::VerifyDepsCommand::Exec,
             project_dir,
             false,
             preloaded,
+            preloaded_ws,
             lpm_registry_url,
         )?,
         crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
@@ -1198,7 +1341,9 @@ fn try_run_external_shortcut_sync_inner(
         return Ok(None);
     }
 
-    let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+    let Some(bin_hint) =
+        try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+    else {
         return Ok(None);
     };
     install_ui::phase_line(crate::install_ui::terminal_line!(

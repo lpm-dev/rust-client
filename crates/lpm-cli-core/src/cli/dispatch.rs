@@ -862,6 +862,7 @@ fn command_requests_offline(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => args.offline,
         Commands::Ci(args) => args.offline,
+        Commands::Outdated(args) => args.offline,
         _ => false,
     }
 }
@@ -1281,7 +1282,9 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         | Commands::Exec(_)
         | Commands::External(_)
         | Commands::Sessions(_)
-        | Commands::Cron(_) => true,
+        | Commands::Cron(_)
+        | Commands::Why(_) => true,
+        Commands::Graph(args) => args.query.is_none(),
         Commands::Env(args) => !commands::env::is_account_action(&args.extra),
         Commands::RunFile(args) => !args.watch,
         Commands::Run(args) => {
@@ -1418,6 +1421,53 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 Some(network_args::SessionsAction::Quit) => commands::sessions::Request::Quit,
             };
             Some(commands::sessions::run(request, cli.json))
+        }
+        Commands::Graph(args) if args.query.is_none() => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let why_path_limit = lifecycle_args::WhyPathLimitArgs {
+                limit: args.limit,
+                all_paths: args.all_paths,
+            }
+            .limit();
+            Some(commands::graph::run_local_sync(
+                &cwd,
+                args.package.as_deref(),
+                args.why.as_deref(),
+                why_path_limit,
+                args.format,
+                args.depth.map(std::num::NonZeroUsize::get),
+                args.filter.as_deref(),
+                args.prod,
+                args.dev,
+                cli.json,
+                args.no_open,
+            ))
+        }
+        Commands::Why(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            Some(commands::graph::run_local_sync(
+                &cwd,
+                None,
+                Some(args.package.as_str()),
+                args.paths.limit(),
+                commands::graph::GraphFormat::Tree,
+                args.depth.map(std::num::NonZeroUsize::get),
+                None,
+                false,
+                false,
+                cli.json,
+                false,
+            ))
         }
         Commands::Cron(args) => Some(commands::cron::run((**args).clone(), cli.json)),
         Commands::Env(args) => {
@@ -3432,6 +3482,9 @@ async fn async_main(
             let lifecycle_args::OutdatedArgs {
                 registry_only,
                 sources,
+                prefer_offline,
+                no_prefer_offline,
+                offline,
             } = args;
             let raw_cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             if sources {
@@ -3456,14 +3509,35 @@ async fn async_main(
                 }
                 let cwd = found_sources_root
                     .unwrap_or_else(|| package_root_for(&raw_cwd, cli.json));
-                commands::outdated::run_sources(&client, &cwd, cli.json).await
+                let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    offline,
+                    None,
+                )?;
+                let prefer_offline_client = eff_prefer_offline
+                    .then(|| client.clone_with_config().with_prefer_offline(true));
+                let effective_client = prefer_offline_client.as_ref().unwrap_or(&client);
+                commands::outdated::run_sources(effective_client, &cwd, cli.json).await
             } else {
                 let cwd = package_root_for(&raw_cwd, cli.json);
+                let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    offline,
+                    None,
+                )?;
+                let prefer_offline_client = eff_prefer_offline
+                    .then(|| client.clone_with_config().with_prefer_offline(true));
+                let effective_client = prefer_offline_client.as_ref().unwrap_or(&client);
                 commands::outdated::run(
-                    &client,
+                    effective_client,
                     &cwd,
                     cli.json,
                     matches!(registry_only, OutdatedRegistryScope::All),
+                    offline,
                 )
                 .await
             }
@@ -6270,6 +6344,83 @@ mod update_check_dispatch_tests {
             }
             super::SyncDispatch::Handled(_) => panic!("env pull must fall back to async"),
         }
+    }
+
+    #[test]
+    fn graph_with_query_selector_continues_async() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::graph_with_query_selector_continues_async",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), true);
+
+        let cli = crate::Cli::try_parse_from(["lpm", "graph", "--query", ":root"]).unwrap();
+        match super::try_run_sync_command(cli) {
+            super::SyncDispatch::ContinueAsync(_, pending) => assert!(pending.is_none()),
+            super::SyncDispatch::Handled(_) => {
+                panic!("graph --query must continue to the async path")
+            }
+        }
+    }
+
+    #[test]
+    fn local_graph_and_why_dispatch_synchronously() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::local_graph_and_why_dispatch_synchronously",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), true);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"sync-graph-test","version":"1.0.0","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let alpha_id = lpm_common::PackageInstanceId::derive(
+            "alpha",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "alpha",
+        );
+        lockfile.packages.push(lpm_lockfile::LockedPackage {
+            instance_id: Some(alpha_id),
+            name: "alpha".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            integrity: None,
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "alpha".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(alpha_id),
+                package: "alpha".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("registry+https://registry.npmjs.org".to_string()),
+            },
+        );
+        lockfile
+            .write_to_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+        let graph_cli = crate::Cli::try_parse_from(["lpm", "graph", "--format", "stats"]).unwrap();
+        let graph_dispatch = super::try_run_sync_command(graph_cli);
+        let why_cli = crate::Cli::try_parse_from(["lpm", "why", "alpha"]).unwrap();
+        let why_dispatch = super::try_run_sync_command(why_cli);
+        std::env::set_current_dir(prev_cwd).unwrap();
+
+        assert!(matches!(
+            graph_dispatch,
+            super::SyncDispatch::Handled(Ok(()))
+        ));
+        assert!(matches!(why_dispatch, super::SyncDispatch::Handled(Ok(()))));
     }
 
     #[test]

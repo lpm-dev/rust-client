@@ -122,19 +122,135 @@ async fn refreshing_freshness_keeps_the_projection_bound() {
 
 #[tokio::test]
 async fn invalidating_an_entry_removes_its_projection() {
+    #[derive(Debug)]
+    struct ResolverTestProjection;
+    impl MetadataProjection for ResolverTestProjection {
+        const FORMAT: &'static str = "lpm-resolver-manifest/test/8";
+        type Query = ();
+        fn decode(_: &[u8]) -> Option<Self> {
+            Some(Self)
+        }
+    }
+
+    #[derive(Debug)]
+    struct OutdatedTestProjection;
+    impl MetadataProjection for OutdatedTestProjection {
+        const FORMAT: &'static str = "outdated-versions/1";
+        type Query = ();
+        fn decode(_: &[u8]) -> Option<Self> {
+            Some(Self)
+        }
+    }
+
     let (mut client, _cache) = client_with_temp_cache();
     client.synchronous_cache_writes = true;
-    let slot = written_slot(&client, "entry", &test_metadata("pkg"));
-    client.store_metadata_projection(slot, b"projected".to_vec());
-    let projection = client
-        .cache_path("entry")
-        .unwrap()
-        .with_extension("projection");
-    assert!(projection.exists());
+
+    let write = client
+        .write_metadata_cache_entry(
+            "entry",
+            &test_metadata("pkg"),
+            None,
+            MetadataCacheDirective::Unspecified,
+        )
+        .and_then(|w| w.source)
+        .expect("projection source");
+    let resolver_slot = write
+        .clone()
+        .slot::<ResolverTestProjection>(ProjectionFacts {
+            versions_complete: true,
+            latest: None,
+            covered_ranges: Vec::new(),
+        })
+        .unwrap();
+    let outdated_slot = write
+        .clone()
+        .slot::<OutdatedTestProjection>(ProjectionFacts {
+            versions_complete: true,
+            latest: None,
+            covered_ranges: Vec::new(),
+        })
+        .unwrap();
+    let label_slot = write
+        .slot::<Label>(ProjectionFacts {
+            versions_complete: true,
+            latest: None,
+            covered_ranges: Vec::new(),
+        })
+        .unwrap();
+
+    client.store_metadata_projection(resolver_slot, b"resolver".to_vec());
+    client.store_metadata_projection(outdated_slot, b"outdated".to_vec());
+    client.store_metadata_projection(label_slot, b"projected".to_vec());
+
+    let entry = client.cache_path("entry").unwrap();
+    let resolver_proj = crate::client::projection::projection_path_for_format(
+        &entry,
+        ResolverTestProjection::FORMAT,
+    );
+    let outdated_proj = crate::client::projection::projection_path_for_format(
+        &entry,
+        OutdatedTestProjection::FORMAT,
+    );
+    let label_proj = crate::client::projection::projection_path_for_format(&entry, Label::FORMAT);
+    assert!(resolver_proj.exists());
+    assert!(outdated_proj.exists());
+    assert!(label_proj.exists());
 
     client.invalidate_metadata_cache_key("entry");
 
-    assert!(!projection.exists());
+    assert!(!resolver_proj.exists());
+    assert!(!outdated_proj.exists());
+    assert!(!label_proj.exists());
+
+    // Also verify `Cache-Control: no-store` deletes both resolver and
+    // format-suffixed projections in O(1).
+    let write2 = client
+        .write_metadata_cache_entry(
+            "entry",
+            &test_metadata("pkg"),
+            None,
+            MetadataCacheDirective::Unspecified,
+        )
+        .and_then(|w| w.source)
+        .expect("projection source 2");
+    client.store_metadata_projection(
+        write2
+            .clone()
+            .slot::<ResolverTestProjection>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap(),
+        b"resolver-2".to_vec(),
+    );
+    client.store_metadata_projection(
+        write2
+            .slot::<OutdatedTestProjection>(ProjectionFacts {
+                versions_complete: true,
+                latest: None,
+                covered_ranges: Vec::new(),
+            })
+            .unwrap(),
+        b"outdated-2".to_vec(),
+    );
+    assert!(resolver_proj.exists());
+    assert!(outdated_proj.exists());
+
+    let _ = client
+        .write_metadata_cache_entry_async(
+            "entry",
+            test_metadata("pkg"),
+            None,
+            MetadataCacheDirective::NoStore,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(!entry.exists());
+    assert!(!resolver_proj.exists());
+    assert!(!outdated_proj.exists());
 }
 
 #[tokio::test]

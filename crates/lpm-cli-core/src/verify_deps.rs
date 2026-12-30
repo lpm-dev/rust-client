@@ -958,12 +958,23 @@ pub(crate) fn resolve_workspace_ownership(
     }
 }
 
+/// Pre-resolved workspace discovery result passed from callers that already
+/// probed workspace ownership (such as `lpm run`), avoiding a second ancestor
+/// walk for `pnpm-workspace.yaml` and root `package.json`.
+#[derive(Clone, Copy)]
+pub(crate) struct PreloadedWorkspaceInfo<'a> {
+    pub root: &'a Path,
+    pub root_package: &'a PackageJson,
+    pub is_undeclared: bool,
+}
+
 fn evaluate_freshness(
     command: VerifyDepsCommand,
     project_dir: &Path,
     workspace_wide: bool,
     no_verify_deps: bool,
     preloaded: Option<(&str, &PackageJson)>,
+    preloaded_workspace: Option<Option<PreloadedWorkspaceInfo<'_>>>,
     lpm_registry_url: Option<&str>,
 ) -> Result<FreshnessDecision, LpmError> {
     if running_inside_install_lifecycle() {
@@ -971,8 +982,25 @@ fn evaluate_freshness(
     }
 
     if no_verify_deps {
-        let effective_dir = find_bounded_project_root(project_dir);
-        let (ws_root, _) = resolve_workspace_ownership(&effective_dir, workspace_wide);
+        let effective_dir = if preloaded.is_some() {
+            project_dir.to_path_buf()
+        } else {
+            find_bounded_project_root(project_dir)
+        };
+        let usable_workspace = preloaded_workspace.filter(|_| effective_dir == project_dir);
+        let (ws_root, _) = match usable_workspace {
+            Some(Some(info)) => {
+                if !workspace_root_respects_home_boundary(&effective_dir, info.root)
+                    || (!workspace_wide && info.is_undeclared)
+                {
+                    (None, None)
+                } else {
+                    (Some(info.root.to_path_buf()), None)
+                }
+            }
+            Some(None) => (None, None),
+            None => resolve_workspace_ownership(&effective_dir, workspace_wide),
+        };
         let (skip_scope, skip_ws_wide) = if workspace_wide {
             (
                 ws_root.as_deref().unwrap_or(&effective_dir),
@@ -996,8 +1024,23 @@ fn evaluate_freshness(
         find_bounded_project_root(project_dir)
     };
 
-    let (workspace_root, workspace_root_pkg) =
-        resolve_workspace_ownership(&effective_project_dir, workspace_wide);
+    let usable_workspace = preloaded_workspace.filter(|_| effective_project_dir == project_dir);
+    let (workspace_root, workspace_root_pkg) = match usable_workspace {
+        Some(Some(info)) => {
+            if !workspace_root_respects_home_boundary(&effective_project_dir, info.root)
+                || (!workspace_wide && info.is_undeclared)
+            {
+                (None, None)
+            } else {
+                (
+                    Some(info.root.to_path_buf()),
+                    Some(info.root_package.clone()),
+                )
+            }
+        }
+        Some(None) => (None, None),
+        None => resolve_workspace_ownership(&effective_project_dir, workspace_wide),
+    };
 
     let recorded_outcome = recorded_outcome_for_project(
         &effective_project_dir,
@@ -1524,12 +1567,31 @@ pub(crate) fn verify_deps_sync(
     preloaded: Option<(&str, &PackageJson)>,
     lpm_registry_url: Option<&str>,
 ) -> Result<VerifyDepsSyncOutcome, LpmError> {
+    verify_deps_sync_with_workspace(
+        command,
+        project_dir,
+        no_verify_deps,
+        preloaded,
+        None,
+        lpm_registry_url,
+    )
+}
+
+pub(crate) fn verify_deps_sync_with_workspace(
+    command: VerifyDepsCommand,
+    project_dir: &Path,
+    no_verify_deps: bool,
+    preloaded: Option<(&str, &PackageJson)>,
+    preloaded_workspace: Option<Option<PreloadedWorkspaceInfo<'_>>>,
+    lpm_registry_url: Option<&str>,
+) -> Result<VerifyDepsSyncOutcome, LpmError> {
     match evaluate_freshness(
         command,
         project_dir,
         false,
         no_verify_deps,
         preloaded,
+        preloaded_workspace,
         lpm_registry_url,
     )? {
         FreshnessDecision::Skip | FreshnessDecision::AlreadyVerified => {
@@ -1576,9 +1638,24 @@ pub(crate) fn verify_deps_sync(
 /// Returns `true` when an external shortcut with a not-yet-installed local
 /// binary should fall back to async verification (`install` or `prompt` mode
 /// with stale dependencies) before reporting the binary missing.
+#[cfg(test)]
 pub(crate) fn shortcut_missing_bin_needs_install(
     project_dir: &Path,
     preloaded: Option<(&str, &PackageJson)>,
+    lpm_registry_url: Option<&str>,
+) -> Result<bool, LpmError> {
+    shortcut_missing_bin_needs_install_with_workspace(
+        project_dir,
+        preloaded,
+        None,
+        lpm_registry_url,
+    )
+}
+
+pub(crate) fn shortcut_missing_bin_needs_install_with_workspace(
+    project_dir: &Path,
+    preloaded: Option<(&str, &PackageJson)>,
+    preloaded_workspace: Option<Option<PreloadedWorkspaceInfo<'_>>>,
     lpm_registry_url: Option<&str>,
 ) -> Result<bool, LpmError> {
     Ok(matches!(
@@ -1588,6 +1665,7 @@ pub(crate) fn shortcut_missing_bin_needs_install(
             false,
             false,
             preloaded,
+            preloaded_workspace,
             lpm_registry_url,
         )?,
         FreshnessDecision::Stale {
@@ -1610,6 +1688,7 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
         project_dir,
         false,
         false,
+        None,
         None,
         Some(client.base_url()),
     )?;
@@ -1659,6 +1738,7 @@ pub(crate) async fn verify_deps_async(
         project_dir,
         workspace_wide,
         no_verify_deps,
+        None,
         None,
         Some(client.base_url()),
     )? {
@@ -4593,6 +4673,80 @@ mod tests {
             recorded_outcome_for_project(project.path(), None, false),
             None,
             "revoked/invalid security state must not record a Fresh verified marker"
+        );
+    }
+
+    #[test]
+    fn subdir_invocation_with_preloaded_workspace_still_resolves_project_root_and_enforces_verify_deps()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("LPM_VERIFY_DEPS_BEFORE_RUN", std::ffi::OsString::new()),
+            ("LPM_DEPS_VERIFIED", std::ffi::OsString::new()),
+        ]);
+        lpm_runner::script::clear_verified_deps_marker();
+
+        // 1. Standalone project invoked from `src/` with `preloaded = None` and
+        //    `preloaded_workspace = Some(None)` (exact shape of `lpm exec` / `lpm <file>` / `lpm <bin>`).
+        let standalone = tempfile::tempdir().unwrap();
+        std::fs::write(
+            standalone.path().join("package.json"),
+            r#"{"name":"subdir-standalone","version":"1.0.0","dependencies":{"alpha":"^1.0.0"},"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+        )
+        .unwrap();
+        let subdir = standalone.path().join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let err = verify_deps_sync_with_workspace(
+            VerifyDepsCommand::Exec,
+            &subdir,
+            false,
+            None,
+            Some(None),
+            None,
+        )
+        .expect_err("stale standalone project invoked from subdir must fail under error mode");
+        assert!(
+            err.to_string().contains("dependencies are out of date"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Workspace member invoked from `packages/app/src/` with `preloaded = None`
+        //    and `preloaded_workspace = Some(Some(ws_info))`.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+        )
+        .unwrap();
+        let member = ws.path().join("packages").join("app");
+        let member_src = member.join("src");
+        std::fs::create_dir_all(&member_src).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let root_pkg = lpm_workspace::read_package_json(&ws.path().join("package.json")).unwrap();
+        let ws_info = PreloadedWorkspaceInfo {
+            root: ws.path(),
+            root_package: &root_pkg,
+            is_undeclared: false,
+        };
+
+        let ws_err = verify_deps_sync_with_workspace(
+            VerifyDepsCommand::Run,
+            &member_src,
+            false,
+            None,
+            Some(Some(ws_info)),
+            None,
+        )
+        .expect_err("stale workspace member invoked from subdir must fail under error mode");
+        assert!(
+            ws_err.to_string().contains("dependencies are out of date"),
+            "unexpected error: {ws_err}"
         );
     }
 }

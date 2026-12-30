@@ -37,6 +37,62 @@ impl ValidatedLockfile {
 
 impl Lockfile {
     /// Locate the physical lockfile path owning `project_dir` using the same
+    /// ancestor/workspace-importer precedence as [`Self::locate_for_project`],
+    /// returning a local lockfile path directly without reading or parsing it
+    /// when no ancestor lockfile owns this project.
+    pub fn locate_path_for_project(project_dir: &Path) -> Result<PathBuf, LockfileError> {
+        let project_root = project_view_root(project_dir);
+        let local_path = project_root.join(LOCKFILE_NAME);
+        let local_exists = local_path.exists();
+        for root in project_root.ancestors().skip(1) {
+            let path = root.join(LOCKFILE_NAME);
+            if !path.exists() {
+                continue;
+            }
+            let relative = project_root.strip_prefix(root).map_err(|error| {
+                LockfileError::Io(format!(
+                    "failed to derive importer path below {}: {error}",
+                    root.display()
+                ))
+            })?;
+            let Some(importer) = importer_path(relative) else {
+                continue;
+            };
+            let lockfile = match Lockfile::read_shared(&path) {
+                Ok(lockfile) => lockfile,
+                Err(error) => {
+                    if local_exists {
+                        let is_member =
+                            lpm_workspace::workspace_declares_member(root, project_root).map_err(
+                                |error| {
+                                    LockfileError::Io(format!(
+                                        "failed to determine workspace ownership for {}: {error}",
+                                        project_root.display()
+                                    ))
+                                },
+                            )?;
+                        if !is_member {
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            if lockfile.importers.contains_key(&importer) {
+                return Ok(path);
+            }
+        }
+        if local_exists {
+            Ok(local_path)
+        } else {
+            Err(LockfileError::NotFound(format!(
+                "no {LOCKFILE_NAME} found for {}",
+                project_root.display()
+            )))
+        }
+    }
+
+    /// Locate the physical lockfile path owning `project_dir` using the same
     /// ancestor/workspace-importer precedence as [`Self::read_for_project`],
     /// without cloning or projecting the parsed lockfile.
     pub fn locate_for_project(project_dir: &Path) -> Result<PathBuf, LockfileError> {
@@ -216,64 +272,7 @@ impl Lockfile {
                 project_root.display()
             )));
         };
-        let mut section = String::new();
-        let mut in_runtimes = false;
-        let mut seen_any_table = false;
-        let mut saw_non_canonical = false;
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('[') {
-                seen_any_table = true;
-                let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
-                let inner = header
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .map(str::trim);
-                in_runtimes =
-                    inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
-                if !in_runtimes {
-                    let raw_first_seg = inner
-                        .map(|key| key.trim_start_matches('[').trim())
-                        .and_then(|key| key.split(['.', ' ', '\t', ']']).next())
-                        .unwrap_or("");
-                    if raw_first_seg.contains('\\')
-                        || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
-                    {
-                        saw_non_canonical = true;
-                    }
-                }
-            } else if !seen_any_table && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                let raw_first_seg = trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
-                if raw_first_seg.contains('\\')
-                    || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
-                {
-                    saw_non_canonical = true;
-                }
-            }
-            if in_runtimes {
-                section.push_str(line);
-                section.push('\n');
-            }
-        }
-        if section.is_empty() && !saw_non_canonical {
-            return Ok(crate::LockfileRuntimes::new());
-        }
-        #[derive(serde::Deserialize)]
-        struct RuntimesSection {
-            #[serde(default)]
-            runtimes: crate::LockfileRuntimes,
-        }
-        if !section.is_empty()
-            && !saw_non_canonical
-            && let Ok(parsed) = toml::from_str::<RuntimesSection>(&section)
-        {
-            return Ok(parsed.runtimes);
-        }
-        // Handles non-canonical or mixed valid TOML spellings such as
-        // `["runtimes".node.checksums]`, `["runt\u0069mes".node.checksums]`, or
-        // dotted `runtimes.node.version = ...` without re-reading disk.
-        let shared = Self::from_toml_shared(&content)?;
-        Ok(shared.runtimes.clone())
+        extract_runtimes_from_lockfile_content(&content)
     }
 
     /// Read only the target project's lockfile view along with its owning
@@ -893,9 +892,147 @@ fn importer_path(relative: &Path) -> Option<String> {
     (!importer.is_empty()).then_some(importer)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimesFastScan {
+    None,
+    FromOffset(usize),
+    FullScan,
+}
+
+fn has_hex_digits(bytes: &[u8], start: usize, count: usize) -> bool {
+    bytes
+        .get(start..start + count)
+        .is_some_and(|slice| slice.iter().all(u8::is_ascii_hexdigit))
+}
+
+fn scan_runtimes_fast_start(content: &str) -> RuntimesFastScan {
+    let bytes = content.as_bytes();
+    let mut pos = 0;
+    let mut first_runtimes: Option<usize> = None;
+    while let Some(rel) = content[pos..].find('\\') {
+        if first_runtimes.is_none()
+            && let Some(found) = content[pos..pos + rel].find("runtimes")
+        {
+            first_runtimes = Some(pos + found);
+        }
+        let next_idx = pos + rel + 1;
+        match bytes.get(next_idx) {
+            Some(b'\\') => pos = next_idx + 1,
+            Some(b'u') if has_hex_digits(bytes, next_idx + 1, 4) => {
+                return RuntimesFastScan::FullScan;
+            }
+            Some(b'U') if has_hex_digits(bytes, next_idx + 1, 8) => {
+                return RuntimesFastScan::FullScan;
+            }
+            Some(b'x') if has_hex_digits(bytes, next_idx + 1, 2) => {
+                return RuntimesFastScan::FullScan;
+            }
+            // Advance only past the ASCII `\` so a following multibyte UTF-8
+            // scalar (e.g. `'file:..\Émile\pkg'` or `# C:\用户`) is never split.
+            Some(_) => pos = next_idx,
+            None => {
+                pos = next_idx;
+                break;
+            }
+        }
+    }
+    if first_runtimes.is_none()
+        && let Some(found) = content[pos..].find("runtimes")
+    {
+        first_runtimes = Some(pos + found);
+    }
+    match first_runtimes {
+        Some(offset) => RuntimesFastScan::FromOffset(offset),
+        None => RuntimesFastScan::None,
+    }
+}
+
+fn has_table_header_before(prefix: &str) -> bool {
+    prefix.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('[')
+    })
+}
+
+fn extract_runtimes_from_lockfile_content(
+    content: &str,
+) -> Result<crate::LockfileRuntimes, LockfileError> {
+    let (scan_slice, initial_seen_any_table) = match scan_runtimes_fast_start(content) {
+        RuntimesFastScan::None => return Ok(crate::LockfileRuntimes::new()),
+        RuntimesFastScan::FromOffset(first_pos) => {
+            let line_start = content[..first_pos].rfind('\n').map_or(0, |idx| idx + 1);
+            let seen_table = has_table_header_before(&content[..line_start]);
+            (&content[line_start..], seen_table)
+        }
+        RuntimesFastScan::FullScan => (content, false),
+    };
+
+    let mut section = String::new();
+    let mut in_runtimes = false;
+    let mut seen_any_table = initial_seen_any_table;
+    let mut saw_non_canonical = false;
+    for line in scan_slice.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            seen_any_table = true;
+            let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
+            let inner = header
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .map(str::trim);
+            in_runtimes =
+                inner.is_some_and(|key| key == "runtimes" || key.starts_with("runtimes."));
+            if !in_runtimes {
+                let raw_first_seg = inner
+                    .map(|key| key.trim_start_matches('[').trim())
+                    .and_then(|key| key.split(['.', ' ', '\t', ']']).next())
+                    .unwrap_or("");
+                if raw_first_seg.contains('\\')
+                    || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+                {
+                    saw_non_canonical = true;
+                }
+            }
+        } else if !seen_any_table && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let raw_first_seg = trimmed.split(['=', '.', ' ', '\t']).next().unwrap_or("");
+            if raw_first_seg.contains('\\') || raw_first_seg.trim_matches(['"', '\'']) == "runtimes"
+            {
+                saw_non_canonical = true;
+            }
+        }
+        if in_runtimes {
+            section.push_str(line);
+            section.push('\n');
+        }
+    }
+    if section.is_empty() && !saw_non_canonical {
+        return Ok(crate::LockfileRuntimes::new());
+    }
+    #[derive(serde::Deserialize)]
+    struct RuntimesSection {
+        #[serde(default)]
+        runtimes: crate::LockfileRuntimes,
+    }
+    if !section.is_empty()
+        && !saw_non_canonical
+        && let Ok(parsed) = toml::from_str::<RuntimesSection>(&section)
+    {
+        return Ok(parsed.runtimes);
+    }
+    // Handles non-canonical or mixed valid TOML spellings such as
+    // `["runtimes".node.checksums]`, `["runt\u0069mes".node.checksums]`, or
+    // dotted `runtimes.node.version = ...` without re-reading disk.
+    let shared = Lockfile::from_toml_shared(content)?;
+    Ok(shared.runtimes.clone())
+}
+
 #[cfg(test)]
 mod header_tests {
-    use super::lockfile_version_from_header;
+    use super::{
+        RuntimesFastScan, extract_runtimes_from_lockfile_content, lockfile_version_from_header,
+        scan_runtimes_fast_start,
+    };
+    use crate::{LOCKFILE_NAME, Lockfile};
 
     #[test]
     fn lockfile_version_from_header_handles_workspace_packages_empty_prefix() {
@@ -907,5 +1044,200 @@ mod header_tests {
 
         let non_empty = "packages = [\"foo\"]\n[metadata]\nlockfile-version = 11\n";
         assert_eq!(lockfile_version_from_header(non_empty), None);
+    }
+
+    #[test]
+    fn extract_runtimes_fast_path_handles_absent_trailing_and_escaped_tables() {
+        let without_runtimes = "[metadata]\nlockfile-version = 15\n\n[[packages]]\nname = \"a\"\nversion = \"1.0.0\"\n";
+        assert!(
+            extract_runtimes_from_lockfile_content(without_runtimes)
+                .unwrap()
+                .is_empty()
+        );
+
+        let with_trailing_runtimes =
+            format!("{without_runtimes}\n[runtimes.node]\nversion = \"22.12.0\"\n");
+        let parsed = extract_runtimes_from_lockfile_content(&with_trailing_runtimes).unwrap();
+        assert_eq!(
+            parsed.get("node").map(|pin| pin.version.as_str()),
+            Some("22.12.0")
+        );
+
+        let with_escaped_runtimes = "[metadata]\nlockfile-version = 15\n\n[\"runt\\u0069mes\".node]\nversion = \"20.18.0\"\n";
+        let escaped = extract_runtimes_from_lockfile_content(with_escaped_runtimes).unwrap();
+        assert_eq!(
+            escaped.get("node").map(|pin| pin.version.as_str()),
+            Some("20.18.0")
+        );
+    }
+
+    #[test]
+    fn locate_path_for_project_returns_local_lockfile_without_parsing_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(LOCKFILE_NAME);
+        std::fs::write(&lock_path, "this is intentionally not valid toml [[[").unwrap();
+
+        let located = Lockfile::locate_path_for_project(dir.path()).unwrap();
+        assert_eq!(located, lock_path);
+        assert!(
+            Lockfile::locate_for_project(dir.path()).is_err(),
+            "locate_for_project must still validate lockfile content"
+        );
+    }
+
+    #[test]
+    fn windows_escaped_backslash_paths_stay_on_runtimes_fast_path_while_unicode_escapes_scan_full()
+    {
+        let windows_path_lock = "[metadata]\nlockfile-version = 15\n\n[[packages]]\nname = \"local-pkg\"\nversion = \"1.0.0\"\nsource = \"directory+C:\\\\Users\\\\dev\\\\pkg\"\n";
+        assert_eq!(
+            scan_runtimes_fast_start(windows_path_lock),
+            RuntimesFastScan::None
+        );
+        assert!(
+            extract_runtimes_from_lockfile_content(windows_path_lock)
+                .unwrap()
+                .is_empty()
+        );
+
+        let unicode_escaped_runtimes = "[metadata]\nlockfile-version = 15\n\n[\"\\u0072untimes\".node]\nversion = \"22.1.0\"\n";
+        assert_eq!(
+            scan_runtimes_fast_start(unicode_escaped_runtimes),
+            RuntimesFastScan::FullScan
+        );
+        let parsed = extract_runtimes_from_lockfile_content(unicode_escaped_runtimes).unwrap();
+        assert_eq!(
+            parsed.get("node").map(|pin| pin.version.as_str()),
+            Some("22.1.0")
+        );
+    }
+
+    #[test]
+    fn serialized_lockfile_windows_literal_and_multibyte_utf8_backslash_paths_stay_on_fast_path() {
+        let mut lockfile = Lockfile::new();
+        let emile_id = lpm_common::PackageInstanceId::derive(
+            "emile-pkg",
+            "1.0.0",
+            r"directory+..\Émile\pkg",
+            "root/emile-pkg",
+        );
+        let win_id = lpm_common::PackageInstanceId::derive(
+            "win-pkg",
+            "1.0.0",
+            r"directory+C:\Users\dev\pkg",
+            "root/win-pkg",
+        );
+        lockfile.packages.push(crate::LockedPackage {
+            instance_id: Some(emile_id),
+            name: "emile-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(r"directory+..\Émile\pkg".to_string()),
+            manifest_fingerprint: Some(format!("sha256-{}", "a".repeat(64))),
+            ..Default::default()
+        });
+        lockfile.packages.push(crate::LockedPackage {
+            instance_id: Some(win_id),
+            name: "win-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(r"directory+C:\Users\dev\pkg".to_string()),
+            manifest_fingerprint: Some(format!("sha256-{}", "b".repeat(64))),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "emile-pkg".to_string(),
+            crate::LockedRootResolution {
+                package: "emile-pkg".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(r"directory+..\Émile\pkg".to_string()),
+                instance_id: Some(emile_id),
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "win-pkg".to_string(),
+            crate::LockedRootResolution {
+                package: "win-pkg".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(r"directory+C:\Users\dev\pkg".to_string()),
+                instance_id: Some(win_id),
+            },
+        );
+
+        let toml_text = lockfile.to_toml().expect("serialize standalone lockfile");
+        assert!(
+            toml_text.contains(r"'directory+..\Émile\pkg'")
+                || toml_text.contains(r"directory+..\Émile\pkg")
+        );
+        assert!(
+            toml_text.contains(r"'directory+C:\Users\dev\pkg'")
+                || toml_text.contains(r"directory+C:\Users\dev\pkg")
+        );
+        assert_eq!(scan_runtimes_fast_start(&toml_text), RuntimesFastScan::None);
+        assert!(
+            extract_runtimes_from_lockfile_content(&toml_text)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Also serialize a lockfile carrying `'file:..\Émile\pkg'` in an
+        // importer's dependencies map via `Lockfile::to_toml()`.
+        let mut ws_lockfile = Lockfile::new();
+        let emile_pkg = lockfile.packages[0].clone();
+        let emile_key = crate::model::workspace_package_id_for_test(
+            &emile_pkg,
+            ws_lockfile.metadata.lockfile_version,
+        );
+        ws_lockfile
+            .workspace_packages
+            .insert(emile_key.clone(), emile_pkg);
+        let mut importer = crate::ImporterSnapshot::default();
+        importer
+            .dependencies
+            .insert("emile-pkg".to_string(), r"file:..\Émile\pkg".to_string());
+        importer.locked_packages.push(emile_key);
+        importer.root_resolutions.insert(
+            "emile-pkg".to_string(),
+            crate::LockedRootResolution {
+                package: "emile-pkg".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(r"directory+..\Émile\pkg".to_string()),
+                instance_id: Some(emile_id),
+            },
+        );
+        ws_lockfile.importers.insert(".".to_string(), importer);
+        let ws_toml = ws_lockfile.to_toml().expect("serialize workspace lockfile");
+        assert!(ws_toml.contains(r"'file:..\Émile\pkg'") || ws_toml.contains(r"file:..\Émile\pkg"));
+        assert_eq!(scan_runtimes_fast_start(&ws_toml), RuntimesFastScan::None);
+        assert!(
+            extract_runtimes_from_lockfile_content(&ws_toml)
+                .unwrap()
+                .is_empty()
+        );
+
+        let comment_utf8 = format!("# C:\\用户\\project\n{toml_text}");
+        assert_eq!(
+            scan_runtimes_fast_start(&comment_utf8),
+            RuntimesFastScan::None
+        );
+        assert!(
+            extract_runtimes_from_lockfile_content(&comment_utf8)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Windows paths like `C:\ubuntu` or `C:\xampp` start with `\u`/`\x`
+        // followed by a hex digit (`b`/`a`), but do NOT have a full 4/8/2-digit
+        // hex escape sequence and therefore stay on the fast path.
+        let windows_hex_prefix_paths = "[metadata]\nlockfile-version = 15\n\n[[packages]]\nname = \"u-pkg\"\nversion = \"1.0.0\"\nsource = 'directory+C:\\ubuntu\\pkg'\n\n[[packages]]\nname = \"x-pkg\"\nversion = \"1.0.0\"\nsource = 'directory+C:\\xampp\\pkg'\n";
+        assert_eq!(
+            scan_runtimes_fast_start(windows_hex_prefix_paths),
+            RuntimesFastScan::None
+        );
+        assert_eq!(
+            scan_runtimes_fast_start("[\"\\U00000072untimes\".node]\nversion = \"22.1.0\"\n"),
+            RuntimesFastScan::FullScan
+        );
+        assert_eq!(
+            scan_runtimes_fast_start("[\"\\x72untimes\".node]\nversion = \"22.1.0\"\n"),
+            RuntimesFastScan::FullScan
+        );
     }
 }

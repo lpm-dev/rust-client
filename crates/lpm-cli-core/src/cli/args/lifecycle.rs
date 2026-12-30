@@ -779,8 +779,20 @@ pub(crate) struct OutdatedArgs {
     pub(crate) registry_only: OutdatedRegistryScope,
 
     /// Check tracked source packages and shadcn items in `lpm-sources.json` for upstream updates.
-    #[arg(long, conflicts_with = "registry_only")]
+    #[arg(long, conflicts_with_all = ["registry_only", "offline"])]
     pub(crate) sources: bool,
+
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with_all = ["no_prefer_offline", "offline"])]
+    pub(crate) prefer_offline: bool,
+
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with_all = ["prefer_offline", "offline"])]
+    pub(crate) no_prefer_offline: bool,
+
+    /// Use cached registry metadata only without making network requests (run `lpm outdated` online first to populate the cache).
+    #[arg(long, conflicts_with_all = ["prefer_offline", "no_prefer_offline", "sources"])]
+    pub(crate) offline: bool,
 }
 
 #[derive(Args)]

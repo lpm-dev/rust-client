@@ -1688,6 +1688,29 @@ impl RegistryClient {
         })
     }
 
+    /// Read cached release timestamps (`time` map) without issuing a network
+    /// request. Consults route-specific release-time cache keys and honors the
+    /// client's configured `--prefer-offline` / offline staleness window.
+    pub fn cached_release_times<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<ReleaseTimeMetadata>> {
+        Box::pin(async move {
+            let key = match route {
+                crate::UpstreamRoute::LpmWorker => {
+                    self.npm_worker_release_times_cache_key(name).ok()?
+                }
+                crate::UpstreamRoute::NpmDirect => self.npm_direct_release_times_cache_key(name),
+                crate::UpstreamRoute::Custom { .. } => return None,
+            };
+            let (cached, _etag) = self
+                .read_metadata_cache_as_async::<ReleaseTimeMetadata>(&key)
+                .await?;
+            (cached.matches_package(name) && !cached.time.is_empty()).then_some(cached)
+        })
+    }
+
     /// Read only the `dist-tags` and per-version `os`/`cpu`/`libc` fields of a
     /// cached packument without decoding full `PackageMetadata`.
     pub fn cached_platform_metadata<'fut>(
@@ -4266,9 +4289,18 @@ fn remove_metadata_cache_files_locked(
     if mutation.published_revision.load(Ordering::Acquire) > revision {
         return;
     }
-    state.pending_projection = None;
-    mutation.projection_revision.fetch_add(1, Ordering::AcqRel);
-    for path in [path.to_path_buf(), projection_path(path)] {
+    state.pending_projections.clear();
+    mutation
+        .projection_invalidation_epoch
+        .fetch_add(1, Ordering::AcqRel);
+    let mut paths_to_remove = vec![path.to_path_buf(), projection_path(path)];
+    for &format in super::projection::KNOWN_SUFFIXED_PROJECTION_FORMATS {
+        paths_to_remove.push(super::projection::projection_path_for_format(path, format));
+    }
+    for format in super::projection::extra_written_projection_formats() {
+        paths_to_remove.push(super::projection::projection_path_for_format(path, format));
+    }
+    for path in paths_to_remove {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -4313,13 +4345,9 @@ impl Drop for PreparedMetadataCacheWrite {
             self.mutation
                 .completed_content_revision
                 .fetch_max(self.content_revision, Ordering::AcqRel);
-            if state
-                .pending_projection
-                .as_ref()
-                .is_some_and(|pending| pending.packument_revision <= self.revision)
-            {
-                state.pending_projection = None;
-            }
+            state
+                .pending_projections
+                .retain(|_, pending| pending.packument_revision > self.revision);
         } else {
             self.mutation
                 .completed_revision
@@ -4364,15 +4392,18 @@ fn finish_metadata_cache_write(
         .mutation
         .completed_content_revision
         .fetch_max(prepared.content_revision, Ordering::AcqRel);
-    let pending_projection = if state
-        .pending_projection
-        .as_ref()
-        .is_some_and(|pending| pending.packument_revision <= prepared.revision)
-    {
-        state.pending_projection.take()
-    } else {
-        None
-    };
+    let ready_formats: Vec<&'static str> = state
+        .pending_projections
+        .iter()
+        .filter(|(_, pending)| pending.packument_revision <= prepared.revision)
+        .map(|(&format, _)| format)
+        .collect();
+    let mut pending_projections = Vec::with_capacity(ready_formats.len());
+    for format in ready_formats {
+        if let Some(pending) = state.pending_projections.remove(format) {
+            pending_projections.push(pending);
+        }
+    }
     if prepared.mutation.revision.load(Ordering::Acquire) == prepared.revision
         && prepared
             .history_guard
@@ -4385,21 +4416,22 @@ fn finish_metadata_cache_write(
                     .mutation
                     .published_revision
                     .store(prepared.revision, Ordering::Release);
-                if let Some(pending) = pending_projection
-                    && pending.packument_revision == prepared.revision
-                    && pending.content_revision == prepared.content_revision
-                    && prepared
-                        .mutation
-                        .projection_revision
-                        .load(Ordering::Acquire)
-                        == pending.projection_revision
-                    && let Err(error) = super::projection::write_projection_file(
-                        &pending.entry,
-                        &pending.header,
-                        &pending.body,
-                    )
-                {
-                    tracing::debug!(%error, "failed to write parked metadata projection");
+                for pending in pending_projections {
+                    if pending.packument_revision == prepared.revision
+                        && pending.content_revision == prepared.content_revision
+                        && prepared.mutation.projection_revision_matches(
+                            pending.format,
+                            pending.projection_revision,
+                            pending.invalidation_epoch,
+                        )
+                        && let Err(error) = super::projection::write_projection_file(
+                            &pending.entry,
+                            &pending.header,
+                            &pending.body,
+                        )
+                    {
+                        tracing::debug!(%error, "failed to write parked metadata projection");
+                    }
                 }
             }
             Err(e) => {

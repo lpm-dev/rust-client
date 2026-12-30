@@ -1268,3 +1268,81 @@ async fn dedupe_standalone_apply_runs_root_lifecycle_hooks_while_skip_modes_do_n
         "standalone dedupe apply must run root postinstall"
     );
 }
+
+#[tokio::test]
+async fn dedupe_check_detects_cross_importer_collapse_when_member_b_declares_lower_root() {
+    // Member A depends on `consumer@^1.0.0` (which needs `shared@^1.0.0`,
+    // originally locked to `shared@1.2.0`). Member B is later added with a
+    // direct root `shared: "1.0.0"`. Because workspace resolution shares
+    // declared roots across importers, `lpm dedupe --check` must report exit 1
+    // (collapsible onto `shared@1.0.0`) rather than falsely unchanged.
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "shared",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.2.0", serde_json::json!({})),
+        ],
+        "1.2.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "consumer",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.0.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-cross-root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"consumer":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0"}"#,
+    );
+
+    // Step 1: install with only member A depending on consumer -> locks shared@1.2.0.
+    let install1 = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial workspace install");
+    assert_ok(&install1, "initial workspace install");
+
+    // Step 2: add `shared: "1.0.0"` to member B and install -> lockfile now has
+    // both `shared@1.0.0` (member B) and `shared@1.2.0` (member A's consumer).
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"shared":"1.0.0"}}"#,
+    );
+    let install2 = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("second workspace install");
+    assert_ok(&install2, "second workspace install");
+    assert_eq!(
+        locked_versions_by_name(&project)["shared"],
+        BTreeSet::from(["1.0.0".to_string(), "1.2.0".to_string()]),
+        "setup must have both shared@1.0.0 and shared@1.2.0 locked"
+    );
+
+    // Step 3: `lpm dedupe --check` must exit 1 (changed: true), NOT exit 0.
+    let check = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--check", "--json"])
+        .output()
+        .expect("workspace dedupe --check");
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "cross-importer collapsible workspace must exit 1 on --check\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["changed"], true, "{report}");
+}

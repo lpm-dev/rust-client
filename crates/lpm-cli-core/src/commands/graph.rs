@@ -32,6 +32,50 @@ impl GraphFormat {
     }
 }
 
+/// Run the `lpm graph` command without evaluating an async `--query` selector.
+#[allow(clippy::too_many_arguments)]
+pub fn run_local_sync(
+    project_dir: &Path,
+    package: Option<&str>,
+    why: Option<&str>,
+    why_path_limit: Option<usize>,
+    format: GraphFormat,
+    max_depth: Option<usize>,
+    filter: Option<&str>,
+    prod_only: bool,
+    dev_only: bool,
+    json_output: bool,
+    no_open: bool,
+) -> Result<(), LpmError> {
+    if no_open && format != GraphFormat::Html && !json_output {
+        install_ui::warn(
+            "--no-open has no effect without `--format html` (other formats write to stdout).",
+        );
+    }
+
+    let format = if json_output {
+        GraphFormat::Json
+    } else {
+        format
+    };
+    let (selected_project_dir, lockfile) = load_selected_lockfile(project_dir)?;
+    run_with_loaded_lockfile(
+        &selected_project_dir,
+        &lockfile,
+        package,
+        why,
+        why_path_limit,
+        format,
+        max_depth,
+        filter,
+        None,
+        prod_only,
+        dev_only,
+        json_output,
+        no_open,
+    )
+}
+
 /// Run the `lpm graph` command.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -49,12 +93,22 @@ pub async fn run(
     json_output: bool,
     no_open: bool,
 ) -> Result<(), LpmError> {
-    // `--no-open` only governs the post-write browser launch under
-    // `--format html`. For any other format the flag is a silent no-op,
-    // which masks user mistakes (e.g. `lpm graph --no-open` without
-    // `--format html`). Surface a one-line warning so the user sees the
-    // flag has no effect in this configuration. Suppressed under --json
-    // to keep the JSON contract clean.
+    if query.is_none() {
+        return run_local_sync(
+            project_dir,
+            package,
+            why,
+            why_path_limit,
+            format,
+            max_depth,
+            filter,
+            prod_only,
+            dev_only,
+            json_output,
+            no_open,
+        );
+    }
+
     if no_open && format != GraphFormat::Html && !json_output {
         install_ui::warn(
             "--no-open has no effect without `--format html` (other formats write to stdout).",
@@ -66,18 +120,8 @@ pub async fn run(
     } else {
         format
     };
-    let selected =
-        lpm_lockfile::Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-            LpmError::Lockfile(format!(
-                "no usable lpm.lock found. Run `lpm install` first: {e}"
-            ))
-        })?;
-    let mut selected_project_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
-    if selected.importer != "." {
-        selected_project_dir.push(&selected.importer);
-    }
+    let (selected_project_dir, lockfile) = load_selected_lockfile(project_dir)?;
     let project_dir = selected_project_dir.as_path();
-    let lockfile = selected.lockfile;
 
     // Evaluate `--query` before building/pruning the graph so undecided or
     // failing selectors abort immediately without graph construction work.
@@ -100,6 +144,55 @@ pub async fn run(
         None => None,
     };
 
+    run_with_loaded_lockfile(
+        project_dir,
+        &lockfile,
+        package,
+        why,
+        why_path_limit,
+        format,
+        max_depth,
+        filter,
+        query_match_set.as_ref(),
+        prod_only,
+        dev_only,
+        json_output,
+        no_open,
+    )
+}
+
+fn load_selected_lockfile(
+    project_dir: &Path,
+) -> Result<(std::path::PathBuf, lpm_lockfile::Lockfile), LpmError> {
+    let selected =
+        lpm_lockfile::Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
+            LpmError::Lockfile(format!(
+                "no usable lpm.lock found. Run `lpm install` first: {e}"
+            ))
+        })?;
+    let mut selected_project_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
+    if selected.importer != "." {
+        selected_project_dir.push(&selected.importer);
+    }
+    Ok((selected_project_dir, selected.lockfile))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_loaded_lockfile(
+    project_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    package: Option<&str>,
+    why: Option<&str>,
+    why_path_limit: Option<usize>,
+    format: GraphFormat,
+    max_depth: Option<usize>,
+    filter: Option<&str>,
+    query_match_set: Option<&crate::commands::query::QueryMatchSet>,
+    prod_only: bool,
+    dev_only: bool,
+    json_output: bool,
+    no_open: bool,
+) -> Result<(), LpmError> {
     // Read package.json once, reuse for both direct deps and root name
     let pkg_json_path = project_dir.join("package.json");
     let pkg_json: Option<serde_json::Map<String, serde_json::Value>> =
@@ -158,7 +251,7 @@ pub async fn run(
         "project@0.0.0".to_string()
     };
 
-    let mut graph = build_graph(&lockfile, &direct_deps, &root_name, pkg_json.is_some())?;
+    let mut graph = build_graph(lockfile, &direct_deps, &root_name, pkg_json.is_some())?;
     let mut mutated = false;
     let mut depths_dirty = false;
 
@@ -204,7 +297,7 @@ pub async fn run(
     }
 
     // Apply --query at the graph level so ALL renderers see the filtered graph
-    if let Some(match_set) = query_match_set.as_ref() {
+    if let Some(match_set) = query_match_set {
         graph_render::filter_graph_matching(&mut graph, |_key, node| {
             node.lockfile_index
                 .and_then(|idx| lockfile.packages.get(idx))
@@ -337,11 +430,7 @@ pub async fn run(
             lpm_common::write_file_atomic_in_dir_with(
                 &output_directory,
                 OsStr::new("graph.html"),
-                |file| {
-                    graph_render::write_html(file, &graph).map_err(|error| {
-                        crate::output::json_output_error(error, "failed to render graph HTML")
-                    })
-                },
+                |file| write_html_buffered(file, &graph),
             )?;
             let html_size = output_directory
                 .metadata("graph.html")
@@ -369,6 +458,20 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// Write graph HTML through a 64 KiB buffer and explicitly flush before the
+/// atomic temp file is committed so a flush error aborts replacement.
+fn write_html_buffered<W: Write>(writer: W, graph: &DepGraph) -> Result<(), LpmError> {
+    let mut output = BufWriter::with_capacity(64 * 1024, writer);
+    graph_render::write_html(&mut output, graph)
+        .map_err(|error| crate::output::json_output_error(error, "failed to render graph HTML"))?;
+    output.flush().map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.kind(),
+            format!("failed to render graph HTML: {error}"),
+        ))
+    })
 }
 
 /// A failure writing the graph to stdout: `action` names what was being written.
@@ -1331,6 +1434,53 @@ mod tests {
         assert!(
             err.contains("no lpm.lock found"),
             "should error about missing lockfile: {err}"
+        );
+    }
+
+    #[test]
+    fn buffered_html_output_is_byte_identical_to_direct_render() {
+        let graph = load_fixture_graph();
+        let direct = graph_render::render_html(&graph).expect("direct render");
+        let mut buffered = Vec::new();
+        write_html_buffered(&mut buffered, &graph).expect("buffered render");
+        assert_eq!(buffered, direct.as_bytes());
+    }
+
+    #[test]
+    fn failing_html_flush_leaves_existing_graph_html_untouched() {
+        struct FailOnFlushWriter<W> {
+            inner: W,
+        }
+
+        impl<W: Write> Write for FailOnFlushWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("simulated flush failure"))
+            }
+        }
+
+        let graph = load_fixture_graph();
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = open_graph_output_directory(dir.path()).unwrap();
+        let existing_path = dir.path().join(".lpm").join("graph.html");
+        std::fs::write(&existing_path, b"previous-graph-html").unwrap();
+
+        let err =
+            lpm_common::write_file_atomic_in_dir_with(&out_dir, OsStr::new("graph.html"), |file| {
+                write_html_buffered(FailOnFlushWriter { inner: file }, &graph)
+            })
+            .expect_err("flush failure must abort atomic replacement");
+        assert!(
+            err.to_string().contains("simulated flush failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_path).unwrap(),
+            b"previous-graph-html",
+            "existing graph.html must remain intact when flush fails"
         );
     }
 }

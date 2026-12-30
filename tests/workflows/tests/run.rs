@@ -13472,3 +13472,81 @@ execFileSync(process.env.TEST_LPM_BIN, ['run', 'inner'], { stdio: 'inherit' });
         "local-staging"
     );
 }
+
+#[test]
+fn exec_run_file_and_bin_shortcut_from_subdir_enforce_verify_deps_error_mode() {
+    let write_fake_bin = |dir: &std::path::Path, name: &str| {
+        let bin_dir = dir.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let bin = bin_dir.join(name);
+            std::fs::write(&bin, "#!/bin/sh\necho ran-bin\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(bin_dir.join(format!("{name}.cmd")), "@echo ran-bin\r\n").unwrap();
+        }
+    };
+
+    // 1. Standalone project with stale deps and `verifyDepsBeforeRun: "error"`, invoked from `src/`.
+    let standalone = TempProject::empty(
+        r#"{"name":"subdir-verify-standalone","version":"1.0.0","dependencies":{"alpha":"^1.0.0"},"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+    );
+    write_fake_bin(standalone.path(), "mytool");
+    standalone.write_file("src/hello.js", "console.log('ran-file');\n");
+    let src_dir = standalone.path().join("src");
+
+    for args in [vec!["exec", "mytool"], vec!["hello.js"], vec!["mytool"]] {
+        let out = lpm(&standalone)
+            .current_dir(&src_dir)
+            .args(&args)
+            .output()
+            .expect("run command from standalone subdir");
+        assert!(
+            !out.status.success(),
+            "standalone subdir {args:?} must fail with verifyDepsBeforeRun=error:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("out of date"),
+            "expected out-of-date error for standalone subdir {args:?}, got: {stderr}"
+        );
+    }
+
+    // 2. Workspace member with stale deps and root `verifyDepsBeforeRun: "error"`, invoked from `packages/app/src/`.
+    let ws = TempProject::empty(
+        r#"{"name":"subdir-verify-ws","private":true,"workspaces":["packages/*"],"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+    );
+    ws.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"alpha":"^1.0.0"}}"#,
+    );
+    let member_dir = ws.path().join("packages/app");
+    write_fake_bin(&member_dir, "mytool");
+    ws.write_file("packages/app/src/hello.js", "console.log('ran-file');\n");
+    let member_src = member_dir.join("src");
+
+    for args in [vec!["exec", "mytool"], vec!["hello.js"], vec!["mytool"]] {
+        let out = lpm(&ws)
+            .current_dir(&member_src)
+            .args(&args)
+            .output()
+            .expect("run command from workspace member subdir");
+        assert!(
+            !out.status.success(),
+            "workspace member subdir {args:?} must fail with verifyDepsBeforeRun=error:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("out of date"),
+            "expected out-of-date error for workspace member subdir {args:?}, got: {stderr}"
+        );
+    }
+}
