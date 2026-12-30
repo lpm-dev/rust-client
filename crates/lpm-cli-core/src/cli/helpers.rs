@@ -1231,6 +1231,123 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
     }
 }
 
+/// Whether `command` will write `lpm.lock` when allowed to proceed, so foreign
+/// `packageManager` warnings can advise `lpm migrate --force` instead of `lpm migrate`.
+///
+/// Exhaustive without a wildcard arm so new subcommands declare lockfile writes explicitly.
+pub(super) fn command_will_write_lockfile(command: &Commands) -> bool {
+    match command {
+        Commands::Install(args) => !args.global && !args.frozen_lockfile,
+        Commands::Add(args) => !args.dry_run,
+        Commands::Uninstall(args) => !args.global,
+        Commands::Upgrade(args) => !args.dry_run,
+        Commands::Dedupe(args) => !args.check && !args.dry_run,
+        Commands::Tidy(args) => args.fix,
+        Commands::Audit(args) => {
+            (args.fix && !args.dry_run)
+                || matches!(
+                    args.action,
+                    Some(commands::audit::AuditCmd::Fix { dry_run: false, .. })
+                )
+        }
+        Commands::Remove(_)
+        | Commands::ApproveScripts(_)
+        | Commands::Ci(_)
+        | Commands::Fetch(_)
+        | Commands::Resolve(_)
+        | Commands::Outdated(_)
+        | Commands::Query(_)
+        | Commands::Graph(_)
+        | Commands::Why(_)
+        | Commands::Sbom(_)
+        | Commands::Licenses(_)
+        | Commands::Trust(_)
+        | Commands::Rebuild(_)
+        | Commands::Patch(_)
+        | Commands::PatchCommit(_)
+        | Commands::PatchRemove(_)
+        | Commands::Catalog(_)
+        | Commands::Deploy(_)
+        | Commands::Version(_)
+        | Commands::Release(_)
+        | Commands::Publish(_)
+        | Commands::Run(_)
+        | Commands::Exec(_)
+        | Commands::RunFile(_)
+        | Commands::Dev(_)
+        | Commands::Test(_)
+        | Commands::Verify(_)
+        | Commands::Bench(_)
+        | Commands::External(_)
+        | Commands::Info(_)
+        | Commands::Search(_)
+        | Commands::Quality(_)
+        | Commands::Whoami
+        | Commands::Health
+        | Commands::Download(_)
+        | Commands::Unpublish(_)
+        | Commands::Deprecate(_)
+        | Commands::Undeprecate(_)
+        | Commands::Stage(_)
+        | Commands::VerifyNpm
+        | Commands::Login(_)
+        | Commands::Logout(_)
+        | Commands::Setup(_)
+        | Commands::TokenRotate(_)
+        | Commands::Init(_)
+        | Commands::Config(_)
+        | Commands::Policy(_)
+        | Commands::Security(_)
+        | Commands::Firewall(_)
+        | Commands::Cache(_)
+        | Commands::Store(_)
+        | Commands::Global(_)
+        | Commands::Pool
+        | Commands::Skills(_)
+        | Commands::Doctor(_)
+        | Commands::SwiftRegistry(_)
+        | Commands::Mcp(_)
+        | Commands::Use(_)
+        | Commands::Env(_)
+        | Commands::Dlx(_)
+        | Commands::Create(_)
+        | Commands::Filter(_)
+        | Commands::Workspace(_)
+        | Commands::Plugin(_)
+        | Commands::Lint(_)
+        | Commands::Fmt(_)
+        | Commands::Check(_)
+        | Commands::Bundle(_)
+        | Commands::Pack(_)
+        | Commands::Cert(_)
+        | Commands::Ports(_)
+        | Commands::Sessions(_)
+        | Commands::Cron(_)
+        | Commands::Hosts(_)
+        | Commands::Proxy(_)
+        | Commands::Tunnel(_)
+        | Commands::Migrate(_)
+        | Commands::Vault(_)
+        | Commands::SelfUpdate(_)
+        | Commands::InternalUpdateCheck
+        | Commands::InternalHostsFile(_)
+        | Commands::InternalProxyService(_)
+        | Commands::InternalSecurityPolicy(_)
+        | Commands::InternalCertStore(_)
+        | Commands::InternalTsTransform(_)
+        | Commands::InternalNestedPm(_)
+        | Commands::InternalPackageSignals(_)
+        | Commands::InternalSessionsMenu
+        | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
+        | Commands::InternalCronTick(_)
+        | Commands::InternalCronRun(_)
+        | Commands::InternalVerifyRelease(_)
+        | Commands::Completions(_)
+        | Commands::Schema(_) => false,
+    }
+}
+
 /// Explicit allow-list of project-scoped package-manager and script commands
 /// subject to `packageManager` and `devEngines.packageManager` diagnostics.
 ///

@@ -464,11 +464,11 @@ use super::helpers::{
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
     cli_script_policy_override, command_allows_background_update,
     command_enforces_package_manager_check, command_may_exchange_for_reads,
-    command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
-    npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
-    project_root_for, project_root_for_state, remove_created_manifest, resolve_install_project_dir,
-    resolve_tunnel_bearer, should_suppress_update_banner, spawn_background_update_check,
-    tunnel_action_requires_session,
+    command_needs_global_state, command_will_write_lockfile, install_omit_policy_from_cli,
+    maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
+    project_relative_path, project_root_for, project_root_for_state, remove_created_manifest,
+    resolve_install_project_dir, resolve_tunnel_bearer, should_suppress_update_banner,
+    spawn_background_update_check, tunnel_action_requires_session,
 };
 
 struct CliEnvHost;
@@ -769,6 +769,24 @@ pub(crate) fn run() -> Result<()> {
                             let schema_version = crate::json_contract::INSTALL_JSON_SCHEMA_VERSION;
                             let timing_requested =
                                 crate::json_contract::install_timing_requested(fast_lane.timing);
+                            let override_warnings = if pkg_content.contains("\"resolutions\"")
+                                || pkg_content.contains("\"overrides\"")
+                            {
+                                serde_json::from_str::<lpm_workspace::PackageJson>(
+                                    lpm_common::strip_utf8_bom_str(pkg_content),
+                                )
+                                .ok()
+                                .map(|pkg| {
+                                    commands::install::collect_unsupported_override_warnings_for_manifest_with_lazy_workspace(
+                                        &pkg,
+                                        None,
+                                        &cwd,
+                                    )
+                                })
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                             if node_env_prod_warn {
                                 let mut report = serde_json::json!({
                                     "schema_version": schema_version,
@@ -787,6 +805,18 @@ pub(crate) fn run() -> Result<()> {
                                 commands::install::report_capture::attach_security_warnings(
                                     &mut report,
                                 );
+                                if !override_warnings.is_empty() {
+                                    if let Some(arr) = report
+                                        .get_mut("warnings")
+                                        .and_then(serde_json::Value::as_array_mut)
+                                    {
+                                        for warning in override_warnings {
+                                            arr.push(serde_json::Value::String(warning));
+                                        }
+                                    } else {
+                                        report["warnings"] = serde_json::json!(override_warnings);
+                                    }
+                                }
                                 commands::install::report_capture::attach_pending_structured_warnings(
                                     &mut report,
                                 );
@@ -794,11 +824,12 @@ pub(crate) fn run() -> Result<()> {
                             } else {
                                 let security_warnings =
                                     crate::security_approval::take_security_warnings();
-                                if !security_warnings.is_empty() {
-                                    let warnings: Vec<String> = security_warnings
+                                if !security_warnings.is_empty() || !override_warnings.is_empty() {
+                                    let mut warnings: Vec<String> = security_warnings
                                         .into_iter()
                                         .map(|warning| warning.message)
                                         .collect();
+                                    warnings.extend(override_warnings);
                                     let mut report = serde_json::json!({
                                         "schema_version": schema_version,
                                         "success": true,
@@ -1271,6 +1302,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             &cwd,
             command_requests_offline(command),
             cli.json,
+            command_will_write_lockfile(command),
         ) {
             Ok(Some(switch_req)) => handle_package_manager_switch(&switch_req),
             Ok(None) => {}
@@ -2696,6 +2728,7 @@ async fn async_main(
                                     .then(commands::install::DedupeInstallOptions::for_update),
                                 before_cutoff_nanos,
                                 respect_focus: filter.is_empty() && filter_prod.is_empty(),
+                                suppress_phantom_warning: false,
                             },
                         ))
                         .await
@@ -2780,6 +2813,7 @@ async fn async_main(
                                     resolution_mode_override: resolution_mode,
                                     before_cutoff_nanos,
                                     extra_declared_deps: Vec::new(),
+                                    suppress_phantom_warning: false,
                                 }),
                                 lpm_root,
                             )
@@ -5158,6 +5192,7 @@ async fn async_main(
                             dedupe_options: None,
                             before_cutoff_nanos,
                             respect_focus: false,
+                            suppress_phantom_warning: false,
                         },
                     ))
                     .await
@@ -5622,6 +5657,7 @@ async fn async_main(
                 allow_registry_change,
                 force,
                 rollback,
+                update,
                 yes: _yes,
             } = args;
             // `-y` is reserved (non-interactive flag) and intentionally
@@ -5641,6 +5677,7 @@ async fn async_main(
                 allow_registry_change,
                 force,
                 rollback,
+                update,
                 cli.json,
             )
             .await

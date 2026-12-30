@@ -711,7 +711,7 @@ fn inherit_tasks(
                         .map(String::as_str)
                 });
                 if effective_cmd
-                    .is_some_and(crate::commands::verify::script_delegates_to_workspace_fanout)
+                    .is_some_and(crate::commands::verify::script_delegates_to_any_workspace_fanout)
                 {
                     task.cache = false;
                     task.outputs.clear();

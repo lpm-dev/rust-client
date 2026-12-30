@@ -946,7 +946,7 @@ fn evaluate_non_fs_cache_contract(
     .cloned()
     .unwrap_or_default();
 
-    if crate::commands::verify::script_delegates_to_workspace_fanout(&command) {
+    if crate::commands::verify::script_delegates_to_any_workspace_fanout(&command) {
         let is_workspace_root = workspace_contract.map_or_else(
             || {
                 lpm_workspace::find_workspace_root(project_dir)
@@ -1122,7 +1122,13 @@ fn evaluate_non_fs_cache_contract(
     );
     // Internal LPM coordination markers differ per run or per process and
     // change nothing a task builds, so they must never split cache keys.
-    child_env.retain(|key, _| !is_internal_lpm_marker_env(key));
+    child_env.retain(|key, value| {
+        !is_internal_lpm_marker_env(key)
+            && !(is_default_injected_pnpm_verify_deps_env(key, value)
+                && cache_env
+                    .as_ref()
+                    .is_none_or(|names| !names.contains(key.as_os_str())))
+    });
     if !hidden_keys.is_empty() {
         #[cfg(windows)]
         {
@@ -1555,6 +1561,18 @@ fn mask_cache_hit(
         hit.stderr = masked;
     }
     hit
+}
+
+fn is_default_injected_pnpm_verify_deps_env(
+    key: &std::ffi::OsStr,
+    value: &std::ffi::OsStr,
+) -> bool {
+    let key_matches = if cfg!(windows) {
+        key.eq_ignore_ascii_case(lpm_runner::script::PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+    } else {
+        key == lpm_runner::script::PNPM_VERIFY_DEPS_BEFORE_RUN_ENV
+    };
+    key_matches && value == "false"
 }
 
 fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
@@ -3062,5 +3080,62 @@ mod tests {
             ctx.is_none(),
             "root script delegating to workspace fanout must not be cached at workspace root"
         );
+    }
+
+    #[test]
+    fn root_turbo_script_is_not_cached_at_workspace_root() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("packages/lib")).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"build":"turbo run build"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join("packages/lib/package.json"),
+            r#"{"name":"lib","version":"1.0.0","scripts":{"build":"echo lib"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        let ctx = prepare_package_script_cache_context(
+            ws.path(),
+            None,
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            ctx.is_none(),
+            "root script delegating to turbo must not be cached at workspace root"
+        );
+    }
+
+    #[test]
+    fn default_injected_pnpm_verify_deps_env_is_excluded_while_explicit_overrides_remain() {
+        use std::ffi::OsStr;
+
+        assert!(is_default_injected_pnpm_verify_deps_env(
+            OsStr::new("pnpm_config_verify_deps_before_run"),
+            OsStr::new("false"),
+        ));
+        assert!(!is_default_injected_pnpm_verify_deps_env(
+            OsStr::new("pnpm_config_verify_deps_before_run"),
+            OsStr::new("error"),
+        ));
+        assert!(!is_default_injected_pnpm_verify_deps_env(
+            OsStr::new("NODE_ENV"),
+            OsStr::new("false"),
+        ));
     }
 }

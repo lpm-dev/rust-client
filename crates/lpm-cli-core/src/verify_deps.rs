@@ -1886,6 +1886,7 @@ async fn run_auto_install(
                 dedupe_options: None,
                 before_cutoff_nanos: None,
                 respect_focus: true,
+                suppress_phantom_warning: false,
             };
             crate::commands::install::run_recursive_workspace_install(
                 client,
@@ -2330,6 +2331,7 @@ mod tests {
                 dedupe_options: None,
                 before_cutoff_nanos: None,
                 respect_focus: true,
+                suppress_phantom_warning: false,
             };
             crate::commands::install::run_recursive_workspace_install(
                 &client,
@@ -2509,6 +2511,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         crate::commands::install::run_recursive_workspace_install(
             &client,
@@ -2636,6 +2639,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
 
         let client = lpm_registry::RegistryClient::new().with_cache_dir(None);
@@ -2858,6 +2862,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         crate::commands::install::run_recursive_workspace_install(
             &client,
@@ -3293,6 +3298,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         let client = lpm_registry::RegistryClient::new().with_cache_dir(None);
         crate::commands::install::run_recursive_workspace_install(
@@ -3533,6 +3539,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         crate::commands::install::run_recursive_workspace_install(
             &client,
@@ -3697,6 +3704,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         crate::commands::install::run_recursive_workspace_install(
             &client,
@@ -3918,6 +3926,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
         crate::commands::install::run_recursive_workspace_install(
             &client,
@@ -4123,6 +4132,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
 
         grant_all(600);
@@ -4315,6 +4325,7 @@ mod tests {
             dedupe_options: None,
             before_cutoff_nanos: None,
             respect_focus: true,
+            suppress_phantom_warning: false,
         };
 
         // Case A: root unlocked + member revoked -> workspace and member both report stale.

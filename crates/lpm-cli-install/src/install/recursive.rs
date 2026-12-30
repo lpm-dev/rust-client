@@ -96,6 +96,9 @@ pub struct RecursiveInstallOptions {
     /// sticky worktree focus (`.lpm/focus.json` / `LPM_FOCUS`) while preserving
     /// complete workspace `lpm.lock` generation and validation.
     pub respect_focus: bool,
+    /// Suppress per-member install phantom dependency warnings (used by `lpm migrate`,
+    /// which runs a broader post-migration phantom scan and prints its own report).
+    pub suppress_phantom_warning: bool,
 }
 
 #[cfg(test)]
@@ -133,6 +136,7 @@ pub(super) fn test_options() -> RecursiveInstallOptions {
         dedupe_options: None,
         before_cutoff_nanos: None,
         respect_focus: false,
+        suppress_phantom_warning: false,
     }
 }
 
@@ -2515,6 +2519,7 @@ async fn run_workspace_target_install(
         resolution_mode_override: options.resolution_mode_override,
         before_cutoff_nanos: options.before_cutoff_nanos,
         extra_declared_deps: Vec::new(),
+        suppress_phantom_warning: options.suppress_phantom_warning,
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(
@@ -5292,13 +5297,16 @@ fn target_lockfile_is_replay_ready(
     else {
         return false;
     };
-    let Ok(overrides) = prepare_override_resolution_state(OverrideResolutionInput {
-        package,
-        workspace_root: Some(&workspace.root_package),
-        workspace: Some(workspace),
-        project_dir: Some(project_dir),
-        catalog_resolutions: &mut catalog_resolutions,
-    }) else {
+    let Ok(overrides) = prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package,
+            workspace_root: Some(&workspace.root_package),
+            workspace: Some(workspace),
+            project_dir: Some(project_dir),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        false,
+    ) else {
         return false;
     };
     let allow_unused_patches =

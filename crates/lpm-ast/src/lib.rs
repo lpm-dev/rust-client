@@ -27,7 +27,8 @@ pub use phantom::{
     detect_phantom_deps_from_imports, verify_imports, verify_imports_from_imports,
 };
 pub use scanner::{
-    ProjectAliases, SourceImport, SourcePathFilter, extract_package_name, extract_package_name_str,
-    parse_jsonc, scan_dependency_imports_checked, scan_source_imports,
-    scan_source_imports_cancellable, scan_source_imports_checked,
+    ProjectAliases, SOURCE_SCAN_MAX_FILE_BYTES, SourceImport, SourcePathFilter,
+    extract_package_name, extract_package_name_str, extract_script_entrypoints, parse_jsonc,
+    scan_dependency_imports_checked, scan_dependency_imports_checked_with_script_files,
+    scan_source_imports, scan_source_imports_cancellable, scan_source_imports_checked,
 };

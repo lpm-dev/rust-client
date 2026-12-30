@@ -1348,6 +1348,522 @@ pub(crate) fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
     })
 }
 
+/// Returns true when a root workspace script delegates execution to an external
+/// monorepo task orchestrator or workspace fan-out CLI (`turbo`, `nx`,
+/// `pnpm -r`/`--filter`, `yarn workspaces`, `npm --workspaces`/`-ws`, `lerna run`).
+pub(crate) fn script_delegates_to_external_workspace_orchestrator(cmd: &str) -> bool {
+    for segment in split_shell_command_segments(cmd) {
+        if segment_delegates_to_external_workspace_orchestrator(&segment) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn script_delegates_to_any_workspace_fanout(cmd: &str) -> bool {
+    script_delegates_to_workspace_fanout(cmd)
+        || script_delegates_to_external_workspace_orchestrator(cmd)
+}
+
+fn split_shell_command_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current_seg = Vec::new();
+    let mut current_tok = String::new();
+    let mut chars = cmd.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    let flush_token = |seg: &mut Vec<String>, tok: &mut String| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_segment = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>| {
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                // Only unescape `\"` and `\\` inside double quotes so Windows
+                // paths like `"C:\Program Files\node_modules\.bin\turbo.cmd"`
+                // retain their path separators.
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\')
+                {
+                    chars.next();
+                    current_tok.push(next);
+                } else {
+                    current_tok.push('\\');
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                current_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+            }
+            '\\' => {
+                // Preserve backslashes in Windows paths (e.g. `.\node_modules\.bin\turbo.cmd`)
+                // while still unescaping shell metacharacters and whitespace.
+                if let Some(&next) = chars.peek()
+                    && matches!(next, ' ' | '\t' | ';' | '&' | '|' | '"' | '\'')
+                {
+                    chars.next();
+                    current_tok.push(next);
+                } else {
+                    current_tok.push('\\');
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut current_seg, &mut current_tok);
+                if c == '\n' {
+                    flush_segment(&mut segments, &mut current_seg);
+                }
+            }
+            ';' => {
+                flush_token(&mut current_seg, &mut current_tok);
+                flush_segment(&mut segments, &mut current_seg);
+            }
+            '&' | '|' => {
+                flush_token(&mut current_seg, &mut current_tok);
+                if chars.peek() == Some(&ch) {
+                    chars.next();
+                }
+                flush_segment(&mut segments, &mut current_seg);
+            }
+            _ => current_tok.push(ch),
+        }
+    }
+    flush_token(&mut current_seg, &mut current_tok);
+    flush_segment(&mut segments, &mut current_seg);
+    segments
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn normalize_command_basename(tok: &str) -> String {
+    let basename = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    let lower = basename.to_ascii_lowercase();
+    for suffix in [".cmd", ".exe", ".ps1", ".bat"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn strip_version_spec_for_orchestrator(bin: &str) -> &str {
+    bin.split_once('@')
+        .filter(|(name, ver)| !name.is_empty() && !ver.is_empty())
+        .map_or(bin, |(name, _)| name)
+}
+
+fn is_orchestrator_binary(tok: &str) -> bool {
+    let bin = normalize_command_basename(tok);
+    matches!(
+        strip_version_spec_for_orchestrator(&bin),
+        "turbo" | "nx" | "lerna"
+    )
+}
+
+fn skip_leading_flags_until_positional(
+    tokens: &[String],
+    mut idx: usize,
+    value_flags: &[&str],
+) -> Option<usize> {
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            return Some(idx + 1);
+        }
+        if !tok.starts_with('-') {
+            return Some(idx);
+        }
+        if value_flags.contains(&tok) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn segment_delegates_to_external_workspace_orchestrator(tokens: &[String]) -> bool {
+    let mut idx = 0usize;
+    loop {
+        while idx < tokens.len() && is_env_assignment_token(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+        let bin = normalize_command_basename(&tokens[idx]);
+        let unwrapped_bin = strip_version_spec_for_orchestrator(&bin);
+        match unwrapped_bin {
+            "env" | "cross-env" => {
+                idx += 1;
+                while idx < tokens.len()
+                    && (tokens[idx].starts_with('-') || is_env_assignment_token(&tokens[idx]))
+                {
+                    if tokens[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "dotenv" | "dotenv-cli" | "dotenvx" => {
+                idx += 1;
+                if unwrapped_bin == "dotenvx" && tokens.get(idx).is_some_and(|tok| tok == "run") {
+                    idx += 1;
+                }
+                while idx < tokens.len() {
+                    let tok = tokens[idx].as_str();
+                    if tok == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(tok, "-e" | "-f" | "-v" | "-p" | "--env-file" | "--path") {
+                        idx += 2;
+                        continue;
+                    }
+                    if tok.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "corepack" => {
+                idx += 1;
+            }
+            "npx" | "pnpx" | "bunx" | "lpx" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let tok = tokens[idx].as_str();
+                    if tok == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(tok, "-p" | "--package" | "-c" | "--call") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "lpm" | "lpm-rs" => {
+                if tokens
+                    .get(idx + 1)
+                    .is_some_and(|sub| matches!(sub.as_str(), "exec" | "dlx"))
+                {
+                    idx = match skip_leading_flags_until_positional(
+                        tokens,
+                        idx + 2,
+                        &["--env", "--package", "-p"],
+                    ) {
+                        Some(next) => next,
+                        None => return false,
+                    };
+                } else {
+                    return false;
+                }
+            }
+            "pnpm" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if matches!(tok, "-r" | "--recursive" | "--filter" | "-F")
+                        || tok.starts_with("--filter=")
+                    {
+                        return true;
+                    }
+                    if matches!(
+                        tok,
+                        "-C" | "--dir" | "--workspace-concurrency" | "--reporter"
+                    ) {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "recursive" => return true,
+                    "exec" | "dlx" => {
+                        idx = match skip_leading_flags_until_positional(
+                            tokens,
+                            cur + 1,
+                            &["--package", "-p"],
+                        ) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            if matches!(tok, "-r" | "--recursive" | "--filter" | "-F")
+                                || tok.starts_with("--filter=")
+                            {
+                                return true;
+                            }
+                            if matches!(
+                                tok,
+                                "-C" | "--dir" | "--workspace-concurrency" | "--reporter"
+                            ) {
+                                run_idx += 2;
+                            } else {
+                                run_idx += 1;
+                            }
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "yarn" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if matches!(tok, "--cwd") {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "workspaces" => return true,
+                    "exec" | "dlx" => {
+                        idx = match skip_leading_flags_until_positional(
+                            tokens,
+                            cur + 1,
+                            &["-p", "--package"],
+                        ) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            run_idx += 1;
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "npm" => {
+                let mut cur = idx + 1;
+                let mut saw_sub = false;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if matches!(tok, "--workspaces" | "-ws" | "--workspace" | "-w")
+                        || tok.starts_with("--workspace=")
+                    {
+                        return true;
+                    }
+                    if !saw_sub && !tok.starts_with('-') {
+                        if tok == "exec" {
+                            let mut exec_cur = cur + 1;
+                            let mut next_idx = None;
+                            while exec_cur < tokens.len() {
+                                let exec_tok = tokens[exec_cur].as_str();
+                                if exec_tok == "--" {
+                                    if next_idx.is_none() {
+                                        next_idx = Some(exec_cur + 1);
+                                    }
+                                    break;
+                                }
+                                if matches!(exec_tok, "--workspaces" | "-ws" | "--workspace" | "-w")
+                                    || exec_tok.starts_with("--workspace=")
+                                {
+                                    return true;
+                                }
+                                if !exec_tok.starts_with('-') {
+                                    if next_idx.is_none() {
+                                        next_idx = Some(exec_cur);
+                                    }
+                                    exec_cur += 1;
+                                    continue;
+                                }
+                                if matches!(exec_tok, "-p" | "--package" | "-c" | "--call") {
+                                    exec_cur += 2;
+                                } else {
+                                    exec_cur += 1;
+                                }
+                            }
+                            idx = match next_idx {
+                                Some(next) => next,
+                                None => return false,
+                            };
+                            break;
+                        }
+                        saw_sub = true;
+                    }
+                    cur += 1;
+                }
+                if !saw_sub && cur < tokens.len() {
+                    continue;
+                }
+                return false;
+            }
+            "bun" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if tok == "--filter" || tok.starts_with("--filter=") {
+                        return true;
+                    }
+                    if matches!(tok, "--cwd") {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "x" => {
+                        idx = match skip_leading_flags_until_positional(tokens, cur + 1, &[]) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            if tok == "--filter" || tok.starts_with("--filter=") {
+                                return true;
+                            }
+                            run_idx += 1;
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "turbo" => {
+                let rest = &tokens[idx + 1..];
+                return !rest.is_empty()
+                    && !rest
+                        .iter()
+                        .all(|tok| matches!(tok.as_str(), "--version" | "-v" | "--help" | "-h"));
+            }
+            "nx" => {
+                let rest = &tokens[idx + 1..];
+                if rest.is_empty()
+                    || rest
+                        .iter()
+                        .all(|tok| matches!(tok.as_str(), "--version" | "-v" | "--help" | "-h"))
+                {
+                    return false;
+                }
+                let first_pos = rest.iter().find(|tok| !tok.starts_with('-'));
+                if first_pos.is_some_and(|sub| {
+                    matches!(
+                        sub.as_str(),
+                        "graph" | "show" | "report" | "reset" | "daemon" | "init" | "list"
+                    )
+                }) {
+                    return false;
+                }
+                return first_pos.is_some()
+                    || rest.iter().any(|tok| {
+                        matches!(tok.as_str(), "-t" | "--target" | "--all" | "--projects")
+                            || tok.starts_with("--target=")
+                            || tok.starts_with("--projects=")
+                    });
+            }
+            "lerna" => {
+                let rest = &tokens[idx + 1..];
+                return rest
+                    .iter()
+                    .find(|tok| !tok.starts_with('-'))
+                    .is_some_and(|tok| matches!(tok.as_str(), "run" | "exec"));
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn pick_stage_task<'a>(
     target: &VerifyTarget,
     stage_name: &str,

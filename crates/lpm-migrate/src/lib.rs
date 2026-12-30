@@ -262,7 +262,7 @@ pub struct DetectedSource {
 }
 
 /// A selected foreign lockfile before its format version is decoded.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedLockfile {
     pub kind: SourceKind,
     pub path: std::path::PathBuf,
@@ -469,46 +469,79 @@ pub fn migrate_with_workspace_members(
     let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::NotFound(
         "no lockfile found. Expected npm-shrinkwrap.json, package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
     ))?;
+    migrate_selected_lockfile_with_workspace_members(
+        project_dir,
+        selected,
+        None,
+        known_workspace_members,
+    )
+}
+
+/// In-memory foreign lockfile payload used by `--dry-run` when reading a
+/// lockfile that was moved into `.lpm/migrate-backup/` without mutating disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfileSnapshotOverride {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Migrate a specifically selected foreign lockfile, optionally parsing from an
+/// in-memory `snapshot_override` (used by `--dry-run` when the source lockfile
+/// was moved into `.lpm/migrate-backup/`).
+pub fn migrate_selected_lockfile_with_workspace_members(
+    project_dir: &Path,
+    selected: DetectedLockfile,
+    snapshot_override: Option<LockfileSnapshotOverride>,
+    known_workspace_members: Option<usize>,
+) -> Result<MigrateResult, LpmError> {
     let mut yarn_berry = false;
     let mut direct_pins = DirectImporterPins::new();
     let mut bun_platforms: std::collections::BTreeMap<(String, String), bun::BunPackagePlatform> =
         std::collections::BTreeMap::new();
-    let (version, mut packages) = if selected.kind == SourceKind::Bun
-        && selected
-            .path
-            .extension()
-            .is_some_and(|extension| extension == "lockb")
-    {
-        (0, bun::parse_selected(&selected.path)?)
-    } else {
-        let snapshot = read_lockfile_snapshot(&selected.path)?;
-        if selected.kind == SourceKind::Npm {
-            let parsed = npm::parse_snapshot(&snapshot)?;
-            direct_pins = parsed.direct_pins;
-            (parsed.version, parsed.packages)
-        } else {
-            let version = detect::snapshot_version(&snapshot, &selected.path, selected.kind)?;
-            let packages = match selected.kind {
-                SourceKind::Yarn => {
-                    let parsed = yarn::parse_str_with_pins(&snapshot, project_dir)?;
-                    yarn_berry = parsed.is_berry;
-                    direct_pins = parsed.direct_pins;
-                    parsed.packages
-                }
-                SourceKind::Pnpm => {
-                    let parsed = pnpm::parse_str_with_pins(&snapshot)?;
-                    direct_pins = parsed.direct_pins;
-                    parsed.packages
-                }
-                SourceKind::Bun => {
-                    let parsed = bun::parse_json_str_with_metadata(&snapshot)?;
-                    direct_pins = parsed.direct_pins;
-                    bun_platforms = parsed.platform_constraints;
-                    parsed.packages
-                }
-                SourceKind::Npm => unreachable!("npm snapshot was parsed above"),
+    let (version, mut packages) = match snapshot_override {
+        Some(LockfileSnapshotOverride::Binary(bytes)) => (0, bun::parse_binary_bytes(&bytes)?),
+        None if selected.kind == SourceKind::Bun
+            && selected
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "lockb") =>
+        {
+            (0, bun::parse_selected(&selected.path)?)
+        }
+        other => {
+            let snapshot = match other {
+                Some(LockfileSnapshotOverride::Text(text)) => text,
+                Some(LockfileSnapshotOverride::Binary(_)) => unreachable!(),
+                None => read_lockfile_snapshot(&selected.path)?,
             };
-            (version, packages)
+            if selected.kind == SourceKind::Npm {
+                let parsed = npm::parse_snapshot(&snapshot)?;
+                direct_pins = parsed.direct_pins;
+                (parsed.version, parsed.packages)
+            } else {
+                let version = detect::snapshot_version(&snapshot, &selected.path, selected.kind)?;
+                let packages = match selected.kind {
+                    SourceKind::Yarn => {
+                        let parsed = yarn::parse_str_with_pins(&snapshot, project_dir)?;
+                        yarn_berry = parsed.is_berry;
+                        direct_pins = parsed.direct_pins;
+                        parsed.packages
+                    }
+                    SourceKind::Pnpm => {
+                        let parsed = pnpm::parse_str_with_pins(&snapshot)?;
+                        direct_pins = parsed.direct_pins;
+                        parsed.packages
+                    }
+                    SourceKind::Bun => {
+                        let parsed = bun::parse_json_str_with_metadata(&snapshot)?;
+                        direct_pins = parsed.direct_pins;
+                        bun_platforms = parsed.platform_constraints;
+                        parsed.packages
+                    }
+                    SourceKind::Npm => unreachable!("npm snapshot was parsed above"),
+                };
+                (version, packages)
+            }
         }
     };
     let source = DetectedSource {

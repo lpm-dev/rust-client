@@ -457,6 +457,619 @@ fn migrate_dry_run_json_output() {
     );
 }
 
+#[tokio::test]
+async fn migrate_json_exposes_warnings_skipped_and_phantom_dependencies_with_clean_stderr() {
+    let mock = MockRegistry::start().await;
+    let tarball = support::mock_registry::make_tarball("tiny-lib", "1.0.0");
+    let integrity = support::mock_registry::compute_integrity(&tarball);
+    mock.with_package("tiny-lib", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "migrate-json-contract",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node build/b.mjs"
+            },
+            "dependencies": {
+                "tiny-lib": "^1.0.0"
+            },
+            "resolutions": {
+                "unused-patched": "patch:unused-patched@npm%3A1.0.0#builtin<compat/typescript>",
+                "portal-res": "portal:./local-pkg"
+            }
+        }"#,
+    );
+    project.write_file(
+        "yarn.lock",
+        &format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"migrate-json-contract@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "migrate-json-contract@workspace:."
+  dependencies:
+    tiny-lib: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"tiny-lib@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "tiny-lib@npm:1.0.0"
+  checksum: {integrity}
+  languageName: node
+  linkType: hard
+
+"unsupported-portal@portal:./local-pkg":
+  version: 0.0.0-use.local
+  resolution: "unsupported-portal@portal:./local-pkg"
+  languageName: node
+  linkType: soft
+"#
+        ),
+    );
+    project.write_file("src/index.js", "import 'tiny-lib';\nimport 'ee-first';\n");
+    project.write_file("test/t.js", "import 'fresh';\n");
+    project.write_file("build/b.mjs", "import 'etag';\n");
+
+    let dry_out = lpm_with_registry(&project, &mock.url())
+        .args(["migrate", "--dry-run", "--no-npmrc", "--no-ci", "--json"])
+        .output()
+        .expect("run lpm migrate --dry-run --json");
+    assert!(
+        dry_out.status.success(),
+        "migrate --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr),
+    );
+    assert!(
+        dry_out.stderr.is_empty(),
+        "migrate --dry-run --json must keep stderr empty, got: {}",
+        String::from_utf8_lossy(&dry_out.stderr),
+    );
+    let dry_json = parse_json_output(&dry_out.stdout);
+    assert_eq!(dry_json["success"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(
+        dry_json["skipped_count"].as_u64().unwrap(),
+        dry_json["skipped"].as_array().unwrap().len() as u64
+    );
+    assert!(
+        dry_json["skipped_count"].as_u64().unwrap() >= 1,
+        "expected skipped portal package in dry-run JSON: {dry_json:#}"
+    );
+    assert_eq!(
+        dry_json["warning_count"].as_u64().unwrap(),
+        dry_json["warnings"].as_array().unwrap().len() as u64
+    );
+    assert!(
+        dry_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("portal:")),
+        "expected unsupported Yarn resolution warning in dry-run JSON: {dry_json:#}"
+    );
+
+    let full_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "migrate",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm migrate --json");
+    assert!(
+        full_out.status.success(),
+        "migrate --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&full_out.stdout),
+        String::from_utf8_lossy(&full_out.stderr),
+    );
+    assert!(
+        full_out.stderr.is_empty(),
+        "migrate --json must keep stderr empty (including Yarn resolution warnings), got: {}",
+        String::from_utf8_lossy(&full_out.stderr),
+    );
+    let full_json = parse_json_output(&full_out.stdout);
+    assert_eq!(full_json["success"], true);
+    assert_eq!(
+        full_json["skipped_count"].as_u64().unwrap(),
+        full_json["skipped"].as_array().unwrap().len() as u64
+    );
+    assert_eq!(
+        full_json["warning_count"].as_u64().unwrap(),
+        full_json["warnings"].as_array().unwrap().len() as u64
+    );
+    assert!(
+        full_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("portal:")),
+        "expected unsupported Yarn resolution warning in full JSON: {full_json:#}"
+    );
+
+    let phantoms = full_json["phantom_dependencies"]
+        .as_array()
+        .expect("phantom_dependencies array");
+    assert_eq!(
+        phantoms.len(),
+        3,
+        "expected src, test, and build phantoms: {phantoms:#?}"
+    );
+    assert!(
+        phantoms
+            .iter()
+            .any(|p| p["package"] == "ee-first" && p["dev_recommended"] == false)
+    );
+    assert!(
+        phantoms
+            .iter()
+            .any(|p| p["package"] == "fresh" && p["dev_recommended"] == true)
+    );
+    assert!(
+        phantoms
+            .iter()
+            .any(|p| p["package"] == "etag" && p["dev_recommended"] == true)
+    );
+
+    insta::with_settings!({
+        filters => vec![
+            (r"https?://127\.0\.0\.1:\d+", "[REGISTRY]"),
+            (r"sha512-[A-Za-z0-9+/=]+", "[INTEGRITY]"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(
+            "migrate_json_warnings_skipped_and_phantoms_contract",
+            serde_json::json!({
+                "dry_run": dry_json,
+                "full": full_json,
+            })
+        );
+    });
+}
+
+#[test]
+fn migrate_dry_run_json_reports_pnp_files_and_planned_removed_source_lockfile() {
+    let pnp_project = TempProject::from_fixture("migrate-yarn");
+    pnp_project.write_file(".pnp.cjs", "/* pnp cjs */\n");
+    pnp_project.write_file(".pnp.data.json", "{}\n");
+    pnp_project.write_file(".pnp.loader.mjs", "/* pnp loader */\n");
+
+    let pnp_out = lpm(&pnp_project)
+        .args([
+            "migrate",
+            "--dry-run",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run yarn pnp migrate --dry-run --json");
+    assert!(
+        pnp_out.status.success(),
+        "yarn pnp migrate --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pnp_out.stdout),
+        String::from_utf8_lossy(&pnp_out.stderr),
+    );
+    assert!(
+        pnp_out.stderr.is_empty(),
+        "dry-run --json stderr must be empty, got: {}",
+        String::from_utf8_lossy(&pnp_out.stderr),
+    );
+    let pnp_json = parse_json_output(&pnp_out.stdout);
+    assert_eq!(
+        pnp_json["pnp_files_to_remove"],
+        serde_json::json!([".pnp.cjs", ".pnp.loader.mjs", ".pnp.data.json"])
+    );
+
+    let nx_project = TempProject::from_fixture("migrate-pnpm");
+    nx_project.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    let nx_out = lpm(&nx_project)
+        .args([
+            "migrate",
+            "--dry-run",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run nx pnpm migrate --dry-run --json");
+    assert!(
+        nx_out.status.success(),
+        "nx pnpm migrate --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&nx_out.stdout),
+        String::from_utf8_lossy(&nx_out.stderr),
+    );
+    assert!(
+        nx_out.stderr.is_empty(),
+        "nx dry-run --json stderr must be empty, got: {}",
+        String::from_utf8_lossy(&nx_out.stderr),
+    );
+    let nx_json = parse_json_output(&nx_out.stdout);
+    assert_eq!(
+        nx_json["removed_source_lockfile_planned"],
+        serde_json::json!("pnpm-lock.yaml")
+    );
+
+    insta::assert_json_snapshot!(
+        "migrate_dry_run_pnp_and_nx_planned_removals",
+        serde_json::json!({
+            "yarn_pnp": pnp_json,
+            "nx_pnpm": nx_json,
+        })
+    );
+}
+
+#[tokio::test]
+async fn migrate_workspace_json_reports_phantom_member_and_ignores_supported_yarn_overrides() {
+    let mock = MockRegistry::start().await;
+    let tarball = support::mock_registry::make_tarball("tiny-lib", "1.0.0");
+    let integrity = support::mock_registry::compute_integrity(&tarball);
+    mock.with_package("tiny-lib", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-phantom-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "resolutions": {
+                "local-link": "link:./local-link-pkg",
+                "local-file": "file:./local-file-pkg",
+                "@ws/app": "workspace:*",
+                "portal-res": "portal:./local-link-pkg"
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-link-pkg/package.json",
+        r#"{"name":"local-link-pkg","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "local-file-pkg/package.json",
+        r#"{"name":"local-file-pkg","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node build/b.mjs"
+            },
+            "dependencies": {
+                "tiny-lib": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/src/index.js",
+        "import 'tiny-lib';\nimport 'ee-first';\n",
+    );
+    project.write_file("packages/app/build/b.mjs", "import 'etag';\n");
+    project.write_file(
+        "yarn.lock",
+        &format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"ws-phantom-root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "ws-phantom-root@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"@ws/app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "@ws/app@workspace:packages/app"
+  dependencies:
+    tiny-lib: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"tiny-lib@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "tiny-lib@npm:1.0.0"
+  checksum: {integrity}
+  languageName: node
+  linkType: hard
+"#
+        ),
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "migrate",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run workspace migrate --json");
+    assert!(
+        out.status.success(),
+        "workspace migrate --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "workspace migrate --json must keep stderr empty, got: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let json = parse_json_output(&out.stdout);
+    let warnings = json["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("portal-res")),
+        "expected warning for unsupported portal: resolution: {warnings:#?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| {
+            let s = w.as_str().unwrap_or("");
+            s.contains("local-link") || s.contains("local-file") || s.contains("@ws/app")
+        }),
+        "supported link:/file:/workspace: resolutions must not emit false warnings: {warnings:#?}"
+    );
+
+    let phantoms = json["phantom_dependencies"]
+        .as_array()
+        .expect("phantom_dependencies array");
+    assert!(
+        phantoms.iter().any(|p| {
+            p["member"] == "@ws/app (packages/app)"
+                && p["package"] == "ee-first"
+                && p["dev_recommended"] == false
+        }),
+        "expected workspace member prod phantom: {phantoms:#?}"
+    );
+    assert!(
+        phantoms.iter().any(|p| {
+            p["member"] == "@ws/app (packages/app)"
+                && p["package"] == "etag"
+                && p["dev_recommended"] == true
+        }),
+        "expected workspace member build-script dev phantom: {phantoms:#?}"
+    );
+
+    insta::with_settings!({
+        filters => vec![
+            (r"https?://127\.0\.0\.1:\d+", "[REGISTRY]"),
+            (r"sha512-[A-Za-z0-9+/=]+", "[INTEGRITY]"),
+        ]
+    }, {
+        insta::assert_json_snapshot!("migrate_workspace_json_phantom_members", json);
+    });
+}
+
+#[test]
+fn install_json_preserves_unsupported_yarn_resolution_warnings_with_clean_stderr() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "install-json-resolutions",
+            "version": "1.0.0",
+            "resolutions": {
+                "portal-res": "portal:./local-pkg"
+            }
+        }"#,
+    );
+
+    for attempt in ["initial", "up-to-date"] {
+        let out = lpm(&project)
+            .args(["install", "--json", "--no-skills"])
+            .output()
+            .expect("run lpm install --json");
+        assert!(
+            out.status.success(),
+            "lpm install --json ({attempt}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "lpm install --json ({attempt}) must keep stderr empty, got: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let json = parse_json_output(&out.stdout);
+        assert!(
+            json["warnings"].as_array().is_some_and(|ws| ws
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("portal-res"))),
+            "expected unsupported portal: resolution warning in {attempt} install --json warnings: {json:#}"
+        );
+        if attempt == "up-to-date" {
+            assert_eq!(
+                json["up_to_date"], true,
+                "second install should hit up-to-date fast path: {json:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_install_prints_unsupported_root_yarn_resolution_warning_once() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-resolutions-once",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "resolutions": {
+                "zed": "portal:./x"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0"}"#,
+    );
+
+    let out = lpm(&project)
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("run workspace install");
+    assert!(
+        out.status.success(),
+        "workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("'zed'").count(),
+        1,
+        "cold workspace install must emit root unsupported Yarn resolution warning exactly once:\n{stderr}"
+    );
+}
+
+#[test]
+fn workspace_install_json_preserves_root_unsupported_yarn_resolution_warnings_when_up_to_date() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-resolutions-json",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "resolutions": {
+                "zed": "portal:./x"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0"}"#,
+    );
+
+    for attempt in ["initial", "up-to-date"] {
+        let out = lpm(&project)
+            .args(["install", "--json", "--no-skills"])
+            .output()
+            .expect("run workspace install --json");
+        assert!(
+            out.status.success(),
+            "workspace install --json ({attempt}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "workspace install --json ({attempt}) must keep stderr empty, got: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let json = parse_json_output(&out.stdout);
+        let target_has_warning = json["targets"].as_array().is_some_and(|targets| {
+            targets.iter().any(|t| {
+                t["warnings"].as_array().is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.as_str().unwrap_or("").contains("'zed'"))
+                })
+            })
+        });
+        assert!(
+            target_has_warning,
+            "expected workspace install --json ({attempt}) to report root unsupported Yarn resolution warning: {json:#}"
+        );
+        if attempt == "up-to-date" {
+            assert_eq!(
+                json["up_to_date"], true,
+                "second workspace install should hit up-to-date fast path: {json:#}"
+            );
+            assert!(
+                json["warnings"].as_array().is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.as_str().unwrap_or("").contains("'zed'"))
+                }),
+                "workspace up-to-date --json must include root override warnings at top level too: {json:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_install_json_emits_zero_warnings_for_supported_workspace_overrides_when_up_to_date() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-supported-overrides-json",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "resolutions": {
+                "@ws/a": "workspace:*"
+            },
+            "pnpm": {
+                "overrides": {
+                    "@ws/b": "workspace:*"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0"}"#,
+    );
+
+    for attempt in ["initial", "up-to-date"] {
+        let out = lpm(&project)
+            .args(["install", "--json", "--no-skills"])
+            .output()
+            .expect("run workspace install --json with supported workspace:* overrides");
+        assert!(
+            out.status.success(),
+            "workspace install --json ({attempt}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "workspace install --json ({attempt}) must keep stderr empty, got: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let json = parse_json_output(&out.stdout);
+        assert!(
+            json.get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "supported workspace:* overrides must not emit top-level warnings on {attempt}: {json:#}"
+        );
+        let target_warnings: Vec<&serde_json::Value> = json["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("warnings").and_then(serde_json::Value::as_array))
+            .flatten()
+            .collect();
+        assert!(
+            target_warnings.is_empty(),
+            "supported workspace:* overrides must not emit target warnings on {attempt}: {json:#}"
+        );
+        if attempt == "up-to-date" {
+            assert_eq!(
+                json["up_to_date"], true,
+                "second workspace install should hit up-to-date fast path: {json:#}"
+            );
+        }
+    }
+}
+
 // ─── lpm run multi-task --json ───────────────────────────────────
 
 #[test]

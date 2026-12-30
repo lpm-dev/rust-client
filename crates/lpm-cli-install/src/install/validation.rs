@@ -389,13 +389,16 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
     force: bool,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
-    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
-        package,
-        workspace_root: workspace.map(|workspace| &workspace.root_package),
-        workspace,
-        project_dir: Some(project_dir),
-        catalog_resolutions: &mut catalog_resolutions,
-    })?;
+    let overrides = prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package,
+            workspace_root: workspace.map(|workspace| &workspace.root_package),
+            workspace,
+            project_dir: Some(project_dir),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        false,
+    )?;
     let current = current_importer_state(
         project_dir,
         package,
@@ -545,13 +548,16 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
             }
         })
         .or_else(|| project_dir.map(Path::to_path_buf));
-    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
-        package,
-        workspace_root: Some(workspace_root),
-        workspace,
-        project_dir: importer_dir.as_deref(),
-        catalog_resolutions: &mut catalog_resolutions,
-    })?;
+    let overrides = prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package,
+            workspace_root: Some(workspace_root),
+            workspace,
+            project_dir: importer_dir.as_deref(),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        false,
+    )?;
     let has_own_patches = package
         .lpm
         .as_ref()

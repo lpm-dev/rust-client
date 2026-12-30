@@ -111,7 +111,6 @@ pub fn build_plan(
     }
 
     for unsupported in [
-        "globalDependencies",
         "globalDotEnv",
         "globalPassThroughEnv",
         "remoteCache",
@@ -129,19 +128,51 @@ pub fn build_plan(
         }
     }
 
+    let mut has_global_dependencies = false;
+    if let Some(val) = root_obj.get("globalDependencies") {
+        match val.as_array() {
+            Some(items) => {
+                for item in items {
+                    if !item.is_string() {
+                        plan.errors.push(
+                            "turbo.json `globalDependencies` entries must be strings".to_string(),
+                        );
+                    }
+                }
+                if !items.is_empty() {
+                    has_global_dependencies = true;
+                    plan.warnings.push(
+                        "turbo.json top-level key `globalDependencies` cannot be represented in per-package `lpm.json` `inputs`; disabled caching on migrated tasks to avoid stale cache hits"
+                            .to_string(),
+                    );
+                }
+            }
+            None => {
+                plan.errors.push(
+                    "turbo.json `globalDependencies` must be an array of strings".to_string(),
+                );
+            }
+        }
+    }
+
     let mut global_env: Vec<String> = Vec::new();
     let mut global_env_incomplete = root_obj.contains_key("globalDotEnv");
+    let mut has_unsafe_global_env = false;
     if let Some(val) = root_obj.get("globalEnv") {
         match val.as_array() {
             Some(items) => {
-                if collect_env_names(
+                let collected = collect_env_names(
                     items,
                     "globalEnv",
                     &mut global_env,
                     &mut plan.warnings,
                     &mut plan.errors,
-                ) {
+                );
+                if collected.incomplete {
                     global_env_incomplete = true;
+                }
+                if collected.saw_turbo_extends {
+                    has_unsafe_global_env = true;
                 }
             }
             None => {
@@ -175,6 +206,13 @@ pub fn build_plan(
 
     let mut sorted_keys: Vec<&String> = tasks_obj.keys().collect();
     sorted_keys.sort();
+
+    let global_ctx = TurboGlobalContext {
+        global_env: &global_env,
+        global_env_incomplete,
+        has_global_dependencies,
+        has_unsafe_global_env,
+    };
 
     for raw_key in sorted_keys {
         let task_val = &tasks_obj[raw_key];
@@ -226,8 +264,7 @@ pub fn build_plan(
             raw_key,
             task_obj,
             is_member_override,
-            &global_env,
-            global_env_incomplete,
+            &global_ctx,
             &mut plan.warnings,
             &mut plan.errors,
         ) else {
@@ -453,15 +490,25 @@ pub fn build_plan(
     plan
 }
 
+struct TurboGlobalContext<'a> {
+    global_env: &'a [String],
+    global_env_incomplete: bool,
+    has_global_dependencies: bool,
+    has_unsafe_global_env: bool,
+}
+
 fn translate_task(
     raw_key: &str,
     task_obj: &Map<String, Value>,
     is_member_override: bool,
-    global_env: &[String],
-    global_env_incomplete: bool,
+    global: &TurboGlobalContext<'_>,
     warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) -> Option<Value> {
+    let global_env = global.global_env;
+    let global_env_incomplete = global.global_env_incomplete;
+    let has_global_dependencies = global.has_global_dependencies;
+    let has_unsafe_global_env = global.has_unsafe_global_env;
     for unsupported in [
         "dotEnv",
         "passThroughEnv",
@@ -480,6 +527,7 @@ fn translate_task(
     let mut depends_on: Vec<String> = Vec::new();
     let mut env_vars: Vec<String> = Vec::new();
     let mut task_env_incomplete = task_obj.contains_key("dotEnv");
+    let mut saw_unsafe_depends_on = false;
 
     if let Some(val) = task_obj.get("dependsOn") {
         match val.as_array() {
@@ -492,8 +540,9 @@ fn translate_task(
                         continue;
                     };
                     if dep == "$TURBO_EXTENDS$" {
+                        saw_unsafe_depends_on = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.dependsOn` token `$TURBO_EXTENDS$` was skipped"
+                            "turbo.json task `{raw_key}.dependsOn` token `$TURBO_EXTENDS$` is not supported in `lpm.json`; disabled caching on `{raw_key}` to avoid stale cache hits"
                         ));
                         continue;
                     }
@@ -514,8 +563,9 @@ fn translate_task(
                         continue;
                     }
                     if dep.contains('#') {
+                        saw_unsafe_depends_on = true;
                         warnings.push(format!(
-                            "turbo.json task `{raw_key}.dependsOn` cross-package edge `{dep}` is not supported in `lpm.json` and was skipped"
+                            "turbo.json task `{raw_key}.dependsOn` cross-package edge `{dep}` is not supported in `lpm.json`; disabled caching on `{raw_key}` to avoid stale cache hits"
                         ));
                         continue;
                     }
@@ -660,17 +710,22 @@ fn translate_task(
         }
     }
 
+    let mut saw_unsafe_task_env = false;
     if let Some(val) = task_obj.get("env") {
         match val.as_array() {
             Some(items) => {
-                if collect_env_names(
+                let collected = collect_env_names(
                     items,
                     &format!("tasks.{raw_key}.env"),
                     &mut env_vars,
                     warnings,
                     errors,
-                ) {
+                );
+                if collected.incomplete {
                     task_env_incomplete = true;
+                }
+                if collected.saw_turbo_extends {
+                    saw_unsafe_task_env = true;
                 }
             }
             None => {
@@ -715,6 +770,10 @@ fn translate_task(
         || explicit_cache == Some(false)
         || saw_unsafe_output
         || saw_unsafe_input
+        || saw_unsafe_depends_on
+        || saw_unsafe_task_env
+        || has_global_dependencies
+        || has_unsafe_global_env
         || (is_member_override && outputs_present && outputs.is_empty())
     {
         if is_member_override
@@ -762,12 +821,6 @@ fn translate_task(
         );
     }
 
-    if cache_enabled && inputs.is_empty() {
-        warnings.push(format!(
-            "turbo.json task `{raw_key}` relies on default cache inputs; LPM's built-in input globs are narrower than Turbo's all-non-ignored-files default (add non-standard asset/schema globs to `inputs` if needed)"
-        ));
-    }
-
     if cache_enabled && (!env_vars.is_empty() || !global_env.is_empty()) {
         if global_env_incomplete || task_env_incomplete {
             warnings.push(format!(
@@ -805,15 +858,20 @@ fn translate_task(
     }
 }
 
-/// Returns `true` if any wildcard or negated env entry had to be skipped.
+struct CollectedEnvNames {
+    incomplete: bool,
+    saw_turbo_extends: bool,
+}
+
 fn collect_env_names(
     items: &[Value],
     field_label: &str,
     dest: &mut Vec<String>,
     warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
-) -> bool {
-    let mut skipped_any = false;
+) -> CollectedEnvNames {
+    let mut incomplete = false;
+    let mut saw_turbo_extends = false;
     for item in items {
         let Some(name) = item.as_str() else {
             errors.push(format!(
@@ -821,8 +879,16 @@ fn collect_env_names(
             ));
             continue;
         };
+        if name == "$TURBO_EXTENDS$" {
+            incomplete = true;
+            saw_turbo_extends = true;
+            warnings.push(format!(
+                "turbo.json `{field_label}` token `$TURBO_EXTENDS$` is not supported in `lpm.json`; disabled caching on affected tasks to avoid stale cache hits"
+            ));
+            continue;
+        }
         if name.starts_with('!') || name.contains('*') {
-            skipped_any = true;
+            incomplete = true;
             warnings.push(format!(
                 "turbo.json `{field_label}` pattern `{name}` uses wildcard/negation syntax unsupported by `lpm.json` `cacheEnv` and was skipped"
             ));
@@ -835,7 +901,10 @@ fn collect_env_names(
             dest.push(name.to_string());
         }
     }
-    skipped_any
+    CollectedEnvNames {
+        incomplete,
+        saw_turbo_extends,
+    }
 }
 
 fn strip_jsonc(raw: &str) -> String {
@@ -1253,5 +1322,206 @@ mod tests {
             serde_json::json!(["src/**"])
         );
         assert_eq!(root_json["tasks"]["schema"]["cache"], Value::Bool(false));
+    }
+
+    #[test]
+    fn turbo_global_dependencies_disables_cache_on_migrated_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "globalDependencies": ["base.json", ".env.*local"],
+                "tasks": {
+                    "build": {
+                        "dependsOn": ["^build"],
+                        "outputs": ["dist/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[]);
+        assert!(!plan.has_blocking_errors(), "errors: {:?}", plan.errors);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("globalDependencies") && w.contains("disabled caching")),
+            "expected globalDependencies cache-disabling warning, got: {:?}",
+            plan.warnings
+        );
+        let root_write = &plan.files_to_write[0];
+        let root_json: Value = serde_json::from_str(&root_write.rendered_json).unwrap();
+        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(false));
+    }
+
+    #[test]
+    fn turbo_empty_global_dependencies_keeps_caching_enabled_and_omits_obsolete_inputs_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "globalDependencies": [],
+                "tasks": {
+                    "build": {
+                        "outputs": ["dist/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[]);
+        assert!(!plan.has_blocking_errors(), "errors: {:?}", plan.errors);
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("narrower than Turbo")),
+            "obsolete default-inputs warning should not be emitted: {:?}",
+            plan.warnings
+        );
+        let root_write = &plan.files_to_write[0];
+        let root_json: Value = serde_json::from_str(&root_write.rendered_json).unwrap();
+        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(true));
+    }
+
+    #[test]
+    fn turbo_cross_package_depends_on_and_turbo_extends_disable_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_dir = root.join("apps/app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "tasks": {
+                    "app#test": {
+                        "dependsOn": ["lib#build"],
+                        "outputs": ["coverage/**"]
+                    },
+                    "lint": {
+                        "dependsOn": ["$TURBO_EXTENDS$", "^build"],
+                        "outputs": ["lint-report/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[("app".to_string(), app_dir.clone())]);
+        assert!(!plan.has_blocking_errors(), "errors: {:?}", plan.errors);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("lib#build") && w.contains("disabled caching")),
+            "warnings: {:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("$TURBO_EXTENDS$") && w.contains("disabled caching")),
+            "warnings: {:?}",
+            plan.warnings
+        );
+
+        let app_write = plan
+            .files_to_write
+            .iter()
+            .find(|w| w.path == app_dir.join("lpm.json"))
+            .unwrap();
+        let app_json: Value = serde_json::from_str(&app_write.rendered_json).unwrap();
+        assert_eq!(app_json["tasks"]["test"]["cache"], Value::Bool(false));
+
+        let root_write = plan
+            .files_to_write
+            .iter()
+            .find(|w| w.path == root.join("lpm.json"))
+            .unwrap();
+        let root_json: Value = serde_json::from_str(&root_write.rendered_json).unwrap();
+        assert_eq!(root_json["tasks"]["lint"]["cache"], Value::Bool(false));
+    }
+
+    #[test]
+    fn turbo_non_array_global_dependencies_is_a_blocking_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "globalDependencies": "base.json",
+                "tasks": { "build": { "outputs": ["dist/**"] } }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[]);
+        assert!(plan.has_blocking_errors());
+        assert!(plan.errors.iter().any(|e| e.contains("globalDependencies")));
+    }
+
+    #[test]
+    fn turbo_extends_in_env_and_global_env_strips_token_warns_and_disables_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "tasks": {
+                    "build": {
+                        "env": ["$TURBO_EXTENDS$", "API_URL"],
+                        "outputs": ["dist/**"]
+                    },
+                    "plain": {
+                        "outputs": ["out/**"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(root, &[]);
+        assert!(!plan.has_blocking_errors(), "errors: {:?}", plan.errors);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("$TURBO_EXTENDS$") && w.contains("disabled caching")),
+            "warnings: {:?}",
+            plan.warnings
+        );
+        let root_json: Value = serde_json::from_str(&plan.files_to_write[0].rendered_json).unwrap();
+        assert_eq!(root_json["tasks"]["build"]["cache"], Value::Bool(false));
+        assert!(
+            !plan.files_to_write[0]
+                .rendered_json
+                .contains("$TURBO_EXTENDS$"),
+            "must never emit literal $TURBO_EXTENDS$ into cacheEnv"
+        );
+        assert_eq!(root_json["tasks"]["plain"]["cache"], Value::Bool(true));
+
+        // Now test `$TURBO_EXTENDS$` in `globalEnv` disabling cache on all tasks.
+        std::fs::write(
+            root.join("turbo.json"),
+            r#"{
+                "globalEnv": ["$TURBO_EXTENDS$", "CI"],
+                "tasks": {
+                    "plain": { "outputs": ["out/**"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let global_plan = build_plan(root, &[]);
+        assert!(!global_plan.has_blocking_errors());
+        let global_json: Value =
+            serde_json::from_str(&global_plan.files_to_write[0].rendered_json).unwrap();
+        assert_eq!(global_json["tasks"]["plain"]["cache"], Value::Bool(false));
+        assert!(
+            !global_plan.files_to_write[0]
+                .rendered_json
+                .contains("$TURBO_EXTENDS$")
+        );
     }
 }

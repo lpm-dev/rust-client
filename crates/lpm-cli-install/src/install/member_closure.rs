@@ -86,6 +86,7 @@ impl MemberClosureOptions<'_> {
             resolution_mode_override: self.resolution_mode_override,
             before_cutoff_nanos: self.before_cutoff_nanos,
             respect_focus: false,
+            suppress_phantom_warning: false,
         }
     }
 }
@@ -579,13 +580,16 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// reports.
     fn resolution_settings(&self, id: usize) -> Option<ResolutionSettings<'w>> {
         let mut catalog_resolutions = Vec::new();
-        let state = super::prepare_override_resolution_state(super::OverrideResolutionInput {
-            package: self.package(id),
-            workspace_root: Some(&self.workspace.root_package),
-            workspace: Some(self.workspace),
-            project_dir: Some(self.path(id)),
-            catalog_resolutions: &mut catalog_resolutions,
-        })
+        let state = super::prepare_override_resolution_state_with_warnings(
+            super::OverrideResolutionInput {
+                package: self.package(id),
+                workspace_root: Some(&self.workspace.root_package),
+                workspace: Some(self.workspace),
+                project_dir: Some(self.path(id)),
+                catalog_resolutions: &mut catalog_resolutions,
+            },
+            false,
+        )
         .ok()?;
         Some(ResolutionSettings {
             lpm_overrides: state.lpm_overrides,

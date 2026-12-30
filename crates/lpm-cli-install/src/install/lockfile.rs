@@ -3239,6 +3239,7 @@ pub(super) struct OverrideResolutionState<'a> {
     pub(super) override_set: OverrideSet,
     pub(super) package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
     pub(super) local_override_targets: Vec<LocalOverrideTarget>,
+    pub(super) unsupported_warnings: Vec<String>,
 }
 
 /// Every catalog resolution an install compares with the lockfile's catalog
@@ -3283,13 +3284,16 @@ pub(super) fn current_catalog_resolutions(
             Vec::new()
         };
     let (dependency_count, package_extensions_fingerprint, pnpm_overrides) = {
-        let state = prepare_override_resolution_state(OverrideResolutionInput {
-            package,
-            workspace_root,
-            workspace,
-            project_dir,
-            catalog_resolutions: &mut catalog_resolutions,
-        })
+        let state = prepare_override_resolution_state_with_warnings(
+            OverrideResolutionInput {
+                package,
+                workspace_root,
+                workspace,
+                project_dir,
+                catalog_resolutions: &mut catalog_resolutions,
+            },
+            false,
+        )
         .ok()?;
         (
             state.dependency_catalog_resolution_count,
@@ -3506,6 +3510,8 @@ struct MemoizedRootOverrideState {
     override_set: OverrideSet,
     package_extensions: Arc<lpm_resolver::PackageExtensionSet>,
     local_override_targets: Vec<LocalOverrideTarget>,
+    unsupported_warnings: Vec<String>,
+    warnings_emitted: std::sync::atomic::AtomicBool,
 }
 
 struct WorkspaceOverridePackageIndex {
@@ -3612,8 +3618,253 @@ fn validate_direct_dependency_removals(
     Ok(())
 }
 
+/// Collect human-readable warnings for unsupported Yarn resolution protocols
+/// (`patch:`, `link:`, `file:`, `portal:`, non-expanded `workspace:`) without
+/// writing to stderr. Used by `lpm migrate` to report warnings in `--json`
+/// output with clean stderr.
+pub fn collect_unsupported_yarn_resolution_warnings(
+    resolutions: &HashMap<String, String>,
+    allow_expanded_workspace: bool,
+) -> Vec<String> {
+    let mut skipped: Vec<(&str, &str)> = resolutions
+        .iter()
+        .filter_map(|(k, v)| {
+            let t = v.trim();
+            is_unsupported_yarn_resolution_protocol_for_context(t, allow_expanded_workspace)
+                .then_some((k.as_str(), t))
+        })
+        .collect();
+    if skipped.is_empty() {
+        return Vec::new();
+    }
+    skipped.sort_unstable();
+    skipped
+        .into_iter()
+        .map(|(k, v)| {
+            let proto = if v.starts_with("patch:") {
+                "patch:"
+            } else if v.starts_with("link:") {
+                "link:"
+            } else if v.starts_with("file:") {
+                "file:"
+            } else if v.starts_with("portal:") {
+                "portal:"
+            } else {
+                "workspace:"
+            };
+            let safe_key = lpm_common::sanitize_terminal_inline(k);
+            if proto == "patch:" {
+                format!(
+                    "ignoring unsupported Yarn `patch:` resolution for '{safe_key}'; migrate patches to `lpm.patchedDependencies` to apply them"
+                )
+            } else {
+                format!("ignoring unsupported Yarn `{proto}` resolution for '{safe_key}'")
+            }
+        })
+        .collect()
+}
+
+fn collect_unsupported_pnpm_override_warnings(
+    overrides: &HashMap<String, String>,
+    allow_expanded_workspace: bool,
+) -> Vec<String> {
+    let mut skipped: Vec<(&str, &str)> = overrides
+        .iter()
+        .filter_map(|(k, v)| {
+            let t = v.trim();
+            is_unsupported_pnpm_override_protocol_for_context(t, allow_expanded_workspace)
+                .then_some((k.as_str(), t))
+        })
+        .collect();
+    if skipped.is_empty() {
+        return Vec::new();
+    }
+    skipped.sort_unstable();
+    skipped
+        .into_iter()
+        .map(|(k, v)| {
+            let proto = if v.starts_with("link:") {
+                "link:"
+            } else if v.starts_with("file:") {
+                "file:"
+            } else if v.starts_with("portal:") {
+                "portal:"
+            } else if v.starts_with("patch:") {
+                "patch:"
+            } else {
+                "workspace:"
+            };
+            let safe_key = lpm_common::sanitize_terminal_inline(k);
+            format!("ignoring unsupported pnpm override protocol `{proto}` for '{safe_key}'")
+        })
+        .collect()
+}
+
+/// Collect human-readable warnings for unsupported Yarn resolutions declared on
+/// `package` after expanding any supported local `link:`/`file:`/`workspace:`
+/// overrides. Supported local overrides produce zero warnings.
+pub fn collect_unsupported_yarn_resolution_warnings_for_manifest(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    workspace: Option<&lpm_workspace::Workspace>,
+    project_dir: &Path,
+) -> Vec<String> {
+    if package.resolutions.is_empty() {
+        return Vec::new();
+    }
+    let root_manifest = workspace_root.unwrap_or(package);
+    let override_catalogs = workspace_root.map_or(&package.catalogs, |root| &root.catalogs);
+    let root_base_dir = workspace.map(|ws| ws.root.as_path()).or(Some(project_dir));
+    let Ok((expanded_resolutions, _, local_targets)) = resolve_effective_override_map(
+        &package.resolutions,
+        None,
+        root_manifest,
+        override_catalogs,
+        workspace,
+        Some(project_dir),
+        root_base_dir,
+        None,
+        None,
+        workspace.is_none(),
+        true,
+    ) else {
+        return collect_unsupported_yarn_resolution_warnings(
+            &package.resolutions,
+            workspace.is_some(),
+        );
+    };
+    let allow_workspace = workspace.is_some() || !local_targets.is_empty();
+    collect_unsupported_yarn_resolution_warnings(expanded_resolutions.as_ref(), allow_workspace)
+}
+
+/// Collect human-readable warnings for unsupported Yarn `resolutions` and
+/// `pnpm.overrides` declared on `package` (after expanding supported local
+/// `link:`/`file:`/`workspace:` overrides).
+pub fn collect_unsupported_override_warnings_for_manifest(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    workspace: Option<&lpm_workspace::Workspace>,
+    project_dir: &Path,
+) -> Vec<String> {
+    let mut warnings = collect_unsupported_yarn_resolution_warnings_for_manifest(
+        package,
+        workspace_root,
+        workspace,
+        project_dir,
+    );
+    let pnpm_overrides = package.pnpm_overrides_map();
+    if !pnpm_overrides.is_empty() {
+        let root_manifest = workspace_root.unwrap_or(package);
+        let override_catalogs = workspace_root.map_or(&package.catalogs, |root| &root.catalogs);
+        let root_base_dir = workspace.map(|ws| ws.root.as_path()).or(Some(project_dir));
+        let (expanded_pnpm, allow_workspace) = match resolve_effective_override_map(
+            pnpm_overrides,
+            None,
+            root_manifest,
+            override_catalogs,
+            workspace,
+            Some(project_dir),
+            root_base_dir,
+            None,
+            None,
+            false,
+            true,
+        ) {
+            Ok((expanded, _, local_targets)) => {
+                (expanded, workspace.is_some() || !local_targets.is_empty())
+            }
+            Err(_) => (Cow::Borrowed(pnpm_overrides), workspace.is_some()),
+        };
+        warnings.extend(collect_unsupported_pnpm_override_warnings(
+            expanded_pnpm.as_ref(),
+            allow_workspace,
+        ));
+    }
+    warnings
+}
+
+/// Like [`collect_unsupported_override_warnings_for_manifest`], lazily
+/// discovering the enclosing workspace ONLY when any `resolutions` or
+/// `pnpm.overrides` target references `workspace:`, `catalog:`, or `$`.
+pub fn collect_unsupported_override_warnings_for_manifest_with_lazy_workspace(
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    project_dir: &Path,
+) -> Vec<String> {
+    let needs_workspace = package
+        .resolutions
+        .values()
+        .chain(package.pnpm_overrides_map().values())
+        .any(|val| {
+            let t = val.trim();
+            t.starts_with("workspace:")
+                || t.starts_with("catalog:")
+                || t.starts_with('$')
+                || (t.starts_with("npm:") && t.contains("workspace:"))
+        });
+    let discovered_ws = if needs_workspace {
+        crate::workspace_discovery_cache::discover_workspace(project_dir)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let effective_root = discovered_ws
+        .as_ref()
+        .map(|ws| &ws.root_package)
+        .or(workspace_root);
+    collect_unsupported_override_warnings_for_manifest(
+        package,
+        effective_root,
+        discovered_ws.as_deref(),
+        project_dir,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn prepare_override_resolution_state<'a>(
     input: OverrideResolutionInput<'a>,
+) -> Result<OverrideResolutionState<'a>, LpmError> {
+    prepare_override_resolution_state_with_warnings(input, true)
+}
+
+struct EmittedWorkspaceOverrideWarnings(std::sync::Mutex<HashSet<String>>);
+
+fn emit_override_warnings_deduped(
+    workspace: Option<&lpm_workspace::Workspace>,
+    warnings: &[String],
+) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Some(ws) = workspace
+        && let Some(active_ws) = crate::workspace_discovery_cache::active_workspace(&ws.root)
+        && std::ptr::eq(active_ws.as_ref(), ws)
+        && let Ok(emitted) = crate::workspace_discovery_cache::memoized(&active_ws, || {
+            Ok::<_, LpmError>(EmittedWorkspaceOverrideWarnings(std::sync::Mutex::new(
+                HashSet::new(),
+            )))
+        })
+    {
+        let mut seen = emitted
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for warning in warnings {
+            if seen.insert(warning.clone()) {
+                output::warn(warning);
+            }
+        }
+        return;
+    }
+    for warning in warnings {
+        output::warn(warning);
+    }
+}
+
+pub(super) fn prepare_override_resolution_state_with_warnings<'a>(
+    input: OverrideResolutionInput<'a>,
+    emit_warnings: bool,
 ) -> Result<OverrideResolutionState<'a>, LpmError> {
     if let (Some(ws), Some(root)) = (input.workspace, input.workspace_root)
         && std::ptr::eq(root, &ws.root_package)
@@ -3633,7 +3884,7 @@ pub(super) fn prepare_override_resolution_state<'a>(
                     catalog_resolutions: &mut root_catalog_resolutions,
                 },
                 false,
-                true,
+                false,
             )?;
             let overrides = match state.overrides {
                 Cow::Borrowed(_) => None,
@@ -3656,8 +3907,18 @@ pub(super) fn prepare_override_resolution_state<'a>(
                 override_set: state.override_set,
                 package_extensions: state.package_extensions,
                 local_override_targets: state.local_override_targets,
+                unsupported_warnings: state.unsupported_warnings,
+                warnings_emitted: std::sync::atomic::AtomicBool::new(false),
             })
         })?;
+        if emit_warnings
+            && !memo.unsupported_warnings.is_empty()
+            && !memo
+                .warnings_emitted
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            emit_override_warnings_deduped(Some(active_ws.as_ref()), &memo.unsupported_warnings);
+        }
         validate_direct_dependency_removals(input.package, &memo.override_set)?;
         if !memo.override_catalog_resolutions.is_empty() {
             extend_catalog_resolutions(
@@ -3685,9 +3946,10 @@ pub(super) fn prepare_override_resolution_state<'a>(
             override_set: memo.override_set.clone(),
             package_extensions: Arc::clone(&memo.package_extensions),
             local_override_targets: memo.local_override_targets.clone(),
+            unsupported_warnings: memo.unsupported_warnings.clone(),
         });
     }
-    prepare_override_resolution_state_uncached(input, true, true)
+    prepare_override_resolution_state_uncached(input, true, emit_warnings)
 }
 
 fn prepare_override_resolution_state_uncached<'a>(
@@ -3782,10 +4044,18 @@ fn prepare_override_resolution_state_uncached<'a>(
     let allow_resolution_workspace =
         input.workspace.is_some() || !resolution_local_targets.is_empty();
     let allow_pnpm_workspace = input.workspace.is_some() || !pnpm_local_targets.is_empty();
+    let mut unsupported_warnings = collect_unsupported_yarn_resolution_warnings(
+        resolutions_map.as_ref(),
+        allow_resolution_workspace,
+    );
+    unsupported_warnings.extend(collect_unsupported_pnpm_override_warnings(
+        pnpm_overrides_map.as_ref(),
+        allow_pnpm_workspace,
+    ));
     let resolutions_map: Cow<'_, HashMap<String, String>> =
         match filter_unsupported_yarn_resolutions_for_context(
             resolutions_map.as_ref(),
-            emit_warnings,
+            false,
             allow_resolution_workspace,
         ) {
             Some(filtered) => Cow::Owned(filtered),
@@ -3794,12 +4064,15 @@ fn prepare_override_resolution_state_uncached<'a>(
     let pnpm_overrides_map: Cow<'_, HashMap<String, String>> =
         match filter_unsupported_pnpm_overrides_for_context(
             pnpm_overrides_map.as_ref(),
-            emit_warnings,
+            false,
             allow_pnpm_workspace,
         ) {
             Some(filtered) => Cow::Owned(filtered),
             None => pnpm_overrides_map,
         };
+    if emit_warnings {
+        emit_override_warnings_deduped(input.workspace, &unsupported_warnings);
+    }
     let effective_resolutions: &HashMap<String, String> = resolutions_map.as_ref();
     let mut override_catalog_resolutions = Vec::new();
     extend_catalog_resolutions(
@@ -3951,6 +4224,7 @@ fn prepare_override_resolution_state_uncached<'a>(
         override_set,
         package_extensions,
         local_override_targets,
+        unsupported_warnings,
     })
 }
 

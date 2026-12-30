@@ -1132,7 +1132,7 @@ fn migrate_rejects_an_array_scoped_registry_setting_without_rewriting_it() {
 
 #[cfg(unix)]
 #[test]
-fn migrate_refuses_a_linked_npmrc_without_copying_or_modifying_its_target() {
+fn migrate_skips_modifying_a_linked_npmrc_without_copying_or_modifying_its_target() {
     let project = TempProject::from_fixture("migrate-npm");
     let external = tempfile::NamedTempFile::new().expect("create external npmrc target");
     std::fs::write(
@@ -1148,7 +1148,17 @@ fn migrate_refuses_a_linked_npmrc_without_copying_or_modifying_its_target() {
         .output()
         .expect("run migrate with linked npmrc");
 
-    assert!(!output.status.success(), "linked npmrc must be refused");
+    assert!(
+        output.status.success(),
+        "symlinked npmrc should warn and skip modifying rather than fail halfway:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("symlink"),
+        "migrate must warn that symlinked .npmrc was not modified: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
         std::fs::symlink_metadata(project.path().join(".npmrc"))
             .expect("linked npmrc must remain")
@@ -1555,4 +1565,860 @@ fn migrate_dry_run_json_reports_pnpm_linker_translation_and_warnings() {
             "pnp": pnp_json,
         })
     );
+}
+
+#[tokio::test]
+async fn migrate_update_flag_upgrades_locked_versions_within_declared_range() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tar_100 = support::mock_registry::make_tarball("upgradeable-pkg", "1.0.0");
+    let tar_120 = support::mock_registry::make_tarball("upgradeable-pkg", "1.2.0");
+    let integrity_100 = support::mock_registry::compute_integrity(&tar_100);
+    mock.with_full_package_metadata(
+        "upgradeable-pkg",
+        "1.2.0",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(tar_100)),
+            ("1.2.0", serde_json::json!({}), Some(tar_120)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "migrate-update-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "upgradeable-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "package-lock.json",
+        &serde_json::json!({
+            "name": "migrate-update-test",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "name": "migrate-update-test",
+                    "version": "1.0.0",
+                    "dependencies": { "upgradeable-pkg": "^1.0.0" }
+                },
+                "node_modules/upgradeable-pkg": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/upgradeable-pkg/-/upgradeable-pkg-1.0.0.tgz",
+                    "integrity": integrity_100
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // Default migration keeps the locked 1.0.0 version.
+    let kept = support::lpm_with_registry(&project, &mock.url())
+        .args(["migrate", "--skip-verify", "--no-npmrc", "--no-ci"])
+        .output()
+        .expect("run default migrate");
+    assert!(
+        kept.status.success(),
+        "default migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&kept.stdout),
+        String::from_utf8_lossy(&kept.stderr),
+    );
+    let lock_default = project.read_file("lpm.lock");
+    assert!(
+        lock_default.contains("version = \"1.0.0\""),
+        "default migrate must keep locked 1.0.0:\n{lock_default}"
+    );
+
+    // `lpm migrate --force --update` upgrades to 1.2.0 satisfying `^1.0.0`.
+    let updated = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "migrate",
+            "--force",
+            "--update",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .output()
+        .expect("run migrate --force --update");
+    assert!(
+        updated.status.success(),
+        "migrate --force --update failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&updated.stdout),
+        String::from_utf8_lossy(&updated.stderr),
+    );
+    let lock_updated = project.read_file("lpm.lock");
+    assert!(
+        lock_updated.contains("version = \"1.2.0\""),
+        "migrate --update must upgrade locked package to 1.2.0:\n{lock_updated}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migrate_handles_symlinked_npmrc_safely_and_rolls_back_on_broken_symlink() {
+    let external = tempfile::tempdir().unwrap();
+    let shared_npmrc = external.path().join("shared.npmrc");
+    std::fs::write(&shared_npmrc, "registry=https://registry.npmjs.org/\n").unwrap();
+
+    let project = TempProject::from_fixture("migrate-npm");
+    std::os::unix::fs::symlink(&shared_npmrc, project.path().join(".npmrc")).unwrap();
+
+    let ok_out = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run migrate with symlinked .npmrc");
+    assert!(
+        ok_out.status.success(),
+        "migrate with symlinked .npmrc must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr),
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).expect("valid JSON");
+    assert!(
+        ok_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("symlink")),
+        "expected symlink warning in JSON: {ok_json:#}"
+    );
+    assert!(
+        std::fs::symlink_metadata(project.path().join(".npmrc"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        ".npmrc must remain a symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared_npmrc).unwrap(),
+        "registry=https://registry.npmjs.org/\n",
+        "external symlink target must remain unmodified"
+    );
+
+    // A broken symlinked .npmrc fails and rolls back `lpm.lock` cleanly.
+    let broken_project = TempProject::from_fixture("migrate-npm");
+    std::os::unix::fs::symlink(
+        external.path().join("does-not-exist.npmrc"),
+        broken_project.path().join(".npmrc"),
+    )
+    .unwrap();
+    let fail_out = lpm(&broken_project)
+        .args(["migrate", "--no-install", "--skip-verify", "--no-ci"])
+        .output()
+        .expect("run migrate with broken symlinked .npmrc");
+    assert!(!fail_out.status.success());
+    assert!(
+        !broken_project.path().join("lpm.lock").exists(),
+        "failed .npmrc step must roll back lpm.lock so retries are not blocked"
+    );
+}
+
+#[test]
+fn migrate_verification_failure_suggests_working_force_skip_verify_retry_command() {
+    let project = TempProject::from_fixture("migrate-npm");
+    project.write_file(
+        "package.json",
+        r#"{"name":"verify-retry-demo","version":"1.0.0","scripts":{"test":"exit 1"}}"#,
+    );
+    let mut cmd = lpm(&project);
+    configure_fake_node(&mut cmd, &project, "22.0.0");
+    let fail_out = cmd
+        .args(["migrate", "--no-install", "--no-npmrc", "--no-ci"])
+        .output()
+        .expect("run failing migrate verification");
+    assert!(!fail_out.status.success());
+    let stderr = strip_ansi(&String::from_utf8_lossy(&fail_out.stderr));
+    assert!(
+        stderr.contains("lpm migrate --force --skip-verify"),
+        "expected working retry hint `lpm migrate --force --skip-verify`, got:\n{stderr}"
+    );
+
+    let retry_out = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--skip-verify",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .output()
+        .expect("run suggested retry command");
+    assert!(
+        retry_out.status.success(),
+        "suggested retry command must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&retry_out.stdout),
+        String::from_utf8_lossy(&retry_out.stderr),
+    );
+}
+
+#[test]
+fn migrate_nx_pnpm_moves_pnpm_lock_to_backup_supports_force_retry_and_restores_on_rollback() {
+    let project = TempProject::from_fixture("migrate-pnpm");
+    project.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    let original_pnpm_lock = project.read_file("pnpm-lock.yaml");
+
+    let first = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run nx pnpm migrate");
+    assert!(
+        first.status.success(),
+        "nx pnpm migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    assert!(
+        !project.path().join("pnpm-lock.yaml").exists(),
+        "pnpm-lock.yaml must be moved into backup when nx.json is present"
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).expect("valid JSON");
+    assert_eq!(first_json["removed_source_lockfile"], "pnpm-lock.yaml");
+
+    // `--force` retry must still find and re-parse the backed-up `pnpm-lock.yaml`,
+    // and plain `--dry-run` (without `--force`) must also preview the backed-up lockfile
+    // when no foreign lockfile remains on disk.
+    let plain_dry_run = lpm(&project)
+        .args([
+            "migrate",
+            "--dry-run",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run plain dry-run after nx pnpm migrate");
+    assert!(
+        plain_dry_run.status.success(),
+        "plain dry-run after nx pnpm migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&plain_dry_run.stdout),
+        String::from_utf8_lossy(&plain_dry_run.stderr),
+    );
+    assert!(plain_dry_run.stderr.is_empty());
+    let plain_dry_json: serde_json::Value =
+        serde_json::from_slice(&plain_dry_run.stdout).expect("valid plain dry-run JSON");
+    assert_eq!(plain_dry_json["source"], "pnpm");
+    assert!(
+        plain_dry_json["warnings"].as_array().is_some_and(|ws| ws
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("lpm migrate --force"))),
+        "plain dry-run reading from backup must note that the real run needs --force: {plain_dry_json:#}"
+    );
+    assert!(!project.path().join("pnpm-lock.yaml").exists());
+
+    let retry = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .output()
+        .expect("run nx pnpm migrate --force retry");
+    assert!(
+        retry.status.success(),
+        "nx pnpm migrate --force retry failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr),
+    );
+    assert!(!project.path().join("pnpm-lock.yaml").exists());
+
+    // `--rollback` restores `pnpm-lock.yaml` verbatim.
+    let rollback = lpm(&project)
+        .args(["migrate", "--rollback"])
+        .output()
+        .expect("run migrate --rollback");
+    assert!(
+        rollback.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert_eq!(project.read_file("pnpm-lock.yaml"), original_pnpm_lock);
+}
+
+#[test]
+fn migrate_yarn_pnp_backs_up_and_removes_pnp_files_and_restores_them_on_rollback() {
+    let project = TempProject::from_fixture("migrate-yarn");
+    project.write_file(".pnp.cjs", "/* pnp cjs */\n");
+    project.write_file(".pnp.data.json", "{}\n");
+    project.write_file(".pnp.loader.mjs", "/* pnp loader */\n");
+
+    let out = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run yarn pnp migrate");
+    assert!(
+        out.status.success(),
+        "yarn pnp migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(!project.path().join(".pnp.cjs").exists());
+    assert!(!project.path().join(".pnp.data.json").exists());
+    assert!(!project.path().join(".pnp.loader.mjs").exists());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(
+        json["pnp_files_removed"],
+        serde_json::json!([".pnp.cjs", ".pnp.loader.mjs", ".pnp.data.json"])
+    );
+
+    let rollback = lpm(&project)
+        .args(["migrate", "--rollback"])
+        .output()
+        .expect("run yarn pnp rollback");
+    assert!(
+        rollback.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert_eq!(project.read_file(".pnp.cjs"), "/* pnp cjs */\n");
+    assert_eq!(project.read_file(".pnp.data.json"), "{}\n");
+    assert_eq!(project.read_file(".pnp.loader.mjs"), "/* pnp loader */\n");
+}
+
+#[test]
+fn migrate_nx_force_and_dry_run_prefer_backed_up_pnpm_lock_and_roll_back_absent_on_retry_failure() {
+    let project = TempProject::from_fixture("migrate-pnpm");
+    project.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    let original_pnpm_lock = project.read_file("pnpm-lock.yaml");
+
+    // Place an older package-lock.json on disk alongside the newer pnpm-lock.yaml.
+    project.write_file(
+        "package-lock.json",
+        r#"{"name":"old-npm","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"old-npm","version":"1.0.0"}}}"#,
+    );
+    // Ensure pnpm-lock.yaml has a strictly newer mtime so the first run selects pnpm.
+    let newer_time = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options()
+        .write(true)
+        .open(project.path().join("pnpm-lock.yaml"))
+        .unwrap()
+        .set_modified(newer_time)
+        .unwrap();
+
+    // Run 1 moves pnpm-lock.yaml into backup while older package-lock.json remains on disk.
+    let run1 = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run initial nx pnpm migrate");
+    assert!(
+        run1.status.success(),
+        "initial nx pnpm migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr),
+    );
+    let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).expect("run1 JSON");
+    assert_eq!(run1_json["source"], "pnpm");
+    assert_eq!(run1_json["removed_source_lockfile"], "pnpm-lock.yaml");
+    assert!(!project.path().join("pnpm-lock.yaml").exists());
+    assert!(project.path().join("package-lock.json").exists());
+
+    // `--force --dry-run --json` must prefer the backup-recorded pnpm-lock.yaml over package-lock.json.
+    let dry_retry = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--dry-run",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run nx pnpm migrate --force --dry-run --json");
+    assert!(
+        dry_retry.status.success(),
+        "nx --force --dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry_retry.stdout),
+        String::from_utf8_lossy(&dry_retry.stderr),
+    );
+    assert!(
+        dry_retry.stderr.is_empty(),
+        "dry-run --json stderr must be empty, got: {}",
+        String::from_utf8_lossy(&dry_retry.stderr),
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_retry.stdout).expect("dry JSON");
+    assert_eq!(dry_json["source"], "pnpm");
+    assert_eq!(
+        dry_json["removed_source_lockfile_planned"],
+        "pnpm-lock.yaml"
+    );
+    assert!(!project.path().join("pnpm-lock.yaml").exists());
+
+    // Mid-retry failure under `--json` (invalid array .npmrc) must keep stderr empty
+    // and roll pnpm-lock.yaml back to absent rather than leaving it behind to break Nx.
+    project.write_file(".npmrc", "@lpm.dev:registry[]=https://one.example.test/\n");
+    let failed_retry = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--no-install",
+            "--skip-verify",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run failing nx --force retry under --json");
+    assert!(
+        !failed_retry.status.success(),
+        "invalid array .npmrc must fail the retry"
+    );
+    assert!(
+        failed_retry.stderr.is_empty(),
+        "failed migrate --json must keep stderr empty, got: {}",
+        String::from_utf8_lossy(&failed_retry.stderr),
+    );
+    assert!(
+        !project.path().join("pnpm-lock.yaml").exists(),
+        "mid-retry rollback must return pnpm-lock.yaml to absent"
+    );
+
+    // Removing the bad .npmrc lets a subsequent `--force` retry succeed against pnpm-lock.yaml,
+    // and `--rollback` still restores the original pre-migration pnpm-lock.yaml.
+    std::fs::remove_file(project.path().join(".npmrc")).unwrap();
+    let recovered_retry = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run recovered nx --force retry");
+    assert!(
+        recovered_retry.status.success(),
+        "recovered nx --force retry failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&recovered_retry.stdout),
+        String::from_utf8_lossy(&recovered_retry.stderr),
+    );
+    let recovered_json: serde_json::Value =
+        serde_json::from_slice(&recovered_retry.stdout).expect("recovered JSON");
+    assert_eq!(recovered_json["source"], "pnpm");
+    assert!(!project.path().join("pnpm-lock.yaml").exists());
+
+    // If the user later updates `package-lock.json` so its mtime is strictly newer
+    // than the backup manifest, `--force --dry-run` must prefer the newer on-disk
+    // lockfile and note that it chose it over the previously backed-up `pnpm-lock.yaml`.
+    let future_time = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(project.path().join("package-lock.json"))
+        .unwrap()
+        .set_modified(future_time)
+        .unwrap();
+    let newer_disk_dry = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--dry-run",
+            "--no-install",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run dry-run when on-disk package-lock.json is newer than backup");
+    assert!(
+        newer_disk_dry.status.success(),
+        "newer-on-disk dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&newer_disk_dry.stdout),
+        String::from_utf8_lossy(&newer_disk_dry.stderr),
+    );
+    assert!(newer_disk_dry.stderr.is_empty());
+    let newer_disk_json: serde_json::Value =
+        serde_json::from_slice(&newer_disk_dry.stdout).expect("newer-on-disk dry-run JSON");
+    assert_eq!(newer_disk_json["source"], "npm");
+    assert!(
+        newer_disk_json["warnings"].as_array().is_some_and(|ws| ws
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("using newer on-disk"))),
+        "expected notice when newer on-disk lockfile supersedes backup: {newer_disk_json:#}"
+    );
+
+    // A rolled-back failure against the newer `package-lock.json` must NOT advance the
+    // backed-up `pnpm-lock.yaml`'s removal timestamp, so the next `--force` still chooses `npm`.
+    project.write_file(".npmrc", "@lpm.dev:registry[]=https://one.example.test/\n");
+    let failed_npm = lpm(&project)
+        .args([
+            "migrate",
+            "--force",
+            "--no-install",
+            "--skip-verify",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run failing migrate --force with newer package-lock.json");
+    assert!(!failed_npm.status.success());
+    assert!(failed_npm.stderr.is_empty());
+    std::fs::remove_file(project.path().join(".npmrc")).unwrap();
+
+    // Two consecutive real `--force` runs must consistently select `npm` (never flipping
+    // back to stale `pnpm-lock.yaml` after `seal()` rewrites `manifest.json`), while
+    // `--rollback` still restores the original `pnpm-lock.yaml` verbatim.
+    for run_label in ["first", "second"] {
+        let npm_run = lpm(&project)
+            .args([
+                "migrate",
+                "--force",
+                "--no-install",
+                "--skip-verify",
+                "--no-npmrc",
+                "--no-ci",
+                "--json",
+            ])
+            .output()
+            .expect("run migrate --force against newer package-lock.json");
+        assert!(
+            npm_run.status.success(),
+            "{run_label} --force run against newer package-lock.json failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&npm_run.stdout),
+            String::from_utf8_lossy(&npm_run.stderr),
+        );
+        let npm_json: serde_json::Value =
+            serde_json::from_slice(&npm_run.stdout).expect("valid npm retry JSON");
+        assert_eq!(
+            npm_json["source"], "npm",
+            "{run_label} --force run must stay on npm instead of flipping back to stale pnpm-lock.yaml: {npm_json:#}"
+        );
+    }
+
+    let rollback = lpm(&project)
+        .args(["migrate", "--rollback"])
+        .output()
+        .expect("run final rollback");
+    assert!(
+        rollback.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert_eq!(project.read_file("pnpm-lock.yaml"), original_pnpm_lock);
+}
+
+#[test]
+fn migrate_nx_recreating_pnpm_lock_after_npm_supersession_or_with_older_npm_stays_on_pnpm() {
+    // Scenario (a): pnpm -> npm (`--force`, supersedes pnpm) -> delete npm & recreate pnpm
+    // -> `--force` succeeds from pnpm -> second `--force` succeeds from pnpm.
+    let proj_a = TempProject::from_fixture("migrate-pnpm");
+    proj_a.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    let pnpm_lock_text = proj_a.read_file("pnpm-lock.yaml");
+
+    lpm(&proj_a)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .assert()
+        .success();
+    assert!(!proj_a.path().join("pnpm-lock.yaml").exists());
+
+    proj_a.write_file(
+        "package-lock.json",
+        r#"{"name":"switched-npm","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"switched-npm","version":"1.0.0"}}}"#,
+    );
+    let future_npm = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+    std::fs::File::options()
+        .write(true)
+        .open(proj_a.path().join("package-lock.json"))
+        .unwrap()
+        .set_modified(future_npm)
+        .unwrap();
+    let npm_switch = lpm(&proj_a)
+        .args([
+            "migrate",
+            "--force",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(npm_switch.status.success());
+    let npm_switch_json: serde_json::Value = serde_json::from_slice(&npm_switch.stdout).unwrap();
+    assert_eq!(npm_switch_json["source"], "npm");
+
+    // Delete package-lock.json and recreate pnpm-lock.yaml, then run --force twice.
+    std::fs::remove_file(proj_a.path().join("package-lock.json")).unwrap();
+    proj_a.write_file("pnpm-lock.yaml", &pnpm_lock_text);
+    for label in ["first", "second"] {
+        let out = lpm(&proj_a)
+            .args([
+                "migrate",
+                "--force",
+                "--no-install",
+                "--skip-verify",
+                "--no-npmrc",
+                "--no-ci",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "scenario (a) {label} --force from recreated pnpm-lock.yaml failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["source"], "pnpm", "scenario (a) {label}: {json:#}");
+        assert!(!proj_a.path().join("pnpm-lock.yaml").exists());
+    }
+
+    // Scenario (b): pnpm -> older npm appears -> newer pnpm regenerated -> `--force` uses pnpm
+    // -> second `--force` stays on pnpm (does not flip to older npm).
+    let proj_b = TempProject::from_fixture("migrate-pnpm");
+    proj_b.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    lpm(&proj_b)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .assert()
+        .success();
+    proj_b.write_file(
+        "package-lock.json",
+        r#"{"name":"older-npm","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"older-npm","version":"1.0.0"}}}"#,
+    );
+    let older_npm_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(proj_b.path().join("package-lock.json"))
+        .unwrap()
+        .set_modified(older_npm_time)
+        .unwrap();
+    proj_b.write_file("pnpm-lock.yaml", &pnpm_lock_text);
+    for label in ["first", "second"] {
+        let out = lpm(&proj_b)
+            .args([
+                "migrate",
+                "--force",
+                "--no-install",
+                "--skip-verify",
+                "--no-npmrc",
+                "--no-ci",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "scenario (b) {label} --force failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["source"], "pnpm", "scenario (b) {label}: {json:#}");
+        assert!(!proj_b.path().join("pnpm-lock.yaml").exists());
+    }
+}
+
+#[test]
+fn migrate_aborted_by_invalid_turbo_json_does_not_claim_pnp_or_pnpm_lock_removal() {
+    let project = TempProject::from_fixture("migrate-pnpm");
+    project.write_file("nx.json", r#"{"affected":{"defaultBase":"main"}}"#);
+    project.write_file(".pnp.cjs", "/* pnp */\n");
+    project.write_file("turbo.json", "{ not valid json");
+
+    let out = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--skip-verify",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .output()
+        .expect("run migrate with invalid turbo.json");
+    assert!(
+        !out.status.success(),
+        "invalid turbo.json must abort migrate"
+    );
+    assert!(project.path().join("pnpm-lock.yaml").exists());
+    assert!(project.path().join(".pnp.cjs").exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("moved `pnpm-lock.yaml`") && !stderr.contains("removed Yarn PnP"),
+        "aborted migration must not claim files were moved or removed:\n{stderr}"
+    );
+}
+
+#[test]
+fn migrate_update_flag_rejects_conflicting_no_install_and_dry_run_flags() {
+    let project = TempProject::from_fixture("migrate-npm");
+
+    let no_install = lpm(&project)
+        .args(["migrate", "--update", "--no-install"])
+        .output()
+        .expect("run migrate --update --no-install");
+    assert_eq!(
+        no_install.status.code(),
+        Some(2),
+        "--update --no-install must be rejected by CLI parser: stderr={}",
+        String::from_utf8_lossy(&no_install.stderr)
+    );
+
+    let dry_run = lpm(&project)
+        .args(["migrate", "--update", "--dry-run"])
+        .output()
+        .expect("run migrate --update --dry-run");
+    assert_eq!(
+        dry_run.status.code(),
+        Some(2),
+        "--update --dry-run must be rejected by CLI parser: stderr={}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+}
+
+#[tokio::test]
+async fn migrate_human_mode_prints_unsupported_yarn_resolution_warning_once_without_duplicate() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tarball = support::mock_registry::make_tarball("tiny-lib", "1.0.0");
+    let integrity = support::mock_registry::compute_integrity(&tarball);
+    mock.with_package("tiny-lib", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "yarn-warn-once",
+            "version": "1.0.0",
+            "dependencies": {
+                "tiny-lib": "^1.0.0"
+            },
+            "resolutions": {
+                "local-link": "link:./local-pkg",
+                "portal-res": "portal:./local-pkg"
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-pkg/package.json",
+        r#"{"name":"local-pkg","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "yarn.lock",
+        &format!(
+            r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"yarn-warn-once@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "yarn-warn-once@workspace:."
+  dependencies:
+    tiny-lib: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"tiny-lib@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "tiny-lib@npm:1.0.0"
+  checksum: {integrity}
+  languageName: node
+  linkType: hard
+"#
+        ),
+    );
+
+    let out = support::lpm_with_registry(&project, &mock.url())
+        .args(["migrate", "--skip-verify", "--no-npmrc", "--no-ci"])
+        .output()
+        .expect("run human migrate");
+    assert!(
+        out.status.success(),
+        "human migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let portal_mentions = stderr.matches("portal-res").count();
+    assert_eq!(
+        portal_mentions, 1,
+        "unsupported Yarn resolution warning must appear once (not duplicated by embedded install), got {portal_mentions}:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("local-link"),
+        "supported link: resolution must not emit a warning:\n{stderr}"
+    );
+}
+
+#[test]
+fn run_script_sets_pnpm_verify_deps_before_run_false_by_default_and_honors_override() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "pnpm-env-guard",
+            "version": "1.0.0",
+            "scripts": {
+                "print-env": "node -e \"process.stdout.write(String(process.env.pnpm_config_verify_deps_before_run))\""
+            }
+        }"#,
+    );
+
+    let default_out = lpm(&project)
+        .env_remove("pnpm_config_verify_deps_before_run")
+        .args(["run", "print-env"])
+        .output()
+        .expect("run print-env with default env");
+    assert!(
+        default_out.status.success(),
+        "run print-env failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+    assert_eq!(String::from_utf8_lossy(&default_out.stdout), "false");
+
+    let override_out = lpm(&project)
+        .env("pnpm_config_verify_deps_before_run", "error")
+        .args(["run", "print-env"])
+        .output()
+        .expect("run print-env with explicit override");
+    assert!(
+        override_out.status.success(),
+        "run print-env override failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&override_out.stdout),
+        String::from_utf8_lossy(&override_out.stderr),
+    );
+    assert_eq!(String::from_utf8_lossy(&override_out.stdout), "error");
 }

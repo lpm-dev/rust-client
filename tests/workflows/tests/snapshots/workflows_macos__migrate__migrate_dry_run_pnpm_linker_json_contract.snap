@@ -10,7 +10,9 @@ expression: "serde_json::json!({ \"hoisted\": hoisted_json, \"pnp\": pnp_json, }
     "source_version": 9,
     "package_count": 2,
     "integrity_count": 2,
+    "skipped": [],
     "skipped_count": 0,
+    "warnings": [],
     "warning_count": 0,
     "workspace_members": 0,
     "registry_changes": [],
@@ -28,7 +30,11 @@ expression: "serde_json::json!({ \"hoisted\": hoisted_json, \"pnp\": pnp_json, }
     "source_version": 9,
     "package_count": 2,
     "integrity_count": 2,
+    "skipped": [],
     "skipped_count": 0,
+    "warnings": [
+      "pnpm `nodeLinker: pnp` in pnpm-workspace.yaml is not supported by LPM (Plug'n'Play is not implemented); keeping default `linked` linker."
+    ],
     "warning_count": 1,
     "workspace_members": 0,
     "registry_changes": [],

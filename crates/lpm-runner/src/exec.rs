@@ -303,6 +303,7 @@ pub fn execute_exec_plan_with_config_and_signals(
     if let Some(marker) = crate::script::pm_warned_marker() {
         env_vars.insert_runtime(crate::script::LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
     }
+    crate::script::disable_pnpm_verify_deps_if_unset(&mut env_vars);
     let validator = config
         .filter(|_| !plan.no_env_check)
         .and_then(|config| config.env_schema.as_ref())

@@ -1004,6 +1004,18 @@ fn parse_binary_lockfile(
                 error,
             )
         })?;
+    parse_binary_bytes(&input)
+}
+
+/// Parse raw `bun.lockb` binary bytes inside an isolated `0o700` temporary
+/// directory without reading or mutating any files in the project directory.
+pub fn parse_binary_bytes(input: &[u8]) -> Result<Vec<MigratedPackage>, LpmError> {
+    if input.len() as u64 > crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES {
+        return Err(LpmError::Migrate(format!(
+            "Bun lockfile exceeds size limit ({} bytes)",
+            crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES
+        )));
+    }
     // Bun reads `bun.lockb` from the directory of the path it's given,
     // whatever that path's file name, so the snapshot goes into a directory
     // of its own that only this user can enter. A shared temp directory
@@ -1023,10 +1035,9 @@ fn parse_binary_lockfile(
         .create_new(true)
         .open(&snapshot_path)
         .map_err(LpmError::Io)?;
-    snapshot.write_all(&input).map_err(LpmError::Io)?;
+    snapshot.write_all(input).map_err(LpmError::Io)?;
     snapshot.flush().map_err(LpmError::Io)?;
     drop(snapshot);
-    drop(input);
 
     let output = run_bun_converter(&snapshot_path, BUN_CONVERSION_TIMEOUT)?;
     if output.trim_start().starts_with('{') {

@@ -1360,6 +1360,10 @@ pub(crate) struct MigrateArgs {
     #[arg(long, conflicts_with = "dry_run")]
     pub(crate) rollback: bool,
 
+    /// Allow upgrading locked versions to newer releases satisfying package.json ranges.
+    #[arg(long, conflicts_with_all = ["rollback", "no_install", "dry_run"])]
+    pub(crate) update: bool,
+
     /// Reserved. The migrate flow is non-interactive today, so this
     /// flag is a no-op. It exists so scripts that already set `-y`
     /// continue to parse cleanly, and so the public CLI keeps the

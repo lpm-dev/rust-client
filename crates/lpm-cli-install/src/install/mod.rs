@@ -125,9 +125,12 @@ use lifecycle::*;
 use linking::*;
 use lockfile::*;
 pub use lockfile::{
-    expand_override_map_references, expand_resolution_map_references,
-    filter_unsupported_pnpm_overrides_for_context, filter_unsupported_yarn_resolutions,
-    filter_unsupported_yarn_resolutions_for_context,
+    collect_unsupported_override_warnings_for_manifest,
+    collect_unsupported_override_warnings_for_manifest_with_lazy_workspace,
+    collect_unsupported_yarn_resolution_warnings,
+    collect_unsupported_yarn_resolution_warnings_for_manifest, expand_override_map_references,
+    expand_resolution_map_references, filter_unsupported_pnpm_overrides_for_context,
+    filter_unsupported_yarn_resolutions, filter_unsupported_yarn_resolutions_for_context,
 };
 pub use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -924,6 +927,7 @@ fn run_silent_audit_fix_install<'fut>(
                     dedupe_options: None,
                     before_cutoff_nanos: None,
                     respect_focus: false,
+                    suppress_phantom_warning: false,
                 },
             )
             .await;
@@ -1061,6 +1065,7 @@ pub struct InstallExpectations {
     dedupe_options: Option<DedupeInstallOptions>,
     before_cutoff_nanos: Option<i128>,
     extra_declared_deps: Vec<String>,
+    suppress_phantom_warning: bool,
 }
 
 impl InstallExpectations {
@@ -1151,6 +1156,9 @@ pub struct InstallCallerContext<'a> {
     /// Additional declared dependency names (e.g. devDependencies stripped during `lpm deploy`)
     /// so phantom-dependency checks do not flag intentionally omitted declarations.
     pub extra_declared_deps: Vec<String>,
+    /// Suppress install's built-in phantom dependency warning (used by `lpm migrate`,
+    /// which runs a broader post-migration phantom scan and prints its own report).
+    pub suppress_phantom_warning: bool,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -1168,6 +1176,7 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
         }
     }
 }
@@ -1188,6 +1197,7 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
         }
     }
 
@@ -1207,6 +1217,7 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
         }
     }
 
@@ -1226,7 +1237,18 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
         }
+    }
+
+    pub fn with_dedupe_options(mut self, options: Option<DedupeInstallOptions>) -> Self {
+        self.dedupe_options = options;
+        self
+    }
+
+    pub fn with_suppress_phantom_warning(mut self, suppress: bool) -> Self {
+        self.suppress_phantom_warning = suppress;
+        self
     }
 
     pub fn with_before_cutoff_nanos(mut self, before_cutoff_nanos: Option<i128>) -> Self {
@@ -2253,6 +2275,7 @@ async fn run_install_pipeline(
                         dedupe_options: context.dedupe_options,
                         before_cutoff_nanos: context.before_cutoff_nanos,
                         extra_declared_deps: context.extra_declared_deps,
+                        suppress_phantom_warning: context.suppress_phantom_warning,
                     },
                 )
             })
@@ -3382,13 +3405,17 @@ async fn run_with_options_under_store_lock_inner(
         mut override_set,
         package_extensions,
         local_override_targets,
-    } = prepare_override_resolution_state(OverrideResolutionInput {
-        package: &pkg,
-        workspace_root: workspace_root_for_overrides.as_deref(),
-        workspace: workspace.as_deref(),
-        project_dir: Some(project_dir),
-        catalog_resolutions: &mut catalog_resolutions,
-    })?;
+        unsupported_warnings: override_resolution_warnings,
+    } = lockfile::prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package: &pkg,
+            workspace_root: workspace_root_for_overrides.as_deref(),
+            workspace: workspace.as_deref(),
+            project_dir: Some(project_dir),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        !json_output && !expectations.suppress_phantom_warning,
+    )?;
 
     // Manifest-side compatibility warnings (pnpm overrides / patches
     // / peer rules drift, ignored other-PM `engines.*` keys) fire from
@@ -3563,7 +3590,7 @@ async fn run_with_options_under_store_lock_inner(
         if defer_project_linker_layout_maintenance {
             maintain_project_linker_layout(project_dir, json_output);
         }
-        let warnings = install_project_skills(ProjectSkills {
+        let mut warnings = install_project_skills(ProjectSkills {
             client,
             project_dir,
             dependencies: &[],
@@ -3573,6 +3600,9 @@ async fn run_with_options_under_store_lock_inner(
             json_output,
         })
         .await;
+        if json_output {
+            warnings.extend(override_resolution_warnings);
+        }
         let wrote_empty_lockfile =
             run_empty_dependency_install_phase(EmptyDependencyInstallInput {
                 project_dir,
@@ -4539,6 +4569,9 @@ async fn run_with_options_under_store_lock_inner(
     };
     let mut install_warnings =
         verify_lpm_install_access(arc_client.as_ref(), &packages, json_output).await?;
+    if json_output {
+        install_warnings.extend(override_resolution_warnings);
+    }
 
     let policy_extension_stats = run_policy_extensions(
         &policy_extension_configs,
@@ -5004,6 +5037,7 @@ async fn run_with_options_under_store_lock_inner(
         if strict_deps_mode != "loose"
             && !skip_phantom_scan_in_frozen
             && !json_output
+            && (!expectations.suppress_phantom_warning || strict_deps_mode == "strict")
             && strict_deps_imports.is_none()
         {
             let scan_dir = project_dir.to_path_buf();
@@ -5506,7 +5540,11 @@ async fn run_with_options_under_store_lock_inner(
     let strict_deps = explicit_strict_deps.unwrap_or("warn");
 
     let skip_phantom_scan_in_frozen = frozen_lockfile_active && explicit_strict_deps.is_none();
-    if strict_deps != "loose" && !skip_phantom_scan_in_frozen && !json_output {
+    if strict_deps != "loose"
+        && !skip_phantom_scan_in_frozen
+        && !json_output
+        && (!expectations.suppress_phantom_warning || strict_deps == "strict")
+    {
         let installed_names: std::collections::HashSet<String> = packages
             .iter()
             .map(|p| p.name.clone())
@@ -5550,7 +5588,7 @@ async fn run_with_options_under_store_lock_inner(
         let reportable_phantoms: Vec<&crate::intelligence::PhantomImport> =
             phantom_result.phantom_imports.iter().collect();
 
-        if !reportable_phantoms.is_empty() {
+        if !reportable_phantoms.is_empty() && !expectations.suppress_phantom_warning {
             eprintln!();
             let member_label = if policy_project_dir != project_dir {
                 let rel_member = project_dir

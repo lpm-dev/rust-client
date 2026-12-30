@@ -800,7 +800,7 @@ pub(super) async fn run_install_freshness_phase(
             .ok()
         })
         .flatten();
-    let fast_path_packages = if fast_path_base_eligible {
+    let fast_path_result: Option<(Vec<InstallPackage>, Vec<String>)> = if fast_path_base_eligible {
         std::thread::scope(|scope| -> Result<_, LpmError> {
             let _runtime_probe = if !matches!(
                 dependency_engine_key.as_str(),
@@ -821,20 +821,12 @@ pub(super) async fn run_install_freshness_phase(
             let fast =
                 validated_lockfile_deps_for_freshness(input.project_dir, input.manifest_deps)
                     .and_then(|(mut lockfile_deps, workspace_deps_filtered)| {
-                        if workspace_deps_filtered
+                        let empty_workspace_target = workspace_deps_filtered
                             && lockfile_deps.is_empty()
-                            && workspace_lockfile::exists(input.lockfile_path)
-                        {
-                            return Some((Vec::new(), None));
+                            && workspace_lockfile::exists(input.lockfile_path);
+                        if empty_workspace_target && !input.json_output {
+                            return Some((Vec::new(), None, Vec::new()));
                         }
-                        let route_table = route_table.as_ref()?;
-                        // A plain install outside `--recursive` has no active
-                        // workspace, but a member or root still installs under
-                        // its workspace's lockfile, whose root's catalogs,
-                        // overrides and resolutions the cold install applies.
-                        // Read only the root `package.json` first; only walk the
-                        // whole workspace when an override/resolution target needs
-                        // workspace-member expansion (`workspace:` / `npm:...workspace:`).
                         let active_ws_root = workspace
                             .is_none()
                             .then(workspace_lockfile::active_workspace_root)
@@ -879,13 +871,6 @@ pub(super) async fn run_install_freshness_phase(
                         let workspace_root = effective_workspace
                             .map(|workspace| &workspace.root_package)
                             .or(found_root.as_ref());
-                        let catalog_resolutions = super::lockfile::current_catalog_resolutions(
-                            input.package,
-                            workspace_root,
-                            effective_workspace,
-                            Some(input.project_dir),
-                            &mut lockfile_deps,
-                        )?;
                         let has_any_overrides = [Some(input.package), workspace_root]
                             .into_iter()
                             .flatten()
@@ -898,22 +883,36 @@ pub(super) async fn run_install_freshness_phase(
                                         .as_ref()
                                         .is_some_and(|lpm| !lpm.overrides.is_empty())
                             });
-                        let freshness_overrides = if has_any_overrides {
-                            let mut catalog_buf = Vec::new();
-                            super::lockfile::prepare_override_resolution_state(
-                                super::lockfile::OverrideResolutionInput {
-                                    package: input.package,
-                                    workspace_root,
-                                    workspace: effective_workspace,
-                                    project_dir: Some(input.project_dir),
-                                    catalog_resolutions: &mut catalog_buf,
-                                },
-                            )
-                            .ok()
-                            .map(|state| state.override_set)
-                        } else {
-                            None
-                        };
+                        let (freshness_overrides, freshness_override_warnings) =
+                            if has_any_overrides {
+                                let mut catalog_buf = Vec::new();
+                                match super::lockfile::prepare_override_resolution_state_with_warnings(
+                                    super::lockfile::OverrideResolutionInput {
+                                        package: input.package,
+                                        workspace_root,
+                                        workspace: effective_workspace,
+                                        project_dir: Some(input.project_dir),
+                                        catalog_resolutions: &mut catalog_buf,
+                                    },
+                                    false,
+                                ) {
+                                    Ok(state) => (Some(state.override_set), state.unsupported_warnings),
+                                    Err(_) => (None, Vec::new()),
+                                }
+                            } else {
+                                (None, Vec::new())
+                            };
+                        if empty_workspace_target {
+                            return Some((Vec::new(), None, freshness_override_warnings));
+                        }
+                        let route_table = route_table.as_ref()?;
+                        let catalog_resolutions = super::lockfile::current_catalog_resolutions(
+                            input.package,
+                            workspace_root,
+                            effective_workspace,
+                            Some(input.project_dir),
+                            &mut lockfile_deps,
+                        )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
                             lockfile_path: input.lockfile_path,
                             deps: &lockfile_deps,
@@ -970,13 +969,13 @@ pub(super) async fn run_install_freshness_phase(
                                 && keeps_only_recordable_urls
                                 && scoped_peers_current
                             {
-                                Some((fast.packages, Some(fast.lockfile)))
+                                Some((fast.packages, Some(fast.lockfile), freshness_override_warnings))
                             } else {
                                 None
                             }
                         })
                     });
-            if let Some((mut packages, fast_lockfile)) = fast {
+            if let Some((mut packages, fast_lockfile, freshness_override_warnings)) = fast {
                 let ambient_peer_installs: &[String] = fast_lockfile
                     .as_deref()
                     .map_or(&[], |lf| lf.ambient_peer_installs.as_slice());
@@ -1043,7 +1042,7 @@ pub(super) async fn run_install_freshness_phase(
                                 version,
                             )
                         });
-                Ok(skills_ready.then_some(packages))
+                Ok(skills_ready.then_some((packages, freshness_override_warnings)))
             } else {
                 Ok(None)
             }
@@ -1053,9 +1052,10 @@ pub(super) async fn run_install_freshness_phase(
     };
     // A frozen install refuses a lockfile that no longer matches the project,
     // and an unchanged install hash doesn't excuse it from saying so.
-    let fast_path_packages = fast_path_packages
+    let fast_path_result = fast_path_result
         .filter(|_| !input.frozen_lockfile || frozen_install_still_accepts_lockfile(&input));
-    let source_analysis_caches_ready = fast_path_packages.as_deref().is_none_or(|packages| {
+    let fast_path_packages = fast_path_result.as_ref().map(|(packages, _)| packages);
+    let source_analysis_caches_ready = fast_path_packages.is_none_or(|packages| {
         source_analysis_caches_are_current(
             input.lpm_root,
             input.project_dir,
@@ -1065,7 +1065,7 @@ pub(super) async fn run_install_freshness_phase(
         )
     });
     let fast_path_policy_extension_stats = match (
-        fast_path_packages.as_deref(),
+        fast_path_packages,
         input.policy_extension_configs.is_empty(),
         source_analysis_caches_ready,
     ) {
@@ -1082,10 +1082,11 @@ pub(super) async fn run_install_freshness_phase(
         _ => None,
     };
     if fast_path_base_eligible
-        && let Some(fast_path_packages) = fast_path_packages.as_deref()
+        && let Some((fast_path_packages, freshness_override_warnings)) = fast_path_result
         && source_analysis_caches_ready
         && (input.policy_extension_configs.is_empty() || fast_path_policy_extension_stats.is_some())
     {
+        let fast_path_packages = fast_path_packages.as_slice();
         if workspace_lockfile::active() {
             record_matched_workspace_root_patches_for_packages(
                 input.project_dir,
@@ -1101,6 +1102,9 @@ pub(super) async fn run_install_freshness_phase(
         let mut warnings =
             verify_lpm_install_access(&request_client, fast_path_packages, input.json_output)
                 .await?;
+        if input.json_output {
+            warnings.extend(freshness_override_warnings);
+        }
         let direct = selected_package_skills(fast_path_packages)?
             .into_iter()
             .map(|(name, _)| name)

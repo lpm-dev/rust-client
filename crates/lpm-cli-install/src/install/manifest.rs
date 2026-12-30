@@ -4520,13 +4520,16 @@ fn finalized_importer_snapshot(
             }
         });
     let mut catalog_resolutions = Vec::new();
-    let overrides = prepare_override_resolution_state(OverrideResolutionInput {
-        package,
-        workspace_root: workspace_root_for_overrides.as_deref(),
-        workspace,
-        project_dir: Some(project_dir),
-        catalog_resolutions: &mut catalog_resolutions,
-    })?;
+    let overrides = prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package,
+            workspace_root: workspace_root_for_overrides.as_deref(),
+            workspace,
+            project_dir: Some(project_dir),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        false,
+    )?;
     let (current_patches, _) = validation::effective_patches_for_package(
         project_dir,
         package,

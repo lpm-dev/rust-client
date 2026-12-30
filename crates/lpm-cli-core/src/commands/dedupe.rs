@@ -1588,6 +1588,7 @@ pub(crate) async fn run(
                 dedupe_options: Some(dedupe_options),
                 before_cutoff_nanos: None,
                 respect_focus: output_mode == InstallOutputMode::Full,
+                suppress_phantom_warning: false,
             };
             crate::workspace_discovery_cache::scope_discovery(
                 &ws.root,

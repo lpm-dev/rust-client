@@ -3931,6 +3931,40 @@ pub fn emit_workspace_sync_noop_report(
     }
     if mode.json {
         let timing_requested = crate::json_contract::install_timing_requested(mode.timing);
+        let root_override_warnings = {
+            let owned_root_json;
+            let raw_root_json = match root_package_json {
+                Some(content) => Some(content),
+                None => {
+                    owned_root_json = lpm_common::read_text_regular_file_capped_with_metadata(
+                        &workspace_root.join("package.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    )
+                    .ok()
+                    .map(|(content, _)| content);
+                    owned_root_json.as_deref()
+                }
+            };
+            match raw_root_json {
+                Some(content)
+                    if content.contains("\"resolutions\"") || content.contains("\"overrides\"") =>
+                {
+                    serde_json::from_str::<lpm_workspace::PackageJson>(
+                        lpm_common::strip_utf8_bom_str(content),
+                    )
+                    .ok()
+                    .map(|root_pkg| {
+                        super::lockfile::collect_unsupported_override_warnings_for_manifest_with_lazy_workspace(
+                            &root_pkg,
+                            Some(&root_pkg),
+                            workspace_root,
+                        )
+                    })
+                    .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            }
+        };
         let targets: Vec<serde_json::Value> = hit
             .targets
             .iter()
@@ -3950,6 +3984,9 @@ pub fn emit_workspace_sync_noop_report(
                 });
                 if target.no_dependencies {
                     entry["no_dependencies"] = serde_json::json!(true);
+                }
+                if !root_override_warnings.is_empty() {
+                    entry["warnings"] = serde_json::json!(&root_override_warnings);
                 }
                 entry
             })
@@ -4024,6 +4061,18 @@ pub fn emit_workspace_sync_noop_report(
             });
         }
         super::report_capture::attach_security_warnings(&mut report);
+        if !root_override_warnings.is_empty() {
+            if let Some(arr) = report
+                .get_mut("warnings")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for warning in root_override_warnings {
+                    arr.push(serde_json::Value::String(warning));
+                }
+            } else {
+                report["warnings"] = serde_json::json!(root_override_warnings);
+            }
+        }
         super::report_capture::attach_pending_structured_warnings(&mut report);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {

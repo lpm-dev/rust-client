@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 const LEGACY_MANIFEST_FILENAME: &str = ".lpm-migrate-manifest.json";
+pub use files::RemoveIfMatchesOutcome;
+
 const BACKUP_DIR: &str = "migrate-backup";
 const BLOBS_DIR: &str = "files";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -69,12 +71,52 @@ struct Entry {
     /// rollback replaces it only when forced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     found: Vec<Found>,
+    /// Unix timestamp recorded when `Written::Absent` was first sealed for this
+    /// entry so later `manifest.json` rewrites (e.g. rollback or seal of other
+    /// files) never advance its removal timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_at_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_at_nanos: Option<u32>,
+    /// Set once a migration succeeds from a different foreign lockfile so this
+    /// entry is no longer auto-selected as a `--force` retry source while
+    /// preserving `original` for `--rollback`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retry_source_superseded: bool,
 }
 
 impl Entry {
     /// Whether LPM knows what the migration left at the path.
     fn attributed(&self) -> bool {
         matches!(self.written, Some(Written::File { .. } | Written::Absent))
+    }
+
+    fn removed_at(&self) -> Option<std::time::SystemTime> {
+        let secs = self.removed_at_secs?;
+        let nanos = self.removed_at_nanos.unwrap_or(0);
+        if nanos >= 1_000_000_000 {
+            return None;
+        }
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+    }
+
+    fn record_removed_at_now(&mut self) {
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            self.removed_at_secs = Some(dur.as_secs());
+            self.removed_at_nanos = Some(dur.subsec_nanos());
+        }
+    }
+
+    fn record_removed_at_if_unset(&mut self) {
+        if self.removed_at().is_none() {
+            self.record_removed_at_now();
+        }
+    }
+
+    fn clear_removed_state(&mut self) {
+        self.removed_at_secs = None;
+        self.removed_at_nanos = None;
+        self.retry_source_superseded = false;
     }
 }
 
@@ -117,11 +159,33 @@ pub struct MigrationBackup {
     earlier: Option<Manifest>,
     /// The paths this migration backed up, with what each held before it.
     before: HashMap<String, Option<Original>>,
+    /// Relative paths that were absent before this retry started and were
+    /// temporarily restored from the backup solely so the retry could re-parse
+    /// them, mapped to their restored SHA-256 digest. On rollback they return
+    /// to absent only if the on-disk content still matches that digest.
+    retry_restored_absent: HashMap<String, String>,
     finished: bool,
     /// Set while importing an earlier CLI's backup; see
     /// [`Manifest::imported_legacy`].
     imported_legacy: Option<String>,
     _lock: Option<MigrationLock>,
+}
+
+/// Metadata about a foreign lockfile that an earlier migration moved into
+/// `.lpm/migrate-backup/` and that remains eligible as a `--force` retry source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedRetrySourceInfo {
+    pub filename: String,
+    pub removed_at: Option<std::time::SystemTime>,
+}
+
+/// A foreign lockfile temporarily restored on disk from `.lpm/migrate-backup/`
+/// so a `--force` retry can re-parse it without altering the backup's prior
+/// `Written::Absent` attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredRetrySource {
+    pub detected: crate::DetectedLockfile,
+    pub sha256: String,
 }
 
 /// Held while a migration or a rollback runs, so another one in the same
@@ -168,6 +232,17 @@ impl MigrationBackup {
     /// [`Self::for_project`] under `lock`, which the migration took before
     /// it read what it migrates.
     pub fn for_project_locked(project_dir: &Path, lock: MigrationLock) -> Result<Self, LpmError> {
+        Self::for_project_locked_with_retry_source(project_dir, lock, None)
+    }
+
+    /// Like [`Self::for_project_locked`], while preserving the pre-retry
+    /// `Written::Absent` state and `found` history of a source lockfile that
+    /// was temporarily restored solely for a `--force` retry.
+    pub fn for_project_locked_with_retry_source(
+        project_dir: &Path,
+        lock: MigrationLock,
+        retry_source: Option<&RestoredRetrySource>,
+    ) -> Result<Self, LpmError> {
         let mut tracker = Self::empty(project_dir);
         tracker._lock = Some(lock);
         let manifest = read_or_import_manifest(project_dir)?;
@@ -176,10 +251,30 @@ impl MigrationBackup {
         };
         validate_manifest(project_dir, &manifest)?;
         tracker.created_directories = manifest.created_directories;
+        let retry_rel = retry_source
+            .and_then(|restored| files::relative(project_dir, &restored.detected.path).ok())
+            .map(portable);
         let mut resnapshot = false;
         for mut entry in manifest.entries {
             let path = project_dir.join(&entry.path);
             let current = files::current_state(project_dir, &path)?;
+            let is_retry_restored_absent = retry_rel.as_deref() == Some(entry.path.as_str())
+                && !entry.retry_source_superseded
+                && entry.written == Some(Written::Absent)
+                && retry_source.is_some_and(|restored| {
+                    current.as_ref().map(|(sha256, _)| sha256.as_str())
+                        == Some(restored.sha256.as_str())
+                });
+            if is_retry_restored_absent {
+                if let Some(restored) = retry_source {
+                    tracker
+                        .retry_restored_absent
+                        .insert(entry.path.clone(), restored.sha256.clone());
+                }
+                tracker.tracked.insert(entry.path.clone());
+                tracker.entries.push(entry);
+                continue;
+            }
             let changed_since = match &entry.written {
                 Some(Written::File { sha256 }) => {
                     current.as_ref().map(|(current, _)| current) != Some(sha256)
@@ -203,6 +298,7 @@ impl MigrationBackup {
                     None => None,
                 };
                 entry.found.clear();
+                entry.clear_removed_state();
                 resnapshot = true;
             }
             tracker.tracked.insert(entry.path.clone());
@@ -229,6 +325,7 @@ impl MigrationBackup {
             created_directories: Vec::new(),
             earlier: None,
             before: HashMap::new(),
+            retry_restored_absent: HashMap::new(),
             finished: false,
             imported_legacy: None,
             _lock: None,
@@ -245,6 +342,17 @@ impl MigrationBackup {
         let rel = portable(files::relative(&root, path)?);
         reject_reserved(&rel)?;
         if self.before.contains_key(&rel) {
+            return Ok(());
+        }
+        if self.retry_restored_absent.contains_key(&rel) && self.tracked.contains(&rel) {
+            if !self.entries.iter().any(|entry| entry.path == rel) {
+                return Err(LpmError::Internal("migration backup lost an entry".into()));
+            }
+            // The file was absent before this retry began (temporarily restored
+            // only so the retry could re-parse it); rolling back restores absence.
+            // Keep `entry.written` intact until the entire `backup_files` batch
+            // succeeds so a partial batch failure still allows subsequent retries.
+            self.before.insert(rel, None);
             return Ok(());
         }
         let before = if files::exists(&root, path)? {
@@ -271,6 +379,9 @@ impl MigrationBackup {
                 entry.found.retain(|kept| kept != &found);
                 entry.found.push(found);
             }
+            if before.is_some() {
+                entry.clear_removed_state();
+            }
             entry.written = None;
             self.before.insert(rel, before);
             return Ok(());
@@ -295,6 +406,9 @@ impl MigrationBackup {
             original: before.clone(),
             written: None,
             found: Vec::new(),
+            removed_at_secs: None,
+            removed_at_nanos: None,
+            retry_source_superseded: false,
         });
         self.before.insert(rel, before);
         Ok(())
@@ -313,7 +427,34 @@ impl MigrationBackup {
                 return Err(error);
             }
         }
+        for entry in &mut self.entries {
+            if self.retry_restored_absent.contains_key(&entry.path)
+                && self.before.contains_key(&entry.path)
+            {
+                entry.written = None;
+            }
+        }
         self.write_manifest()
+    }
+
+    /// Marks any previously backup-removed foreign lockfile other than
+    /// `active_source` as superseded for automatic `--force` retry selection
+    /// while keeping its original backup intact for `--rollback`.
+    pub fn supersede_removed_retry_sources_except(
+        &mut self,
+        active_source: &Path,
+    ) -> Result<(), LpmError> {
+        let active_rel = portable(files::relative(&self.project_dir, active_source)?);
+        for entry in &mut self.entries {
+            if entry.path == active_rel {
+                entry.retry_source_superseded = false;
+            } else if foreign_lockfile_kind(&entry.path).is_some()
+                && entry.written == Some(Written::Absent)
+            {
+                entry.retry_source_superseded = true;
+            }
+        }
+        Ok(())
     }
 
     /// Records what the migration left at each path it backed up, so a
@@ -324,13 +465,25 @@ impl MigrationBackup {
             return Ok(());
         }
         for entry in &mut self.entries {
-            if !self.before.contains_key(&entry.path) {
+            let Some(before) = self.before.get(&entry.path) else {
                 continue;
-            }
+            };
             let path = self.project_dir.join(&entry.path);
+            let already_absent = matches!(entry.written, Some(Written::Absent));
             entry.written = Some(match files::current_state(&self.project_dir, &path)? {
-                Some((sha256, _)) => Written::File { sha256 },
-                None => Written::Absent,
+                Some((sha256, _)) => {
+                    entry.clear_removed_state();
+                    Written::File { sha256 }
+                }
+                None => {
+                    if before.is_some() && !already_absent {
+                        entry.record_removed_at_now();
+                        entry.retry_source_superseded = false;
+                    } else {
+                        entry.record_removed_at_if_unset();
+                    }
+                    Written::Absent
+                }
             });
         }
         self.write_manifest()
@@ -347,9 +500,16 @@ impl MigrationBackup {
             let Some(before) = self.before.get(&entry.path) else {
                 continue;
             };
+            let target_path = self.project_dir.join(&entry.path);
+            if before.is_none()
+                && let Some(expected_sha256) = self.retry_restored_absent.get(&entry.path)
+            {
+                files::remove_if_sha256_matches(&self.project_dir, &target_path, expected_sha256)?;
+                continue;
+            }
             files::restore(
                 &self.project_dir,
-                &self.project_dir.join(&entry.path),
+                &target_path,
                 &blobs,
                 before
                     .as_ref()
@@ -734,6 +894,9 @@ fn import_legacy(project_dir: &Path) -> Result<Option<Manifest>, LpmError> {
             original: Some(Original { sha256, mode }),
             written: Some(Written::Unknown),
             found: Vec::new(),
+            removed_at_secs: None,
+            removed_at_nanos: None,
+            retry_source_superseded: false,
         });
     }
     for created in &legacy.created {
@@ -748,6 +911,9 @@ fn import_legacy(project_dir: &Path) -> Result<Option<Manifest>, LpmError> {
             original: None,
             written: Some(Written::Unknown),
             found: Vec::new(),
+            removed_at_secs: None,
+            removed_at_nanos: None,
+            retry_source_superseded: false,
         });
     }
     backup.imported_legacy = Some(sha256_hex(&contents));
@@ -802,6 +968,178 @@ pub fn validate_output_path(project_dir: &Path, path: &Path) -> Result<(), LpmEr
 /// Write a managed migration file without following project links.
 pub fn write_output(project_dir: &Path, path: &Path, contents: &[u8]) -> Result<(), LpmError> {
     files::write(project_dir, path, contents)
+}
+
+/// Remove a managed migration file without following project links.
+pub fn remove_output(project_dir: &Path, path: &Path) -> Result<(), LpmError> {
+    files::remove(project_dir, path)
+}
+
+/// Remove a managed migration file only if it is still a regular file (no-follow)
+/// whose SHA-256 equals `expected_sha256`, distinguishing an already-absent path
+/// from a concurrent modification.
+pub fn remove_output_if_sha256_matches(
+    project_dir: &Path,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<RemoveIfMatchesOutcome, LpmError> {
+    files::remove_if_sha256_matches(project_dir, path, expected_sha256)
+}
+
+const FOREIGN_LOCKFILE_CANDIDATES: &[(&str, crate::SourceKind)] = &[
+    ("bun.lockb", crate::SourceKind::Bun),
+    ("bun.lock", crate::SourceKind::Bun),
+    ("pnpm-lock.yaml", crate::SourceKind::Pnpm),
+    ("yarn.lock", crate::SourceKind::Yarn),
+    ("npm-shrinkwrap.json", crate::SourceKind::Npm),
+    ("package-lock.json", crate::SourceKind::Npm),
+];
+
+fn foreign_lockfile_kind(rel_path: &str) -> Option<crate::SourceKind> {
+    FOREIGN_LOCKFILE_CANDIDATES
+        .iter()
+        .find_map(|&(name, kind)| (name == rel_path).then_some(kind))
+}
+
+/// Restores a foreign lockfile that an earlier migration moved into the backup
+/// (recorded as `Written::Absent` with a stored `original`) using exclusive
+/// non-replacing creation (`create_new(true)`) so a `--force` retry can
+/// re-parse the original lockfile without ever clobbering a concurrently
+/// written file.
+pub fn restore_removed_source_lockfile_for_retry(
+    project_dir: &Path,
+    _lock: &MigrationLock,
+) -> Result<Option<RestoredRetrySource>, LpmError> {
+    let Some(manifest) = read_or_import_manifest(project_dir)? else {
+        return Ok(None);
+    };
+    validate_manifest(project_dir, &manifest)?;
+    let Some((_, blobs)) = files::backup_store(project_dir, false)? else {
+        return Ok(None);
+    };
+    for entry in &manifest.entries {
+        if entry.retry_source_superseded {
+            continue;
+        }
+        let Some(kind) = foreign_lockfile_kind(&entry.path) else {
+            continue;
+        };
+        let Some(original) = entry.original.as_ref() else {
+            continue;
+        };
+        if entry.written != Some(Written::Absent) {
+            continue;
+        }
+        let path = project_dir.join(&entry.path);
+        if files::restore_exclusive(
+            project_dir,
+            &path,
+            &blobs,
+            original.sha256.as_str(),
+            original.mode,
+        )? {
+            return Ok(Some(RestoredRetrySource {
+                detected: crate::DetectedLockfile { kind, path },
+                sha256: original.sha256.clone(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the modification timestamp of `.lpm/migrate-backup/manifest.json`
+/// without creating directories, acquiring a lock, or importing legacy files.
+pub fn manifest_mtime(project_dir: &Path) -> Result<Option<std::time::SystemTime>, LpmError> {
+    let Some((backup, _)) = files::backup_store(project_dir, false)? else {
+        return Ok(None);
+    };
+    let mut options = cap_std::fs::OpenOptions::new();
+    cap_fs_ext::OpenOptionsFollowExt::follow(options.read(true), cap_fs_ext::FollowSymlinks::No);
+    let file = match backup.open_with(MANIFEST_FILE, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let modified = file.into_std().metadata()?.modified()?;
+    Ok(Some(modified))
+}
+
+/// Returns metadata for an active (non-superseded) backup-removed foreign
+/// lockfile recorded in `.lpm/migrate-backup/manifest.json` without mutating
+/// disk state. Uses the entry's recorded removal timestamp (falling back to
+/// `manifest.json` mtime only for manifests predating per-entry timestamps).
+pub fn removed_source_info(project_dir: &Path) -> Result<Option<RemovedRetrySourceInfo>, LpmError> {
+    let Some(manifest) = read_manifest(project_dir)? else {
+        return Ok(None);
+    };
+    validate_manifest(project_dir, &manifest)?;
+    for entry in &manifest.entries {
+        if entry.retry_source_superseded {
+            continue;
+        }
+        if foreign_lockfile_kind(&entry.path).is_some()
+            && entry.original.is_some()
+            && entry.written == Some(Written::Absent)
+            && files::current_state(project_dir, &project_dir.join(&entry.path))?.is_none()
+        {
+            let removed_at = match entry.removed_at() {
+                Some(ts) => Some(ts),
+                None => manifest_mtime(project_dir)?,
+            };
+            return Ok(Some(RemovedRetrySourceInfo {
+                filename: entry.path.clone(),
+                removed_at,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads a backup-removed foreign lockfile directly from `.lpm/migrate-backup/`
+/// without mutating the project directory or importing legacy backups, for
+/// `--dry-run` previews.
+pub fn read_removed_source_lockfile_for_dry_run(
+    project_dir: &Path,
+) -> Result<Option<(crate::DetectedLockfile, crate::LockfileSnapshotOverride)>, LpmError> {
+    let Some(manifest) = read_manifest(project_dir)? else {
+        return Ok(None);
+    };
+    validate_manifest(project_dir, &manifest)?;
+    let Some((_, blobs)) = files::backup_store(project_dir, false)? else {
+        return Ok(None);
+    };
+    for entry in &manifest.entries {
+        if entry.retry_source_superseded {
+            continue;
+        }
+        let Some(kind) = foreign_lockfile_kind(&entry.path) else {
+            continue;
+        };
+        let Some(original) = entry.original.as_ref() else {
+            continue;
+        };
+        if entry.written != Some(Written::Absent) {
+            continue;
+        }
+        let path = project_dir.join(&entry.path);
+        if files::current_state(project_dir, &path)?.is_some() {
+            continue;
+        }
+        let bytes = files::read_verified_blob(&path, &blobs, original.sha256.as_str())?;
+        let snapshot = if entry.path == "bun.lockb" {
+            crate::LockfileSnapshotOverride::Binary(bytes)
+        } else {
+            let text = String::from_utf8(bytes).map_err(|err| {
+                LpmError::Migrate(format!(
+                    "backed-up lockfile {} is not valid UTF-8: {err}",
+                    path.display()
+                ))
+            })?;
+            crate::LockfileSnapshotOverride::Text(text)
+        };
+        return Ok(Some((crate::DetectedLockfile { kind, path }, snapshot)));
+    }
+    Ok(None)
 }
 
 /// Resolve a project-relative path to an absolute path, rejecting
@@ -1752,5 +2090,386 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_output_deletes_regular_files_and_supports_rollback_and_force_retry_restore() {
+        let dir = project();
+        let pnpm_lock = dir.path().join("pnpm-lock.yaml");
+        let pnp_cjs = dir.path().join(".pnp.cjs");
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(&pnp_cjs, "module.exports = {};\n").unwrap();
+
+        // Mid-migration rollback restores removed files.
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path(), pnp_cjs.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        remove_output(dir.path(), &pnp_cjs).unwrap();
+        assert!(!pnpm_lock.exists());
+        assert!(!pnp_cjs.exists());
+        backup.rollback().unwrap();
+        assert_eq!(
+            fs::read_to_string(&pnpm_lock).unwrap(),
+            "lockfileVersion: '9.0'\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&pnp_cjs).unwrap(),
+            "module.exports = {};\n"
+        );
+        drop(backup);
+
+        // Sealed migration allows both --force retry lockfile restoration and --rollback.
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path(), pnp_cjs.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        remove_output(dir.path(), &pnp_cjs).unwrap();
+        backup.seal().unwrap();
+        drop(backup);
+
+        let lock = MigrationLock::acquire(dir.path()).unwrap();
+        let restored = restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+            .unwrap()
+            .expect("removed pnpm-lock.yaml should be restored for retry");
+        assert_eq!(restored.detected.path, pnpm_lock);
+        assert_eq!(
+            fs::read_to_string(&pnpm_lock).unwrap(),
+            "lockfileVersion: '9.0'\n"
+        );
+        // Mid-retry failure must restore pnpm-lock.yaml back to absent and preserve Written::Absent.
+        let mut failing_retry = MigrationBackup::for_project_locked_with_retry_source(
+            dir.path(),
+            lock,
+            Some(&restored),
+        )
+        .unwrap();
+        failing_retry
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        failing_retry.rollback().unwrap();
+        drop(failing_retry);
+        assert!(
+            !pnpm_lock.exists(),
+            "mid-retry rollback must return retry-restored pnpm-lock.yaml to absent"
+        );
+
+        // Subsequent retry must still find and restore pnpm-lock.yaml.
+        let lock = MigrationLock::acquire(dir.path()).unwrap();
+        let restored = restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+            .unwrap()
+            .expect("subsequent retry after rollback must still find removed pnpm-lock.yaml");
+        let mut retry_backup = MigrationBackup::for_project_locked_with_retry_source(
+            dir.path(),
+            lock,
+            Some(&restored),
+        )
+        .unwrap();
+        retry_backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        retry_backup.seal().unwrap();
+        drop(retry_backup);
+
+        assert!(!pnpm_lock.exists());
+        assert!(!pnp_cjs.exists());
+        let report = rollback_from_backups(dir.path(), false).unwrap();
+        assert!(report.restored.contains(&"pnpm-lock.yaml".to_string()));
+        assert!(report.restored.contains(&".pnp.cjs".to_string()));
+        assert_eq!(
+            fs::read_to_string(&pnpm_lock).unwrap(),
+            "lockfileVersion: '9.0'\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&pnp_cjs).unwrap(),
+            "module.exports = {};\n"
+        );
+    }
+
+    #[test]
+    fn retry_restore_never_clobbers_existing_file_and_hash_checked_cleanup_keeps_concurrent_writes()
+    {
+        let dir = project();
+        let pnpm_lock = dir.path().join("pnpm-lock.yaml");
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n").unwrap();
+
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        backup.seal().unwrap();
+        drop(backup);
+
+        // Dry-run reads the removed lockfile without writing anything to disk.
+        let (dry_detected, dry_snapshot) = read_removed_source_lockfile_for_dry_run(dir.path())
+            .unwrap()
+            .expect("dry-run should read removed pnpm-lock.yaml from backup");
+        assert_eq!(dry_detected.path, pnpm_lock);
+        assert_eq!(
+            dry_snapshot,
+            crate::LockfileSnapshotOverride::Text("lockfileVersion: '9.0'\n".to_string())
+        );
+        assert!(!pnpm_lock.exists());
+
+        // Restore for retry, then simulate a concurrent package-manager write.
+        let lock = MigrationLock::acquire(dir.path()).unwrap();
+        let restored = restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+            .unwrap()
+            .expect("retry restore should succeed when file is absent");
+        assert!(
+            restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+                .unwrap()
+                .is_none(),
+            "exclusive create_new must not overwrite an existing lockfile"
+        );
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n# concurrent edit\n").unwrap();
+        assert_eq!(
+            remove_output_if_sha256_matches(dir.path(), &pnpm_lock, &restored.sha256).unwrap(),
+            RemoveIfMatchesOutcome::DigestMismatch,
+            "hash-verified cleanup must report DigestMismatch and not delete a concurrently modified file"
+        );
+        assert_eq!(
+            fs::read_to_string(&pnpm_lock).unwrap(),
+            "lockfileVersion: '9.0'\n# concurrent edit\n"
+        );
+        fs::remove_file(&pnpm_lock).unwrap();
+        assert_eq!(
+            remove_output_if_sha256_matches(dir.path(), &pnpm_lock, &restored.sha256).unwrap(),
+            RemoveIfMatchesOutcome::AlreadyAbsent,
+            "hash-verified cleanup must distinguish an already-absent file from a concurrent edit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_output_refuses_symlinks_and_outside_paths() {
+        let dir = project();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("real.cjs");
+        fs::write(&target, "keep").unwrap();
+        let link = dir.path().join(".pnp.cjs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = remove_output(dir.path(), &link).unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error: {err}"
+        );
+        assert!(link.symlink_metadata().is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let outside_err = remove_output(dir.path(), &target).unwrap_err();
+        assert!(
+            outside_err.to_string().contains("outside the project root"),
+            "unexpected error: {outside_err}"
+        );
+    }
+
+    #[test]
+    fn dry_run_backup_read_stays_read_only_on_legacy_manifest_and_supports_bun_lockb() {
+        // Legacy backup files must NOT be imported or deleted by dry-run reads.
+        let legacy_dir = project();
+        fs::write(legacy_dir.path().join("package-lock.json"), "{}\n").unwrap();
+        fs::write(legacy_dir.path().join("package-lock.json.backup"), "{}\n").unwrap();
+        fs::write(
+            legacy_dir.path().join(LEGACY_MANIFEST_FILENAME),
+            r#"{"backups":[{"original":"package-lock.json","backup":"package-lock.json.backup"}],"created":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            read_removed_source_lockfile_for_dry_run(legacy_dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !legacy_dir.path().join(".lpm/migrate-backup").exists(),
+            "dry-run must never create .lpm/migrate-backup when importing legacy state"
+        );
+        assert!(
+            legacy_dir.path().join(LEGACY_MANIFEST_FILENAME).exists(),
+            "dry-run must never delete legacy backup manifest"
+        );
+
+        // Backed-up bun.lockb must be readable as Binary bytes in dry-run without touching disk.
+        let bun_dir = project();
+        let bun_lockb = bun_dir.path().join("bun.lockb");
+        let binary_bytes = vec![0x00, 0x01, 0xfe, 0xff, b'B', b'U', b'N'];
+        fs::write(&bun_lockb, &binary_bytes).unwrap();
+        let mut backup = MigrationBackup::for_project(bun_dir.path()).unwrap();
+        backup
+            .backup_files(bun_dir.path(), &[bun_lockb.as_path()])
+            .unwrap();
+        remove_output(bun_dir.path(), &bun_lockb).unwrap();
+        backup.seal().unwrap();
+        drop(backup);
+
+        let (detected, snapshot) = read_removed_source_lockfile_for_dry_run(bun_dir.path())
+            .unwrap()
+            .expect("dry-run should read backed-up bun.lockb");
+        assert_eq!(detected.kind, crate::SourceKind::Bun);
+        assert_eq!(detected.path, bun_lockb);
+        assert_eq!(
+            snapshot,
+            crate::LockfileSnapshotOverride::Binary(binary_bytes)
+        );
+        assert!(!bun_lockb.exists());
+    }
+
+    #[test]
+    fn backup_files_failure_preserves_written_absent_and_rollback_keeps_concurrent_edit() {
+        let dir = project();
+        let pnpm_lock = dir.path().join("pnpm-lock.yaml");
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n").unwrap();
+
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        backup.seal().unwrap();
+        drop(backup);
+
+        // Simulate a retry where `backup_files` fails on a second invalid reserved path
+        // after processing `pnpm-lock.yaml`.
+        let lock = MigrationLock::acquire(dir.path()).unwrap();
+        let restored = restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+            .unwrap()
+            .expect("retry restore should succeed");
+        let mut retry = MigrationBackup::for_project_locked_with_retry_source(
+            dir.path(),
+            lock,
+            Some(&restored),
+        )
+        .unwrap();
+        let reserved = dir.path().join(".git/config");
+        fs::create_dir_all(reserved.parent().unwrap()).unwrap();
+        fs::write(&reserved, "").unwrap();
+        let err = retry
+            .backup_files(dir.path(), &[pnpm_lock.as_path(), reserved.as_path()])
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved"));
+        drop(retry);
+        // Clean up restored file manually to simulate guard drop, then verify manifest still
+        // has `Written::Absent` so a subsequent retry recovers cleanly.
+        assert_eq!(
+            remove_output_if_sha256_matches(dir.path(), &pnpm_lock, &restored.sha256).unwrap(),
+            RemoveIfMatchesOutcome::Removed
+        );
+        assert_eq!(
+            removed_source_info(dir.path())
+                .unwrap()
+                .map(|info| info.filename),
+            Some("pnpm-lock.yaml".to_string()),
+            "partial backup_files failure must preserve Written::Absent in manifest.json"
+        );
+
+        // Now verify pre-install rollback refuses to delete a concurrently edited lockfile.
+        let lock = MigrationLock::acquire(dir.path()).unwrap();
+        let restored2 = restore_removed_source_lockfile_for_retry(dir.path(), &lock)
+            .unwrap()
+            .expect("second retry restore should succeed");
+        let mut retry2 = MigrationBackup::for_project_locked_with_retry_source(
+            dir.path(),
+            lock,
+            Some(&restored2),
+        )
+        .unwrap();
+        retry2
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n# user wrote this\n").unwrap();
+        retry2.rollback().unwrap();
+        drop(retry2);
+        assert_eq!(
+            fs::read_to_string(&pnpm_lock).unwrap(),
+            "lockfileVersion: '9.0'\n# user wrote this\n",
+            "pre-install rollback must not delete a concurrently edited retry-restored lockfile"
+        );
+    }
+
+    #[test]
+    fn malformed_removed_at_timestamps_fall_back_safely_without_panicking() {
+        let dir = project();
+        let pnpm_lock = dir.path().join("pnpm-lock.yaml");
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n").unwrap();
+
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pnpm_lock.as_path()])
+            .unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        backup.seal().unwrap();
+        drop(backup);
+
+        // Corrupt `removedAtSecs` to `u64::MAX` and `removedAtNanos` to an out-of-range value.
+        let manifest_path = dir.path().join(".lpm/migrate-backup/manifest.json");
+        let mut manifest_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest_val["entries"][0]["removedAtSecs"] = serde_json::json!(u64::MAX);
+        manifest_val["entries"][0]["removedAtNanos"] = serde_json::json!(2_000_000_000u64);
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_val).unwrap(),
+        )
+        .unwrap();
+
+        let info = removed_source_info(dir.path())
+            .unwrap()
+            .expect("malformed removedAt fields must not panic and must fall back safely");
+        assert_eq!(info.filename, "pnpm-lock.yaml");
+        assert!(
+            info.removed_at.is_some(),
+            "should fall back to manifest.json mtime when removedAtSecs overflows"
+        );
+    }
+
+    #[test]
+    fn recreating_superseded_lockfile_clears_supersession_and_refreshes_removed_at() {
+        let dir = project();
+        let pnpm_lock = dir.path().join("pnpm-lock.yaml");
+        let npm_lock = dir.path().join("package-lock.json");
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n# v1\n").unwrap();
+
+        // Run 1: migrate from pnpm-lock.yaml and remove it.
+        let mut b1 = MigrationBackup::for_project(dir.path()).unwrap();
+        b1.backup_files(dir.path(), &[pnpm_lock.as_path()]).unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        b1.seal().unwrap();
+        drop(b1);
+
+        // Run 2: migrate from package-lock.json, superseding pnpm-lock.yaml.
+        fs::write(&npm_lock, "{}\n").unwrap();
+        let mut b2 = MigrationBackup::for_project(dir.path()).unwrap();
+        b2.backup_files(dir.path(), &[npm_lock.as_path()]).unwrap();
+        b2.supersede_removed_retry_sources_except(&npm_lock)
+            .unwrap();
+        b2.seal().unwrap();
+        drop(b2);
+        assert!(
+            removed_source_info(dir.path()).unwrap().is_none(),
+            "superseded pnpm-lock.yaml must not be selected while npm is active"
+        );
+
+        // User deletes package-lock.json and recreates pnpm-lock.yaml, then migrates from pnpm again.
+        fs::remove_file(&npm_lock).unwrap();
+        fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n# v2\n").unwrap();
+        let mut b3 = MigrationBackup::for_project(dir.path()).unwrap();
+        b3.backup_files(dir.path(), &[pnpm_lock.as_path()]).unwrap();
+        remove_output(dir.path(), &pnpm_lock).unwrap();
+        b3.supersede_removed_retry_sources_except(&pnpm_lock)
+            .unwrap();
+        b3.seal().unwrap();
+        drop(b3);
+
+        // Recreated pnpm-lock.yaml must be active again as a retry source with a fresh timestamp.
+        let info = removed_source_info(dir.path())
+            .unwrap()
+            .expect("recreated and removed pnpm-lock.yaml must clear retry_source_superseded");
+        assert_eq!(info.filename, "pnpm-lock.yaml");
+        assert!(info.removed_at.is_some());
     }
 }

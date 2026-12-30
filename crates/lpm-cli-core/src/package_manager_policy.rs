@@ -649,6 +649,49 @@ struct EvalContext<'a> {
     offline: bool,
     json_output: bool,
     already_switched: Option<&'a str>,
+    will_write_lockfile: bool,
+}
+
+const FOREIGN_LOCKFILE_NAMES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "bun.lock",
+];
+
+fn dir_has_foreign_lockfile(dir: &Path) -> bool {
+    FOREIGN_LOCKFILE_NAMES
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+fn foreign_lockfile_exists_for(manifest_path: &Path, workspace_root: Option<&Path>) -> bool {
+    manifest_path.parent().is_some_and(dir_has_foreign_lockfile)
+        || workspace_root.is_some_and(dir_has_foreign_lockfile)
+}
+
+fn foreign_pm_migration_hint(
+    field_name: &str,
+    migrated_lockfile_exists: bool,
+    foreign_lockfile_exists: bool,
+    will_write_lockfile: bool,
+    silence_hint: &str,
+) -> String {
+    if migrated_lockfile_exists || !foreign_lockfile_exists {
+        format!(
+            "Update `{field_name}` in package.json to complete the migration to LPM, or {silence_hint}."
+        )
+    } else if will_write_lockfile {
+        format!(
+            "Run `lpm migrate --force` to import the existing lockfile and update `{field_name}`, or {silence_hint}."
+        )
+    } else {
+        format!(
+            "Run `lpm migrate` and update `{field_name}` to migrate this project to LPM, or {silence_hint}."
+        )
+    }
 }
 
 fn build_switch_outcome(
@@ -796,15 +839,17 @@ fn evaluate_classification(
                     .workspace_root
                     .is_some_and(|root| root.join(lpm_lockfile::LOCKFILE_NAME).exists());
             let hint = if has_only_known_foreign_pms(&entries) {
-                if migrated_lockfile_exists {
-                    format!(
-                        "Update `devEngines.packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
-                    )
-                } else {
-                    format!(
-                        "Run `lpm migrate` and update `devEngines.packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
-                    )
-                }
+                let foreign_lockfile_exists = !migrated_lockfile_exists
+                    && foreign_lockfile_exists_for(manifest_path, ctx.workspace_root);
+                let will_write_lockfile =
+                    ctx.will_write_lockfile && effective_fallback_mode != PmOnFailMode::Error;
+                foreign_pm_migration_hint(
+                    "devEngines.packageManager",
+                    migrated_lockfile_exists,
+                    foreign_lockfile_exists,
+                    will_write_lockfile,
+                    SILENCE_HINT,
+                )
             } else if entries
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
@@ -885,6 +930,11 @@ fn evaluate_classification(
             let is_known_foreign = KNOWN_FOREIGN_PMS
                 .iter()
                 .any(|known| name.eq_ignore_ascii_case(known));
+            let effective_mode = if configured.mode == PmOnFailMode::Download {
+                PmOnFailMode::Warn
+            } else {
+                configured.mode
+            };
             let migrated_lockfile_exists = manifest_path
                 .with_file_name(lpm_lockfile::LOCKFILE_NAME)
                 .exists()
@@ -892,15 +942,17 @@ fn evaluate_classification(
                     .workspace_root
                     .is_some_and(|root| root.join(lpm_lockfile::LOCKFILE_NAME).exists());
             let hint = if is_known_foreign {
-                if migrated_lockfile_exists {
-                    format!(
-                        "Update `packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
-                    )
-                } else {
-                    format!(
-                        "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
-                    )
-                }
+                let foreign_lockfile_exists = !migrated_lockfile_exists
+                    && foreign_lockfile_exists_for(manifest_path, ctx.workspace_root);
+                let will_write_lockfile =
+                    ctx.will_write_lockfile && effective_mode != PmOnFailMode::Error;
+                foreign_pm_migration_hint(
+                    "packageManager",
+                    migrated_lockfile_exists,
+                    foreign_lockfile_exists,
+                    will_write_lockfile,
+                    SILENCE_HINT,
+                )
             } else {
                 format!("You can {SILENCE_HINT}.")
             };
@@ -908,11 +960,6 @@ fn evaluate_classification(
                 "{} declares packageManager \"{raw}\", but you are running lpm {current_version}. {hint}",
                 manifest_path.display()
             );
-            let effective_mode = if configured.mode == PmOnFailMode::Download {
-                PmOnFailMode::Warn
-            } else {
-                configured.mode
-            };
             apply_pm_on_fail(effective_mode, message, false)
         }
     }
@@ -1052,6 +1099,7 @@ pub fn enforce_on_install_fast_lane(
             offline,
             json_output,
             already_switched: already_switched.as_deref(),
+            will_write_lockfile: true,
         },
     );
     emit_outcome(outcome, &manifest_path)
@@ -1065,6 +1113,7 @@ pub fn enforce_for_invocation_dir(
     invocation_dir: &Path,
     offline: bool,
     json_output: bool,
+    will_write_lockfile: bool,
 ) -> Result<Option<PackageManagerSwitchRequest>, LpmError> {
     if PM_POLICY_CHECKED_IN_PROCESS.swap(true, Ordering::Relaxed) {
         return Ok(None);
@@ -1169,6 +1218,7 @@ pub fn enforce_for_invocation_dir(
             offline,
             json_output,
             already_switched: already_switched.as_deref(),
+            will_write_lockfile,
         },
     );
     emit_outcome(outcome, &active_manifest)
@@ -1197,6 +1247,7 @@ mod tests {
                 offline: false,
                 json_output: false,
                 already_switched: None,
+                will_write_lockfile: false,
             },
         )
     }
@@ -1322,7 +1373,7 @@ mod tests {
         ) {
             PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
                 assert!(msg.contains("pnpm@9.15.0"));
-                assert!(msg.contains("lpm migrate"));
+                assert!(msg.contains("Update `packageManager`"));
             }
             other => panic!("expected package_json error, got {other:?}"),
         }
@@ -1570,6 +1621,7 @@ mod tests {
                     offline: false,
                     json_output: false,
                     already_switched: switched,
+                    will_write_lockfile: false,
                 },
             )
         };
@@ -1695,5 +1747,117 @@ mod tests {
             eval_with(r#"{"packageManager":"pnpm@9.15.0"}"#, None),
             PackageManagerCheckOutcome::Warn(_)
         ));
+    }
+
+    #[test]
+    fn foreign_pm_hint_reflects_foreign_lockfile_presence_and_lockfile_writing_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("package.json");
+        let raw = r#"{"packageManager":"pnpm@9.0.0"}"#;
+        std::fs::write(&manifest_path, raw).unwrap();
+        let warn_cfg = ConfiguredPmOnFail {
+            mode: PmOnFailMode::Warn,
+            explicit: false,
+        };
+        let eval = |will_write_lockfile: bool| {
+            let header = extract_manifest_header(raw);
+            let class = classify_declaration(header.declaration, "0.91.0", "0.91.0");
+            evaluate_classification(
+                class,
+                EvalContext {
+                    manifest_path: &manifest_path,
+                    workspace_root: None,
+                    configured: warn_cfg,
+                    current_version: "0.91.0",
+                    compat_version: "0.91.0",
+                    offline: false,
+                    json_output: false,
+                    already_switched: None,
+                    will_write_lockfile,
+                },
+            )
+        };
+
+        // Without any foreign lockfile, never suggest `lpm migrate` (which would fail with no lockfile found).
+        match eval(true) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(
+                    msg.contains("Update `packageManager`"),
+                    "expected update hint without foreign lockfile, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("lpm migrate"),
+                    "must not suggest lpm migrate when no foreign lockfile exists: {msg}"
+                );
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+
+        // With a foreign lockfile: read-only commands suggest `lpm migrate`, while
+        // lockfile-writing commands (`lpm install`) suggest `lpm migrate --force`.
+        std::fs::write(
+            dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+        match eval(false) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(
+                    msg.contains("Run `lpm migrate` and update `packageManager`"),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+        match eval(true) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(
+                    msg.contains("Run `lpm migrate --force` to import the existing lockfile"),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+
+        // When pm-on-fail=error blocks `lpm install`, no `lpm.lock` is written,
+        // so the error must suggest `lpm migrate` (not `--force`).
+        let header = extract_manifest_header(raw);
+        let class = classify_declaration(header.declaration, "0.91.0", "0.91.0");
+        match evaluate_classification(
+            class,
+            EvalContext {
+                manifest_path: &manifest_path,
+                workspace_root: None,
+                configured: ConfiguredPmOnFail {
+                    mode: PmOnFailMode::Error,
+                    explicit: true,
+                },
+                current_version: "0.91.0",
+                compat_version: "0.91.0",
+                offline: false,
+                json_output: false,
+                already_switched: None,
+                will_write_lockfile: true,
+            },
+        ) {
+            PackageManagerCheckOutcome::Error(LpmError::PackageJson(msg)) => {
+                assert!(
+                    msg.contains("Run `lpm migrate` and update `packageManager`"),
+                    "blocked install must suggest `lpm migrate` without --force, got: {msg}"
+                );
+                assert!(!msg.contains("--force"), "msg={msg}");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+
+        // Once lpm.lock already exists, always suggest updating packageManager.
+        std::fs::write(dir.path().join("lpm.lock"), "version = 1\n").unwrap();
+        match eval(true) {
+            PackageManagerCheckOutcome::Warn(msg) => {
+                assert!(msg.contains("Update `packageManager`"), "msg={msg}");
+                assert!(!msg.contains("lpm migrate"), "msg={msg}");
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
     }
 }

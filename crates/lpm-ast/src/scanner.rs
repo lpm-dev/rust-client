@@ -101,7 +101,7 @@ pub fn scan_source_imports_cancellable(
 }
 
 pub(crate) const SOURCE_SCAN_MAX_FILES: usize = 10_000;
-pub(crate) const SOURCE_SCAN_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const SOURCE_SCAN_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const SOURCE_SCAN_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SOURCE_SCAN_MAX_DEPTH: usize = 64;
 pub(crate) const SOURCE_SCAN_MAX_IMPORTS: usize = 100_000;
@@ -592,6 +592,27 @@ pub fn scan_dependency_imports_checked(
     entrypoints: &[String],
     unparsed: Option<&std::sync::Mutex<Vec<PathBuf>>>,
 ) -> io::Result<(Vec<SourceImport>, Option<String>)> {
+    scan_dependency_imports_checked_with_script_files(
+        project_dir,
+        skip_path,
+        entrypoints,
+        &[],
+        unparsed,
+    )
+}
+
+/// Like [`scan_dependency_imports_checked`], and additionally scans exact
+/// `script_files` paths (such as `build/b.mjs` or `dist/server.js` referenced
+/// by `package.json > scripts`) without recursing into sibling generated files
+/// under `build/` or `dist/`, and gracefully skips any script-referenced file
+/// that exceeds the per-file byte cap (such as a >2 MiB bundle).
+pub fn scan_dependency_imports_checked_with_script_files(
+    project_dir: &Path,
+    skip_path: Option<SourcePathFilter<'_>>,
+    entrypoints: &[String],
+    script_files: &[String],
+    unparsed: Option<&std::sync::Mutex<Vec<PathBuf>>>,
+) -> io::Result<(Vec<SourceImport>, Option<String>)> {
     scan_source_imports_with_options(
         project_dir,
         SourceScanLimits::default(),
@@ -600,6 +621,7 @@ pub fn scan_dependency_imports_checked(
             include_declarations: true,
             skip_path,
             entrypoints,
+            extra_script_files: script_files,
             allow_parallel: true,
             cancel: None,
             unparsed,
@@ -614,6 +636,7 @@ struct SourceScanOptions<'a> {
     include_declarations: bool,
     skip_path: Option<SourcePathFilter<'a>>,
     entrypoints: &'a [String],
+    extra_script_files: &'a [String],
     allow_parallel: bool,
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
     unparsed: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
@@ -638,6 +661,7 @@ impl Default for SourceScanOptions<'_> {
             include_declarations: false,
             skip_path: None,
             entrypoints: &[],
+            extra_script_files: &[],
             allow_parallel: true,
             cancel: None,
             unparsed: None,
@@ -715,6 +739,7 @@ fn scan_source_imports_with_cache(
         options,
         cache: cache.as_mut(),
         visited_keys: track_visited.then(HashSet::new),
+        scanned_output_files: HashSet::new(),
         now_nanos,
         parsed_files: 0,
     };
@@ -725,6 +750,7 @@ fn scan_source_imports_with_cache(
         if state.options.all_sources {
             scanned_full_tree = true;
             scan_dir(Arc::clone(&project), Path::new(""), true, 0, &mut state)?;
+            scan_exact_script_files(&project, &mut state)?;
             flush_pending_files(&mut state)?;
             return Ok(());
         }
@@ -870,6 +896,7 @@ struct SourceScanState<'a> {
     options: SourceScanOptions<'a>,
     cache: Option<&'a mut SourceImportCache>,
     visited_keys: Option<HashSet<String>>,
+    scanned_output_files: HashSet<PathBuf>,
     now_nanos: i128,
     parsed_files: usize,
 }
@@ -898,6 +925,215 @@ fn names_a_package(directory: &Dir) -> bool {
     )
 }
 
+/// Extract relative script-referenced entrypoints under `build/` or `dist/`
+/// from `package.json > scripts` values (for example `node build/b.mjs` ->
+/// `"build/b.mjs"`), so source scanners inspect script-invoked build scripts
+/// without scanning unreferenced generated output folders.
+pub fn extract_script_entrypoints<'a>(scripts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut entrypoints = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for command in scripts {
+        for raw_token in command.split_whitespace() {
+            let trimmed = raw_token.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '"' | '\'' | '`' | ';' | '&' | '|' | ',' | '(' | ')' | '<' | '>'
+                )
+            });
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidates = match trimmed.split_once('=') {
+                Some((_, rhs)) if !rhs.is_empty() => [Some(trimmed), Some(rhs)],
+                _ => [Some(trimmed), None],
+            };
+            for candidate in candidates.into_iter().flatten() {
+                let unquoted = candidate.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`'));
+                let normalized = unquoted.replace('\\', "/");
+                let rel = normalized.strip_prefix("./").unwrap_or(&normalized);
+                if !is_script_output_dir_entrypoint(rel) {
+                    continue;
+                }
+                if seen.insert(rel.to_owned()) {
+                    entrypoints.push(rel.to_owned());
+                }
+            }
+        }
+    }
+
+    entrypoints
+}
+
+fn is_script_output_dir_entrypoint(rel: &str) -> bool {
+    let Some(rest) = rel
+        .strip_prefix("build/")
+        .or_else(|| rel.strip_prefix("dist/"))
+    else {
+        return false;
+    };
+    if rest.is_empty()
+        || rel.contains("..")
+        || rel.contains('*')
+        || rel.contains('?')
+        || rel.contains('[')
+        || rel.contains('$')
+    {
+        return false;
+    }
+    let path = Path::new(rel);
+    is_source_file(path, false)
+}
+
+/// Scan only the exact script-referenced relative file paths under `build/` or
+/// `dist/` (such as `build/b.mjs` or `dist/server.js`) without recursing into
+/// sibling files. Symlinks and missing files are skipped; oversized files
+/// (> per-file byte limit) are recorded in `unparsed` when provided or fail
+/// closed when `unparsed` is `None`.
+fn scan_exact_script_files(project: &Arc<Dir>, state: &mut SourceScanState<'_>) -> io::Result<()> {
+    static SKIP_INTERMEDIATE_DIRS: &[&str] = &["node_modules", ".git", ".lpm"];
+    if state.options.extra_script_files.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for raw in state.options.extra_script_files {
+        if state.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "source scan cancelled",
+            ));
+        }
+        let rel = Path::new(raw);
+        let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut valid = true;
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => components.push(part),
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || components.len() < 2 {
+            continue;
+        }
+        if !components[0]
+            .to_str()
+            .is_some_and(|top| matches!(top, "build" | "dist"))
+        {
+            continue;
+        }
+        if components[1..components.len() - 1].iter().any(|segment| {
+            segment.to_str().is_some_and(|s| {
+                SKIP_INTERMEDIATE_DIRS
+                    .iter()
+                    .any(|skip| skip.eq_ignore_ascii_case(s))
+            })
+        }) {
+            continue;
+        }
+        let normalized_rel: PathBuf = components.iter().collect();
+        if !seen.insert(normalized_rel.clone()) {
+            continue;
+        }
+        if !is_source_file(&normalized_rel, state.options.include_declarations) {
+            continue;
+        }
+        if state.scanned_output_files.contains(&normalized_rel) {
+            continue;
+        }
+        if state
+            .options
+            .skip_path
+            .is_some_and(|skip| skip(&normalized_rel, false))
+        {
+            continue;
+        }
+
+        let mut dir = Arc::clone(project);
+        let mut walked = PathBuf::new();
+        let mut missing_or_skipped = false;
+        for &part in &components[..components.len() - 1] {
+            walked.push(part);
+            if state
+                .options
+                .skip_path
+                .is_some_and(|skip| skip(&walked, true))
+            {
+                missing_or_skipped = true;
+                break;
+            }
+            let Ok(meta) = dir.symlink_metadata(part) else {
+                missing_or_skipped = true;
+                break;
+            };
+            if meta.is_symlink() || !meta.is_dir() {
+                missing_or_skipped = true;
+                break;
+            }
+            match dir.open_dir_nofollow(part) {
+                Ok(child) => dir = Arc::new(child),
+                Err(_) => {
+                    missing_or_skipped = true;
+                    break;
+                }
+            }
+        }
+        if missing_or_skipped {
+            continue;
+        }
+        let leaf = components[components.len() - 1];
+        let Ok(meta) = dir.symlink_metadata(leaf) else {
+            continue;
+        };
+        if meta.is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let display_path = state.project_dir.join(&normalized_rel);
+        if meta.len() > state.limits.max_file_bytes {
+            if let Some(unparsed) = state.options.unparsed {
+                unparsed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(normalized_rel);
+                continue;
+            }
+            return Err(scan_limit_error(
+                "per-file byte",
+                state.limits.max_file_bytes,
+                &display_path,
+            ));
+        }
+        let mut dir_batch_gen = None;
+        queue_source_file(
+            &dir,
+            leaf.to_os_string(),
+            normalized_rel,
+            display_path,
+            &meta,
+            &mut dir_batch_gen,
+            state,
+        )?;
+    }
+    Ok(())
+}
+
+const SCAN_DIR_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".lpm",
+    ".git",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    "coverage",
+    ".cache",
+    "__pycache__",
+    ".svn",
+];
+
 /// Recursively scan a directory for source files.
 ///
 /// At the project root, its own `package.json` is the manifest being checked,
@@ -910,19 +1146,7 @@ fn scan_dir(
     depth: usize,
     state: &mut SourceScanState<'_>,
 ) -> io::Result<()> {
-    static SKIP_DIRS: &[&str] = &[
-        "node_modules",
-        ".lpm",
-        ".git",
-        ".next",
-        ".nuxt",
-        "dist",
-        "build",
-        "coverage",
-        ".cache",
-        "__pycache__",
-        ".svn",
-    ];
+    let skip_dirs = SCAN_DIR_SKIP_DIRS;
 
     if state.is_cancelled() {
         return Err(io::Error::new(
@@ -1024,7 +1248,7 @@ fn scan_dir(
                         .entrypoints
                         .iter()
                         .any(|entry| Path::new(entry).starts_with(&path));
-                if (SKIP_DIRS.contains(&name_str.as_ref()) && !published_output)
+                if (skip_dirs.contains(&name_str.as_ref()) && !published_output)
                     || name_str.starts_with('.')
                 {
                     continue;
@@ -1062,7 +1286,7 @@ fn scan_dir(
                     .entrypoints
                     .iter()
                     .any(|entry| Path::new(entry).starts_with(&path));
-            if (SKIP_DIRS.contains(&name_str.as_ref()) && !published_output)
+            if (skip_dirs.contains(&name_str.as_ref()) && !published_output)
                 || name_str.starts_with('.')
             {
                 continue;
@@ -1136,6 +1360,12 @@ fn queue_source_file(
             state.limits.max_files,
             &display_path,
         ));
+    }
+
+    if !state.options.extra_script_files.is_empty()
+        && (relative_path.starts_with("dist") || relative_path.starts_with("build"))
+    {
+        state.scanned_output_files.insert(relative_path.clone());
     }
 
     if let Some(visited) = state.visited_keys.as_mut()
@@ -4391,6 +4621,7 @@ mod tests {
                 include_declarations: true,
                 skip_path: None,
                 entrypoints: &[],
+                extra_script_files: &[],
                 allow_parallel: false,
                 cancel: None,
                 unparsed: None,
@@ -4405,6 +4636,7 @@ mod tests {
                 include_declarations: true,
                 skip_path: None,
                 entrypoints: &[],
+                extra_script_files: &[],
                 allow_parallel: true,
                 cancel: None,
                 unparsed: None,
@@ -4568,6 +4800,7 @@ mod tests {
             options: SourceScanOptions {
                 include_declarations: false,
                 entrypoints: &[],
+                extra_script_files: &[],
                 skip_path: None,
                 all_sources: false,
                 allow_parallel: false,
@@ -4576,6 +4809,7 @@ mod tests {
             },
             cache: None,
             visited_keys: None,
+            scanned_output_files: HashSet::new(),
             now_nanos: now_unix_nanos(),
             parsed_files: 0,
         };
@@ -5603,6 +5837,197 @@ export { clearReq, innerShadow };
         assert!(
             !hint_pkgs.contains("pino-outer"),
             "bare var in inner function scope and block const must shadow outer transport: {hint_pkgs:?}"
+        );
+    }
+
+    #[test]
+    fn extract_script_entrypoints_finds_build_and_dist_scripts_without_globs_or_traversal() {
+        let scripts = [
+            "node build/b.mjs",
+            "node ./build/tasks/compile.js --minify && tsx \"dist/run.ts\"",
+            "node --config=build/rollup.config.mjs src/index.js",
+            "node build/../escape.js",
+            "rm -rf dist/*.js build/output",
+            "node src/index.js",
+        ];
+        let entrypoints = extract_script_entrypoints(scripts);
+        assert_eq!(
+            entrypoints,
+            vec![
+                "build/b.mjs",
+                "build/tasks/compile.js",
+                "dist/run.ts",
+                "build/rollup.config.mjs",
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_dependency_imports_checked_scans_script_referenced_build_entrypoints_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("build/node_modules/nested")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist/coverage")).unwrap();
+        std::fs::write(dir.path().join("src/index.js"), "import 'src-pkg';\n").unwrap();
+        std::fs::write(
+            dir.path().join("build/b.mjs"),
+            "import etag from 'etag';\nconsole.log(etag);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("build/unreferenced-sibling.mjs"),
+            "import sibling from 'sibling-should-stay-skipped';\nconsole.log(sibling);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("build/node_modules/nested/index.js"),
+            "import 'skip-node-modules';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dist/coverage/r.js"),
+            "import 'coverage-reporter';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dist/generated.js"),
+            "import unused from 'should-stay-skipped';\nconsole.log(unused);\n",
+        )
+        .unwrap();
+        let mut big_bundle = String::from("import 'oversized-bundle-dep';\n");
+        big_bundle.push_str(&"//".repeat(1_200_000));
+        std::fs::write(dir.path().join("dist/server.js"), big_bundle).unwrap();
+
+        let script_files = vec![
+            "./build/b.mjs".to_string(),
+            "dist/server.js".to_string(),
+            "dist/coverage/r.js".to_string(),
+            "src/index.js".to_string(),
+            "build/node_modules/nested/index.js".to_string(),
+        ];
+        let unparsed = std::sync::Mutex::new(Vec::new());
+        let (imports, _) = scan_dependency_imports_checked_with_script_files(
+            dir.path(),
+            None,
+            &[],
+            &script_files,
+            Some(&unparsed),
+        )
+        .unwrap();
+        let pkgs: HashSet<&str> = imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        assert!(
+            pkgs.contains("etag"),
+            "expected ./build/b.mjs import: {pkgs:?}"
+        );
+        assert!(
+            pkgs.contains("coverage-reporter"),
+            "exact script under dist/coverage/ must not be silently dropped: {pkgs:?}"
+        );
+        assert_eq!(
+            imports
+                .iter()
+                .filter(|imp| imp.package_name.as_deref() == Some("src-pkg"))
+                .count(),
+            1,
+            "src/index.js passed in extra_script_files must not be double-scanned"
+        );
+        assert!(
+            !pkgs.contains("sibling-should-stay-skipped"),
+            "unreferenced sibling file in build/ must stay skipped: {pkgs:?}"
+        );
+        assert!(
+            !pkgs.contains("skip-node-modules"),
+            "intermediate node_modules directory must stay skipped: {pkgs:?}"
+        );
+        assert!(
+            !pkgs.contains("should-stay-skipped"),
+            "unreferenced dist/ file must stay skipped: {pkgs:?}"
+        );
+        assert_eq!(
+            unparsed.into_inner().unwrap(),
+            vec![PathBuf::from("dist/server.js")],
+            "oversized bundled script entrypoint must be recorded in unparsed"
+        );
+
+        // Without an `unparsed` sink, oversized script entrypoints must fail
+        // closed rather than silently dropping imports.
+        let strict_err = scan_dependency_imports_checked_with_script_files(
+            dir.path(),
+            None,
+            &[],
+            &["dist/server.js".to_string()],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            strict_err.to_string().contains("per-file byte"),
+            "expected per-file byte limit error without unparsed sink, got: {strict_err}"
+        );
+
+        // When a published entrypoint opens `dist/` (e.g. `main: "dist/index.js"`),
+        // an exact script inside a `SKIP_DIRS` subdirectory (`dist/coverage/r.js`)
+        // must still be scanned while `dist/index.js` is scanned only once.
+        let main_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(main_dir.path().join("dist/coverage")).unwrap();
+        std::fs::create_dir_all(main_dir.path().join("dist/tools")).unwrap();
+        std::fs::write(
+            main_dir.path().join("dist/index.js"),
+            "import 'published-main-dep';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main_dir.path().join("dist/coverage/r.js"),
+            "import 'coverage-reporter';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main_dir.path().join("dist/tools/package.json"),
+            r#"{"name":"nested-tool"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main_dir.path().join("dist/tools/run.js"),
+            "import 'nested-tool-dep';\n",
+        )
+        .unwrap();
+        let (with_main_imports, _) = scan_dependency_imports_checked_with_script_files(
+            main_dir.path(),
+            None,
+            &["dist/index.js".to_string()],
+            &[
+                "dist/index.js".to_string(),
+                "dist/coverage/r.js".to_string(),
+                "dist/tools/run.js".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            with_main_imports
+                .iter()
+                .filter(|imp| imp.package_name.as_deref() == Some("published-main-dep"))
+                .count(),
+            1,
+            "dist/index.js must not be double-scanned when listed in both entrypoints and script files"
+        );
+        assert_eq!(
+            with_main_imports
+                .iter()
+                .filter(|imp| imp.package_name.as_deref() == Some("coverage-reporter"))
+                .count(),
+            1,
+            "dist/coverage/r.js must still be scanned even when main opens dist/"
+        );
+        assert_eq!(
+            with_main_imports
+                .iter()
+                .filter(|imp| imp.package_name.as_deref() == Some("nested-tool-dep"))
+                .count(),
+            1,
+            "dist/tools/run.js inside a nested named package must still be scanned even when main opens dist/"
         );
     }
 }

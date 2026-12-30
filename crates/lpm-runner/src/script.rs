@@ -42,6 +42,7 @@ pub const LPM_VERIFY_ACTIVE_ENV: &str = "LPM_VERIFY_ACTIVE";
 pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
 pub const LPM_PM_POLICY_WARNED_ENV: &str = "LPM_PM_POLICY_WARNED";
 pub const LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV: &str = "LPM_INTERNAL_NESTED_PM_TRANSLATED";
+pub const PNPM_VERIFY_DEPS_BEFORE_RUN_ENV: &str = "pnpm_config_verify_deps_before_run";
 
 static VERIFY_ACTIVE_ROOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -135,6 +136,35 @@ pub fn hidden_script_direct_invocation_allowed() -> bool {
     std::env::var_os(LPM_SCRIPT_CHILD_ENV).is_some()
 }
 
+fn process_env_has_key(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+fn disable_pnpm_verify_deps_if_unset_with_outer(
+    env_vars: &mut dotenv::ChildEnv,
+    outer_env_has_key: bool,
+) {
+    if dotenv::env_map_get(env_vars.vars(), PNPM_VERIFY_DEPS_BEFORE_RUN_ENV).is_some()
+        || outer_env_has_key
+    {
+        return;
+    }
+    env_vars.insert_runtime(
+        PNPM_VERIFY_DEPS_BEFORE_RUN_ENV.to_string(),
+        "false".to_string(),
+    );
+}
+
+/// Prevent pnpm 11+'s default `verifyDepsBeforeRun` check from overwriting
+/// LPM's `node_modules` when a package script invokes `pnpm`, while still
+/// honoring any explicit user override in the project env or outer shell.
+pub(crate) fn disable_pnpm_verify_deps_if_unset(env_vars: &mut dotenv::ChildEnv) {
+    disable_pnpm_verify_deps_if_unset_with_outer(
+        env_vars,
+        process_env_has_key(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV),
+    );
+}
+
 fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = verified_deps_marker() {
         env_vars.insert_runtime(LPM_DEPS_VERIFIED_ENV.to_string(), marker);
@@ -142,6 +172,7 @@ fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = pm_warned_marker() {
         env_vars.insert_runtime(LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
     }
+    disable_pnpm_verify_deps_if_unset(env_vars);
 }
 
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
@@ -5403,6 +5434,43 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&out_file).unwrap(),
             "custom.from.dotenv|fallback"
+        );
+    }
+
+    #[test]
+    fn script_child_env_disables_pnpm_verify_deps_before_run_unless_overridden() {
+        let mut unset = dotenv::ChildEnv::default();
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut unset, false);
+        assert_eq!(
+            unset
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let mut outer_present = dotenv::ChildEnv::default();
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut outer_present, true);
+        assert!(
+            outer_present
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .is_none(),
+            "must not inject false when outer process environment already defines the variable"
+        );
+
+        let mut overridden = dotenv::ChildEnv::default();
+        overridden.insert_runtime(
+            PNPM_VERIFY_DEPS_BEFORE_RUN_ENV.to_string(),
+            "error".to_string(),
+        );
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut overridden, false);
+        assert_eq!(
+            overridden
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .map(String::as_str),
+            Some("error")
         );
     }
 }

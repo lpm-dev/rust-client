@@ -396,6 +396,7 @@ pub async fn run(
                     .collect()
             })
             .unwrap_or_default(),
+            suppress_phantom_warning: false,
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

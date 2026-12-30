@@ -39,6 +39,13 @@ pub fn detect_source(project_dir: &Path) -> Result<DetectedSource, LpmError> {
 /// Returns `Ok(None)` when the directory contains no candidate. Metadata
 /// failures for a present candidate are returned to the caller.
 pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, LpmError> {
+    Ok(detect_lockfile_with_mtime(project_dir)?.map(|(detected, _)| detected))
+}
+
+/// Select a foreign lockfile along with its effective modification timestamp.
+pub fn detect_lockfile_with_mtime(
+    project_dir: &Path,
+) -> Result<Option<(DetectedLockfile, std::time::SystemTime)>, LpmError> {
     let mut found: Vec<(PathBuf, SourceKind, std::time::SystemTime)> = Vec::new();
 
     for &(filename, kind) in LOCKFILE_CANDIDATES {
@@ -79,7 +86,7 @@ pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, L
     // iterate candidates in priority order.
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.2));
 
-    let (chosen_path, chosen_kind, _) = &found[0];
+    let (chosen_path, chosen_kind, chosen_mtime) = &found[0];
 
     // Warn about other lockfiles
     for (path, kind, _) in &found[1..] {
@@ -91,10 +98,13 @@ pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, L
         );
     }
 
-    Ok(Some(DetectedLockfile {
-        kind: *chosen_kind,
-        path: chosen_path.clone(),
-    }))
+    Ok(Some((
+        DetectedLockfile {
+            kind: *chosen_kind,
+            path: chosen_path.clone(),
+        },
+        *chosen_mtime,
+    )))
 }
 
 fn no_lockfile_error() -> LpmError {
