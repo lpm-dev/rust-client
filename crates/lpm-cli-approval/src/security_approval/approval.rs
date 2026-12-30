@@ -548,6 +548,22 @@ fn approval_required_for_scopes(
     approval_required_error(message, requested_scopes, project_root, suggested_command)
 }
 
+fn project_policy_authorization_message(
+    source: ApprovalSource,
+    syncable_committed: bool,
+) -> &'static str {
+    if matches!(
+        source,
+        ApprovalSource::CliFlag | ApprovalSource::ApproveScripts
+    ) {
+        "approving project lifecycle scripts or capabilities requires a security unlock first"
+    } else if syncable_committed {
+        "project trust or capability state changed outside an LPM-managed approval flow (committed hash-pinned approvals can be ratified locally with `lpm approve-scripts --sync-committed`, or trusted on clean CI runners with `lpm ci --trust-committed-approvals`)"
+    } else {
+        "project trust or capability state changed outside an LPM-managed approval flow"
+    }
+}
+
 fn ensure_project_policy_candidate_authorized(
     project_dir: &Path,
     current: &ApprovedProjectPolicyState,
@@ -592,11 +608,7 @@ fn ensure_project_policy_candidate_authorized(
         let syncable_committed = matches!(source, ApprovalSource::ProjectConfig)
             && missing_scopes == [ApprovalScope::TrustBulkApprove]
             && super::committed_approvals::all_entries_strictly_hash_pinned(current);
-        let message = if syncable_committed {
-            "project trust or capability state changed outside an LPM-managed approval flow (committed hash-pinned approvals can be ratified locally with `lpm approve-scripts --sync-committed`, or trusted on clean CI runners with `lpm ci --trust-committed-approvals`)"
-        } else {
-            "project trust or capability state changed outside an LPM-managed approval flow"
-        };
+        let message = project_policy_authorization_message(source, syncable_committed);
         record_audit_event(
             AuditRecord::new(
                 "guarded-attempt",
@@ -707,7 +719,7 @@ pub fn preflight_project_trust_candidate_authorized(
     if missing_scopes.is_empty() {
         return Ok(());
     }
-    let message = "project trust or capability state changed outside an LPM-managed approval flow";
+    let message = project_policy_authorization_message(source, false);
     record_audit_event(
         AuditRecord::new(
             "guarded-attempt",
@@ -841,7 +853,7 @@ pub fn preflight_strict_committed_project_approvals(
     if missing_scopes.is_empty() {
         return Ok(());
     }
-    let message = "project trust or capability state changed outside an LPM-managed approval flow";
+    let message = project_policy_authorization_message(source, false);
     record_audit_event(
         AuditRecord::new(
             "guarded-attempt",
@@ -958,11 +970,19 @@ fn ensure_global_trust_candidate_authorized(
         return Ok(());
     }
 
+    let message = if matches!(
+        source,
+        ApprovalSource::CliFlag | ApprovalSource::ApproveScripts
+    ) {
+        "approving global lifecycle scripts requires a security unlock first"
+    } else {
+        "global trust approvals changed outside an LPM-managed approval flow"
+    };
     ensure_global_unlock(
         ApprovalScope::TrustBulkApprove,
         json_output,
         source,
-        "global trust approvals changed outside an LPM-managed approval flow",
+        message,
         &[],
     )?;
     persist_global_trust_state(current)?;

@@ -1780,9 +1780,11 @@ fn run_with_options_with_discovery_bypasses<'fut>(
     discovery_firewall_bypasses: Option<cli_sources::DiscoveryFirewallBypasses>,
 ) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
     Box::pin(async move {
-        let effective_target =
-            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
-                .target;
+        let effective_target = lpm_common::platform::current_scoped_target_platform()
+            .unwrap_or_else(|| {
+                lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                    .target
+            });
         lpm_common::platform::scope_target_platform(
             effective_target,
             crate::install_recovery::with_discard_manifest_conflicts(force, async move {

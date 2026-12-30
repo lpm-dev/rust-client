@@ -87,15 +87,19 @@ pub(super) fn rollback_aborted_commit(
     let install_root_ext = lpm_common::as_extended_path(&prep.install_root);
     let root_is_referenced = manifest
         .install_root_is_referenced_excluding_pending(&prep.install_root_relative, &prep.name);
-    if !root_is_referenced
-        && install_root_ext.exists()
-        && let Err(e) = std::fs::remove_dir_all(&install_root_ext)
-    {
-        tracing::debug!(
-            "install -g rollback: deferring install-root cleanup via tombstone: {}",
-            e
-        );
-        manifest.tombstones.push(prep.install_root_relative.clone());
+    if !root_is_referenced {
+        let _ = std::fs::remove_file(lpm_common::as_extended_path(
+            &prep.install_root.join(INSTALL_READY_MARKER),
+        ));
+        if install_root_ext.exists()
+            && let Err(e) = std::fs::remove_dir_all(&install_root_ext)
+        {
+            tracing::debug!(
+                "install -g rollback: deferring install-root cleanup via tombstone: {}",
+                e
+            );
+            manifest.tombstones.push(prep.install_root_relative.clone());
+        }
     }
     manifest.pending.remove(&prep.name);
     write_for(root, manifest)?;
@@ -143,12 +147,14 @@ mod tests {
         let prep = PrepResult {
             tx_id: "tx1".into(),
             name: "pkg".into(),
+            requested_spec: "pkg@1.0.0".into(),
             version: lpm_semver::Version::parse("1.0.0").unwrap(),
             saved_spec: "^1".into(),
             integrity: "sha512-x".into(),
             source: lpm_global::PackageSource::LpmDev,
             install_root: install_root.clone(),
             install_root_relative: "installs/pkg@1.0.0".into(),
+            prior_upgrade: None,
         };
 
         rollback_aborted_commit(&root, &mut manifest, &prep, "test reason", &[]).unwrap();
@@ -197,12 +203,14 @@ mod tests {
         let prep = PrepResult {
             tx_id: "tx-declined".into(),
             name: "pkg".into(),
+            requested_spec: "pkg@1.0.0".into(),
             version: lpm_semver::Version::parse("1.0.0").unwrap(),
             saved_spec: "^1".into(),
             integrity: "sha512-x".into(),
             source: lpm_global::PackageSource::LpmDev,
             install_root: install_root.clone(),
             install_root_relative: "installs/pkg@1.0.0".into(),
+            prior_upgrade: None,
         };
 
         abandon_after_collision_prompt(
@@ -266,12 +274,14 @@ mod tests {
         let prep = PrepResult {
             tx_id: "tx-shared".into(),
             name: "pkg".into(),
+            requested_spec: "pkg@1.0.0".into(),
             version: lpm_semver::Version::parse("1.0.0").unwrap(),
             saved_spec: "^1".into(),
             integrity: "sha512-pending".into(),
             source: lpm_global::PackageSource::LpmDev,
             install_root: install_root.clone(),
             install_root_relative: relative.into(),
+            prior_upgrade: None,
         };
 
         rollback_aborted_commit(&root, &mut manifest, &prep, "test reason", &[]).unwrap();
@@ -322,12 +332,14 @@ mod tests {
         let prep = PrepResult {
             tx_id: "tx-shim".into(),
             name: "pkg".into(),
+            requested_spec: "pkg@1.0.0".into(),
             version: lpm_semver::Version::parse("1.0.0").unwrap(),
             saved_spec: "^1".into(),
             integrity: "sha512-x".into(),
             source: lpm_global::PackageSource::LpmDev,
             install_root: install_root.clone(),
             install_root_relative: "installs/pkg@1.0.0".into(),
+            prior_upgrade: None,
         };
 
         rollback_aborted_commit(

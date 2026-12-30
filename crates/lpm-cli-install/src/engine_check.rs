@@ -342,8 +342,11 @@ impl DependencyEnginePolicy {
             return Ok(());
         }
         if !is_direct && !optional {
-            let _ = self.enforce_dependency(package_name, package_version, required, false)?;
-            return Ok(());
+            match self.enforce_dependency(package_name, package_version, required, false) {
+                Ok(_) => return Ok(()),
+                Err(LpmError::EngineMismatch(ctx)) => return Err(LpmError::RunEngineMismatch(ctx)),
+                Err(err) => return Err(err),
+            }
         }
         let source = format!("{package_name}@{package_version} > engines.node");
         let Err(mismatch) = self.check_node_requirement(required, source) else {
@@ -353,7 +356,7 @@ impl DependencyEnginePolicy {
             if self.skips_optional_mismatches()
                 && (self.engine_strict.dependencies || self.effective_node_version().is_some())
             {
-                return Err(mismatch.into_error("node"));
+                return Err(mismatch.into_run_error("node"));
             }
             let suffix = if !self.engine_strict.root {
                 "engine-strict disabled, ignoring"
@@ -371,7 +374,7 @@ impl DependencyEnginePolicy {
             ));
             return Ok(());
         }
-        Err(mismatch.into_error("node"))
+        Err(mismatch.into_run_error("node"))
     }
 
     /// Decide one dependency's `engines.node` requirement without reporting it.
@@ -1793,10 +1796,11 @@ mod tests {
             "20.11.0",
         ))));
 
-        assert!(matches!(
-            default_split_policy.enforce_dlx_package("tool", "2.0.0", ">=999.0.0", true, false),
-            Err(LpmError::EngineMismatch(_))
-        ));
+        let direct_err = default_split_policy
+            .enforce_dlx_package("tool", "2.0.0", ">=999.0.0", true, false)
+            .unwrap_err();
+        assert!(matches!(direct_err, LpmError::RunEngineMismatch(_)));
+        assert_eq!(direct_err.error_code(), "engine_mismatch");
         assert!(
             default_split_policy
                 .enforce_dlx_package("tool", "1.0.0", ">=999.0.0", false, false)
@@ -1804,7 +1808,7 @@ mod tests {
         );
         assert!(matches!(
             default_split_policy.enforce_dlx_package("opt-dep", "1.0.0", ">=999.0.0", false, true),
-            Err(LpmError::EngineMismatch(_))
+            Err(LpmError::RunEngineMismatch(_))
         ));
     }
 

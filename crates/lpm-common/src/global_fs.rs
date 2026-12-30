@@ -882,7 +882,10 @@ fn open_or_create_directory(
     role: &str,
 ) -> Result<cap_std::fs::Dir, LpmError> {
     match parent.open_dir_nofollow(Path::new(component)) {
-        Ok(directory) => return Ok(directory),
+        Ok(directory) => {
+            verify_private_directory_handle(&directory, display, role)?;
+            return Ok(directory);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(contextual_io_error(
@@ -894,12 +897,12 @@ fn open_or_create_directory(
         }
     }
 
-    match parent.create_dir(Path::new(component)) {
+    match create_private_child_dir(parent, Path::new(component)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(contextual_io_error(error, role, display, "create")),
     }
-    parent
+    let directory = parent
         .open_dir_nofollow(Path::new(component))
         .map_err(|error| {
             contextual_io_error(
@@ -908,7 +911,125 @@ fn open_or_create_directory(
                 display,
                 "open without following filesystem links",
             )
-        })
+        })?;
+    verify_private_directory_handle(&directory, display, role)?;
+    Ok(directory)
+}
+
+fn create_private_child_dir(parent: &cap_std::fs::Dir, component: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt as _;
+        let mut builder = cap_std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        parent.create_dir_with(component, &builder)
+    }
+    #[cfg(not(unix))]
+    {
+        parent.create_dir(component)
+    }
+}
+
+#[cfg(unix)]
+fn verify_private_directory_handle(
+    directory: &cap_std::fs::Dir,
+    display: &Path,
+    role: &str,
+) -> Result<(), LpmError> {
+    use cap_std::fs::MetadataExt as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let metadata = directory
+        .dir_metadata()
+        .map_err(|error| contextual_io_error(error, role, display, "inspect"))?;
+    let euid = crate::current_uid();
+    if metadata.uid() != euid {
+        return Err(LpmError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing {role} {} that is not owned by the current user",
+                display.display()
+            ),
+        )));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o002 != 0 {
+        return Err(LpmError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing world-writable {role} {} (mode {:04o}); restrict write access with `chmod 700 {}`",
+                display.display(),
+                mode,
+                display.display()
+            ),
+        )));
+    }
+    if mode & 0o020 != 0 {
+        // Reopen `"."` through the opened directory capability: on Linux,
+        // `cap_std`'s `open_dir_nofollow` uses `O_PATH`, and `fchmod` on an
+        // `O_PATH` descriptor fails with `EBADF`.
+        let reopened = directory
+            .open(".")
+            .map(cap_std::fs::File::into_std)
+            .map_err(|error| {
+                contextual_io_error(error, role, display, "reopen to tighten permissions")
+            })?;
+        let reopened_meta = reopened
+            .metadata()
+            .map_err(|error| contextual_io_error(error, role, display, "inspect"))?;
+        if !reopened_meta.is_dir() || reopened_meta.uid() != euid {
+            return Err(LpmError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing {role} {} whose ownership or type changed before tightening",
+                    display.display()
+                ),
+            )));
+        }
+        let reopened_mode = reopened_meta.permissions().mode() & 0o7777;
+        if reopened_mode & 0o002 != 0 {
+            return Err(LpmError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing world-writable {role} {} (mode {:04o}); restrict write access with `chmod 700 {}`",
+                    display.display(),
+                    reopened_mode,
+                    display.display()
+                ),
+            )));
+        }
+        let tightened = (reopened_mode & !0o020) as libc::mode_t;
+        // SAFETY: `reopened` is an open non-O_PATH directory descriptor verified
+        // to be a directory owned by `euid`.
+        let rc = unsafe { libc::fchmod(reopened.as_raw_fd(), tightened) };
+        if rc != 0 {
+            let os_err = std::io::Error::last_os_error();
+            return Err(LpmError::Io(std::io::Error::new(
+                os_err.kind(),
+                format!(
+                    "failed to tighten permissions on {role} {} (mode {:04o}): {os_err}; restrict write access with `chmod 700 {}`",
+                    display.display(),
+                    reopened_mode,
+                    display.display()
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "keeps the non-Unix stub signature aligned with the fallible Unix check"
+)]
+fn verify_private_directory_handle(
+    _directory: &cap_std::fs::Dir,
+    _display: &Path,
+    _role: &str,
+) -> Result<(), LpmError> {
+    Ok(())
 }
 
 fn validate_leaf_io(leaf: &OsStr) -> std::io::Result<()> {
@@ -1545,6 +1666,78 @@ mod tests {
         assert_eq!(
             rel_inner_link,
             Some(std::path::PathBuf::from("security/nested"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_state_directories_creates_owner_only_dirs_and_tightens_existing_group_writable_dirs()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let home = parent.path().join("fresh-home");
+        let root = LpmRoot::from_dir(&home);
+        let _dirs = GlobalStateDirectories::open_or_create(&root).unwrap();
+
+        for dir in [
+            root.global_root(),
+            root.global_installs(),
+            root.global_root().join("links"),
+            root.bin_dir(),
+        ] {
+            let mode = std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0700 on {}, got {mode:04o}",
+                dir.display()
+            );
+        }
+
+        // Existing user-owned 0775 directories (e.g. created under umask 0002
+        // by prior releases or install.sh) must be tightened in place.
+        let legacy_home = parent.path().join("legacy-home");
+        let legacy_global = legacy_home.join("global");
+        let legacy_bin = legacy_home.join("bin");
+        std::fs::create_dir_all(&legacy_global).unwrap();
+        std::fs::create_dir_all(&legacy_bin).unwrap();
+        std::fs::set_permissions(&legacy_global, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let _opened = GlobalStateDirectories::open_or_create(&LpmRoot::from_dir(&legacy_home))
+            .expect("existing user-owned 0775 directories must be tightened");
+        for dir in [&legacy_global, &legacy_bin] {
+            let mode = std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o022,
+                0,
+                "group/other write bits must be stripped on {}, got {mode:04o}",
+                dir.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_state_directories_refuses_world_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let unsafe_home = parent.path().join("world-writable-home");
+        let unsafe_global = unsafe_home.join("global");
+        std::fs::create_dir_all(&unsafe_global).unwrap();
+        std::fs::set_permissions(&unsafe_global, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err =
+            GlobalStateDirectories::open_or_create(&LpmRoot::from_dir(&unsafe_home)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&unsafe_global.display().to_string()) && msg.contains("chmod 700"),
+            "expected world-writable refusal naming path and chmod 700, got: {msg}"
         );
     }
 }

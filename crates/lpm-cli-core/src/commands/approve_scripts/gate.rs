@@ -152,7 +152,7 @@ pub(super) fn tier_label_text(tier: lpm_security::triage::StaticTier) -> &'stati
         StaticTier::Green => "green ✓",
         StaticTier::Amber => "amber — review required",
         StaticTier::AmberLlm => "amber (llm-advised) — review required",
-        StaticTier::Red => "red ✗ — hand-curated blocklist hit",
+        StaticTier::Red => "red ✗ — risky script pattern — review required",
     }
 }
 

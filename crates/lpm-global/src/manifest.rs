@@ -222,7 +222,7 @@ pub fn write_manifest(path: &Path, manifest: &GlobalManifest) -> Result<(), LpmE
     let parent = path
         .parent()
         .ok_or_else(|| manifest_parse_error("manifest path has no parent directory".to_string()))?;
-    std::fs::create_dir_all(parent)?;
+    lpm_common::ensure_owner_only_dir(parent)?;
 
     let serialized = toml::to_string_pretty(manifest)
         .map_err(|e| manifest_parse_error(format!("manifest serialize error: {e}")))?;

@@ -285,9 +285,10 @@ mod prelude {
         read_audit_log_tail, read_audit_log_tail_with_secret, record_audit_event,
     };
     pub(super) use super::helpers::{
-        ProjectRoot, canonical_global_root, canonical_project_root, format_min_release_age_arg,
-        format_scope_list, format_unlock_duration, is_automation, normalized_packages,
-        normalized_scopes, project_dir_is_global_install, scope_names, suggested_unlock_command,
+        ProjectRoot, UnlockRetryRequest, canonical_global_root, canonical_project_root,
+        format_min_release_age_arg, format_scope_list, format_unlock_duration, is_automation,
+        normalized_packages, normalized_scopes, project_dir_is_global_install, scope_names,
+        suggested_unlock_command, suggested_unlock_command_for_request,
         suggested_unlock_command_with_min_age,
     };
     pub(super) use super::managed_policy::{load_managed_policy, managed_policy_error};

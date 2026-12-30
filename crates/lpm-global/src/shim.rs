@@ -166,17 +166,103 @@ pub fn emit_shim(bin_dir: &Path, shim: &Shim) -> Result<EmittedShim, ShimError> 
 
     #[cfg(windows)]
     {
-        let mut artifacts = Vec::with_capacity(3);
-        for (name, contents) in windows_shim_contents(bin_dir, shim)? {
-            let path = bin_dir.join(name);
-            atomic_replace_file_windows(&path, contents.as_bytes())?;
-            artifacts.push(path);
-        }
+        let items = windows_shim_contents(bin_dir, shim)?;
+        let artifacts =
+            emit_multi_artifact_shim_with(bin_dir, items, atomic_replace_file_windows, |path| {
+                remove_file_with_retry_windows(&lpm_common::as_extended_path(path))
+            })?;
         Ok(EmittedShim {
             command_name: shim.command_name.clone(),
             artifacts,
         })
     }
+}
+
+/// Emit a multi-artifact shim set (used for Windows' `.cmd`/`.ps1`/bash triple)
+/// with pre-flight directory checks and self-cleanup on partial failure.
+///
+/// Before writing any artifact, verifies none of the destination paths is a
+/// directory and records which destinations pre-existed (snapshotting bounded
+/// pre-existing bytes). If a later write fails, newly created files are removed
+/// and overwritten pre-existing files are best-effort restored before returning
+/// the error.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn emit_multi_artifact_shim_with<W, R>(
+    bin_dir: &Path,
+    items: [(String, String); 3],
+    mut write_artifact: W,
+    mut remove_artifact: R,
+) -> Result<Vec<PathBuf>, ShimError>
+where
+    W: FnMut(&Path, &[u8]) -> Result<(), ShimError>,
+    R: FnMut(&Path) -> Result<(), ShimError>,
+{
+    let mut planned: Vec<(PathBuf, String, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
+    for (name, contents) in items {
+        let path = bin_dir.join(name);
+        let extended = lpm_common::as_extended_path(&path);
+        let prior_bytes = match std::fs::symlink_metadata(&extended) {
+            Ok(meta) => {
+                if meta.file_type().is_dir() {
+                    return Err(ShimError::InvalidArtifact {
+                        path,
+                        reason: "destination path is a directory".to_string(),
+                    });
+                }
+                if !meta.file_type().is_file() {
+                    return Err(ShimError::InvalidArtifact {
+                        path,
+                        reason: "destination path is not a regular file".to_string(),
+                    });
+                }
+                let bytes = lpm_common::read_file_capped_nofollow(
+                    &extended,
+                    WINDOWS_SHIM_CONTENT_CAP_BYTES,
+                )
+                .map_err(|err| ShimError::InvalidArtifact {
+                    path: path.clone(),
+                    reason: format!(
+                        "existing destination cannot be snapshotted for rollback: {err}"
+                    ),
+                })?;
+                Some(bytes)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ShimError::Io(err)),
+        };
+        planned.push((path, contents, prior_bytes));
+    }
+
+    let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(planned.len());
+    let mut artifacts: Vec<PathBuf> = Vec::with_capacity(planned.len());
+    for (path, contents, prior_bytes) in planned {
+        if let Err(err) = write_artifact(&path, contents.as_bytes()) {
+            let mut rollback_errors = Vec::new();
+            for (written_path, old_bytes) in written.into_iter().rev() {
+                let res = match old_bytes {
+                    Some(bytes) => write_artifact(&written_path, &bytes),
+                    None => remove_artifact(&written_path),
+                };
+                if let Err(rb_err) = res {
+                    rollback_errors.push(format!("{}: {rb_err}", written_path.display()));
+                }
+            }
+            if !rollback_errors.is_empty() {
+                return Err(ShimError::InvalidArtifact {
+                    path,
+                    reason: format!(
+                        "{err}; partial shim rollback also failed: {}",
+                        rollback_errors.join("; ")
+                    ),
+                });
+            }
+            return Err(err);
+        }
+        artifacts.push(path.clone());
+        written.push((path, prior_bytes));
+    }
+
+    Ok(artifacts)
 }
 
 /// Remove every artifact for `command_name` from `bin_dir`. Idempotent:
@@ -1402,5 +1488,82 @@ mod tests {
         assert!(matches!(err, ShimError::InvalidCommandName { .. }));
         // bin dir must NOT have been created.
         assert!(!bin.exists());
+    }
+
+    #[test]
+    fn multi_artifact_shim_rejects_preexisting_directory_before_writing_any_file() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(bin.join("tool.ps1")).unwrap();
+        let sentinel = bin.join("tool.ps1").join("keep.txt");
+        std::fs::write(&sentinel, b"keep").unwrap();
+
+        let items = [
+            ("tool.cmd".to_string(), "cmd".to_string()),
+            ("tool.ps1".to_string(), "ps1".to_string()),
+            ("tool".to_string(), "sh".to_string()),
+        ];
+        let mut writes = 0usize;
+        let err = emit_multi_artifact_shim_with(
+            &bin,
+            items,
+            |p, bytes| {
+                writes += 1;
+                std::fs::write(p, bytes).map_err(ShimError::Io)
+            },
+            |p| std::fs::remove_file(p).map_err(ShimError::Io),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, ShimError::InvalidArtifact { .. }));
+        assert_eq!(
+            writes, 0,
+            "no artifact should be written when any target is a directory"
+        );
+        assert!(!bin.join("tool.cmd").exists());
+        assert!(sentinel.is_file());
+    }
+
+    #[test]
+    fn multi_artifact_shim_cleans_new_files_and_restores_preexisting_on_partial_failure() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // `tool.cmd` pre-existed; `tool.ps1` is newly created; `tool` fails on write.
+        std::fs::write(bin.join("tool.cmd"), b"ORIGINAL_CMD").unwrap();
+
+        let items = [
+            ("tool.cmd".to_string(), "NEW_CMD".to_string()),
+            ("tool.ps1".to_string(), "NEW_PS1".to_string()),
+            ("tool".to_string(), "NEW_SH".to_string()),
+        ];
+        let mut call = 0usize;
+        let err = emit_multi_artifact_shim_with(
+            &bin,
+            items,
+            |p, bytes| {
+                call += 1;
+                if call == 3 {
+                    return Err(ShimError::Io(io::Error::other(
+                        "simulated 3rd artifact failure",
+                    )));
+                }
+                std::fs::write(p, bytes).map_err(ShimError::Io)
+            },
+            |p| std::fs::remove_file(p).map_err(ShimError::Io),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated 3rd artifact failure"));
+        assert_eq!(
+            std::fs::read(bin.join("tool.cmd")).unwrap(),
+            b"ORIGINAL_CMD",
+            "pre-existing artifact must be restored on partial failure"
+        );
+        assert!(
+            !bin.join("tool.ps1").exists(),
+            "newly created 2nd artifact must be cleaned up on partial failure"
+        );
+        assert!(!bin.join("tool").exists());
     }
 }

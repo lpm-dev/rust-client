@@ -38,7 +38,8 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
         config_persists_file,
         managed_allows,
     );
-    let pkexec_cmd = linux_native_auth_command(PKEXEC_PATHS);
+    let env_file_mode_only = file_allowed && !file_key_storage_persisted;
+    let pkexec_cmd = linux_native_auth_command_with_context(PKEXEC_PATHS, env_file_mode_only);
     let interactive_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let automated = super::helpers::is_automation(false);
 
@@ -118,14 +119,33 @@ const PKEXEC_PATHS: &[&str] = &[
     "/run/current-system/sw/bin/pkexec",
 ];
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_native_auth_unavailable_message(env_file_mode_only: bool) -> String {
+    if env_file_mode_only {
+        "native security approval requires an administrator-owned polkit pkexec executable in a system directory (on headless Linux, `LPM_KEY_STORAGE=file` alone does not authorize interactive TTY confirmation; persist it with `lpm config set key-storage file`, or use `lpm ci --trust-committed-approvals` in CI)".into()
+    } else {
+        "native security approval requires an administrator-owned polkit pkexec executable in a system directory (on headless Linux, persist file key storage with `lpm config set key-storage file` for interactive TTY confirmation, or use `lpm ci --trust-committed-approvals` in CI)".into()
+    }
+}
+
 /// polkit's `pkexec` at the first of `candidates` an administrator owns,
 /// set to run `/bin/true` once the person approves.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn linux_native_auth_command(candidates: &[&str]) -> Result<std::process::Command, LpmError> {
-    let program = candidates.iter().find(|path| trusted_native_auth_program(std::path::Path::new(path)))
-        .ok_or_else(|| LpmError::NativeApproval(
-            "native security approval requires an administrator-owned polkit pkexec executable in a system directory (on headless Linux, configure `lpm config set key-storage file` or `LPM_KEY_STORAGE=file` for interactive TTY confirmation, or use `lpm ci --trust-committed-approvals` in CI)".into()
-        ))?;
+    linux_native_auth_command_with_context(candidates, false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_native_auth_command_with_context(
+    candidates: &[&str],
+    env_file_mode_only: bool,
+) -> Result<std::process::Command, LpmError> {
+    let program = candidates
+        .iter()
+        .find(|path| trusted_native_auth_program(std::path::Path::new(path)))
+        .ok_or_else(|| {
+            LpmError::NativeApproval(linux_native_auth_unavailable_message(env_file_mode_only))
+        })?;
     let mut command = std::process::Command::new(program);
     command.arg("/bin/true");
     Ok(command)
@@ -896,5 +916,17 @@ mod headless_linux_tty_tests {
         assert!(!headless_linux_file_key_storage_persisted(
             false, true, true
         ));
+    }
+
+    #[test]
+    fn headless_linux_error_never_advises_env_only_file_storage() {
+        let general = super::linux_native_auth_unavailable_message(false);
+        assert!(general.contains("lpm config set key-storage file"));
+        assert!(!general.contains("or `LPM_KEY_STORAGE=file`"));
+
+        let env_only = super::linux_native_auth_unavailable_message(true);
+        assert!(env_only.contains("LPM_KEY_STORAGE=file"));
+        assert!(env_only.contains("alone does not authorize"));
+        assert!(env_only.contains("lpm config set key-storage file"));
     }
 }

@@ -207,6 +207,74 @@ pub(super) fn format_min_release_age_arg(secs: u64) -> String {
     secs.to_string()
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UnlockRetryRequest<'a> {
+    pub(super) selector: &'a str,
+    pub(super) target: UnlockTargetKind,
+    pub(super) project_dir: Option<&'a Path>,
+    pub(super) ttl_secs: u64,
+    pub(super) min_release_age_secs: Option<u64>,
+    pub(super) packages: &'a [String],
+}
+
+fn is_shell_safe_path_for(value: &str, windows: bool) -> bool {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return false;
+    }
+    if windows
+        && (value.ends_with('\\') || value.contains(['%', '!', '$', '`', '"', ';', '&', '|']))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_shell_safe_path(value: &str) -> bool {
+    is_shell_safe_path_for(value, cfg!(windows))
+}
+
+pub(super) fn suggested_unlock_command_for_request(
+    request: &UnlockRetryRequest<'_>,
+) -> Option<String> {
+    let ttl = format_unlock_duration(request.ttl_secs);
+    let mut command = match request.target {
+        UnlockTargetKind::Project => {
+            let project_arg = match request.project_dir {
+                Some(dir) => {
+                    let canonical = canonical_project_root(dir);
+                    if !is_shell_safe_path(&canonical) {
+                        return None;
+                    }
+                    quote_shell_arg(&canonical)
+                }
+                None => ".".to_string(),
+            };
+            format!(
+                "lpm security unlock {} --project {} --ttl {}",
+                request.selector, project_arg, ttl
+            )
+        }
+        UnlockTargetKind::Global => {
+            format!(
+                "lpm security unlock {} --global --ttl {}",
+                request.selector, ttl
+            )
+        }
+    };
+    if let Some(secs) = request.min_release_age_secs {
+        command.push_str(" --min-release-age ");
+        command.push_str(&format_min_release_age_arg(secs));
+    }
+    for package in normalized_packages(request.packages) {
+        if !is_shell_safe_path(&package) {
+            return None;
+        }
+        command.push_str(" --package ");
+        command.push_str(&quote_shell_arg(&package));
+    }
+    Some(command)
+}
+
 pub(super) fn suggested_unlock_command(
     scope: &str,
     target: UnlockTargetKind,
@@ -221,21 +289,111 @@ pub(super) fn suggested_unlock_command_with_min_age(
     min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> String {
-    let mut command = match target {
-        UnlockTargetKind::Project => {
-            format!("lpm security unlock {scope} --project . --ttl 10m")
-        }
-        UnlockTargetKind::Global => {
-            format!("lpm security unlock {scope} --global --ttl 10m")
-        }
-    };
-    if let Some(secs) = min_release_age_secs {
-        command.push_str(" --min-release-age ");
-        command.push_str(&format_min_release_age_arg(secs));
+    suggested_unlock_command_for_request(&UnlockRetryRequest {
+        selector: scope,
+        target,
+        project_dir: None,
+        ttl_secs: DEFAULT_UNLOCK_TTL_SECS,
+        min_release_age_secs,
+        packages,
+    })
+    .unwrap_or_else(|| match target {
+        UnlockTargetKind::Project => format!("lpm security unlock {scope} --project . --ttl 10m"),
+        UnlockTargetKind::Global => format!("lpm security unlock {scope} --global --ttl 10m"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_retry_request_preserves_canonical_project_duration_min_age_and_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child app");
+        std::fs::create_dir_all(&child).unwrap();
+        let packages = vec!["pkg-b".to_string(), "pkg-a".to_string()];
+
+        let cmd = suggested_unlock_command_for_request(&UnlockRetryRequest {
+            selector: "trust-bulk-approve",
+            target: UnlockTargetKind::Project,
+            project_dir: Some(&child),
+            ttl_secs: 3_600,
+            min_release_age_secs: Some(86_400),
+            packages: &packages,
+        })
+        .expect("safe path produces retry command");
+
+        let expected_root = canonical_project_root(&child);
+        assert!(
+            cmd.contains(&quote_shell_arg(&expected_root)),
+            "expected quoted canonical child path in: {cmd}"
+        );
+        assert!(cmd.contains("--ttl 1h"), "expected --ttl 1h in: {cmd}");
+        assert!(
+            cmd.contains("--min-release-age 1d"),
+            "expected --min-release-age 1d in: {cmd}"
+        );
+        assert!(
+            cmd.contains("--package pkg-a --package pkg-b"),
+            "expected sorted packages in: {cmd}"
+        );
     }
-    for package in normalized_packages(packages) {
-        command.push_str(" --package ");
-        command.push_str(&quote_shell_arg(&package));
+
+    #[test]
+    fn unlock_retry_request_global_preserves_duration() {
+        let cmd = suggested_unlock_command_for_request(&UnlockRetryRequest {
+            selector: "trust-bulk-approve",
+            target: UnlockTargetKind::Global,
+            project_dir: None,
+            ttl_secs: 1_800,
+            min_release_age_secs: None,
+            packages: &[],
+        })
+        .expect("global request produces retry command");
+
+        assert_eq!(
+            cmd,
+            "lpm security unlock trust-bulk-approve --global --ttl 30m"
+        );
     }
-    command
+
+    #[test]
+    fn unlock_retry_request_omits_command_for_control_character_paths() {
+        let unsafe_path = Path::new("/tmp/unsafe\nproject");
+        let cmd = suggested_unlock_command_for_request(&UnlockRetryRequest {
+            selector: "trust-bulk-approve",
+            target: UnlockTargetKind::Project,
+            project_dir: Some(unsafe_path),
+            ttl_secs: 600,
+            min_release_age_secs: None,
+            packages: &[],
+        });
+        assert!(
+            cmd.is_none(),
+            "control-character path must not produce a copyable command: {cmd:?}"
+        );
+    }
+
+    #[test]
+    fn windows_shell_safe_path_rejects_expansion_and_command_metacharacters() {
+        for unsafe_win in [
+            r"C:\work\%TEMP%\app",
+            r"C:\work\!VAR!\app",
+            r"C:\work\$env\app",
+            r"C:\work\`cmd\app",
+            r#"C:\work\"quoted"\app"#,
+            r"C:\work\a;b",
+            r"C:\work\a&b",
+            r"C:\work\a|b",
+            r"C:\",
+            r"C:\work\app\",
+        ] {
+            assert!(
+                !is_shell_safe_path_for(unsafe_win, true),
+                "expected Windows path to be rejected: {unsafe_win}"
+            );
+        }
+        assert!(is_shell_safe_path_for(r"C:\Users\dev\my app", true));
+    }
 }

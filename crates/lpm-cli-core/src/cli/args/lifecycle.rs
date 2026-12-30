@@ -326,20 +326,21 @@ pub(crate) struct InstallArgs {
     #[arg(long, conflicts_with = "audit_after_install")]
     pub(crate) no_audit_after_install: bool,
 
-    /// Lifecycle-script policy override for this invocation.
+    /// Lifecycle-script policy override for dependency install scripts.
     ///
-    /// `deny` (default): scripts blocked; `lpm approve-scripts`
-    /// required to run per package. `lpm install` does NOT run
-    /// scripts; the install-time build hint lists candidates so
-    /// you can review and approve before any code executes.
+    /// `deny` (default): LPM blocks dependency install scripts by default
+    /// until you approve them with `lpm approve-scripts`. Your project's
+    /// own lifecycle scripts can still run, including with `--policy=deny`.
+    /// The install-time build hint lists blocked dependency candidates so
+    /// you can review and approve them before dependency scripts execute.
     ///
-    /// `allow`: runs every lifecycle script during
+    /// `allow`: runs every dependency lifecycle script during
     /// `lpm install`, without the tier gate. Matches `npm install`
     /// / `pnpm install` / `bun install` default semantics. The
     /// trust check is bypassed because you opted in explicitly.
     ///
     /// `triage`: four-layer tiered gate. Auto-runs when every
-    /// unbuilt scripted package is trusted/green; if any amber or
+    /// unbuilt scripted dependency is trusted/green; if any amber or
     /// red remains, scripts defer to `lpm approve-scripts` review
     /// unless an explicit auto-build signal is set. On project
     /// installs that signal is `--auto-build` or
@@ -357,10 +358,9 @@ pub(crate) struct InstallArgs {
     /// On `-g` the `package.json` tier is N/A; the chain collapses to
     /// CLI flag > `~/.lpm/config.toml` > default.
     ///
-    /// On `lpm install -g`, blocked scripts can only be re-executed
-    /// by reinstalling the affected global(s) (`lpm uninstall -g
-    /// <pkg> && lpm install -g <pkg>`) after `lpm approve-scripts
-    /// --global`. `lpm rebuild --global` is a planned follow-up.
+    /// On `lpm install -g`, approve blocked dependency scripts with
+    /// `lpm approve-scripts --global` and then run `lpm global rebuild <pkg>`
+    /// to execute the approved scripts without removing your approvals.
     ///
     /// Mutually exclusive with `--yolo` and `--triage`.
     #[arg(
@@ -371,12 +371,12 @@ pub(crate) struct InstallArgs {
     )]
     pub(crate) policy: Option<String>,
 
-    /// Alias for `--policy=allow`. Runs every lifecycle script
+    /// Alias for `--policy=allow`. Runs every dependency lifecycle script
     /// during `lpm install` without the tier gate — auto-build
     /// fires automatically; no separate `--auto-build` flag needed.
     ///
-    /// See `--policy` for the global rerun caveat (`-g` blocked
-    /// scripts require uninstall+reinstall after approval).
+    /// See `--policy` for running approved scripts on global tools
+    /// (`lpm global rebuild <pkg>`).
     ///
     /// Mutually exclusive with `--policy` and `--triage`.
     #[arg(long, conflicts_with_all = ["policy", "triage_alias"])]
@@ -386,8 +386,8 @@ pub(crate) struct InstallArgs {
     /// auto-approve and run in the sandbox; ambers and reds route
     /// to `lpm approve-scripts` for manual review.
     ///
-    /// See `--policy` for the global rerun caveat (`-g` blocked
-    /// scripts require uninstall+reinstall after approval).
+    /// See `--policy` for running approved scripts on global tools
+    /// (`lpm global rebuild <pkg>`).
     ///
     /// Mutually exclusive with `--policy` and `--yolo`.
     #[arg(long = "triage", id = "triage_alias", conflicts_with_all = ["policy", "yolo"])]

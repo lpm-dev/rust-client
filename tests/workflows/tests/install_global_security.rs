@@ -470,9 +470,9 @@ fn install_help_mentions_global_rerun_caveat() {
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(
-        combined.contains("rebuild --global"),
-        "help must reference `lpm rebuild --global` as a planned \
-         follow-up. output:\n{combined}"
+        combined.contains("global rebuild"),
+        "help must reference `lpm global rebuild` for running approved \
+         global scripts. output:\n{combined}"
     );
     assert!(
         combined.contains("install -g") || combined.contains("lpm install -g"),

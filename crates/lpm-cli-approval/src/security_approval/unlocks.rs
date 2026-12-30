@@ -718,12 +718,14 @@ pub(super) fn prompt_for_unlock(
             format!("{} requires explicit approval", scope.as_str()),
             vec![scope.as_str().to_string()],
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command_with_min_age(
-                scope.as_str(),
-                UnlockTargetKind::Project,
-                min_release_age_secs.filter(|&secs| secs > 0),
+            suggested_unlock_command_for_request(&UnlockRetryRequest {
+                selector: scope.as_str(),
+                target: UnlockTargetKind::Project,
+                project_dir: Some(project_dir),
+                ttl_secs,
+                min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
                 packages,
-            )),
+            }),
         ));
     }
 
@@ -985,12 +987,14 @@ fn prompt_for_global_unlock(
             format!("{} requires explicit approval", scope.as_str()),
             vec![scope.as_str().to_string()],
             None,
-            Some(suggested_unlock_command_with_min_age(
-                scope.as_str(),
-                UnlockTargetKind::Global,
-                min_release_age_secs.filter(|&secs| secs > 0),
+            suggested_unlock_command_for_request(&UnlockRetryRequest {
+                selector: scope.as_str(),
+                target: UnlockTargetKind::Global,
+                project_dir: None,
+                ttl_secs,
+                min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
                 packages,
-            )),
+            }),
         ));
     }
 
@@ -1120,17 +1124,20 @@ pub fn unlock_scopes_command(
             return Err(err);
         }
     }
+    let retry_request = UnlockRetryRequest {
+        selector,
+        target: UnlockTargetKind::Project,
+        project_dir: Some(project_dir),
+        ttl_secs,
+        min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
+        packages,
+    };
     if is_automation(json_output) {
         return Err(approval_required_error(
             format!("{selector} requires an interactive approval terminal"),
             scope_names(&requested_scopes),
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command_with_min_age(
-                selector,
-                UnlockTargetKind::Project,
-                min_release_age_secs.filter(|&secs| secs > 0),
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
 
@@ -1157,12 +1164,7 @@ pub fn unlock_scopes_command(
             format!("{selector} requires explicit approval"),
             scope_names(&requested_scopes),
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command_with_min_age(
-                selector,
-                UnlockTargetKind::Project,
-                min_release_age_secs.filter(|&secs| secs > 0),
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
     let grant = create_unlock_grant_for_scopes(
@@ -1207,17 +1209,20 @@ pub fn unlock_global_scopes_command(
             return Err(err);
         }
     }
+    let retry_request = UnlockRetryRequest {
+        selector,
+        target: UnlockTargetKind::Global,
+        project_dir: None,
+        ttl_secs,
+        min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
+        packages,
+    };
     if is_automation(json_output) {
         return Err(approval_required_error(
             format!("{selector} requires an interactive approval terminal"),
             scope_names(&requested_scopes),
             None,
-            Some(suggested_unlock_command_with_min_age(
-                selector,
-                UnlockTargetKind::Global,
-                min_release_age_secs.filter(|&secs| secs > 0),
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
 
@@ -1243,12 +1248,7 @@ pub fn unlock_global_scopes_command(
             format!("{selector} requires explicit approval"),
             scope_names(&requested_scopes),
             None,
-            Some(suggested_unlock_command_with_min_age(
-                selector,
-                UnlockTargetKind::Global,
-                min_release_age_secs.filter(|&secs| secs > 0),
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
     let grant = create_global_unlock_grant_for_scopes(

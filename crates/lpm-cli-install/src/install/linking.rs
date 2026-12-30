@@ -1631,6 +1631,10 @@ fn cached_workspace_denied_builds(
 }
 
 pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::SecurityPolicy> {
+    if let Some(policy) = crate::global_trust_scope::load_scoped_global_security_policy(policy_dir)
+    {
+        return policy;
+    }
     if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir) {
         if ws.root == policy_dir
             && let Ok(policy) = crate::workspace_discovery_cache::memoized(&ws, || {

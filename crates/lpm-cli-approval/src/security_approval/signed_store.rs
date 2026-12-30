@@ -120,18 +120,36 @@ fn use_file_signing_secret_backend() -> Result<bool, SigningSecretReadError> {
     if has_signed_state {
         if !secret_path.try_exists().unwrap_or(false) {
             return Err(SigningSecretReadError::Unavailable(
-                "refusing to switch signing secret to file mode while existing signed security state exists without a file signing secret; unlock the OS keyring or run `lpm security repair`"
-                    .to_string(),
+                file_mode_signing_conflict_message(false),
             ));
         }
         if !sticky_mode_is_file() && has_keyring_signing_secret() {
             return Err(SigningSecretReadError::Unavailable(
-                "refusing to switch signing secret to file mode while existing signed security state and a signing secret in the OS keyring both exist; unlock the OS keyring or run `lpm security repair`"
-                    .to_string(),
+                file_mode_signing_conflict_message(true),
             ));
         }
     }
     Ok(true)
+}
+
+fn file_mode_signing_conflict_message(has_keyring_secret: bool) -> String {
+    let source_hint = match lpm_common::key_storage::resolve_key_storage() {
+        Ok(resolved) if resolved.source == lpm_common::key_storage::KeyStorageSource::Env => {
+            "`LPM_KEY_STORAGE=file` is set in the environment (which overrides config); unset `LPM_KEY_STORAGE` and ensure `lpm config set key-storage keyring` to use the OS keyring"
+        }
+        _ => {
+            "`key-storage = \"file\"` is configured; switch back with `lpm config set key-storage keyring` to use the OS keyring"
+        }
+    };
+    if has_keyring_secret {
+        format!(
+            "refusing to switch signing secret to file mode while existing signed security state and a signing secret in the OS keyring both exist ({source_hint}; only run `lpm security repair` if you intend to quarantine local approvals)"
+        )
+    } else {
+        format!(
+            "refusing to switch signing secret to file mode while existing signed security state exists without a file signing secret ({source_hint}; only run `lpm security repair` if you intend to quarantine local approvals)"
+        )
+    }
 }
 
 fn signing_secret_cache_key_for_mode(
@@ -1552,5 +1570,25 @@ mod tests {
             reads_after_rw3, 2,
             "read-only lookup must never downgrade a settled cache entry"
         );
+    }
+
+    #[test]
+    fn file_mode_signing_conflict_message_explains_keyring_recovery() {
+        let missing_file_msg = super::file_mode_signing_conflict_message(false);
+        assert!(
+            missing_file_msg.contains("lpm config set key-storage keyring"),
+            "{missing_file_msg}"
+        );
+        assert!(
+            missing_file_msg.contains("quarantine local approvals"),
+            "{missing_file_msg}"
+        );
+
+        let dual_msg = super::file_mode_signing_conflict_message(true);
+        assert!(
+            dual_msg.contains("lpm config set key-storage keyring"),
+            "{dual_msg}"
+        );
+        assert!(dual_msg.contains("OS keyring"), "{dual_msg}");
     }
 }

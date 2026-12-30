@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod local_transaction;
+mod rebuild;
 pub(crate) use local_transaction::{pending as local_link_pending, recover as recover_local_links};
 
 const LOCAL_LINK_SPEC_PREFIX: &str = "link:";
@@ -59,8 +60,8 @@ pub enum GlobalCmd {
 
     /// Remove a globally-installed package.
     ///
-    /// Equivalent to `lpm uninstall -g <pkg>` — both invocations route
-    /// through the same `uninstall_global` implementation.
+    /// Equivalent to `lpm uninstall -g <pkg>`. Removes the package's exposed
+    /// shims, aliases, and global installation directory.
     Remove {
         /// Package name (e.g. `eslint`, `@lpm.dev/owner.tool`).
         package: String,
@@ -68,27 +69,52 @@ pub enum GlobalCmd {
 
     /// Update a globally-installed package (or all of them).
     ///
-    /// With no argument: re-resolve every globally-installed package
-    /// against its persisted `saved_spec` and upgrade any that have
-    /// a newer matching version available. precedence applies
-    /// — preserved ranges, dist-tag re-pin, etc.
+    /// With no argument: re-resolve every globally-installed package against
+    /// its recorded version constraint and upgrade any that have a newer
+    /// matching version available, preserving configured ranges and dist-tags.
     ///
-    /// With `<pkg>` (no version): same flow scoped to one package.
+    /// With `<pkg>` (no version): re-resolve and upgrade that package against
+    /// its recorded version constraint.
     ///
-    /// With `<pkg>@<spec>`: rewrite the saved_spec
-    /// using the `decide_saved_dependency_spec`, then upgrade.
-    /// Same precedence as `lpm install <pkg>@<spec>` in a project.
+    /// With `<pkg>@<spec>`: update the package's recorded version constraint
+    /// using the same rules as `lpm install <pkg>@<spec>`, then upgrade to the
+    /// matching release.
     ///
     /// Use `--dry-run` to print the upgrade plan without changing installations.
     Update {
-        /// Optional package spec. Bare invocation iterates every
-        /// globally-installed package. `<pkg>` re-resolves one;
-        /// `<pkg>@<spec>` rewrites the saved_spec and resolves.
+        /// Optional package spec. Omit to update every globally-installed
+        /// package; pass `<pkg>` to update one, or `<pkg>@<spec>` to change
+        /// its version constraint and upgrade.
         package: Option<String>,
 
         /// Print the upgrade plan without doing the work.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Rebuild a globally-installed package to run approved lifecycle scripts.
+    ///
+    /// Re-runs approved lifecycle scripts for the installed version using its
+    /// existing lockfile while preserving global approvals, command aliases,
+    /// installed version, and recorded version constraint.
+    Rebuild {
+        /// Globally-installed package name (e.g. `esbuild`, `@anthropic-ai/claude-code`).
+        package: String,
+
+        /// Run lifecycle scripts with strict sandbox containment.
+        #[arg(long, conflicts_with = "no_sandbox")]
+        strict_sandbox: bool,
+
+        /// Disable lifecycle script sandboxing for this rebuild.
+        #[arg(long, conflicts_with = "strict_sandbox")]
+        no_sandbox: bool,
+
+        /// Replace an existing global command owned by another package.
+        #[arg(long = "replace-bin", value_name = "CMD")]
+        replace_bin: Vec<String>,
+
+        /// Expose a declared binary under an alternate global command name (`<orig>=<alias>`).
+        #[arg(long = "alias", value_name = "ORIG=ALIAS")]
+        alias: Vec<String>,
     },
 }
 
@@ -122,15 +148,35 @@ pub async fn run(
         }
         GlobalCmd::Link { path } => run_link(&root, path.as_deref(), json_output),
         GlobalCmd::Unlink { package } => run_unlink(&root, &package, json_output),
-        // `lpm global remove` and `lpm uninstall -g` are two surfaces
-        // for the same operation. Both route through the
-        // `uninstall_global` pipeline.
         GlobalCmd::Remove { package } => {
             crate::commands::uninstall_global::run(&package, json_output).await
         }
         GlobalCmd::Update { package, dry_run } => {
             crate::commands::update_global::run(client, package.as_deref(), dry_run, json_output)
                 .await
+        }
+        GlobalCmd::Rebuild {
+            package,
+            strict_sandbox,
+            no_sandbox,
+            replace_bin,
+            alias,
+        } => {
+            let resolution =
+                crate::commands::install_global::CollisionResolution::parse_from_flags(
+                    &replace_bin,
+                    &alias,
+                )
+                .map_err(LpmError::Global)?;
+            rebuild::run(
+                client,
+                &package,
+                strict_sandbox,
+                no_sandbox,
+                resolution,
+                json_output,
+            )
+            .await
         }
     }
 }
@@ -752,6 +798,19 @@ fn emit_list_json(
     println!("{}", serde_json::to_string_pretty(&body).unwrap());
 }
 
+fn pending_commands_for_entry(root: &LpmRoot, entry: &PackageEntry) -> Vec<String> {
+    if !entry.commands.is_empty() || entry.source == PackageSource::LocalLink {
+        return Vec::new();
+    }
+    let install_root = root.global_root().join(&entry.root);
+    lpm_global::read_marker(&install_root)
+        .ok()
+        .flatten()
+        .filter(lpm_global::InstallReadyMarker::is_pending_script_review)
+        .map(|marker| marker.pending_commands)
+        .unwrap_or_default()
+}
+
 fn package_to_json(
     root: &LpmRoot,
     name: &str,
@@ -760,6 +819,7 @@ fn package_to_json(
     verbose: bool,
 ) -> serde_json::Value {
     let commands = enrich_commands(name, entry, alias_commands);
+    let pending_commands = pending_commands_for_entry(root, entry);
     let mut obj = serde_json::json!({
         "name": name,
         "version": entry.resolved,
@@ -767,6 +827,10 @@ fn package_to_json(
         "source": entry.source,
         "commands": commands,
     });
+    if !pending_commands.is_empty() {
+        obj["status"] = serde_json::Value::String("pending_script_review".into());
+        obj["pending_commands"] = serde_json::json!(pending_commands);
+    }
     if verbose {
         let install_root = root.global_root().join(&entry.root);
         let bytes = dir_size(&install_root).unwrap_or(0);
@@ -810,14 +874,24 @@ fn emit_list_human(
     );
     for (name, entry) in &manifest.packages {
         let commands = enrich_commands(name, entry, alias_commands);
-        let cmds_str = if commands.is_empty() {
-            "(no commands)".dimmed().to_string()
-        } else {
+        let pending_commands = pending_commands_for_entry(root, entry);
+        let cmds_str = if !commands.is_empty() {
             commands
                 .iter()
                 .map(|c| sanitize_for_terminal(c))
                 .collect::<Vec<_>>()
                 .join(", ")
+        } else if !pending_commands.is_empty() {
+            let pending_list = pending_commands
+                .iter()
+                .map(|c| sanitize_for_terminal(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("(pending script review: {pending_list})")
+                .yellow()
+                .to_string()
+        } else {
+            "(no commands)".dimmed().to_string()
         };
         let name_safe = sanitize_for_terminal(name);
         let resolved_safe = sanitize_for_terminal(&entry.resolved);

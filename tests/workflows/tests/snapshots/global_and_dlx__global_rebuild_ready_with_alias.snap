@@ -1,0 +1,20 @@
+---
+source: tests/workflows/tests/global_and_dlx.rs
+expression: "redact_paths(&rebuild_json, &project)"
+---
+{
+  "success": true,
+  "status": "ready",
+  "package": "builder-cli",
+  "version": "1.2.3",
+  "saved_spec": "^1.0.0",
+  "source": "upstream-npm",
+  "commands": [],
+  "aliases": {
+    "my-builder": "builder-cli"
+  },
+  "blocked_count": 0,
+  "blocked_packages": [],
+  "install_root": "<HOME>/.lpm/global/installs/builder-cli@1.2.3-r-<TX>",
+  "next_steps": []
+}

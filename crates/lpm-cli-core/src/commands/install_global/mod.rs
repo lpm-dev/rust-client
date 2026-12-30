@@ -36,18 +36,25 @@ mod resolve;
 mod rollback;
 
 pub use collision_ux::CollisionResolution;
+pub(super) use commit::{
+    apply_ownership_change_to_manifest, filter_remaining_pending_choices,
+    manifest_on_disk_confirmed_uncommitted, merge_prior_pending_resolution, plan_resolution,
+    restore_shims_after_failed_commit, validate_extra_aliases,
+};
 pub use inner::InstallGlobalOverrides;
 
-use super::global_util::{discover_materialized_bin_commands, mk_tx_id};
+use super::global_util::{
+    GlobalBinClassification, classify_global_bin_commands, load_and_authorize_scoped_global_trust,
+    mk_tx_id,
+};
 use crate::{install_ui, output};
 use collision_ux::maybe_prompt_for_collisions;
-use commit::commit_locked;
+use commit::{commit_locked, commit_pending_review_locked};
 use display::{emit_post_install_blocked_warning, print_success};
 use inner::do_install;
 use lpm_common::{
     LpmError, LpmRoot, sanitize_for_terminal, with_exclusive_lock, with_exclusive_lock_async,
 };
-use lpm_global::{InstallReadyMarker, write_marker};
 use lpm_registry::RegistryClient;
 use prepare::prepare_locked;
 use resolve::pre_resolve;
@@ -62,11 +69,15 @@ pub async fn run(
     overrides: InstallGlobalOverrides,
 ) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
-    crate::security_approval::ensure_global_trust_authorized(
-        &root,
-        json_output,
-        crate::security_approval::ApprovalSource::GlobalConfig,
-    )?;
+    let authorized_global_trust = load_and_authorize_scoped_global_trust(&root, json_output)?;
+    // When the user explicitly runs `lpm install -g <tool>@latest`, allow
+    // upgrading an existing global installation in-place through this pipeline
+    // so every install override (`--before`, `--exact`, `--min-release-age`,
+    // sandbox/linker/integrity flags, etc.) and the JSON envelope are preserved.
+    let allow_upgrade_existing = matches!(
+        crate::save_spec::parse_global_save_intent(spec),
+        Ok((_, crate::save_spec::UserSaveIntent::DistTag(tag))) if tag == "latest"
+    );
     // Use the injected client so registry flags and session config
     // propagate into the inner project-shaped install.
     let registry = client.clone_with_metadata_memory_cache();
@@ -105,7 +116,7 @@ pub async fn run(
     with_exclusive_lock_async(inflight_lock, async {
         // ─── Step 1: prepare under .tx.lock ────────────────────────────
         let prep = with_exclusive_lock(root.global_tx_lock(), || {
-            prepare_locked(&root, &resolved, tx_id)
+            prepare_locked(&root, &resolved, tx_id, allow_upgrade_existing)
         })?;
 
         // ─── Step 2: slow install (no global tx lock) ──────────────────
@@ -122,74 +133,146 @@ pub async fn run(
         // validate_install_root returns MissingMarker, and roll-back
         // removes the pending row + cleans the install root. Single
         // cleanup code path, called from one place.
-        let firewall_bypassed =
-            do_install(&root, &registry, &prep, json_output, &overrides).await?;
-        let commands = match discover_materialized_bin_commands(&prep.install_root, &prep.name) {
-            Ok(commands) => commands,
-            Err(e) => {
-                rollback_after_install_failure(&root, &prep, &e.to_string())?;
-                return Err(e);
+        let firewall_bypassed = do_install(
+            &root,
+            &registry,
+            &prep,
+            authorized_global_trust,
+            json_output,
+            &overrides,
+        )
+        .await?;
+        let classification =
+            match classify_global_bin_commands(&root, &prep.install_root, &prep.name) {
+                Ok(c) => c,
+                Err(e) => {
+                    rollback_after_install_failure(&root, &prep, &e.to_string())?;
+                    return Err(e);
+                }
+            };
+
+        let (active, blocked_packages) = match classification {
+            GlobalBinClassification::NoDeclaredBins => {
+                let name_safe = sanitize_for_terminal(&prep.name);
+                let reason = format!(
+                    "package '{name_safe}' exposes no bin entries — `lpm install -g` is for executable tools. \
+                     Install it as a project dep with `lpm install {name_safe}` and `require()`/`import` it."
+                );
+                rollback_after_install_failure(&root, &prep, &reason)?;
+                return Err(LpmError::Global(reason));
+            }
+            GlobalBinClassification::InvalidDeclaredBins { invalid } => {
+                let name_safe = sanitize_for_terminal(&prep.name);
+                let detail: Vec<String> = invalid
+                    .iter()
+                    .map(|(cmd, why)| format!("{} ({why})", sanitize_for_terminal(cmd)))
+                    .collect();
+                let reason = format!(
+                    "package '{name_safe}' declares only invalid bin entries: {}",
+                    detail.join(", ")
+                );
+                rollback_after_install_failure(&root, &prep, &reason)?;
+                return Err(LpmError::Global(reason));
+            }
+            GlobalBinClassification::NoMaterializedBins { declared } => {
+                let name_safe = sanitize_for_terminal(&prep.name);
+                let names: Vec<String> = declared
+                    .iter()
+                    .map(|c| sanitize_for_terminal(c))
+                    .collect();
+                let reason = format!(
+                    "package '{name_safe}' declared command(s) ({}), none of which materialized as executable binaries.",
+                    names.join(", ")
+                );
+                rollback_after_install_failure(&root, &prep, &reason)?;
+                return Err(LpmError::Global(reason));
+            }
+            GlobalBinClassification::PendingScriptReview {
+                pending_commands,
+                blocked_packages,
+            } => {
+                if prep
+                    .prior_upgrade
+                    .as_ref()
+                    .is_some_and(|prior| !prior.was_pending_script_review)
+                {
+                    let reason = format!(
+                        "staged upgrade for '{}' has no materialized executable bin entries — keeping the previous working version",
+                        sanitize_for_terminal(&prep.name)
+                    );
+                    rollback_after_install_failure(&root, &prep, &reason)?;
+                    return Err(LpmError::Global(reason));
+                }
+                let effective_resolution = match prep.prior_upgrade.as_ref() {
+                    Some(prior) if prior.has_pending_commands => merge_prior_pending_resolution(
+                        &resolution,
+                        &pending_commands,
+                        &prior.pending_aliases,
+                        &prior.pending_replace,
+                    ),
+                    _ => resolution,
+                };
+                // Snapshot validation, collision planning, finalized Intent,
+                // and pending-review marker write all happen under `.tx.lock`.
+                let active = with_exclusive_lock(root.global_tx_lock(), || {
+                    commit_pending_review_locked(
+                        &root,
+                        &prep,
+                        &pending_commands,
+                        &effective_resolution,
+                    )
+                })?;
+                (active, blocked_packages)
+            }
+            GlobalBinClassification::Ready {
+                commands,
+                pending_commands,
+                blocked_packages,
+            } => {
+                // Preserve prior pending-review `--alias` / `--replace-bin`
+                // choices when reinstalling a pending-review or partly-ready
+                // tool, letting explicit CLI flags win. Track whether explicit
+                // CLI flags were supplied so saved choices never disable
+                // interactive prompting for NEW uncovered collisions.
+                let has_explicit_cli_flags = !resolution.is_empty();
+                let effective_resolution = match prep.prior_upgrade.as_ref() {
+                    Some(prior) if prior.has_pending_commands => merge_prior_pending_resolution(
+                        &resolution,
+                        &commands,
+                        &prior.pending_aliases,
+                        &prior.pending_replace,
+                    ),
+                    _ => resolution,
+                };
+
+                // ─── Step 3a: TTY interactive prompt ───────────────────
+                let resolution = match maybe_prompt_for_collisions(
+                    &root,
+                    &prep,
+                    &commands,
+                    effective_resolution,
+                    has_explicit_cli_flags,
+                    json_output,
+                ) {
+                    Ok(resolution) => resolution,
+                    Err(outcome) => {
+                        abandon_after_collision_prompt(&root, &prep, &outcome)?;
+                        return Err(outcome);
+                    }
+                };
+
+                // ─── Step 3b: validate + finalize Intent + marker + commit ─
+                // Do NOT write the Ready marker before collision planning and
+                // the finalized Intent are durable inside `commit_locked`.
+                let mut active = with_exclusive_lock(root.global_tx_lock(), || {
+                    commit_locked(&root, &prep, &commands, &pending_commands, &resolution)
+                })?;
+                active.pending_commands = pending_commands;
+                (active, blocked_packages)
             }
         };
-        if commands.is_empty() {
-            let name_safe = sanitize_for_terminal(&prep.name);
-            let reason = format!(
-                "package '{name_safe}' exposes no bin entries — `lpm install -g` is for executable tools. \
-                 Install it as a project dep with `lpm install {name_safe}` and `require()`/`import` it."
-            );
-            rollback_after_install_failure(&root, &prep, &reason)?;
-            return Err(LpmError::Global(reason));
-        }
-        let marker = InstallReadyMarker::new(commands);
-        if let Err(e) = write_marker(&prep.install_root, &marker) {
-            rollback_after_install_failure(&root, &prep, &e.to_string())?;
-            return Err(e);
-        }
-
-        // ─── Step 3a: TTY interactive prompt ───────────────────
-        //
-        // Runs BEFORE the commit lock. No-ops when the user already
-        // supplied `--replace-bin` / `--alias` flags, when JSON mode is
-        // set, or when stdin isn't a TTY. Otherwise inspects the current
-        // (unlocked) manifest view, finds collisions, and prompts per-
-        // collision. The returned resolution feeds `commit_locked`'s
-        // planner via the same code path as flag-driven resolution.
-        //
-        // Drift between prompt and commit is handled by the planner's
-        // residual-collision check under the tx lock — a user who took
-        // 30 seconds to pick alias names while another process landed
-        // a conflicting install sees a ResidualCollision error with the
-        // new state, prompting them to re-run.
-        let resolution = match maybe_prompt_for_collisions(&root, &prep, resolution, json_output)
-        {
-            Ok(resolution) => resolution,
-            Err(outcome) => {
-                abandon_after_collision_prompt(&root, &prep, &outcome)?;
-                return Err(outcome);
-            }
-        };
-
-        // ─── Step 3b: validate + commit under .tx.lock ──────────────────
-        //
-        // `resolution` threads through to commit_locked so collision
-        // resolution uses marker_commands as the authority. The resolution
-        // is validated AGAINST marker_commands inside the lock (not
-        // earlier), since only the marker is the
-        // authoritative post-extract command set.
-        let active = with_exclusive_lock(root.global_tx_lock(), || {
-            commit_locked(&root, &prep, &resolution)
-        })?;
 
         // ─── Step 4: opportunistic tombstone sweep ─────────────
-        // Fresh installs rarely tombstone (the rollback branch does),
-        // but running a sweep post-commit means any leftover tombstones
-        // from a prior failed tx get cleared as part of the happy path —
-        // users don't have to remember to `lpm cache prune --apply`.
-        //
-        // `try_*` (non-blocking): another global command may be running in
-        // parallel; we'd rather move on than wait. Errors are logged and
-        // swallowed — the tx already committed, and the sweep retries on
-        // next run.
         crate::commands::global::run_opportunistic_sweep(&root);
 
         let skills = if overrides.no_skills {
@@ -199,22 +282,20 @@ pub async fn run(
         };
 
         // ─── Step 5: PATH onboarding hint ──────────────────────
-        // Idempotent: at most one banner per host. The helper handles
-        // marker stickiness and JSON-mode silence internally; we just
-        // call it post-success and pass the report into print_success
-        // so JSON consumers can see it as structured data.
         let hint = crate::path_onboarding::maybe_show_path_hint(&root, json_output);
 
         // ─── Output ────────────────────────────────────────────────────
-        print_success(&active, &hint, &firewall_bypassed, &skills, json_output);
+        print_success(
+            &active,
+            &blocked_packages,
+            &hint,
+            &firewall_bypassed,
+            &skills,
+            json_output,
+        );
 
         // ─── Step 6: post-install blocked-scripts warning ──────
-        // Mirrors the project-level post-install security summary
-        // (suppressed inside the inner pipeline via `no_security_summary:
-        // true`). Emits AFTER print_success so the happy-path "Installed
-        // eslint@9.24.0" line lands first, then points at
-        // `lpm approve-scripts --global`.
-        emit_post_install_blocked_warning(&root, &prep, json_output);
+        emit_post_install_blocked_warning(&root, &prep, &active, json_output);
 
         Ok(())
     })

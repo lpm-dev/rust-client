@@ -2712,7 +2712,7 @@ fn print_global_list_handles_empty_aggregate_without_panicking() {
 }
 
 #[test]
-fn rerun_next_steps_json_returns_reinstall_commands_for_global_origins() {
+fn rerun_next_steps_json_returns_rebuild_commands_for_global_origins() {
     let origins = vec!["eslint".to_string(), "typescript".to_string()];
     let steps = global::rerun_next_steps_json(&origins);
     let steps = steps.as_array().expect("next_steps must be an array");
@@ -2720,11 +2720,11 @@ fn rerun_next_steps_json_returns_reinstall_commands_for_global_origins() {
     assert_eq!(steps.len(), 2);
     assert_eq!(
         steps[0]["command"].as_str(),
-        Some("lpm uninstall -g eslint && lpm install -g eslint")
+        Some("lpm global rebuild eslint")
     );
     assert_eq!(
         steps[1]["command"].as_str(),
-        Some("lpm uninstall -g typescript && lpm install -g typescript")
+        Some("lpm global rebuild typescript")
     );
 }
 
@@ -3897,7 +3897,7 @@ fn union_origins_sorts_and_deduplicates() {
 #[test]
 fn rerun_next_step_json_shape_is_stable() {
     let payload = rerun_next_step_json(&["eslint".into(), "typescript".into()]);
-    assert_eq!(payload["kind"], "reinstall_globals");
+    assert_eq!(payload["kind"], "rebuild_globals");
     assert_eq!(payload["origins"][0], "eslint");
     assert_eq!(payload["origins"][1], "typescript");
 }

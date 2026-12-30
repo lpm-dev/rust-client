@@ -2362,13 +2362,16 @@ async fn async_main(
                 let prefer_offline_client = eff_prefer_offline
                     .then(|| client.clone_with_config().with_prefer_offline(true));
                 let client = prefer_offline_client.as_ref().unwrap_or(&client);
-                return crate::trust_snapshot::scope_install(commands::install_global::run(
-                    client,
-                    package,
-                    resolution,
-                    cli.json,
-                    overrides,
-                ))
+                return lpm_cli_install::linker_config::scope_strict_hoist_override(
+                    cli_strict_hoist,
+                    crate::trust_snapshot::scope_install(commands::install_global::run(
+                        client,
+                        package,
+                        resolution,
+                        cli.json,
+                        overrides,
+                    )),
+                )
                 .await;
             }
 

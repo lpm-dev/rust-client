@@ -33,6 +33,7 @@ use lpm_common::{
 };
 use lpm_lockfile::Lockfile;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MARKER_SCHEMA_VERSION: u32 = 1;
@@ -44,6 +45,18 @@ pub struct InstallReadyMarker {
     /// pipeline's manifest entry. Recovery cross-checks each name's
     /// bin target via [`validate_install_root`] before rolling forward.
     pub commands: Vec<String>,
+    /// Valid declared commands awaiting lifecycle script approval and rebuild.
+    /// Empty once commands are materialized and exposed on PATH.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_commands: Vec<String>,
+    /// Requested alias mappings (`alias -> declared_bin`) deferred while the
+    /// installation is waiting for lifecycle script approval and rebuild.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_aliases: BTreeMap<String, String>,
+    /// Requested `--replace-bin` command names deferred while the installation
+    /// is waiting for lifecycle script approval and rebuild.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_replace: Vec<String>,
     pub written_at: Timestamp,
 }
 
@@ -52,8 +65,50 @@ impl InstallReadyMarker {
         InstallReadyMarker {
             schema_version: MARKER_SCHEMA_VERSION,
             commands,
+            pending_commands: Vec::new(),
+            pending_aliases: BTreeMap::new(),
+            pending_replace: Vec::new(),
             written_at: Timestamp::now(),
         }
+    }
+
+    pub fn new_with_pending(
+        commands: Vec<String>,
+        pending_commands: Vec<String>,
+        pending_aliases: BTreeMap<String, String>,
+        pending_replace: Vec<String>,
+    ) -> Self {
+        InstallReadyMarker {
+            schema_version: MARKER_SCHEMA_VERSION,
+            commands,
+            pending_commands,
+            pending_aliases,
+            pending_replace,
+            written_at: Timestamp::now(),
+        }
+    }
+
+    pub fn pending_script_review(
+        pending_commands: Vec<String>,
+        pending_aliases: BTreeMap<String, String>,
+        pending_replace: Vec<String>,
+    ) -> Self {
+        InstallReadyMarker {
+            schema_version: MARKER_SCHEMA_VERSION,
+            commands: Vec::new(),
+            pending_commands,
+            pending_aliases,
+            pending_replace,
+            written_at: Timestamp::now(),
+        }
+    }
+
+    pub fn is_pending_script_review(&self) -> bool {
+        self.commands.is_empty() && !self.pending_commands.is_empty()
+    }
+
+    pub fn has_pending_commands(&self) -> bool {
+        !self.pending_commands.is_empty()
     }
 }
 

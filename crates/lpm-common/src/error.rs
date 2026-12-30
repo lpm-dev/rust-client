@@ -1621,9 +1621,10 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::security_approval_store),
         help(
-            "The local signed security state could not be verified or its keyring backend is unavailable. \
-             On headless Linux without a desktop keyring, configure file-backed keys with `lpm config set key-storage file` (or `LPM_KEY_STORAGE=file`). \
-             If this is stale local state, run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
+            "The local signed security state could not be verified or its key storage backend does not match existing state. \
+             If your state was created with the OS keyring, switch back with `lpm config set key-storage keyring` (and unset `LPM_KEY_STORAGE` if set). \
+             On headless Linux without a desktop keyring, persist `lpm config set key-storage file`. \
+             Only run `lpm security repair` if you intend to quarantine unverified local approvals."
         )
     )]
     SecurityApprovalStore(String),

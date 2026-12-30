@@ -10,6 +10,7 @@ pub(super) async fn do_install_upgrade(
     registry: &RegistryClient,
     prep: &UpgradePrep,
     staged: &StagedUpgrade,
+    authorized_global_trust: lpm_workspace::TrustedDependencies,
     suppress_nested_output: bool,
 ) -> crate::commands::install::InstallOutcome<()> {
     let new_version = prep.new_version.to_string();
@@ -21,7 +22,7 @@ pub(super) async fn do_install_upgrade(
             package_name: &prep.name,
             package_version: &new_version,
             synthetic_project_scope: "@lpm-global-upgrade",
-            trust_root: None,
+            authorized_global_trust: Some(authorized_global_trust),
             json_format: SyntheticProjectJsonFormat::Compact,
             suppress_nested_output,
             allow_new: false,

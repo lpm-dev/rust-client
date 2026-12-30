@@ -377,14 +377,41 @@ pub fn bin_name_from_spec(spec: &str) -> &str {
     }) as _
 }
 
+fn normalized_package_bin_target(pkg_dir: &Path, raw_target: &str) -> Option<PathBuf> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized_separators = trimmed.replace('\\', "/");
+    let mut relative = PathBuf::new();
+    for component in Path::new(&normalized_separators).components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => relative.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    if let (Ok(canon_pkg), Ok(canon_target)) = (
+        std::fs::canonicalize(as_extended_path(pkg_dir)),
+        std::fs::canonicalize(as_extended_path(&pkg_dir.join(&relative))),
+    ) {
+        if !canon_target.starts_with(&canon_pkg) {
+            return None;
+        }
+        return Some(canon_target);
+    }
+    Some(relative)
+}
+
 fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, LpmError> {
     let (package_name, _) = parse_package_spec(package_spec);
-    let pkg_json_path = as_extended_path(
-        &cache_dir
-            .join("node_modules")
-            .join(&package_name)
-            .join("package.json"),
-    );
+    let pkg_dir = cache_dir.join("node_modules").join(&package_name);
+    let pkg_json_path = as_extended_path(&pkg_dir.join("package.json"));
     let package = read_package_json(&pkg_json_path).map_err(|e| {
         LpmError::Exec(format!(
             "could not read installed package.json at {}: {e}",
@@ -403,29 +430,42 @@ fn resolve_dlx_bin_name(cache_dir: &Path, package_spec: &str) -> Result<String, 
         )));
     };
 
-    let mut bin_names: Vec<String> = bin_config
+    let mut bin_entries: Vec<(String, String)> = bin_config
         .entries(manifest_name)
         .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| lpm_common::validate_portable_command_name(name).is_ok())
+        .filter(|(name, _)| lpm_common::validate_portable_command_name(name).is_ok())
         .collect();
-    bin_names.sort();
-    bin_names.dedup();
+    bin_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    bin_entries.dedup_by(|a, b| a.0 == b.0);
 
-    if bin_names.is_empty() {
+    if bin_entries.is_empty() {
         return Err(LpmError::Exec(format!(
             "package '{manifest_name}' does not expose a binary"
         )));
     }
-    if bin_names.len() == 1 {
-        return Ok(bin_names.remove(0));
+    if bin_entries.len() == 1 {
+        return Ok(bin_entries.remove(0).0);
     }
 
     let preferred = bin_name_from_spec(package_spec);
-    if bin_names.iter().any(|name| name == preferred) {
+    if bin_entries.iter().any(|(name, _)| name == preferred) {
         return Ok(preferred.to_string());
     }
 
+    // Multiple command aliases pointing to the exact same validated executable
+    // (e.g. `netlify` and `ntl` both resolving to `./bin/run.js`) are unambiguous.
+    let resolved_targets: Option<Vec<PathBuf>> = bin_entries
+        .iter()
+        .map(|(_, target)| normalized_package_bin_target(&pkg_dir, target))
+        .collect();
+    if let Some(targets) = resolved_targets
+        && let Some(first) = targets.first()
+        && targets.iter().all(|target| target == first)
+    {
+        return Ok(bin_entries.remove(0).0);
+    }
+
+    let bin_names: Vec<&str> = bin_entries.iter().map(|(name, _)| name.as_str()).collect();
     Err(LpmError::Exec(format!(
         "package '{manifest_name}' exposes multiple binaries ({}); lpm dlx needs an unambiguous default",
         bin_names.join(", ")
@@ -1250,5 +1290,43 @@ mod tests {
         // No package.json written
 
         assert!(!is_cache_fresh(dir.path(), 3600));
+    }
+
+    #[test]
+    fn dlx_selects_single_executable_published_under_multiple_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("node_modules/netlify-cli");
+        std::fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+        std::fs::write(pkg_dir.join("bin/run.js"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"netlify-cli","version":"27.33.0","bin":{"netlify":"./bin/run.js","ntl":"bin/run.js"}}"#,
+        )
+        .unwrap();
+
+        let chosen = resolve_dlx_bin_name(dir.path(), "netlify-cli@27.33.0")
+            .expect("aliases pointing to one target executable must resolve unambiguously");
+        assert_eq!(chosen, "netlify");
+    }
+
+    #[test]
+    fn dlx_rejects_distinct_executables_without_unambiguous_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("node_modules/@swc/cli");
+        std::fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+        std::fs::write(pkg_dir.join("bin/swc.js"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(pkg_dir.join("bin/swc-dir.js"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@swc/cli","version":"0.6.0","bin":{"swc":"./bin/swc.js","swc-dir":"./bin/swc-dir.js"}}"#,
+        )
+        .unwrap();
+
+        let err = resolve_dlx_bin_name(dir.path(), "@swc/cli@0.6.0").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exposes multiple binaries (swc, swc-dir)"),
+            "distinct executables must still be rejected: {msg}"
+        );
     }
 }
