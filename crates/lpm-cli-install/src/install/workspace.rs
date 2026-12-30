@@ -954,20 +954,27 @@ impl DeclaredName {
     }
 }
 
-fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
+pub(crate) fn version_satisfies_parsed(
+    version: &lpm_resolver::NpmVersion,
+    raw_specifier: &str,
+) -> bool {
     let Ok(lpm_resolver::Specifier::SemverRange(raw_range)) =
         lpm_resolver::Specifier::parse(raw_specifier)
     else {
         return false;
     };
-    let (Ok(range), Ok(version)) = (
-        lpm_resolver::NpmRange::parse(&raw_range),
-        lpm_resolver::NpmVersion::parse(version),
-    ) else {
+    let Ok(range) = lpm_resolver::NpmRange::parse(&raw_range) else {
         return false;
     };
-    range.satisfies(&version)
+    range.satisfies(version)
         || ((range.is_wildcard() || range.is_latest_tag()) && version.is_prerelease())
+}
+
+fn version_satisfies(version: &str, raw_specifier: &str) -> bool {
+    let Ok(version) = lpm_resolver::NpmVersion::parse(version) else {
+        return false;
+    };
+    version_satisfies_parsed(&version, raw_specifier)
 }
 
 /// The project's own workspace peers, which every install of the project

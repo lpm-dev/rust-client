@@ -1089,3 +1089,358 @@ async fn verify_deps_new_empty_member_dir_followed_by_manifest_is_caught_as_stal
         "packages/new must have node_modules installed"
     );
 }
+
+#[tokio::test]
+async fn verify_passes_after_filtered_workspace_mutations_and_standalone_version_bump() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "fresh-a", "1.0.0", None).await;
+    mount_simple_pkg(&mock, "fresh-b", "1.0.0", None).await;
+    mount_simple_pkg(&mock, "fresh-c", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-fresh-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "@ws/a",
+            "version": "1.0.0",
+            "scripts": { "check": "node -e \"console.log('a-ok')\"" },
+            "dependencies": { "fresh-a": "^1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+            "name": "@ws/b",
+            "version": "1.0.0",
+            "scripts": { "check": "node -e \"console.log('b-ok')\"" },
+            "dependencies": { "fresh-b": "^1.0.0" }
+        }"#,
+    );
+
+    let initial = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        initial.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+
+    let member_b = project.path().join("packages/b");
+
+    // Filtered add to @ws/a must keep @ws/b and whole workspace verify fresh.
+    let filtered_add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "fresh-c@1.0.0",
+            "--filter",
+            "@ws/a",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        filtered_add.status.success(),
+        "filtered add failed: {}",
+        String::from_utf8_lossy(&filtered_add.stderr)
+    );
+    let verify_after_add = lpm(&project).args(["verify"]).output().unwrap();
+    assert!(
+        verify_after_add.status.success(),
+        "lpm verify must pass after filtered add:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_after_add.stdout),
+        String::from_utf8_lossy(&verify_after_add.stderr)
+    );
+    let run_b = lpm(&project)
+        .current_dir(&member_b)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        run_b.status.success(),
+        "unrelated member @ws/b must stay fresh after filtered add to @ws/a: {}",
+        String::from_utf8_lossy(&run_b.stderr)
+    );
+
+    // Filtered uninstall from @ws/a must also keep @ws/b fresh.
+    let filtered_rm = lpm_with_registry(&project, &mock.url())
+        .args(["uninstall", "fresh-c", "--filter", "@ws/a"])
+        .output()
+        .unwrap();
+    assert!(
+        filtered_rm.status.success(),
+        "filtered uninstall failed: {}",
+        String::from_utf8_lossy(&filtered_rm.stderr)
+    );
+    let run_b_after_rm = lpm(&project)
+        .current_dir(&member_b)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        run_b_after_rm.status.success(),
+        "unrelated member @ws/b must stay fresh after filtered uninstall on @ws/a: {}",
+        String::from_utf8_lossy(&run_b_after_rm.stderr)
+    );
+
+    // Adding a root dependency with `-w` must keep @ws/b fresh (when no `$` override references it).
+    let root_add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "fresh-c@1.0.0",
+            "-w",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        root_add.status.success(),
+        "install -w failed: {}",
+        String::from_utf8_lossy(&root_add.stderr)
+    );
+    let run_b_after_root = lpm(&project)
+        .current_dir(&member_b)
+        .args(["run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        run_b_after_root.status.success(),
+        "unrelated member @ws/b must stay fresh after install -w: {}",
+        String::from_utf8_lossy(&run_b_after_root.stderr)
+    );
+
+    // Standalone version bump must leave `lpm verify` passing.
+    let standalone = TempProject::empty(
+        r#"{
+            "name": "standalone-version-bump",
+            "version": "1.0.0",
+            "description": "initial",
+            "dependencies": { "fresh-a": "^1.0.0" }
+        }"#,
+    );
+    let standalone_install = lpm_with_registry(&standalone, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(standalone_install.status.success());
+    standalone.write_file(
+        "package.json",
+        r#"{
+            "name": "standalone-version-bump",
+            "version": "1.0.1",
+            "description": "updated description",
+            "dependencies": { "fresh-a": "^1.0.0" }
+        }"#,
+    );
+    let verify_standalone = lpm(&standalone).args(["verify"]).output().unwrap();
+    assert!(
+        verify_standalone.status.success(),
+        "standalone version/description bump must keep `lpm verify` passing:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_standalone.stdout),
+        String::from_utf8_lossy(&verify_standalone.stderr)
+    );
+}
+
+#[tokio::test]
+async fn verify_fails_when_a_member_version_leaves_a_dependents_range() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "fresh-leaf", "1.0.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-range-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@ws/lib",
+            "version": "1.0.0",
+            "dependencies": { "fresh-leaf": "^1.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": { "check": "node -e \"console.log('ok')\"" },
+            "dependencies": { "@ws/lib": "^1.0.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Bump @ws/lib to 2.0.0 so @ws/app's `^1.0.0` range is no longer satisfied by the workspace member.
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{
+            "name": "@ws/lib",
+            "version": "2.0.0",
+            "dependencies": { "fresh-leaf": "^1.0.0" }
+        }"#,
+    );
+
+    let blocked = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["--json", "run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "bumping a member referenced by a version-sensitive range must invalidate freshness"
+    );
+}
+
+#[tokio::test]
+async fn members_turn_stale_when_a_root_dependency_used_by_an_override_reference_changes() {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "ref-dep", "1.0.0", None).await;
+    mount_simple_pkg(&mock, "ref-dep", "1.1.0", None).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-override-ref-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "ref-dep": "1.0.0" },
+            "overrides": { "ref-dep": "$ref-dep" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": { "check": "node -e \"console.log('ok')\"" },
+            "dependencies": { "ref-dep": "^1.0.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Change root's ref-dep spec, which `$ref-dep` override references.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "ws-override-ref-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "ref-dep": "1.1.0" },
+            "overrides": { "ref-dep": "$ref-dep" },
+            "lpm": { "verifyDepsBeforeRun": "error" }
+        }"#,
+    );
+
+    let blocked = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["--json", "run", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "changing a root dependency referenced by a `$` override must invalidate member freshness"
+    );
+}
+
+#[tokio::test]
+async fn fresh_install_with_root_peer_provider_passes_immediate_verify_and_member_install_up_to_date()
+ {
+    let mock = MockRegistry::start().await;
+    mount_simple_pkg(&mock, "react", "18.2.0", None).await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "react-dom",
+            "version": "18.2.0",
+            "main": "index.js",
+            "peerDependencies": { "react": "^18.2.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('react');\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root-peer-fresh",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "react": "18.2.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": { "react-dom": "18.2.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "fresh workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    let verify = lpm(&project)
+        .args(["verify", "--filter", "@ws/app"])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "immediate lpm verify --filter @ws/app after fresh install must pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr),
+    );
+
+    let member_reinstall = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        member_reinstall.status.success(),
+        "member lpm install after fresh workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&member_reinstall.stdout),
+        String::from_utf8_lossy(&member_reinstall.stderr),
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&member_reinstall.stdout),
+        String::from_utf8_lossy(&member_reinstall.stderr),
+    );
+    assert!(
+        combined.to_ascii_lowercase().contains("up to date"),
+        "immediate member lpm install must report up to date, got:\n{combined}"
+    );
+}

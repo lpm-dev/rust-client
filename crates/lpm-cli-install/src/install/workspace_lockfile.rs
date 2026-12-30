@@ -23,6 +23,9 @@ struct PendingConflictNotice {
     message: String,
 }
 
+pub(crate) type WorkspacePublishTimeMap =
+    std::collections::HashMap<(String, String, String, String), String>;
+
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     initial_lockfile_fingerprint: Mutex<Option<crate::manifest_tx::PathFingerprint>>,
@@ -71,6 +74,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// Whether `Auto` freezes installs in this transaction in CI, decided
     /// on first use (see [`active_workspace_freezes_auto`]).
     auto_frozen: std::sync::OnceLock<bool>,
+    existing_publish_times: std::sync::OnceLock<Arc<WorkspacePublishTimeMap>>,
     #[cfg(test)]
     projection_materializations: AtomicUsize,
 }
@@ -604,9 +608,38 @@ impl WorkspaceLockfileCoordinator {
             fixed_point_verified: std::sync::atomic::AtomicBool::new(fixed_point_already_verified),
             committed_sync_noop_flags: Mutex::new(None),
             auto_frozen: std::sync::OnceLock::new(),
+            existing_publish_times: std::sync::OnceLock::new(),
             #[cfg(test)]
             projection_materializations: AtomicUsize::new(0),
         })
+    }
+
+    fn existing_publish_times(&self) -> Arc<WorkspacePublishTimeMap> {
+        Arc::clone(self.existing_publish_times.get_or_init(|| {
+            let mut map = WorkspacePublishTimeMap::new();
+            if let Some(existing) = self.existing.as_ref() {
+                let lockfile = existing.as_lockfile();
+                for pkg in lockfile
+                    .packages
+                    .iter()
+                    .chain(lockfile.workspace_packages.values())
+                {
+                    if let Some(published_at) = pkg.registry_published_at.as_deref()
+                        && let Some((name, version, source, integrity)) =
+                            super::lockfile::publish_time_identity(pkg)
+                    {
+                        map.entry((
+                            name.to_string(),
+                            version.to_string(),
+                            source.to_string(),
+                            integrity.to_string(),
+                        ))
+                        .or_insert_with(|| published_at.to_string());
+                    }
+                }
+            }
+            Arc::new(map)
+        }))
     }
 
     pub(super) fn sync_noop_lockfile_flags(&self) -> Option<(bool, bool)> {
@@ -3435,6 +3468,17 @@ pub fn read_metadata_shared(
     lpm_lockfile::Lockfile::read_shared(fallback_path)
 }
 
+pub(crate) fn active_existing_publish_times() -> Option<Arc<WorkspacePublishTimeMap>> {
+    ACTIVE_TARGET
+        .try_with(|target| target.coordinator.existing_publish_times())
+        .ok()
+        .or_else(|| {
+            ACTIVE_TRANSACTION
+                .try_with(|transaction| transaction.coordinator.existing_publish_times())
+                .ok()
+        })
+}
+
 pub fn read_full_shared(
     fallback_path: &Path,
 ) -> Result<Arc<lpm_lockfile::Lockfile>, lpm_lockfile::LockfileError> {
@@ -4065,6 +4109,7 @@ pub(super) struct ActiveWorkspaceProjectionHash {
     pub(super) path: PathBuf,
     pub(super) version_ok: bool,
     pub(super) has_dep_node_engines: bool,
+    pub(super) uses_root_peer_providers: bool,
     pub(super) stream_projection: StreamProjectionFn,
 }
 
@@ -4101,10 +4146,13 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                         .map(|c| (Arc::clone(c), entry.version_ok, entry.has_dep_node_engines))
                 });
             if let Some((content, version_ok, has_dep_node_engines)) = cached {
+                let uses_root_peer_providers =
+                    crate::install_state::lock_content_uses_root_peer_providers(&content);
                 return Some(ActiveWorkspaceProjectionHash {
                     path,
                     version_ok,
                     has_dep_node_engines,
+                    uses_root_peer_providers,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
                         hasher.update(content.as_bytes());
@@ -4129,10 +4177,16 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                         .packages
                         .iter()
                         .any(|pkg| pkg.node_engine.is_some());
+                let uses_root_peer_providers = !lockfile.ambient_peer_installs.is_empty()
+                    || lockfile.importers.get(".").is_some_and(|s| {
+                        s.workspace_root_peer_providers_fingerprint.is_some()
+                            || !s.ambient_peer_installs.is_empty()
+                    });
                 return Some(ActiveWorkspaceProjectionHash {
                     path,
                     version_ok,
                     has_dep_node_engines,
+                    uses_root_peer_providers,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
                         lockfile.stream_to_toml(|chunk| {
@@ -4149,10 +4203,19 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                     && existing
                         .importer_packages(&importer)
                         .is_ok_and(|pkgs| pkgs.iter().any(|pkg| pkg.node_engine.is_some()));
+                let uses_root_peer_providers = existing
+                    .as_lockfile()
+                    .importers
+                    .get(importer.as_ref())
+                    .is_some_and(|s| {
+                        s.workspace_root_peer_providers_fingerprint.is_some()
+                            || !s.ambient_peer_installs.is_empty()
+                    });
                 return Some(ActiveWorkspaceProjectionHash {
                     path,
                     version_ok,
                     has_dep_node_engines,
+                    uses_root_peer_providers,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
                         let existing = coordinator.existing.as_ref().ok_or_else(|| {

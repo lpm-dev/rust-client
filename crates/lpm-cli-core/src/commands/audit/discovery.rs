@@ -392,6 +392,7 @@ thread_local! {
 /// 2. For foreign lockfiles, uses `lpm-migrate`'s mtime-based detection
 ///    (most recently modified lockfile wins when multiple exist)
 /// 3. Falls back to walking `node_modules/` (degraded mode)
+#[cfg(test)]
 pub fn discover_packages(start_dir: &Path) -> Result<DiscoveryResult, LpmError> {
     discover_packages_with_options(start_dir, DiscoveryOptions::default())
 }
@@ -411,6 +412,22 @@ pub(super) fn discover_packages_retaining_lpm_lockfile_for_fix(
     start_dir: &Path,
 ) -> Result<SnapshotDiscovery, LpmError> {
     discover_packages_retaining_lpm_lockfile_with_options(start_dir, true)
+}
+
+/// Converts an already-read (including staged in-memory) LPM lockfile
+/// projection into `DiscoveredPackage` entries for OSV / advisory verification.
+pub(super) fn discovered_packages_from_lpm_lockfile(
+    project_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+) -> Result<Vec<DiscoveredPackage>, LpmError> {
+    lpm_discovered_packages_with_options(
+        project_dir,
+        lockfile,
+        Reachability::Skip,
+        true,
+        false,
+        true,
+    )
 }
 
 fn discover_packages_retaining_lpm_lockfile_with_options(

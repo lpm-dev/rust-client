@@ -62,12 +62,51 @@ pub(in crate::commands::audit) struct IgnoredVulnerability {
     pub(in crate::commands::audit) expires: Option<Arc<str>>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(in crate::commands::audit) struct IncompleteAuditIgnoreRuleView {
+    pub(in crate::commands::audit) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::commands::audit) reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::commands::audit) expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::commands::audit) packages: Vec<String>,
+    pub(in crate::commands::audit) missing: Vec<&'static str>,
+}
+
+impl IncompleteAuditIgnoreRuleView {
+    fn from_rule(rule: &AuditIgnoreRule) -> Option<Self> {
+        let mut missing = Vec::new();
+        if rule
+            .reason
+            .as_deref()
+            .is_none_or(|reason| reason.trim().is_empty())
+        {
+            missing.push("reason");
+        }
+        if rule.expires.is_none() {
+            missing.push("expires");
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: rule.id.clone(),
+            reason: rule.reason.clone(),
+            expires: rule.expires.as_ref().map(|e| e.raw.clone()),
+            packages: rule.packages.iter().map(|p| p.raw()).collect(),
+            missing,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::commands::audit) struct AuditIgnoreEvaluation {
     pub(in crate::commands::audit) active: Vec<OsvVulnerability>,
     pub(in crate::commands::audit) ignored: Vec<IgnoredVulnerability>,
     pub(in crate::commands::audit) expired_ignores: Vec<AuditIgnoreRuleView>,
     pub(in crate::commands::audit) unused_ignores: Vec<AuditIgnoreRuleView>,
+    pub(in crate::commands::audit) incomplete_ignores: Vec<IncompleteAuditIgnoreRuleView>,
     pub(in crate::commands::audit) ignores_disabled: bool,
     pub(in crate::commands::audit) unused_ignores_checked: bool,
     pub(in crate::commands::audit) fail_on_expired_ignores: bool,
@@ -87,6 +126,12 @@ impl AuditIgnoreEvaluation {
                 }
                 "unused_ignores" => {
                     format!("{} unused audit ignore rule(s)", self.unused_ignores.len())
+                }
+                "incomplete_ignores" => {
+                    format!(
+                        "{} incomplete audit ignore rule(s) missing reason or expiry",
+                        self.incomplete_ignores.len()
+                    )
                 }
                 "ignored_vulnerabilities" => format!(
                     "{} ignored vulnerability(ies) blocked by --fail-on-ignored",
@@ -326,6 +371,7 @@ pub(in crate::commands::audit) fn evaluate_audit_ignores(
             ignored: Vec::new(),
             expired_ignores: Vec::new(),
             unused_ignores: Vec::new(),
+            incomplete_ignores: Vec::new(),
             ignores_disabled: true,
             unused_ignores_checked: false,
             fail_on_expired_ignores: false,
@@ -339,6 +385,7 @@ pub(in crate::commands::audit) fn evaluate_audit_ignores(
             ignored: Vec::new(),
             expired_ignores: Vec::new(),
             unused_ignores: Vec::new(),
+            incomplete_ignores: Vec::new(),
             ignores_disabled: false,
             unused_ignores_checked: track_unused,
             fail_on_expired_ignores: config.fail_on_expired_ignores,
@@ -355,12 +402,16 @@ pub(in crate::commands::audit) fn evaluate_audit_ignores(
     }
 
     let mut expired_ignores = Vec::new();
+    let mut incomplete_ignores = Vec::new();
     let mut active_rules: Vec<ActiveRuleSlot<'_>> = Vec::with_capacity(config.ignore.len());
     let mut by_id: HashMap<String, Vec<usize>> = HashMap::with_capacity(config.ignore.len());
     for rule in &config.ignore {
         if rule.is_expired_at(now_unix) {
             expired_ignores.push(AuditIgnoreRuleView::from_rule(rule));
         } else {
+            if let Some(incomplete) = IncompleteAuditIgnoreRuleView::from_rule(rule) {
+                incomplete_ignores.push(incomplete);
+            }
             let idx = active_rules.len();
             active_rules.push(ActiveRuleSlot {
                 rule,
@@ -432,6 +483,7 @@ pub(in crate::commands::audit) fn evaluate_audit_ignores(
         ignored,
         expired_ignores,
         unused_ignores,
+        incomplete_ignores,
         ignores_disabled: false,
         unused_ignores_checked: track_unused,
         fail_on_expired_ignores: config.fail_on_expired_ignores,
@@ -480,6 +532,9 @@ pub(in crate::commands::audit) fn compute_ignore_policy_failures(
     }
     if ignore_options.strict_ignores && !ignore_eval.unused_ignores.is_empty() {
         failures.push("unused_ignores");
+    }
+    if ignore_options.strict_ignores && !ignore_eval.incomplete_ignores.is_empty() {
+        failures.push("incomplete_ignores");
     }
     if ignore_options.fail_on_ignored && !ignore_eval.ignored.is_empty() {
         failures.push("ignored_vulnerabilities");
@@ -630,5 +685,48 @@ mod tests {
 
         let lpm = load_project_audit_config(&member_dir, Some(tmp.path()), true).unwrap();
         assert_eq!(lpm.config.ignore.len(), 2);
+    }
+
+    #[test]
+    fn strict_ignores_fail_when_a_rule_has_no_reason_or_expiry() {
+        let root = parse_audit_config(Some(&json!({
+            "ignore": [
+                "GHSA-inherited-bare-1111"
+            ]
+        })))
+        .unwrap();
+        let member = parse_audit_config(Some(&json!({
+            "ignore": [
+                {
+                    "id": "GHSA-missing-expiry-2222",
+                    "reason": "Mitigated"
+                },
+                {
+                    "id": "GHSA-complete-3333",
+                    "reason": "Mitigated",
+                    "expires": "2027-06-01"
+                }
+            ]
+        })))
+        .unwrap();
+        let merged = merge_audit_configs(root, member).unwrap();
+        let now = Timestamp::parse_rfc3339("2026-12-17T00:00:00Z")
+            .unwrap()
+            .unix_seconds();
+        let vulns = vec![
+            OsvVulnerability::for_test("pkg", "1.0.0", "GHSA-inherited-bare-1111"),
+            OsvVulnerability::for_test("pkg", "1.0.0", "GHSA-missing-expiry-2222"),
+            OsvVulnerability::for_test("pkg", "1.0.0", "GHSA-complete-3333"),
+        ];
+        let eval = evaluate_audit_ignores(vulns, &merged, now, false, true);
+        let failures = compute_ignore_policy_failures(
+            &eval,
+            AuditIgnoreOptions {
+                strict_ignores: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(failures.contains(&"incomplete_ignores"), "{failures:?}");
     }
 }

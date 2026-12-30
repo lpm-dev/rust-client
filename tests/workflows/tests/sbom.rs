@@ -1089,3 +1089,167 @@ fn sbom_omits_a_locked_tarball_url_with_a_query() {
         );
     }
 }
+
+#[test]
+fn sbom_mixed_sources_and_spdx_expressions_match_snapshots() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "sbom-mixed-app",
+            "version": "1.0.0",
+            "license": "MIT",
+            "dependencies": {
+                "reg-lgpl": "1.0.0",
+                "gh-tool": "github:acme/gh-tool#0123456789abcdef0123456789abcdef01234567",
+                "ext-tarball": "https://downloads.example.test/releases/ext-tarball-2.0.0.tgz",
+                "local-helper": "file:./packages/local-helper"
+            }
+        }"#,
+    );
+
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "reg-lgpl".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        tarball: Some("https://registry.npmjs.org/reg-lgpl/-/reg-lgpl-1.0.0.tgz".to_string()),
+        integrity: Some(support::VALID_TEST_INTEGRITY.to_string()),
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "gh-tool".to_string(),
+        version: "1.2.3".to_string(),
+        source: Some(
+            "git+https://github.com/acme/gh-tool.git#0123456789abcdef0123456789abcdef01234567"
+                .to_string(),
+        ),
+        integrity: Some(support::VALID_TEST_INTEGRITY.to_string()),
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "ext-tarball".to_string(),
+        version: "2.0.0".to_string(),
+        source: Some(
+            "tarball+https://downloads.example.test/releases/ext-tarball-2.0.0.tgz".to_string(),
+        ),
+        integrity: Some(support::VALID_TEST_INTEGRITY.to_string()),
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "local-helper".to_string(),
+        version: "0.1.0".to_string(),
+        source: Some("directory+./packages/local-helper".to_string()),
+        manifest_fingerprint: Some(format!("sha256-{}", "a".repeat(64))),
+        ..Default::default()
+    });
+    support::finalize_exact_lockfile_fixture(
+        &mut lockfile,
+        &[
+            ("reg-lgpl", "reg-lgpl", "1.0.0"),
+            ("gh-tool", "gh-tool", "1.2.3"),
+            ("ext-tarball", "ext-tarball", "2.0.0"),
+            ("local-helper", "local-helper", "0.1.0"),
+        ],
+    );
+    lockfile
+        .write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .expect("write mixed sources lockfile");
+
+    project.write_file(
+        "node_modules/reg-lgpl/package.json",
+        r#"{"name":"reg-lgpl","version":"1.0.0","license":"LGPL-2.1+"}"#,
+    );
+    project.write_file(
+        "node_modules/gh-tool/package.json",
+        r#"{"name":"gh-tool","version":"1.2.3","license":"(BSD-3-Clause OR GPL-2.0)"}"#,
+    );
+    project.write_file(
+        "node_modules/ext-tarball/package.json",
+        r#"{"name":"ext-tarball","version":"2.0.0","license":"MIT/Apache-2.0"}"#,
+    );
+    project.write_file(
+        "node_modules/local-helper/package.json",
+        r#"{"name":"local-helper","version":"0.1.0","license":"MIT"}"#,
+    );
+    project.write_file(
+        "packages/local-helper/package.json",
+        r#"{"name":"local-helper","version":"0.1.0","license":"MIT"}"#,
+    );
+
+    let cdx_out = lpm(&project)
+        .args(["sbom", "--format", "cyclonedx"])
+        .output()
+        .expect("run cyclonedx sbom");
+    assert!(
+        cdx_out.status.success(),
+        "cyclonedx sbom failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cdx_out.stdout),
+        String::from_utf8_lossy(&cdx_out.stderr)
+    );
+    let mut cdx: serde_json::Value = serde_json::from_slice(&cdx_out.stdout).unwrap();
+    cdx["metadata"]["tools"]["components"][0]["version"] = "[VERSION]".into();
+    let cdx_components = cdx["components"].as_array().unwrap();
+    let find_cdx = |name: &str| {
+        cdx_components
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("missing cyclonedx component {name}"))
+    };
+    assert_eq!(
+        find_cdx("gh-tool")["purl"],
+        "pkg:github/acme/gh-tool@0123456789abcdef0123456789abcdef01234567"
+    );
+    assert!(
+        find_cdx("local-helper").get("purl").is_none(),
+        "local folder must omit npm purl: {}",
+        find_cdx("local-helper")
+    );
+    assert!(
+        find_cdx("ext-tarball")["purl"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("pkg:generic/ext-tarball@2.0.0?download_url=")),
+        "{}",
+        find_cdx("ext-tarball")
+    );
+    insta::assert_json_snapshot!("sbom_cyclonedx_mixed_sources", cdx, {
+        ".metadata.timestamp" => "[TIMESTAMP]",
+    });
+
+    let spdx_out = lpm(&project)
+        .args(["sbom", "--format", "spdx"])
+        .output()
+        .expect("run spdx sbom");
+    assert!(
+        spdx_out.status.success(),
+        "spdx sbom failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&spdx_out.stdout),
+        String::from_utf8_lossy(&spdx_out.stderr)
+    );
+    let mut spdx: serde_json::Value = serde_json::from_slice(&spdx_out.stdout).unwrap();
+    spdx["creationInfo"]["creators"][0] = "[TOOL]".into();
+    let spdx_packages = spdx["packages"].as_array().unwrap();
+    let find_spdx = |name: &str| {
+        spdx_packages
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing spdx package {name}"))
+    };
+    assert_eq!(find_spdx("reg-lgpl")["licenseDeclared"], "LGPL-2.1+");
+    assert_eq!(
+        find_spdx("gh-tool")["licenseDeclared"],
+        "(BSD-3-Clause OR GPL-2.0)"
+    );
+    assert_eq!(
+        find_spdx("gh-tool")["downloadLocation"],
+        "git+https://github.com/acme/gh-tool.git@0123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(find_spdx("ext-tarball")["licenseDeclared"], "NOASSERTION");
+    assert_eq!(find_spdx("local-helper")["downloadLocation"], "NOASSERTION");
+    assert!(
+        find_spdx("local-helper").get("externalRefs").is_none(),
+        "local folder must omit externalRefs: {}",
+        find_spdx("local-helper")
+    );
+    insta::assert_json_snapshot!("sbom_spdx_mixed_sources", spdx, {
+        ".creationInfo.created" => "[TIMESTAMP]",
+    });
+}

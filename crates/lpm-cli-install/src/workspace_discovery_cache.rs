@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub struct WorkspaceFreshnessSnapshot {
     pub entries: Vec<(PathBuf, Vec<u8>)>,
+    pub entry_offsets: Vec<(usize, usize)>,
     pub flattened: Vec<u8>,
 }
 
@@ -20,13 +21,20 @@ impl WorkspaceFreshnessSnapshot {
                 .saturating_add(2)
         });
         let mut flattened = Vec::with_capacity(capacity);
+        let mut entry_offsets = Vec::with_capacity(entries.len());
         for (path, content) in &entries {
+            let start = flattened.len();
             flattened.extend_from_slice(path.to_string_lossy().as_bytes());
             flattened.push(0);
             flattened.extend_from_slice(content);
             flattened.push(0);
+            entry_offsets.push((start, flattened.len()));
         }
-        Self { entries, flattened }
+        Self {
+            entries,
+            entry_offsets,
+            flattened,
+        }
     }
 }
 
@@ -53,6 +61,12 @@ pub struct WorkspaceFreshnessCache {
 }
 
 impl WorkspaceFreshnessCache {
+    #[cfg(test)]
+    pub fn canonicalize_call_count(&self) -> usize {
+        self.canonicalize_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn invalidate(&self) {
         *self
             .snapshot
@@ -404,6 +418,23 @@ pub fn with_discovery<R>(
         },
         || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
     )
+}
+
+/// Run `f` in a discovery scope of `workspace`, reusing the current task's
+/// `WorkspaceFreshnessCache` when it already scopes the same `Arc<Workspace>`.
+pub fn with_discovery_reusing_active<R>(workspace: Arc<Workspace>, f: impl FnOnce() -> R) -> R {
+    let same_active = ACTIVE_WORKSPACE
+        .try_with(|context| {
+            context
+                .workspace
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &workspace))
+        })
+        .unwrap_or(false);
+    if same_active {
+        return f();
+    }
+    with_discovery(workspace, Arc::new(WorkspaceFreshnessCache::default()), f)
 }
 
 pub fn workspace_freshness_snapshot(
@@ -1074,5 +1105,36 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn with_discovery_reusing_active_shares_memoized_cache_across_nested_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: lpm_workspace::PackageJson::default(),
+            members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
+        });
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        with_discovery_reusing_active(Arc::clone(&workspace), || {
+            let outer = memoized(&workspace, || {
+                Ok::<usize, std::convert::Infallible>(
+                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                )
+            })
+            .unwrap();
+            let inner = with_discovery_reusing_active(Arc::clone(&workspace), || {
+                memoized(&workspace, || {
+                    Ok::<usize, std::convert::Infallible>(
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                    )
+                })
+                .unwrap()
+            });
+            assert!(Arc::ptr_eq(&outer, &inner));
+            assert_eq!(*inner, 1);
+        });
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

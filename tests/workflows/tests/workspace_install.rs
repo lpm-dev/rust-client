@@ -12961,6 +12961,8 @@ async fn member_only_and_filtered_installs_borrow_locked_sibling_optional_peers_
         for pkg in &mut proj.packages {
             if pkg.name == "rx-dom" {
                 pkg.tarball = None;
+                pkg.registry_published_at
+                    .get_or_insert_with(|| "2020-01-01T00:00:00.000Z".to_string());
             }
         }
         rebuilt.absorb_importer(importer, proj).unwrap();

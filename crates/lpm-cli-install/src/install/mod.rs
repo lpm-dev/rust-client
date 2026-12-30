@@ -82,7 +82,7 @@ mod timing;
 pub(crate) use timing::registry_signature_verification_enabled;
 mod validation;
 mod workspace;
-pub(crate) use workspace::in_recursive_install;
+pub(crate) use workspace::{in_recursive_install, version_satisfies_parsed};
 pub mod workspace_lockfile;
 pub mod workspace_materialization;
 mod workspace_project_state;
@@ -3490,6 +3490,18 @@ async fn run_with_options_under_store_lock_inner(
         {
             sync_noop::remove_workspace_sync_noop_state_checked(&ws_root)?;
         }
+    } else if !workspace::in_recursive_install() && !skip_node_modules_mutation {
+        // A non-recursive install inside a workspace mutates one importer's
+        // ownership manifest without rewriting the workspace-wide sync-noop
+        // snapshot; clear that snapshot so read-only freshness checks fall
+        // through to per-importer content hashes.
+        if let Some(ws) = workspace.as_deref() {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws.root)?;
+        } else if let Ok(Some(ws_root)) =
+            crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws_root)?;
+        }
     }
 
     if deps.is_empty()
@@ -3842,40 +3854,53 @@ async fn run_with_options_under_store_lock_inner(
         .map(|()| InstallCompletion::confirmed());
     }
 
-    let lockfile_result = select_lockfile_install_plan(LockfileSelectionInput {
-        lockfile_path: &lockfile_path,
-        deps: &direct_dependency_snapshot,
-        optional_root_names: &root_optional_dependency_names,
-        catalog_resolutions: lockfile::CatalogResolutions::new(
-            &catalog_resolutions,
-            dependency_catalog_resolution_count,
-        ),
-        workspace: workspace.as_deref(),
-        route_table: &route_table,
-        client,
-        gate_stats: &gate_stats,
-        frozen_lockfile_active,
-        force: (force && !reuse_fresh_lockfile)
-            || bypass_lockfile_reuse
-            || root_versions::active(project_dir),
-        overrides_changed: override_drift.changed(),
-        workspace_root_provider_state_changed,
-        importer_snapshot_changed,
-        required_member_sources: &required_member_sources,
-        linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
-        member_copies: &member_copies,
-        members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
-        is_add_invocation,
-        overrides: Some(&override_set),
-        auto_install_peers,
-        allow_cold_empty_tarball_replay,
-        lpm_root,
-        store_version,
-        block_exotic_subdeps,
-        before_cutoff_nanos,
-        workspace_members: all_workspace_members,
-        json_output,
-    })?;
+    let mut lockfile_result =
+        lockfile::select_lockfile_install_plan_deferring_frozen_before(LockfileSelectionInput {
+            lockfile_path: &lockfile_path,
+            deps: &direct_dependency_snapshot,
+            optional_root_names: &root_optional_dependency_names,
+            catalog_resolutions: lockfile::CatalogResolutions::new(
+                &catalog_resolutions,
+                dependency_catalog_resolution_count,
+            ),
+            workspace: workspace.as_deref(),
+            route_table: &route_table,
+            client,
+            gate_stats: &gate_stats,
+            frozen_lockfile_active,
+            force: (force && !reuse_fresh_lockfile)
+                || bypass_lockfile_reuse
+                || root_versions::active(project_dir),
+            overrides_changed: override_drift.changed(),
+            workspace_root_provider_state_changed,
+            importer_snapshot_changed,
+            required_member_sources: &required_member_sources,
+            linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
+            member_copies: &member_copies,
+            members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
+            is_add_invocation,
+            overrides: Some(&override_set),
+            auto_install_peers,
+            allow_cold_empty_tarball_replay,
+            lpm_root,
+            store_version,
+            block_exotic_subdeps,
+            before_cutoff_nanos,
+            workspace_members: all_workspace_members,
+            json_output,
+        })?;
+    if frozen_lockfile_active
+        && before_cutoff_nanos.is_some()
+        && let Some(candidate) = lockfile_result.as_mut()
+    {
+        lockfile::hydrate_and_enforce_before_cutoff(
+            &mut candidate.packages,
+            client,
+            &route_table,
+            before_cutoff_nanos,
+        )
+        .await?;
+    }
     let _withheld_record = lockfile_result
         .as_ref()
         .filter(|fast| !fast.linked_member_copies.is_empty())
@@ -4921,36 +4946,44 @@ async fn run_with_options_under_store_lock_inner(
         let empty_urls = HashMap::new();
         let empty_pins = HashMap::new();
         let empty_repaired = HashMap::new();
-        let lockfile = lockfile::build_fresh_resolved_lockfile(&OnlineLockfileWritePhaseInput {
-            project_dir,
-            lockfile_path: &lockfile_path,
-            used_lockfile: false,
-            resolved_with,
-            auto_isolated_peer_conflicts,
-            packages_for_lockfile: &lockfile_pkgs,
-            deps: &deps,
-            ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
-            removed_peers_for_lockfile: &removed_peers_for_lockfile,
-            catalog_resolutions: &catalog_resolutions,
-            dependency_catalog_resolution_count,
-            linked_member_versions: &linked_member_versions,
-            override_catalog_resolutions: &override_catalog_resolutions,
-            applied_overrides: &applied_overrides,
-            current_lockfile_patches: &current_lockfile_patches,
-            current_importer_snapshot: &current_importer_snapshot,
-            verified_provenance: &verified_provenance_for_lockfile,
-            frozen_lockfile_active,
-            fast_path_lockfile: None,
-            fresh_urls: &empty_urls,
-            proven_pins: &empty_pins,
-            repaired_integrities: &empty_repaired,
-            unrecordable_tarball_hints: gate_stats
-                .query_string
-                .load(std::sync::atomic::Ordering::Relaxed),
-            obsolete_binary_lockfile,
-            skip_write_when_unchanged: true,
-            json_output,
-        })?;
+        let record_publish_times = before_cutoff_nanos.is_some()
+            || effective_min_age_secs > 0
+            || release_age_checks_locked_versions
+            || verify_registry_signatures
+            || resolver_trust_policy.is_no_downgrade();
+        let lockfile = lockfile::build_fresh_resolved_lockfile_with_publish_time_policy(
+            &OnlineLockfileWritePhaseInput {
+                project_dir,
+                lockfile_path: &lockfile_path,
+                used_lockfile: false,
+                resolved_with,
+                auto_isolated_peer_conflicts,
+                packages_for_lockfile: &lockfile_pkgs,
+                deps: &deps,
+                ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+                removed_peers_for_lockfile: &removed_peers_for_lockfile,
+                catalog_resolutions: &catalog_resolutions,
+                dependency_catalog_resolution_count,
+                linked_member_versions: &linked_member_versions,
+                override_catalog_resolutions: &override_catalog_resolutions,
+                applied_overrides: &applied_overrides,
+                current_lockfile_patches: &current_lockfile_patches,
+                current_importer_snapshot: &current_importer_snapshot,
+                verified_provenance: &verified_provenance_for_lockfile,
+                frozen_lockfile_active,
+                fast_path_lockfile: None,
+                fresh_urls: &empty_urls,
+                proven_pins: &empty_pins,
+                repaired_integrities: &empty_repaired,
+                unrecordable_tarball_hints: gate_stats
+                    .query_string
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                obsolete_binary_lockfile,
+                skip_write_when_unchanged: true,
+                json_output,
+            },
+            record_publish_times,
+        )?;
         if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
             let wrote = lockfile::persist_lockfile_without_linking(&lockfile, &lockfile_path)?;
             if wrote
@@ -5860,36 +5893,44 @@ async fn run_with_options_under_store_lock_inner(
             })
             .collect()
     };
-    let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
-        project_dir,
-        lockfile_path: &lockfile_path,
-        used_lockfile,
-        resolved_with,
-        auto_isolated_peer_conflicts,
-        packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
-        deps: &deps,
-        ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
-        removed_peers_for_lockfile: &removed_peers_for_lockfile,
-        catalog_resolutions: &catalog_resolutions,
-        dependency_catalog_resolution_count,
-        linked_member_versions: &linked_member_versions,
-        override_catalog_resolutions: &override_catalog_resolutions,
-        applied_overrides: &applied_overrides,
-        current_lockfile_patches: &current_lockfile_patches,
-        current_importer_snapshot: &current_importer_snapshot,
-        verified_provenance: &verified_provenance_for_lockfile,
-        frozen_lockfile_active,
-        fast_path_lockfile,
-        fresh_urls: &fresh_urls,
-        proven_pins: &proven_pins,
-        repaired_integrities: &repaired_integrities,
-        unrecordable_tarball_hints: gate_stats
-            .query_string
-            .load(std::sync::atomic::Ordering::Relaxed),
-        obsolete_binary_lockfile,
-        skip_write_when_unchanged: expectations.dedupe_options.is_some(),
-        json_output,
-    })?;
+    let record_publish_times = before_cutoff_nanos.is_some()
+        || effective_min_age_secs > 0
+        || release_age_checks_locked_versions
+        || verify_registry_signatures
+        || resolver_trust_policy.is_no_downgrade();
+    let lockfile_write_result = lockfile::run_online_lockfile_write_phase_with_publish_time_policy(
+        OnlineLockfileWritePhaseInput {
+            project_dir,
+            lockfile_path: &lockfile_path,
+            used_lockfile,
+            resolved_with,
+            auto_isolated_peer_conflicts,
+            packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
+            deps: &deps,
+            ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+            removed_peers_for_lockfile: &removed_peers_for_lockfile,
+            catalog_resolutions: &catalog_resolutions,
+            dependency_catalog_resolution_count,
+            linked_member_versions: &linked_member_versions,
+            override_catalog_resolutions: &override_catalog_resolutions,
+            applied_overrides: &applied_overrides,
+            current_lockfile_patches: &current_lockfile_patches,
+            current_importer_snapshot: &current_importer_snapshot,
+            verified_provenance: &verified_provenance_for_lockfile,
+            frozen_lockfile_active,
+            fast_path_lockfile,
+            fresh_urls: &fresh_urls,
+            proven_pins: &proven_pins,
+            repaired_integrities: &repaired_integrities,
+            unrecordable_tarball_hints: gate_stats
+                .query_string
+                .load(std::sync::atomic::Ordering::Relaxed),
+            obsolete_binary_lockfile,
+            skip_write_when_unchanged: expectations.dedupe_options.is_some(),
+            json_output,
+        },
+        record_publish_times,
+    )?;
     drop(packages_for_lockfile);
     let wf_tail_lockfile_write_ms = lockfile_write_result.write_ms;
     let wf_tail_lockfile_write_count = lockfile_write_result.write_count;

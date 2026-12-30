@@ -306,13 +306,31 @@ pub fn compute_install_hash_v8_streamed(
     object_integrity_policy: ObjectIntegrityPolicy,
     platform: &PlatformTuple,
 ) -> String {
+    compute_install_hash_v8_streamed_with_manifests(
+        pkg_content,
+        feed_lock,
+        |hasher| hasher.update(file_link_manifests),
+        linker_mode,
+        object_integrity_policy,
+        platform,
+    )
+}
+
+fn compute_install_hash_v8_streamed_with_manifests(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    feed_manifests: impl FnOnce(&mut Sha256),
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(INSTALL_HASH_SCHEMA_TAG);
     hasher.update(manifest_for_install_hash(pkg_content.as_bytes()));
     hasher.update(b"\x00"); // domain separator prevents "ab"+"cd" == "abc"+"d"
     feed_lock(&mut hasher);
     hasher.update(b"\x00");
-    hasher.update(file_link_manifests);
+    feed_manifests(&mut hasher);
     hasher.update(b"\x00");
     hasher.update(linker_mode.as_str().as_bytes());
     hasher.update(b"\x00");
@@ -351,10 +369,30 @@ pub fn compute_install_hash_v9_streamed(
     platform: &PlatformTuple,
     dependency_engine_key: &str,
 ) -> String {
-    let base = compute_install_hash_v8_streamed(
+    compute_install_hash_v9_streamed_with_manifests(
         pkg_content,
         feed_lock,
-        file_link_manifests,
+        |hasher| hasher.update(file_link_manifests),
+        linker_mode,
+        object_integrity_policy,
+        platform,
+        dependency_engine_key,
+    )
+}
+
+fn compute_install_hash_v9_streamed_with_manifests(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    feed_manifests: impl FnOnce(&mut Sha256),
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+    dependency_engine_key: &str,
+) -> String {
+    let base = compute_install_hash_v8_streamed_with_manifests(
+        pkg_content,
+        feed_lock,
+        feed_manifests,
         linker_mode,
         object_integrity_policy,
         platform,
@@ -416,10 +454,30 @@ pub fn compute_install_hash_v10_streamed(
     platform: &PlatformTuple,
     context: InstallHashContext<'_>,
 ) -> String {
-    let base = compute_install_hash_v9_streamed(
+    compute_install_hash_v10_streamed_with_manifests(
         pkg_content,
         feed_lock,
-        file_link_manifests,
+        |hasher| hasher.update(file_link_manifests),
+        linker_mode,
+        object_integrity_policy,
+        platform,
+        context,
+    )
+}
+
+pub fn compute_install_hash_v10_streamed_with_manifests(
+    pkg_content: &str,
+    feed_lock: impl FnOnce(&mut Sha256),
+    feed_manifests: impl FnOnce(&mut Sha256),
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    platform: &PlatformTuple,
+    context: InstallHashContext<'_>,
+) -> String {
+    let base = compute_install_hash_v9_streamed_with_manifests(
+        pkg_content,
+        feed_lock,
+        feed_manifests,
         linker_mode,
         object_integrity_policy,
         platform,
@@ -441,11 +499,65 @@ fn install_reads_script(name: &str) -> bool {
         || lpm_security::SecurityPolicy::is_blocked_script(name)
 }
 
+/// Which role a `package.json` plays in an importer's install-freshness hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestHashRole {
+    /// The importer's own `package.json`.
+    Own,
+    /// An unrelated workspace member's `package.json` in the shared workspace
+    /// snapshot. `keep_version` is true when any importer references this
+    /// member by a version-sensitive spec (such as `^1.0.0`,
+    /// `workspace:1.2.0`, an aliased workspace range, or a catalog range).
+    WorkspaceMember { keep_version: bool },
+    /// A workspace member that the current importer transitively depends on.
+    /// Keeps runtime `dependencies` and `optionalDependencies` while still
+    /// stripping `devDependencies` and display metadata.
+    UpstreamWorkspaceMember { keep_version: bool },
+    /// The workspace root's `package.json` as seen by workspace members.
+    /// `keep_root_deps` is true when any override/resolution value uses a
+    /// `$dep` reference or when the member can consume root peer providers;
+    /// `keep_version` is true when a member references the named root via a
+    /// version-sensitive spec.
+    WorkspaceRoot {
+        keep_root_deps: bool,
+        keep_version: bool,
+    },
+    /// A `file:` or `link:` local directory dependency outside workspace
+    /// members (its version and dependencies matter directly).
+    LocalFolder,
+}
+
+const DISPLAY_METADATA_FIELDS: &[&str] = &[
+    "description",
+    "keywords",
+    "homepage",
+    "bugs",
+    "repository",
+    "author",
+    "contributors",
+    "maintainers",
+    "funding",
+    "license",
+    "licence",
+    "licenses",
+    "readme",
+    "readmeFilename",
+];
+
 /// `manifest` as install freshness reads it: its JSON value without the
-/// `scripts` no install step reads, so editing a `dev` or `build` script,
-/// or reformatting the file, leaves an install up to date. Anything that
-/// isn't a JSON object, such as `pnpm-workspace.yaml`, is read as written.
+/// `scripts` no install step reads, display metadata, or unrelated policy
+/// keys, so editing a `dev` or `build` script, bumping a standalone package's
+/// `version`, or reformatting the file leaves an install up to date. Anything
+/// that isn't a JSON object, such as `pnpm-workspace.yaml`, is read as
+/// written.
 pub fn manifest_for_install_hash(manifest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    manifest_for_install_hash_with_role(manifest, ManifestHashRole::Own)
+}
+
+fn manifest_for_install_hash_with_role(
+    manifest: &[u8],
+    role: ManifestHashRole,
+) -> std::borrow::Cow<'_, [u8]> {
     let json = manifest.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(manifest);
     let Ok(serde_json::Value::Object(mut document)) = serde_json::from_slice(json) else {
         return std::borrow::Cow::Borrowed(manifest);
@@ -458,14 +570,52 @@ pub fn manifest_for_install_hash(manifest: &[u8]) -> std::borrow::Cow<'_, [u8]> 
     }
     // The dependency-skills fingerprint covers `lpm.skills` and
     // `lpm.verifyDepsBeforeRun` only governs script preflight; neither changes
-    // the resolved dependency graph.
+    // the resolved dependency graph. For non-local-folder roles,
+    // `lpm.minimumReleaseAgeExclude` is covered separately by release-age
+    // freshness so toggling exclusions doesn't invalidate `lpm verify`.
+    let strip_release_age_exclude = !matches!(role, ManifestHashRole::LocalFolder);
     if let Some(serde_json::Value::Object(lpm)) = document.get_mut("lpm") {
         let removed_skills = lpm.shift_remove("skills").is_some();
         let removed_verify = lpm
             .shift_remove(crate::verify_deps_config::VERIFY_DEPS_BEFORE_RUN_JSON_KEY)
             .is_some();
-        if (removed_skills || removed_verify) && lpm.is_empty() {
+        let removed_release_age_exclude =
+            strip_release_age_exclude && lpm.shift_remove("minimumReleaseAgeExclude").is_some();
+        if (removed_skills || removed_verify || removed_release_age_exclude) && lpm.is_empty() {
             document.shift_remove("lpm");
+        }
+    }
+    if !matches!(role, ManifestHashRole::LocalFolder) {
+        for field in DISPLAY_METADATA_FIELDS {
+            document.shift_remove(*field);
+        }
+    }
+    let strip_version = match role {
+        ManifestHashRole::Own => true,
+        ManifestHashRole::WorkspaceMember { keep_version }
+        | ManifestHashRole::UpstreamWorkspaceMember { keep_version }
+        | ManifestHashRole::WorkspaceRoot { keep_version, .. } => !keep_version,
+        ManifestHashRole::LocalFolder => false,
+    };
+    if strip_version {
+        document.shift_remove("version");
+    }
+    match role {
+        ManifestHashRole::Own | ManifestHashRole::LocalFolder => {}
+        ManifestHashRole::UpstreamWorkspaceMember { .. } => {
+            document.shift_remove("devDependencies");
+        }
+        ManifestHashRole::WorkspaceMember { .. } => {
+            document.shift_remove("dependencies");
+            document.shift_remove("devDependencies");
+            document.shift_remove("optionalDependencies");
+        }
+        ManifestHashRole::WorkspaceRoot { keep_root_deps, .. } => {
+            if !keep_root_deps {
+                document.shift_remove("dependencies");
+                document.shift_remove("devDependencies");
+                document.shift_remove("optionalDependencies");
+            }
         }
     }
     match serde_json::to_vec(&document) {
@@ -549,34 +699,219 @@ fn may_contain_local_source_specifier(pkg_content: &str) -> bool {
         || package_json_has_bare_local_dep(pkg_content)
 }
 
+/// Whether a projected importer lockfile TOML indicates that the importer
+/// consumes workspace-root peer providers or ambient peer installs.
+pub fn lock_content_uses_root_peer_providers(lock_content: &str) -> bool {
+    lock_content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("workspace-root-peer-providers-fingerprint =")
+            || (trimmed.starts_with("ambient-peer-installs =")
+                && trimmed != "ambient-peer-installs = []")
+    })
+}
+
+/// Streamable representation of an importer's workspace + local-folder
+/// freshness manifests that hashes per-importer overlay deltas directly
+/// against the shared workspace snapshot without copying O(N) snapshot bytes.
+pub struct FileLinkManifestInput {
+    workspace_snapshot:
+        std::sync::Arc<crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot>,
+    overrides: Vec<(std::path::PathBuf, std::sync::Arc<[u8]>)>,
+    copies_suffix: Vec<u8>,
+}
+
+impl FileLinkManifestInput {
+    pub fn feed_to_hasher(&self, hasher: &mut Sha256) {
+        let flattened = self.workspace_snapshot.flattened.as_slice();
+        if self.overrides.is_empty() {
+            hasher.update(flattened);
+        } else {
+            let ws_entries = &self.workspace_snapshot.entries;
+            let offsets = &self.workspace_snapshot.entry_offsets;
+            let mut cursor = 0usize;
+            let mut wi_floor = 0usize;
+            for (ov_path, ov_content) in &self.overrides {
+                match ws_entries[wi_floor..].binary_search_by(|(ws_path, _)| ws_path.cmp(ov_path)) {
+                    Ok(rel) => {
+                        let idx = wi_floor + rel;
+                        let (start, end) = offsets[idx];
+                        if start > cursor {
+                            hasher.update(&flattened[cursor..start]);
+                        }
+                        feed_manifest_wire_entry(hasher, ov_path, ov_content);
+                        cursor = end;
+                        wi_floor = idx + 1;
+                    }
+                    Err(rel) => {
+                        let idx = wi_floor + rel;
+                        let insert_at = if idx < offsets.len() {
+                            offsets[idx].0
+                        } else {
+                            flattened.len()
+                        };
+                        if insert_at > cursor {
+                            hasher.update(&flattened[cursor..insert_at]);
+                        }
+                        feed_manifest_wire_entry(hasher, ov_path, ov_content);
+                        cursor = insert_at;
+                        wi_floor = idx;
+                    }
+                }
+            }
+            if cursor < flattened.len() {
+                hasher.update(&flattened[cursor..]);
+            }
+        }
+        if !self.copies_suffix.is_empty() {
+            hasher.update(&self.copies_suffix);
+        }
+    }
+
+    pub fn into_bytes(self) -> FileLinkManifestBytes {
+        if self.overrides.is_empty() && self.copies_suffix.is_empty() {
+            return FileLinkManifestBytes::Shared(self.workspace_snapshot);
+        }
+        let flattened = self.workspace_snapshot.flattened.as_slice();
+        let extra_capacity = self
+            .overrides
+            .iter()
+            .fold(0usize, |total, (path, content)| {
+                total
+                    .saturating_add(path.as_os_str().as_encoded_bytes().len())
+                    .saturating_add(content.len())
+                    .saturating_add(2)
+            });
+        let mut out = Vec::with_capacity(
+            flattened
+                .len()
+                .saturating_add(extra_capacity)
+                .saturating_add(self.copies_suffix.len()),
+        );
+        if self.overrides.is_empty() {
+            out.extend_from_slice(flattened);
+        } else {
+            let ws_entries = &self.workspace_snapshot.entries;
+            let offsets = &self.workspace_snapshot.entry_offsets;
+            let mut cursor = 0usize;
+            let mut wi_floor = 0usize;
+            for (ov_path, ov_content) in &self.overrides {
+                match ws_entries[wi_floor..].binary_search_by(|(ws_path, _)| ws_path.cmp(ov_path)) {
+                    Ok(rel) => {
+                        let idx = wi_floor + rel;
+                        let (start, end) = offsets[idx];
+                        if start > cursor {
+                            out.extend_from_slice(&flattened[cursor..start]);
+                        }
+                        append_manifest_wire_entry(&mut out, ov_path, ov_content);
+                        cursor = end;
+                        wi_floor = idx + 1;
+                    }
+                    Err(rel) => {
+                        let idx = wi_floor + rel;
+                        let insert_at = if idx < offsets.len() {
+                            offsets[idx].0
+                        } else {
+                            flattened.len()
+                        };
+                        if insert_at > cursor {
+                            out.extend_from_slice(&flattened[cursor..insert_at]);
+                        }
+                        append_manifest_wire_entry(&mut out, ov_path, ov_content);
+                        cursor = insert_at;
+                        wi_floor = idx;
+                    }
+                }
+            }
+            if cursor < flattened.len() {
+                out.extend_from_slice(&flattened[cursor..]);
+            }
+        }
+        if !self.copies_suffix.is_empty() {
+            out.extend_from_slice(&self.copies_suffix);
+        }
+        FileLinkManifestBytes::Owned(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum LockRootPeerHint<'a> {
+    None,
+    Known(bool),
+    FromContent(&'a str),
+}
+
+impl LockRootPeerHint<'_> {
+    fn uses_root_peer_providers(self) -> Option<bool> {
+        match self {
+            Self::None => None,
+            Self::Known(value) => Some(value),
+            Self::FromContent(content) => Some(lock_content_uses_root_peer_providers(content)),
+        }
+    }
+}
+
 pub fn collect_file_link_manifest_bytes_shared(
     project_dir: &std::path::Path,
     pkg_content: &str,
     store_version: lpm_store::StoreVersion,
 ) -> FileLinkManifestBytes {
-    collect_file_link_manifest_bytes_with(
+    collect_file_link_manifest_input_with(
         project_dir,
         pkg_content,
         store_version,
         CopyFingerprints::Current,
+        LockRootPeerHint::None,
+    )
+    .into_bytes()
+}
+
+pub fn collect_file_link_manifest_input(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
+    lock_root_peer_hint: LockRootPeerHint<'_>,
+) -> FileLinkManifestInput {
+    collect_file_link_manifest_input_with(
+        project_dir,
+        pkg_content,
+        store_version,
+        CopyFingerprints::Current,
+        lock_root_peer_hint,
     )
 }
 
-/// [`collect_file_link_manifest_bytes_shared`] for the record an install
-/// writes once it has linked: each copied folder's fingerprint is the one
-/// its copy was made from (see [`note_copied_local_folder`]), so an edit
-/// made while the install ran leaves the next one out of date.
+/// [`collect_file_link_manifest_input`] for the record an install writes once
+/// it has linked: each copied folder's fingerprint is the one its copy was
+/// made from (see [`note_copied_local_folder`]), so an edit made while the
+/// install ran leaves the next one out of date.
+pub fn collect_installed_file_link_manifest_input(
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    store_version: lpm_store::StoreVersion,
+    lock_root_peer_hint: LockRootPeerHint<'_>,
+) -> FileLinkManifestInput {
+    collect_file_link_manifest_input_with(
+        project_dir,
+        pkg_content,
+        store_version,
+        CopyFingerprints::AsCopied,
+        lock_root_peer_hint,
+    )
+}
+
+#[cfg(test)]
 pub fn collect_installed_file_link_manifest_bytes(
     project_dir: &std::path::Path,
     pkg_content: &str,
     store_version: lpm_store::StoreVersion,
 ) -> FileLinkManifestBytes {
-    collect_file_link_manifest_bytes_with(
+    collect_installed_file_link_manifest_input(
         project_dir,
         pkg_content,
         store_version,
-        CopyFingerprints::AsCopied,
+        LockRootPeerHint::None,
     )
+    .into_bytes()
 }
 
 /// Which state of a copied folder its freshness bytes record.
@@ -628,12 +963,13 @@ pub fn forget_copied_local_folders(project_dir: &std::path::Path) {
     copied_local_folders_registry().retain(|(noted_project, _), _| *noted_project != project);
 }
 
-fn collect_file_link_manifest_bytes_with(
+fn collect_file_link_manifest_input_with(
     project_dir: &std::path::Path,
     pkg_content: &str,
     store_version: lpm_store::StoreVersion,
     fingerprints: CopyFingerprints,
-) -> FileLinkManifestBytes {
+    lock_root_peer_hint: LockRootPeerHint<'_>,
+) -> FileLinkManifestInput {
     let mut buf: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     if may_contain_local_source_specifier(pkg_content) {
         let mut visited: std::collections::HashSet<std::path::PathBuf> =
@@ -657,21 +993,32 @@ fn collect_file_link_manifest_bytes_with(
     } else {
         Vec::new()
     };
-    let ws_canon_root = (!buf.is_empty() || !copies.is_empty())
-        .then(|| {
-            crate::workspace_discovery_cache::find_workspace_root(project_dir)
-                .ok()
-                .flatten()
-                .map(|root| root.canonicalize().unwrap_or(root))
-        })
+    let discovered_workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
         .flatten();
-    let manifests = merge_local_manifest_entries(buf, workspace_snapshot, ws_canon_root.as_deref());
-    if copies.is_empty() {
-        return manifests;
+    let ws_graph = discovered_workspace.as_ref().map(workspace_freshness_graph);
+    let ws_canon_root = ws_graph.as_deref().map(|g| g.canon_root.as_path());
+    let overlay_entries = match (discovered_workspace.as_deref(), ws_graph.as_deref()) {
+        (Some(ws), Some(graph)) => collect_importer_workspace_overlay_entries(
+            ws,
+            graph,
+            project_dir,
+            pkg_content,
+            lock_root_peer_hint,
+        ),
+        _ => Vec::new(),
+    };
+    let overrides =
+        build_manifest_overrides(buf, overlay_entries, &workspace_snapshot, ws_canon_root);
+    let mut copies_suffix = Vec::new();
+    if !copies.is_empty() {
+        append_local_folder_copy_section(&mut copies_suffix, &copies, ws_canon_root);
     }
-    let mut out = manifests.into_vec();
-    append_local_folder_copy_section(&mut out, &copies, ws_canon_root.as_deref());
-    FileLinkManifestBytes::Owned(out)
+    FileLinkManifestInput {
+        workspace_snapshot,
+        overrides,
+        copies_suffix,
+    }
 }
 
 fn normalize_workspace_freshness_key(
@@ -686,75 +1033,48 @@ fn normalize_workspace_freshness_key(
     path
 }
 
-/// `buf`'s local folder manifests merged into the workspace snapshot's
-/// entries by path, borrowing the snapshot when they add nothing to it.
-fn merge_local_manifest_entries(
+fn build_manifest_overrides(
     buf: Vec<(std::path::PathBuf, Vec<u8>)>,
-    workspace_snapshot: std::sync::Arc<
-        crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
-    >,
+    mut overlay_entries: Vec<(std::path::PathBuf, std::sync::Arc<[u8]>)>,
+    workspace_snapshot: &crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot,
     ws_canon_root: Option<&std::path::Path>,
-) -> FileLinkManifestBytes {
-    if buf.is_empty() {
-        return FileLinkManifestBytes::Shared(workspace_snapshot);
+) -> Vec<(std::path::PathBuf, std::sync::Arc<[u8]>)> {
+    if buf.is_empty() && overlay_entries.is_empty() {
+        return Vec::new();
     }
 
-    let mut local_entries: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::with_capacity(buf.len());
+    let ws_entries = &workspace_snapshot.entries;
+    let mut local_entries: Vec<(std::path::PathBuf, std::sync::Arc<[u8]>)> =
+        Vec::with_capacity(buf.len() + overlay_entries.len());
+    local_entries.append(&mut overlay_entries);
     for (path, content) in buf {
         let key = normalize_workspace_freshness_key(path, ws_canon_root);
-        let normalized = manifest_for_install_hash(&content).into_owned();
-        local_entries.push((key, normalized));
+        if ws_entries
+            .binary_search_by(|(ws_path, _)| ws_path.cmp(&key))
+            .is_ok()
+        {
+            // Keep the workspace snapshot's (or upstream overlay's) member/root
+            // view when a `link:` or `file:` spec points at a workspace member.
+            continue;
+        }
+        let normalized =
+            manifest_for_install_hash_with_role(&content, ManifestHashRole::LocalFolder)
+                .into_owned();
+        local_entries.push((key, std::sync::Arc::from(normalized)));
+    }
+    if local_entries.is_empty() {
+        return Vec::new();
     }
     local_entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     local_entries.dedup_by(|left, right| left.0 == right.0);
 
-    let ws_entries = &workspace_snapshot.entries;
-    if local_entries.iter().all(|(path, content)| {
-        ws_entries
+    // Drop any entry whose normalized bytes already equal the shared snapshot.
+    local_entries.retain(|(path, content)| {
+        !ws_entries
             .binary_search_by(|(ws_path, _)| ws_path.cmp(path))
-            .is_ok_and(|index| ws_entries[index].1 == *content)
-    }) {
-        return FileLinkManifestBytes::Shared(workspace_snapshot);
-    }
-
-    let local_capacity = local_entries.iter().fold(0usize, |total, (path, content)| {
-        total
-            .saturating_add(path.as_os_str().as_encoded_bytes().len())
-            .saturating_add(content.len())
-            .saturating_add(2)
+            .is_ok_and(|index| ws_entries[index].1.as_slice() == content.as_ref())
     });
-    let mut out = Vec::with_capacity(
-        workspace_snapshot
-            .flattened
-            .len()
-            .saturating_add(local_capacity),
-    );
-    let mut li = 0usize;
-    let mut wi = 0usize;
-    while li < local_entries.len() && wi < ws_entries.len() {
-        match local_entries[li].0.cmp(&ws_entries[wi].0) {
-            std::cmp::Ordering::Less => {
-                append_manifest_wire_entry(&mut out, &local_entries[li].0, &local_entries[li].1);
-                li += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                append_manifest_wire_entry(&mut out, &ws_entries[wi].0, &ws_entries[wi].1);
-                wi += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                append_manifest_wire_entry(&mut out, &local_entries[li].0, &local_entries[li].1);
-                li += 1;
-                wi += 1;
-            }
-        }
-    }
-    for (path, content) in &local_entries[li..] {
-        append_manifest_wire_entry(&mut out, path, content);
-    }
-    for (path, content) in &ws_entries[wi..] {
-        append_manifest_wire_entry(&mut out, path, content);
-    }
-    FileLinkManifestBytes::Owned(out)
+    local_entries
 }
 
 /// What a store copy of a local folder holds, by folder: its
@@ -917,7 +1237,7 @@ fn local_folder_dependencies(
             };
             let folder = base_dir.join(path);
             if folder.is_dir()
-                && let Ok(folder) = folder.canonicalize()
+                && let Ok(folder) = crate::workspace_discovery_cache::canonicalize_cached(&folder)
             {
                 folders.push(folder);
             }
@@ -1008,6 +1328,14 @@ fn append_manifest_wire_entry(out: &mut Vec<u8>, path: &std::path::Path, normali
     out.push(0);
 }
 
+#[inline]
+fn feed_manifest_wire_entry(hasher: &mut Sha256, path: &std::path::Path, normalized: &[u8]) {
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized);
+    hasher.update(b"\0");
+}
+
 pub fn collect_file_link_manifest_bytes(
     project_dir: &std::path::Path,
     pkg_content: &str,
@@ -1027,58 +1355,88 @@ fn collect_workspace_freshness_snapshot(
     let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir)
     else {
         if let Some(path) = nearest_pnpm_workspace_yaml(project_dir) {
-            push_freshness_file(path, None, &mut freshness_files, &mut normalized_entries);
+            push_freshness_file(
+                path,
+                None,
+                ManifestHashRole::LocalFolder,
+                &mut freshness_files,
+                &mut normalized_entries,
+            );
         }
         return crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot::from_normalized_entries(
             normalized_entries,
         );
     };
-    let canon_root = workspace
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.root.clone());
+    let graph = workspace_freshness_graph(&workspace);
+    let canon_root = &graph.canon_root;
+    let keep_root_deps = graph.keep_root_deps;
+
     if let Some(path) = nearest_pnpm_workspace_yaml(project_dir) {
         push_freshness_file(
             path,
-            Some(&canon_root),
+            Some(canon_root),
+            ManifestHashRole::LocalFolder,
             &mut freshness_files,
             &mut normalized_entries,
         );
     }
     push_freshness_file(
         workspace.root.join("pnpm-workspace.yaml"),
-        Some(&canon_root),
+        Some(canon_root),
+        ManifestHashRole::LocalFolder,
         &mut freshness_files,
         &mut normalized_entries,
     );
     push_freshness_file(
         workspace.root.join(".yarnrc.yml"),
-        Some(&canon_root),
+        Some(canon_root),
+        ManifestHashRole::LocalFolder,
         &mut freshness_files,
         &mut normalized_entries,
     );
+    let root_keep_version = graph.node_keep_version[WORKSPACE_ROOT_NODE];
     push_freshness_file(
         workspace.root.join("package.json"),
-        Some(&canon_root),
+        Some(canon_root),
+        ManifestHashRole::WorkspaceRoot {
+            keep_root_deps,
+            keep_version: root_keep_version,
+        },
         &mut freshness_files,
         &mut normalized_entries,
     );
-    normalized_entries.reserve(workspace.members.len());
-    for member in &workspace.members {
-        let Ok(realpath) = member.path.canonicalize() else {
+
+    // Pre-mark canonical workspace member paths so `walk_file_link_deps` never
+    // captures a workspace member under `ManifestHashRole::LocalFolder` before
+    // the member loop normalizes it with `ManifestHashRole::WorkspaceMember`.
+    let mut member_realpaths: Vec<(std::path::PathBuf, bool)> =
+        Vec::with_capacity(workspace.members.len());
+    for (idx, member) in workspace.members.iter().enumerate() {
+        let Ok(realpath) = crate::workspace_discovery_cache::canonicalize_cached(&member.path)
+        else {
             continue;
         };
         if !visited.insert(realpath.clone()) {
             continue;
         }
+        let keep_version = graph.node_keep_version[idx + 1];
+        member_realpaths.push((realpath, keep_version));
+    }
+
+    normalized_entries.reserve(member_realpaths.len());
+    for (realpath, keep_version) in member_realpaths {
         let Ok(member_content) = lpm_common::read_text_file_capped(
             &realpath.join("package.json"),
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
         ) else {
             continue;
         };
-        let normalized = manifest_for_install_hash(member_content.as_bytes()).into_owned();
-        let entry_key = normalize_workspace_freshness_key(realpath.clone(), Some(&canon_root));
+        let normalized = manifest_for_install_hash_with_role(
+            member_content.as_bytes(),
+            ManifestHashRole::WorkspaceMember { keep_version },
+        )
+        .into_owned();
+        let entry_key = normalize_workspace_freshness_key(realpath.clone(), Some(canon_root));
         normalized_entries.push((entry_key, normalized));
         if may_contain_local_source_specifier(&member_content) {
             walk_file_link_deps(
@@ -1092,13 +1450,620 @@ fn collect_workspace_freshness_snapshot(
         }
     }
     for (path, raw_content) in raw_local_deps {
-        let normalized = manifest_for_install_hash(&raw_content).into_owned();
-        let entry_key = normalize_workspace_freshness_key(path, Some(&canon_root));
+        let normalized =
+            manifest_for_install_hash_with_role(&raw_content, ManifestHashRole::LocalFolder)
+                .into_owned();
+        let entry_key = normalize_workspace_freshness_key(path, Some(canon_root));
         normalized_entries.push((entry_key, normalized));
     }
     crate::workspace_discovery_cache::WorkspaceFreshnessSnapshot::from_normalized_entries(
         normalized_entries,
     )
+}
+
+fn map_has_dollar_override_ref(map: &std::collections::HashMap<String, String>) -> bool {
+    map.values().any(|raw| {
+        let trimmed = raw.trim();
+        trimmed.starts_with('$') && trimmed.len() > 1 && !trimmed.starts_with("$$")
+    })
+}
+
+fn package_has_dollar_override_ref(pkg: &lpm_workspace::PackageJson) -> bool {
+    map_has_dollar_override_ref(&pkg.overrides)
+        || map_has_dollar_override_ref(&pkg.resolutions)
+        || pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| map_has_dollar_override_ref(&lpm.overrides))
+        || map_has_dollar_override_ref(pkg.pnpm_overrides_map())
+}
+
+fn workspace_has_dollar_override_ref(workspace: &lpm_workspace::Workspace) -> bool {
+    package_has_dollar_override_ref(&workspace.root_package)
+        || workspace
+            .members
+            .iter()
+            .any(|member| package_has_dollar_override_ref(&member.package))
+}
+
+fn parse_workspace_protocol_target<'a>(ws_spec: &'a str, dep_name: &'a str) -> (&'a str, &'a str) {
+    let ws_spec = ws_spec.trim();
+    if let Some(after_at) = ws_spec.strip_prefix('@')
+        && let Some(slash) = after_at.find('/')
+        && let Some(at_rel) = after_at[slash + 1..].find('@')
+    {
+        let split_at = 1 + slash + 1 + at_rel;
+        return (&ws_spec[..split_at], ws_spec[split_at + 1..].trim());
+    }
+    if !ws_spec.starts_with('@')
+        && let Some(at_pos) = ws_spec.find('@')
+    {
+        let candidate_name = ws_spec[..at_pos].trim();
+        if !candidate_name.is_empty()
+            && !candidate_name.starts_with('.')
+            && !candidate_name.starts_with('/')
+        {
+            return (candidate_name, ws_spec[at_pos + 1..].trim());
+        }
+    }
+    (dep_name, ws_spec)
+}
+
+fn resolve_catalog_spec<'a>(
+    raw_spec: &'a str,
+    dep_name: &str,
+    catalogs: &'a std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> Option<&'a str> {
+    lpm_workspace::resolve_catalog_reference(dep_name, raw_spec.trim(), catalogs)
+        .ok()
+        .flatten()
+}
+
+fn spec_is_version_sensitive_for_member(
+    raw_spec: &str,
+    member_names: &std::collections::HashSet<&str>,
+    catalogs: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    dep_name: &str,
+    depth: u8,
+) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let trimmed = raw_spec.trim();
+    if let Some(resolved) = resolve_catalog_spec(trimmed, dep_name, catalogs) {
+        return spec_is_version_sensitive_for_member(
+            resolved,
+            member_names,
+            catalogs,
+            dep_name,
+            depth + 1,
+        );
+    }
+    let (target_name, inner_spec) = if let Some(rest) = trimmed.strip_prefix("npm:") {
+        let split_at = if let Some(after_at) = rest.strip_prefix('@') {
+            let slash = after_at.find('/')?;
+            let after_name = &after_at[slash + 1..];
+            after_name.find('@').map(|pos| 1 + slash + 1 + pos)
+        } else {
+            rest.find('@')
+        };
+        match split_at {
+            Some(pos) => (&rest[..pos], rest[pos + 1..].trim()),
+            None => (rest, "*"),
+        }
+    } else if let Some(ws_rest) = trimmed.strip_prefix("workspace:") {
+        let (ws_target, ws_range) = parse_workspace_protocol_target(ws_rest, dep_name);
+        if !member_names.contains(ws_target) {
+            return None;
+        }
+        if matches!(ws_range, "*" | "^" | "~")
+            || ws_range.starts_with('.')
+            || ws_range.starts_with('/')
+        {
+            return None;
+        }
+        return Some(ws_target.to_string());
+    } else {
+        (dep_name, trimmed)
+    };
+    if !member_names.contains(target_name) {
+        return None;
+    }
+    if let Some(ws_rest) = inner_spec.strip_prefix("workspace:") {
+        let (ws_target, ws_range) = parse_workspace_protocol_target(ws_rest, target_name);
+        if !member_names.contains(ws_target) {
+            return None;
+        }
+        if matches!(ws_range, "*" | "^" | "~")
+            || ws_range.starts_with('.')
+            || ws_range.starts_with('/')
+        {
+            return None;
+        }
+        return Some(ws_target.to_string());
+    }
+    if inner_spec.starts_with("link:")
+        || inner_spec.starts_with("file:")
+        || inner_spec.starts_with("git+")
+        || inner_spec.starts_with("git:")
+        || inner_spec.starts_with("http://")
+        || inner_spec.starts_with("https://")
+        || inner_spec.starts_with("catalog:")
+        || inner_spec.starts_with("jsr:")
+    {
+        return None;
+    }
+    Some(target_name.to_string())
+}
+
+fn version_sensitive_workspace_members(
+    workspace: &lpm_workspace::Workspace,
+) -> std::collections::HashSet<String> {
+    let mut member_names: std::collections::HashSet<&str> = workspace
+        .members
+        .iter()
+        .filter_map(|m| m.package.name.as_deref())
+        .collect();
+    if let Some(root_name) = workspace.root_package.name.as_deref() {
+        member_names.insert(root_name);
+    }
+    let mut sensitive = std::collections::HashSet::new();
+    for pkg in
+        std::iter::once(&workspace.root_package).chain(workspace.members.iter().map(|m| &m.package))
+    {
+        for map in [
+            &pkg.dependencies,
+            &pkg.dev_dependencies,
+            &pkg.optional_dependencies,
+            &pkg.peer_dependencies,
+        ] {
+            for (dep_name, raw_spec) in map {
+                if let Some(member) = spec_is_version_sensitive_for_member(
+                    raw_spec,
+                    &member_names,
+                    &workspace.root_package.catalogs,
+                    dep_name,
+                    0,
+                ) {
+                    sensitive.insert(member);
+                }
+            }
+        }
+    }
+    sensitive
+}
+
+const WORKSPACE_ROOT_NODE: usize = 0;
+
+/// Workspace-wide freshness invariants memoized once per `Arc<Workspace>`
+/// inside `WorkspaceFreshnessCache`, preventing O(N²) canonicalizations,
+/// manifest reads, and graph scans on large monorepos.
+///
+/// Node `0` represents the workspace root; nodes `1..=members.len()` represent
+/// workspace members.
+struct WorkspaceFreshnessGraph {
+    canon_root: std::path::PathBuf,
+    keep_root_deps: bool,
+    node_by_name: std::collections::HashMap<String, usize>,
+    node_by_canon_dir: std::collections::HashMap<std::path::PathBuf, usize>,
+    node_versions: Vec<Option<lpm_resolver::NpmVersion>>,
+    node_has_peer_deps: Vec<bool>,
+    node_paths: Vec<std::path::PathBuf>,
+    node_entry_keys: Vec<std::path::PathBuf>,
+    node_keep_version: Vec<bool>,
+    upstream_runtime_edges: Vec<Vec<usize>>,
+    upstream_dev_edges: Vec<Vec<usize>>,
+    node_overlay_bytes: Vec<std::sync::OnceLock<Option<std::sync::Arc<[u8]>>>>,
+}
+
+impl WorkspaceFreshnessGraph {
+    fn build(workspace: &lpm_workspace::Workspace) -> Self {
+        let canon_root =
+            crate::workspace_discovery_cache::canonicalize_or_original(&workspace.root);
+        let keep_root_deps = workspace_has_dollar_override_ref(workspace);
+        let version_sensitive_members = version_sensitive_workspace_members(workspace);
+
+        let node_count = workspace.members.len() + 1;
+        let mut node_by_name: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(node_count);
+        let mut node_by_canon_dir: std::collections::HashMap<std::path::PathBuf, usize> =
+            std::collections::HashMap::with_capacity(node_count);
+        let mut node_versions = Vec::with_capacity(node_count);
+        let mut node_has_peer_deps = Vec::with_capacity(node_count);
+        let mut node_paths = Vec::with_capacity(node_count);
+        let mut node_entry_keys = Vec::with_capacity(node_count);
+        let mut node_keep_version = Vec::with_capacity(node_count);
+        let mut node_overlay_bytes = Vec::with_capacity(node_count);
+
+        // Node 0: workspace root.
+        node_by_canon_dir.insert(canon_root.clone(), WORKSPACE_ROOT_NODE);
+        node_versions
+            .push(lpm_resolver::NpmVersion::parse(workspace.root_package.workspace_version()).ok());
+        node_has_peer_deps.push(!workspace.root_package.peer_dependencies.is_empty());
+        node_paths.push(workspace.root.clone());
+        let root_manifest_canon = crate::workspace_discovery_cache::canonicalize_or_original(
+            &workspace.root.join("package.json"),
+        );
+        node_entry_keys.push(normalize_workspace_freshness_key(
+            root_manifest_canon,
+            Some(&canon_root),
+        ));
+        node_keep_version.push(
+            workspace
+                .root_package
+                .name
+                .as_deref()
+                .is_some_and(|name| version_sensitive_members.contains(name)),
+        );
+        node_overlay_bytes.push(std::sync::OnceLock::new());
+
+        // Nodes 1..=members.len(): workspace members.
+        for (idx, member) in workspace.members.iter().enumerate() {
+            let node_idx = idx + 1;
+            if let Some(name) = member.package.name.as_deref() {
+                node_by_name.insert(name.to_string(), node_idx);
+            }
+            let canon = crate::workspace_discovery_cache::canonicalize_or_original(&member.path);
+            node_by_canon_dir.insert(canon.clone(), node_idx);
+            node_versions
+                .push(lpm_resolver::NpmVersion::parse(member.package.workspace_version()).ok());
+            node_has_peer_deps.push(!member.package.peer_dependencies.is_empty());
+            node_paths.push(member.path.clone());
+            node_entry_keys.push(normalize_workspace_freshness_key(canon, Some(&canon_root)));
+            node_keep_version.push(
+                member
+                    .package
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| version_sensitive_members.contains(name)),
+            );
+            node_overlay_bytes.push(std::sync::OnceLock::new());
+        }
+        // Insert named workspace root if not shadowed by a member name.
+        if let Some(root_name) = workspace.root_package.name.as_deref() {
+            node_by_name
+                .entry(root_name.to_string())
+                .or_insert(WORKSPACE_ROOT_NODE);
+        }
+
+        let mut upstream_runtime_edges = Vec::with_capacity(node_count);
+        let mut upstream_dev_edges = Vec::with_capacity(node_count);
+
+        for node_idx in 0..node_count {
+            let (dir, pkg) = if node_idx == WORKSPACE_ROOT_NODE {
+                (workspace.root.as_path(), &workspace.root_package)
+            } else {
+                let member = &workspace.members[node_idx - 1];
+                (member.path.as_path(), &member.package)
+            };
+            let mut runtime_edges = Vec::new();
+            for map in [
+                &pkg.dependencies,
+                &pkg.optional_dependencies,
+                &pkg.peer_dependencies,
+            ] {
+                for (dep_name, raw_spec) in map {
+                    if let Some(target) = resolve_workspace_node_target(
+                        dir,
+                        dep_name,
+                        raw_spec,
+                        &workspace.root_package.catalogs,
+                        &node_by_name,
+                        &node_by_canon_dir,
+                        &node_versions,
+                        0,
+                    ) && target != node_idx
+                        && !runtime_edges.contains(&target)
+                    {
+                        runtime_edges.push(target);
+                    }
+                }
+            }
+            let mut dev_edges = Vec::new();
+            for (dep_name, raw_spec) in &pkg.dev_dependencies {
+                if let Some(target) = resolve_workspace_node_target(
+                    dir,
+                    dep_name,
+                    raw_spec,
+                    &workspace.root_package.catalogs,
+                    &node_by_name,
+                    &node_by_canon_dir,
+                    &node_versions,
+                    0,
+                ) && target != node_idx
+                    && !runtime_edges.contains(&target)
+                    && !dev_edges.contains(&target)
+                {
+                    dev_edges.push(target);
+                }
+            }
+            upstream_runtime_edges.push(runtime_edges);
+            upstream_dev_edges.push(dev_edges);
+        }
+
+        Self {
+            canon_root,
+            keep_root_deps,
+            node_by_name,
+            node_by_canon_dir,
+            node_versions,
+            node_has_peer_deps,
+            node_paths,
+            node_entry_keys,
+            node_keep_version,
+            upstream_runtime_edges,
+            upstream_dev_edges,
+            node_overlay_bytes,
+        }
+    }
+
+    fn overlay_bytes_for_node(&self, node_idx: usize) -> Option<std::sync::Arc<[u8]>> {
+        self.node_overlay_bytes[node_idx]
+            .get_or_init(|| {
+                let manifest_path = self.node_paths[node_idx].join("package.json");
+                let raw = lpm_common::read_file_capped(
+                    &manifest_path,
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .ok()?;
+                let keep_version = self.node_keep_version[node_idx];
+                let role = if node_idx == WORKSPACE_ROOT_NODE {
+                    ManifestHashRole::WorkspaceRoot {
+                        keep_root_deps: true,
+                        keep_version,
+                    }
+                } else {
+                    ManifestHashRole::UpstreamWorkspaceMember { keep_version }
+                };
+                let normalized = manifest_for_install_hash_with_role(&raw, role).into_owned();
+                Some(std::sync::Arc::from(normalized))
+            })
+            .clone()
+    }
+
+    fn upstream_nodes_for(
+        &self,
+        workspace: &lpm_workspace::Workspace,
+        project_dir: &std::path::Path,
+        project_pkg_override: Option<&lpm_workspace::PackageJson>,
+    ) -> Vec<usize> {
+        let project_canon = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+        let self_node = self.node_by_canon_dir.get(&project_canon).copied();
+
+        let mut visited = std::collections::HashSet::new();
+        if let Some(self_idx) = self_node {
+            visited.insert(self_idx);
+        }
+        let mut queue = std::collections::VecDeque::new();
+        let mut reached = Vec::new();
+
+        if let Some(pkg) = project_pkg_override {
+            for map in [
+                &pkg.dependencies,
+                &pkg.dev_dependencies,
+                &pkg.optional_dependencies,
+                &pkg.peer_dependencies,
+            ] {
+                for (dep_name, raw_spec) in map {
+                    if let Some(idx) = resolve_workspace_node_target(
+                        project_dir,
+                        dep_name,
+                        raw_spec,
+                        &workspace.root_package.catalogs,
+                        &self.node_by_name,
+                        &self.node_by_canon_dir,
+                        &self.node_versions,
+                        0,
+                    ) && visited.insert(idx)
+                    {
+                        reached.push(idx);
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        } else if let Some(self_idx) = self_node {
+            for &idx in self.upstream_runtime_edges[self_idx]
+                .iter()
+                .chain(&self.upstream_dev_edges[self_idx])
+            {
+                if visited.insert(idx) {
+                    reached.push(idx);
+                    queue.push_back(idx);
+                }
+            }
+        } else {
+            return Vec::new();
+        }
+
+        while let Some(current_idx) = queue.pop_front() {
+            for &next_idx in &self.upstream_runtime_edges[current_idx] {
+                if visited.insert(next_idx) {
+                    reached.push(next_idx);
+                    queue.push_back(next_idx);
+                }
+            }
+        }
+
+        reached
+    }
+}
+
+fn workspace_freshness_graph(
+    workspace: &std::sync::Arc<lpm_workspace::Workspace>,
+) -> std::sync::Arc<WorkspaceFreshnessGraph> {
+    crate::workspace_discovery_cache::memoized(workspace, || {
+        Ok::<WorkspaceFreshnessGraph, std::convert::Infallible>(WorkspaceFreshnessGraph::build(
+            workspace,
+        ))
+    })
+    .unwrap_or_else(|e| match e {})
+}
+
+fn range_matches_workspace_node(
+    raw_range: &str,
+    node_idx: usize,
+    node_versions: &[Option<lpm_resolver::NpmVersion>],
+) -> bool {
+    let Some(version) = node_versions.get(node_idx).and_then(Option::as_ref) else {
+        return false;
+    };
+    crate::commands::install::version_satisfies_parsed(version, raw_range)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_workspace_node_target(
+    from_dir: &std::path::Path,
+    dep_name: &str,
+    raw_spec: &str,
+    catalogs: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    node_by_name: &std::collections::HashMap<String, usize>,
+    node_by_canon_dir: &std::collections::HashMap<std::path::PathBuf, usize>,
+    node_versions: &[Option<lpm_resolver::NpmVersion>],
+    depth: u8,
+) -> Option<usize> {
+    if depth > 4 {
+        return None;
+    }
+    let trimmed = raw_spec.trim();
+    if let Some(resolved) = resolve_catalog_spec(trimmed, dep_name, catalogs) {
+        return resolve_workspace_node_target(
+            from_dir,
+            dep_name,
+            resolved,
+            catalogs,
+            node_by_name,
+            node_by_canon_dir,
+            node_versions,
+            depth + 1,
+        );
+    }
+    if let Some(local_rel) = lpm_resolver::specifier::local_file_specifier_path(trimmed)
+        .or_else(|| trimmed.strip_prefix("link:"))
+    {
+        let target = from_dir.join(local_rel);
+        let canon = crate::workspace_discovery_cache::canonicalize_or_original(&target);
+        return node_by_canon_dir.get(&canon).copied();
+    }
+    if let Some(ws_rest) = trimmed.strip_prefix("workspace:") {
+        let (ws_target, ws_range) = parse_workspace_protocol_target(ws_rest, dep_name);
+        if ws_range.starts_with('.') || ws_range.starts_with('/') {
+            let target = from_dir.join(ws_range);
+            let canon = crate::workspace_discovery_cache::canonicalize_or_original(&target);
+            if let Some(&idx) = node_by_canon_dir.get(&canon) {
+                return Some(idx);
+            }
+        }
+        return node_by_name.get(ws_target).copied();
+    }
+    if let Some(rest) = trimmed.strip_prefix("npm:") {
+        let split_at = if let Some(after_at) = rest.strip_prefix('@') {
+            let slash = after_at.find('/')?;
+            let after_name = &after_at[slash + 1..];
+            after_name.find('@').map(|pos| 1 + slash + 1 + pos)
+        } else {
+            rest.find('@')
+        };
+        let (target_name, inner_spec) = match split_at {
+            Some(pos) => (&rest[..pos], rest[pos + 1..].trim()),
+            None => (rest, "*"),
+        };
+        if let Some(ws_rest) = inner_spec.strip_prefix("workspace:") {
+            let (ws_target, _) = parse_workspace_protocol_target(ws_rest, target_name);
+            return node_by_name.get(ws_target).copied();
+        }
+        let &idx = node_by_name.get(target_name)?;
+        return range_matches_workspace_node(inner_spec, idx, node_versions).then_some(idx);
+    }
+    if trimmed.starts_with("git+")
+        || trimmed.starts_with("git:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("jsr:")
+    {
+        return None;
+    }
+    let &idx = node_by_name.get(dep_name)?;
+    range_matches_workspace_node(trimmed, idx, node_versions).then_some(idx)
+}
+
+/// Workspace member (and named workspace root, when depended on) directories
+/// that `project_dir` transitively depends on (excluding `project_dir` itself).
+pub fn upstream_workspace_member_dirs(
+    workspace: &std::sync::Arc<lpm_workspace::Workspace>,
+    project_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let graph = workspace_freshness_graph(workspace);
+    graph
+        .upstream_nodes_for(workspace, project_dir, None)
+        .into_iter()
+        .map(|idx| graph.node_paths[idx].clone())
+        .collect()
+}
+
+fn importer_uses_root_peer_providers(
+    graph: &WorkspaceFreshnessGraph,
+    project_dir: &std::path::Path,
+    project_pkg: Option<&lpm_workspace::PackageJson>,
+    upstream_nodes: &[usize],
+    lock_root_peer_hint: LockRootPeerHint<'_>,
+) -> bool {
+    let project_canon = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if project_canon == graph.canon_root {
+        return false;
+    }
+    if project_pkg.is_some_and(|pkg| !pkg.peer_dependencies.is_empty()) {
+        return true;
+    }
+    if upstream_nodes
+        .iter()
+        .any(|&idx| graph.node_has_peer_deps[idx])
+    {
+        return true;
+    }
+    lock_root_peer_hint.uses_root_peer_providers() == Some(true)
+}
+
+fn collect_importer_workspace_overlay_entries(
+    workspace: &lpm_workspace::Workspace,
+    graph: &WorkspaceFreshnessGraph,
+    project_dir: &std::path::Path,
+    pkg_content: &str,
+    lock_root_peer_hint: LockRootPeerHint<'_>,
+) -> Vec<(std::path::PathBuf, std::sync::Arc<[u8]>)> {
+    let parsed_pkg: Option<lpm_workspace::PackageJson> =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_content)).ok();
+    let upstream_nodes = graph.upstream_nodes_for(workspace, project_dir, parsed_pkg.as_ref());
+    let needs_root_peer_overlay = !graph.keep_root_deps
+        && !upstream_nodes.contains(&WORKSPACE_ROOT_NODE)
+        && importer_uses_root_peer_providers(
+            graph,
+            project_dir,
+            parsed_pkg.as_ref(),
+            &upstream_nodes,
+            lock_root_peer_hint,
+        );
+
+    if upstream_nodes.is_empty() && !needs_root_peer_overlay {
+        return Vec::new();
+    }
+
+    let mut overlays =
+        Vec::with_capacity(upstream_nodes.len() + usize::from(needs_root_peer_overlay));
+    for node_idx in upstream_nodes {
+        if node_idx == WORKSPACE_ROOT_NODE && graph.keep_root_deps {
+            continue;
+        }
+        if let Some(bytes) = graph.overlay_bytes_for_node(node_idx) {
+            overlays.push((graph.node_entry_keys[node_idx].clone(), bytes));
+        }
+    }
+    if needs_root_peer_overlay
+        && let Some(bytes) = graph.overlay_bytes_for_node(WORKSPACE_ROOT_NODE)
+    {
+        overlays.push((graph.node_entry_keys[WORKSPACE_ROOT_NODE].clone(), bytes));
+    }
+
+    overlays
 }
 
 fn nearest_pnpm_workspace_yaml(project_dir: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1187,6 +2152,7 @@ pub fn pnpm_workspace_declares_packages(project_dir: &std::path::Path) -> bool {
 fn push_freshness_file(
     path: std::path::PathBuf,
     canon_root: Option<&std::path::Path>,
+    role: ManifestHashRole,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
     buf: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
 ) {
@@ -1196,10 +2162,13 @@ fn push_freshness_file(
     ) else {
         return;
     };
-    let canon = path.canonicalize().unwrap_or(path);
+    let canon = crate::workspace_discovery_cache::canonicalize_or_original(&path);
     let key = normalize_workspace_freshness_key(canon, canon_root);
     if seen.insert(key.clone()) {
-        buf.push((key, manifest_for_install_hash(&content).into_owned()));
+        buf.push((
+            key,
+            manifest_for_install_hash_with_role(&content, role).into_owned(),
+        ));
     }
 }
 
@@ -1253,7 +2222,7 @@ fn walk_file_link_deps(
             if !meta.is_dir() {
                 continue;
             }
-            let Ok(realpath) = abs.canonicalize() else {
+            let Ok(realpath) = crate::workspace_discovery_cache::canonicalize_cached(&abs) else {
                 continue;
             };
             if !visited.insert(realpath.clone()) {
@@ -1346,12 +2315,16 @@ pub fn compute_project_install_fingerprint(
     store_version: lpm_store::StoreVersion,
 ) -> String {
     let platform = PlatformTuple::current();
-    let file_link_bytes =
-        collect_file_link_manifest_bytes_shared(project_dir, pkg_content, store_version);
-    compute_install_hash_v10(
+    let file_link_input = collect_file_link_manifest_input(
+        project_dir,
         pkg_content,
-        lock_content,
-        file_link_bytes.as_ref(),
+        store_version,
+        LockRootPeerHint::FromContent(lock_content),
+    );
+    compute_install_hash_v10_streamed_with_manifests(
+        pkg_content,
+        |hasher| hasher.update(lock_content.as_bytes()),
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,
@@ -1381,7 +2354,7 @@ pub fn check_install_state_with_parsed_manifest(
         workspace_detected,
         None,
         None,
-        true,
+        !workspace_detected,
     )
 }
 
@@ -1891,12 +2864,16 @@ fn check_recorded_install_state(
     // Local directory source manifests participate in freshness. Empty
     // bytes for projects without local-source deps preserve the common
     // no-local-source path.
-    let file_link_bytes =
-        collect_file_link_manifest_bytes_shared(project_dir, pkg_content, store_version);
-    let current_hash = compute_install_hash_v10(
+    let file_link_input = collect_file_link_manifest_input(
+        project_dir,
         pkg_content,
-        &lock_content,
-        file_link_bytes.as_ref(),
+        store_version,
+        LockRootPeerHint::FromContent(&lock_content),
+    );
+    let current_hash = compute_install_hash_v10_streamed_with_manifests(
+        pkg_content,
+        |hasher| hasher.update(lock_content.as_bytes()),
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,
@@ -9093,21 +10070,9 @@ mod tests {
         );
     }
 
-    // ── audit response (round 6) — workspace-member manifest folding ──
-
-    /// Round-6 contract: a workspace member's package.json is folded
-    /// into the install-hash even when the root manifest doesn't
-    /// reference it via `file:` / `link:`. Pre-fix, an edit to a
-    /// member's manifest left the install-hash unchanged and the
-    /// next install hit the "up to date" fast-exit, missing the new
-    /// transitive `workspace:` ref the round-5 BFS would have
-    /// expanded.
     #[test]
-    fn collect_file_link_manifest_bytes_includes_workspace_members_round6() {
+    fn collect_file_link_manifest_bytes_includes_workspace_members() {
         let dir = TempDir::new().unwrap();
-        // Workspace root with two members. Root deps are empty —
-        // pre-fix, this means `walk_file_link_deps` produces an empty
-        // buffer because the root has no file:/link:.
         let root_pkg = r#"{"name":"root","workspaces":["packages/*"]}"#;
         fs::write(dir.path().join("package.json"), root_pkg).unwrap();
         fs::create_dir_all(dir.path().join("packages/foo")).unwrap();
@@ -9130,7 +10095,7 @@ mod tests {
         );
         assert!(
             !bytes_initial.is_empty(),
-            "round-6 fix: workspace member manifests must contribute to the install-hash buffer \
+            "workspace member manifests must contribute to the install-hash buffer \
              even when no file:/link: dep is declared at the root",
         );
         // Both members must be referenced (their manifest contents
@@ -9145,23 +10110,39 @@ mod tests {
             "bar's manifest content must be in buffer: {s}"
         );
 
-        // Edit foo's manifest to add a transitive `workspace:` dep.
-        // This is the auditor's HIGH 1 repro at the unit level —
-        // the buffer must change so the install-hash invalidates.
+        // Changing a member's own dependencies does not change the shared
+        // workspace snapshot seen by unrelated importers (each member covers
+        // its own dependencies in its own install hash).
         fs::write(
             dir.path().join("packages/foo/package.json"),
             r#"{"name":"foo","version":"1.0.0","dependencies":{"bar":"workspace:*"}}"#,
         )
         .unwrap();
-        let bytes_after = collect_file_link_manifest_bytes(
+        let bytes_after_dep_edit = collect_file_link_manifest_bytes(
+            dir.path(),
+            root_pkg,
+            lpm_store::StoreVersion::from_env(),
+        );
+        assert_eq!(
+            bytes_initial, bytes_after_dep_edit,
+            "editing an unrelated member's own dependencies must not invalidate other importers",
+        );
+
+        // Editing a cross-importer-visible field (such as peerDependencies)
+        // must still change the shared workspace snapshot.
+        fs::write(
+            dir.path().join("packages/foo/package.json"),
+            r#"{"name":"foo","version":"1.0.0","peerDependencies":{"react":"^18.0.0"}}"#,
+        )
+        .unwrap();
+        let bytes_after_peer_edit = collect_file_link_manifest_bytes(
             dir.path(),
             root_pkg,
             lpm_store::StoreVersion::from_env(),
         );
         assert_ne!(
-            bytes_initial, bytes_after,
-            "round-6 fix: editing a workspace member's package.json must change the manifest \
-             buffer so the install-hash invalidates",
+            bytes_initial, bytes_after_peer_edit,
+            "editing a workspace member's peerDependencies must invalidate the workspace snapshot",
         );
     }
 
@@ -11791,6 +12772,513 @@ mod tests {
         assert!(
             !package_import_method_current(&legacy, p),
             "legacy install-hash without im: must invalidate when copy is active"
+        );
+    }
+
+    #[test]
+    fn manifest_for_install_hash_ignores_display_metadata_version_and_release_age_exclude() {
+        let base = br#"{"name":"app","version":"1.0.0","description":"before","dependencies":{"ms":"2.1.2"}}"#;
+        let bumped = br#"{"name":"app","version":"1.0.1","description":"after","keywords":["a"],"lpm":{"minimumReleaseAgeExclude":["ms"]},"dependencies":{"ms":"2.1.2"}}"#;
+        assert_eq!(
+            manifest_for_install_hash(base),
+            manifest_for_install_hash(bumped)
+        );
+        // Local folder role still preserves version.
+        assert_ne!(
+            manifest_for_install_hash_with_role(base, ManifestHashRole::LocalFolder),
+            manifest_for_install_hash_with_role(bumped, ManifestHashRole::LocalFolder)
+        );
+    }
+
+    #[test]
+    fn workspace_freshness_keeps_member_version_only_when_referenced_by_version_sensitive_spec() {
+        let dir = TempDir::new().unwrap();
+        let root_pkg = r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#;
+        fs::write(dir.path().join("package.json"), root_pkg).unwrap();
+        fs::create_dir_all(dir.path().join("packages/core")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/web")).unwrap();
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/web/package.json"),
+            r#"{"name":"@ws/web","version":"1.0.0","dependencies":{"@ws/core":"workspace:*"}}"#,
+        )
+        .unwrap();
+
+        let store = lpm_store::StoreVersion::from_env();
+        let before_ws_star =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), root_pkg, store);
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let after_ws_star =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), root_pkg, store);
+        assert_eq!(
+            before_ws_star, after_ws_star,
+            "workspace:* does not depend on member version"
+        );
+
+        // Switch web to a version-sensitive range (`^1.0.0`).
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/web/package.json"),
+            r#"{"name":"@ws/web","version":"1.0.0","dependencies":{"@ws/core":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let before_range =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), root_pkg, store);
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let after_range =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), root_pkg, store);
+        assert_ne!(
+            before_range, after_range,
+            "version-sensitive range must invalidate dependents when member version changes"
+        );
+    }
+
+    #[test]
+    fn members_turn_stale_when_a_root_dependency_used_by_an_override_reference_changes() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        let app_pkg = r#"{"name":"@ws/app","version":"1.0.0"}"#;
+        fs::write(dir.path().join("packages/app/package.json"), app_pkg).unwrap();
+
+        // Without a `$` override reference, changing root deps does not change member snapshot.
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"ms":"2.1.2"}}"#,
+        )
+        .unwrap();
+        let before_plain =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"ms":"2.1.3"}}"#,
+        )
+        .unwrap();
+        let after_plain =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        assert_eq!(
+            before_plain, after_plain,
+            "root dependency edit without $ override reference must not invalidate members"
+        );
+
+        // With a `$` override reference, changing root deps MUST invalidate members.
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"ms":"2.1.2"},"overrides":{"ms":"$ms"}}"#,
+        )
+        .unwrap();
+        let before_ref =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"ms":"2.1.3"},"overrides":{"ms":"$ms"}}"#,
+        )
+        .unwrap();
+        let after_ref =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        assert_ne!(
+            before_ref, after_ref,
+            "root dependency edit referenced by $ override must invalidate members"
+        );
+    }
+
+    #[test]
+    fn upstream_member_runtime_dep_edit_invalidates_dependent_but_not_unrelated_sibling() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("packages/core")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/web")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/other")).unwrap();
+        let web_pkg =
+            r#"{"name":"@ws/web","version":"1.0.0","dependencies":{"@ws/core":"workspace:*"}}"#;
+        let other_pkg = r#"{"name":"@ws/other","version":"1.0.0"}"#;
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"1.0.0","dependencies":{"ms":"2.1.2"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("packages/web/package.json"), web_pkg).unwrap();
+        fs::write(dir.path().join("packages/other/package.json"), other_pkg).unwrap();
+
+        let web_before =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), web_pkg, store);
+        let other_before =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/other"), other_pkg, store);
+
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"@ws/core","version":"1.0.0","dependencies":{"ms":"2.1.2","lodash":"^4.17.21"}}"#,
+        )
+        .unwrap();
+
+        let web_after =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/web"), web_pkg, store);
+        let other_after =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/other"), other_pkg, store);
+
+        assert_ne!(
+            web_before, web_after,
+            "adding a runtime dep to an upstream workspace member must invalidate dependents"
+        );
+        assert_eq!(
+            other_before, other_after,
+            "editing a member's deps must not invalidate unrelated siblings"
+        );
+    }
+
+    #[test]
+    fn aliased_workspace_catalog_and_named_root_version_bumps_invalidate_dependents() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::create_dir_all(dir.path().join("packages/utils")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/catlib")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+
+        let root_v1 = r#"{"name":"@ws/root-pkg","version":"1.0.0","workspaces":["packages/*"],"catalog":{"@ws/catlib":"^1.0.0"}}"#;
+        let root_v2 = r#"{"name":"@ws/root-pkg","version":"2.0.0","workspaces":["packages/*"],"catalog":{"@ws/catlib":"^1.0.0"}}"#;
+        let app_pkg = r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"my-utils":"workspace:@ws/utils@^1.0.0","@ws/catlib":"catalog:","@ws/root-pkg":"^1.0.0"}}"#;
+        fs::write(dir.path().join("package.json"), root_v1).unwrap();
+        fs::write(
+            dir.path().join("packages/utils/package.json"),
+            r#"{"name":"@ws/utils","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/catlib/package.json"),
+            r#"{"name":"@ws/catlib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("packages/app/package.json"), app_pkg).unwrap();
+
+        let baseline =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+
+        // Aliased workspace range bump:
+        fs::write(
+            dir.path().join("packages/utils/package.json"),
+            r#"{"name":"@ws/utils","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let after_alias =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        assert_ne!(
+            baseline, after_alias,
+            "aliased workspace range must track version"
+        );
+
+        // Catalog-targeted member bump:
+        fs::write(
+            dir.path().join("packages/catlib/package.json"),
+            r#"{"name":"@ws/catlib","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let after_catalog =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        assert_ne!(
+            after_alias, after_catalog,
+            "catalog range to member must track version"
+        );
+
+        // Named workspace root bump:
+        fs::write(dir.path().join("package.json"), root_v2).unwrap();
+        let after_root =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/app"), app_pkg, store);
+        assert_ne!(
+            after_catalog, after_root,
+            "version-sensitive ref to named root must track version"
+        );
+    }
+
+    #[test]
+    fn root_peer_provider_edit_invalidates_member_with_peer_dependency() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::create_dir_all(dir.path().join("packages/ui")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/plain")).unwrap();
+        let ui_pkg =
+            r#"{"name":"@ws/ui","version":"1.0.0","peerDependencies":{"react":"^18.0.0"}}"#;
+        let plain_pkg = r#"{"name":"@ws/plain","version":"1.0.0"}"#;
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"react":"18.2.0"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("packages/ui/package.json"), ui_pkg).unwrap();
+        fs::write(dir.path().join("packages/plain/package.json"), plain_pkg).unwrap();
+
+        let ui_before =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/ui"), ui_pkg, store);
+        let plain_before =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/plain"), plain_pkg, store);
+
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"react":"19.0.0"}}"#,
+        )
+        .unwrap();
+
+        let ui_after =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/ui"), ui_pkg, store);
+        let plain_after =
+            collect_file_link_manifest_bytes(&dir.path().join("packages/plain"), plain_pkg, store);
+
+        assert_ne!(
+            ui_before, ui_after,
+            "root dependency edit must invalidate member that can consume root peer providers"
+        );
+        assert_eq!(
+            plain_before, plain_after,
+            "root dependency edit must not invalidate member with no peer or override link"
+        );
+    }
+
+    #[test]
+    fn upstream_graph_includes_named_root_peer_deps_and_filters_incompatible_sibling_ranges() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::create_dir_all(dir.path().join("packages/core")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/from-root")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/peer-consumer")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/npm-v2-consumer")).unwrap();
+
+        let root_v1 = r#"{"name":"@ws/rootpkg","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"root-dep":"^1.0.0"}}"#;
+        let core_v1 = r#"{"name":"core","version":"1.0.0","dependencies":{"core-dep":"^1.0.0"}}"#;
+        let from_root_pkg = r#"{"name":"@ws/from-root","version":"1.0.0","dependencies":{"@ws/rootpkg":"workspace:*"}}"#;
+        let peer_consumer_pkg = r#"{"name":"@ws/peer-consumer","version":"1.0.0","peerDependencies":{"core":"workspace:*"}}"#;
+        let npm_v2_consumer_pkg =
+            r#"{"name":"@ws/npm-v2","version":"1.0.0","dependencies":{"core":"^2.0.0"}}"#;
+
+        fs::write(dir.path().join("package.json"), root_v1).unwrap();
+        fs::write(dir.path().join("packages/core/package.json"), core_v1).unwrap();
+        fs::write(
+            dir.path().join("packages/from-root/package.json"),
+            from_root_pkg,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/peer-consumer/package.json"),
+            peer_consumer_pkg,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/npm-v2-consumer/package.json"),
+            npm_v2_consumer_pkg,
+        )
+        .unwrap();
+
+        let ws = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(dir.path())
+                .unwrap()
+                .expect("workspace"),
+        );
+        let peer_upstream =
+            upstream_workspace_member_dirs(&ws, &dir.path().join("packages/peer-consumer"));
+        assert!(
+            peer_upstream
+                .iter()
+                .any(|p| lpm_workspace::is_same_directory(p, &dir.path().join("packages/core"))),
+            "peerDependencies workspace:* must include @ws/core as upstream: {peer_upstream:?}"
+        );
+        let npm_v2_upstream =
+            upstream_workspace_member_dirs(&ws, &dir.path().join("packages/npm-v2-consumer"));
+        assert!(
+            npm_v2_upstream.is_empty(),
+            "incompatible range core@^2.0.0 against local core@1.0.0 must NOT include sibling as upstream: {npm_v2_upstream:?}"
+        );
+
+        let from_root_before = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/from-root"),
+            from_root_pkg,
+            store,
+        );
+        let peer_before = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/peer-consumer"),
+            peer_consumer_pkg,
+            store,
+        );
+        let npm_v2_before = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/npm-v2-consumer"),
+            npm_v2_consumer_pkg,
+            store,
+        );
+
+        // Edit named workspace root's runtime deps -> from-root must invalidate.
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"@ws/rootpkg","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"root-dep":"^1.0.0","extra-root":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let from_root_after = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/from-root"),
+            from_root_pkg,
+            store,
+        );
+        assert_ne!(
+            from_root_before, from_root_after,
+            "member depending on named workspace root via workspace:* must track root runtime dep edits"
+        );
+
+        // Edit core@1.0.0's runtime deps -> peer-consumer must invalidate, npm-v2-consumer must NOT.
+        fs::write(
+            dir.path().join("packages/core/package.json"),
+            r#"{"name":"core","version":"1.0.0","dependencies":{"core-dep":"^1.0.0","added":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let peer_after = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/peer-consumer"),
+            peer_consumer_pkg,
+            store,
+        );
+        let npm_v2_after = collect_file_link_manifest_bytes(
+            &dir.path().join("packages/npm-v2-consumer"),
+            npm_v2_consumer_pkg,
+            store,
+        );
+        assert_ne!(
+            peer_before, peer_after,
+            "member declaring peerDependencies workspace:* on core must track core runtime dep edits"
+        );
+        assert_eq!(
+            npm_v2_before, npm_v2_after,
+            "member depending on incompatible core@^2.0.0 must NOT be invalidated by local core@1.0.0 edits"
+        );
+
+        // Unversioned sibling (`*` with missing version) and prerelease sibling
+        // (`*` / `latest` with `1.0.0-beta.1` / `0.0.0-development`) must match
+        // using the installer's exact `workspace_version` + `version_satisfies` rules.
+        fs::create_dir_all(dir.path().join("packages/unversioned")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/beta-lib")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/dev-lib")).unwrap();
+        fs::create_dir_all(dir.path().join("packages/wildcard-consumer")).unwrap();
+        fs::write(
+            dir.path().join("packages/unversioned/package.json"),
+            r#"{"name":"@ws/unversioned","dependencies":{"u-dep":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/beta-lib/package.json"),
+            r#"{"name":"@ws/beta-lib","version":"1.0.0-beta.1","dependencies":{"b-dep":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/dev-lib/package.json"),
+            r#"{"name":"@ws/dev-lib","version":"0.0.0-development","dependencies":{"d-dep":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("packages/wildcard-consumer/package.json"),
+            r#"{"name":"@ws/wildcard-consumer","version":"1.0.0","dependencies":{"@ws/unversioned":"*","@ws/beta-lib":"*","@ws/dev-lib":"latest"}}"#,
+        )
+        .unwrap();
+        let ws2 = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(dir.path())
+                .unwrap()
+                .expect("workspace"),
+        );
+        let wildcard_upstream =
+            upstream_workspace_member_dirs(&ws2, &dir.path().join("packages/wildcard-consumer"));
+        for expected in [
+            "packages/unversioned",
+            "packages/beta-lib",
+            "packages/dev-lib",
+        ] {
+            assert!(
+                wildcard_upstream
+                    .iter()
+                    .any(|p| lpm_workspace::is_same_directory(p, &dir.path().join(expected))),
+                "wildcard/latest spec must recognize {expected} as upstream: {wildcard_upstream:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_freshness_streams_identically_and_canonicalizes_members_once() {
+        let dir = TempDir::new().unwrap();
+        let store = lpm_store::StoreVersion::from_env();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-perf","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("packages/shared")).unwrap();
+        fs::write(
+            dir.path().join("packages/shared/package.json"),
+            r#"{"name":"@ws/shared","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let member_count = 20usize;
+        let mut member_dirs = Vec::with_capacity(member_count);
+        for i in 0..member_count {
+            let mdir = dir.path().join(format!("packages/m{i:02}"));
+            fs::create_dir_all(&mdir).unwrap();
+            let pkg = format!(
+                r#"{{"name":"@ws/m{i:02}","version":"1.0.0","dependencies":{{"@ws/shared":"workspace:*"}}}}"#
+            );
+            fs::write(mdir.join("package.json"), &pkg).unwrap();
+            member_dirs.push((mdir, pkg));
+        }
+
+        let ws = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(dir.path())
+                .unwrap()
+                .expect("workspace"),
+        );
+        let cache = std::sync::Arc::new(
+            crate::workspace_discovery_cache::WorkspaceFreshnessCache::default(),
+        );
+        crate::workspace_discovery_cache::with_discovery(
+            std::sync::Arc::clone(&ws),
+            std::sync::Arc::clone(&cache),
+            || {
+                for (mdir, pkg) in &member_dirs {
+                    let input = collect_file_link_manifest_input(
+                        mdir,
+                        pkg,
+                        store,
+                        LockRootPeerHint::Known(false),
+                    );
+                    let mut streamed = Sha256::new();
+                    input.feed_to_hasher(&mut streamed);
+                    let materialized = input.into_bytes();
+                    let mut direct = Sha256::new();
+                    direct.update(materialized.as_ref());
+                    assert_eq!(
+                        streamed.finalize(),
+                        direct.finalize(),
+                        "streamed overlay hash must match materialized bytes bit-for-bit"
+                    );
+                }
+            },
+        );
+        // 1 root + 1 root package.json + 21 members = 23 distinct paths; with
+        // memoized WorkspaceFreshnessGraph and canonicalize_cached, total
+        // syscalls stay O(N), well below O(N^2) = 441.
+        let calls = cache.canonicalize_call_count();
+        assert!(
+            calls <= member_count * 2 + 10,
+            "workspace freshness must canonicalize each path O(1) times across all importers, got {calls} calls for {member_count} members"
         );
     }
 }

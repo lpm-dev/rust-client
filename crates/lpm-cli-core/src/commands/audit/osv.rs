@@ -1084,7 +1084,9 @@ fn evaluate_affected_ranges(
                 evaluation_error = Some("OSV affected range is missing its type".to_string());
                 continue;
             };
-            if !range_type.eq_ignore_ascii_case("semver") {
+            if !range_type.eq_ignore_ascii_case("semver")
+                && !range_type.eq_ignore_ascii_case("ecosystem")
+            {
                 evaluation_error = Some(format!(
                     "unsupported OSV affected range type '{range_type}'"
                 ));
@@ -1094,9 +1096,14 @@ fn evaluate_affected_ranges(
                 evaluation_error = Some("OSV semver range has no events".to_string());
                 continue;
             }
-            evaluated = true;
-            if osv_range_affects_version(range, &candidate)? {
-                return Ok(Some(true));
+            match osv_range_affects_version(range, &candidate) {
+                Ok(true) => return Ok(Some(true)),
+                Ok(false) => {
+                    evaluated = true;
+                }
+                Err(reason) => {
+                    evaluation_error = Some(reason);
+                }
             }
         }
     }
@@ -1162,8 +1169,41 @@ fn osv_range_affects_version(
 }
 
 fn parse_osv_event_version(version: &str) -> Result<Version, String> {
-    Version::parse(version)
-        .map_err(|error| format!("invalid semver '{version}' in OSV affected range: {error}"))
+    if let Ok(parsed) = Version::parse(version) {
+        return Ok(parsed);
+    }
+    if let Some(padded) = pad_partial_semver_core(version)
+        && let Ok(parsed) = Version::parse(&padded)
+    {
+        return Ok(parsed);
+    }
+    Err(format!("invalid semver '{version}' in OSV affected range"))
+}
+
+fn pad_partial_semver_core(version: &str) -> Option<String> {
+    let (before_build, build) = match version.find('+') {
+        Some(idx) => (&version[..idx], &version[idx..]),
+        None => (version, ""),
+    };
+    let (core, prerelease) = match before_build.find('-') {
+        Some(idx) => (&before_build[..idx], &before_build[idx..]),
+        None => (before_build, ""),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?;
+    let minor = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let is_numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !is_numeric(major) {
+        return None;
+    }
+    match minor {
+        None => Some(format!("{major}.0.0{prerelease}{build}")),
+        Some(minor) if is_numeric(minor) => Some(format!("{major}.{minor}.0{prerelease}{build}")),
+        Some(_) => None,
+    }
 }
 
 /// Extract the severity label from an OSV vulnerability, preferring
@@ -1294,6 +1334,85 @@ mod tests {
             evaluate_affected_ranges(&vulnerability.affected, "vuln-pkg", "1.0.1"),
             Ok(Some(false))
         );
+    }
+
+    #[test]
+    fn ecosystem_range_with_partial_version_boundaries_evaluates_correctly() {
+        let vulnerability: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-ecosystem-partial",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "next"},
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [{"introduced": "13.0"}, {"fixed": "14.2.30"}]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_affected_ranges(&vulnerability.affected, "next", "12.9.9"),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&vulnerability.affected, "next", "13.0.0"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&vulnerability.affected, "next", "14.1.0"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&vulnerability.affected, "next", "14.2.30"),
+            Ok(Some(false))
+        );
+
+        let prerelease_vuln: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-ecosystem-pre",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "pkg"},
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [{"introduced": "13.0-rc.1"}, {"fixed": "14"}]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_affected_ranges(&prerelease_vuln.affected, "pkg", "13.0.0-alpha.1"),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&prerelease_vuln.affected, "pkg", "13.0.0-rc.1"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&prerelease_vuln.affected, "pkg", "13.9.9"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            evaluate_affected_ranges(&prerelease_vuln.affected, "pkg", "14.0.0"),
+            Ok(Some(false))
+        );
+    }
+
+    #[test]
+    fn bad_range_boundary_does_not_prevent_later_range_from_proving_affected() {
+        let vulnerability: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-mixed-ranges",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "pkg"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "not-a-ver"}, {"fixed": "2.0.0"}]},
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.5.0"}]}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_affected_ranges(&vulnerability.affected, "pkg", "1.2.0"),
+            Ok(Some(true))
+        );
+        assert!(evaluate_affected_ranges(&vulnerability.affected, "pkg", "1.5.0").is_err());
     }
 
     #[test]

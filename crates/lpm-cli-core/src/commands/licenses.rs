@@ -10,7 +10,7 @@ use crate::install_ui;
 use clap::ValueEnum;
 use lpm_common::LpmError;
 use lpm_lockfile::{ImporterScope, ImporterSet, LockedPackage, Lockfile};
-use lpm_security::behavioral::manifest::license_expression_is_copyleft;
+use lpm_security::license::licenses_are_copyleft as shared_licenses_are_copyleft;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -759,9 +759,7 @@ fn license_expression(metadata: &ManifestMetadata) -> String {
 }
 
 fn licenses_are_copyleft(licenses: &[String]) -> bool {
-    licenses
-        .iter()
-        .any(|license| license_expression_is_copyleft(license))
+    shared_licenses_are_copyleft(licenses)
 }
 
 fn license_is_missing(licenses: &[String]) -> bool {

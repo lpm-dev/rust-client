@@ -1262,3 +1262,192 @@ async fn same_second_before_cutoff_error_reports_subsecond_publish_timestamp() {
         "expected subsecond cutoff timestamp in diagnostic, got:\n{combined}"
     );
 }
+
+#[tokio::test]
+async fn ci_before_fetches_missing_publish_times_without_changing_the_lockfile() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "ci-hydrate-old",
+        &[(
+            "1.0.0",
+            Some("2025-06-01T00:00:00.000Z"),
+            serde_json::json!({}),
+        )],
+        "2025-06-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ci-hydrate-app","version":"1.0.0","dependencies":{"ci-hydrate-old":"1.0.0"}}"#,
+    );
+    // Ordinary install does not write incidental `registry-published-at` into lpm.lock.
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run ordinary lpm install");
+    assert_ok(&install, "ordinary install");
+    let lockfile_bytes = std::fs::read(project.path().join("lpm.lock")).unwrap();
+    let lockfile_text = String::from_utf8_lossy(&lockfile_bytes);
+    assert!(
+        !lockfile_text.contains("registry-published-at"),
+        "ordinary install must not write incidental publish times into lpm.lock:\n{lockfile_text}"
+    );
+
+    // Clear cache so hydration actually fetches the publish time on demand.
+    let metadata_cache = project.cache_dir().join("metadata");
+    if metadata_cache.exists() {
+        std::fs::remove_dir_all(&metadata_cache).unwrap();
+    }
+
+    // `lpm ci --before 2026-01-01` hydrates the missing publish time in memory, succeeds, and does not touch lpm.lock.
+    let ci_pass = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm ci --before 2026-01-01");
+    assert_ok(&ci_pass, "lpm ci --before 2026-01-01");
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile_bytes,
+        "lpm ci --before must never rewrite the frozen lockfile"
+    );
+
+    // `lpm ci --before 2025-01-01` rejects the hydrated 2025-06-01 package and still does not touch lpm.lock.
+    let ci_fail = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--before",
+            "2025-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm ci --before 2025-01-01");
+    assert!(
+        !ci_fail.status.success(),
+        "lpm ci --before must reject a hydrated package published after the cutoff"
+    );
+    assert_eq!(
+        std::fs::read(project.path().join("lpm.lock")).unwrap(),
+        lockfile_bytes,
+        "failed lpm ci --before must not rewrite the frozen lockfile"
+    );
+}
+
+#[tokio::test]
+async fn ci_before_sends_no_requests_when_every_time_is_recorded() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "ci-recorded-pkg",
+        &[(
+            "1.0.0",
+            Some("2025-06-01T00:00:00.000Z"),
+            serde_json::json!({}),
+        )],
+        "2025-06-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ci-recorded-app","version":"1.0.0","dependencies":{"ci-recorded-pkg":"1.0.0"}}"#,
+    );
+    // Policy install records registry-published-at in lpm.lock.
+    let install = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run policy install");
+    assert_ok(&install, "policy install");
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("registry-published-at"),
+        "install --before must record registry-published-at"
+    );
+
+    let before_count = mock.server().received_requests().await.unwrap().len();
+    let ci_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--before",
+            "2026-01-01",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run lpm ci --before with recorded times");
+    assert_ok(&ci_out, "lpm ci --before with recorded times");
+
+    let after = mock.server().received_requests().await.unwrap();
+    let metadata_requests: Vec<_> = after[before_count..]
+        .iter()
+        .filter(|req| req.url.path() == "/ci-recorded-pkg")
+        .collect();
+    assert!(
+        metadata_requests.is_empty(),
+        "lpm ci --before must send zero packument requests when every publish time is recorded: {metadata_requests:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lockfile_does_not_depend_on_cached_publish_times() {
+    let mock = MockRegistry::start().await;
+    mount_timed_npm_package(
+        &mock,
+        "det-lock-pkg",
+        &[(
+            "1.0.0",
+            Some("2025-06-01T00:00:00.000Z"),
+            serde_json::json!({}),
+        )],
+        "2025-06-01T00:00:00.000Z",
+    )
+    .await;
+
+    let project_a = TempProject::empty(
+        r#"{"name":"det-app","version":"1.0.0","dependencies":{"det-lock-pkg":"1.0.0"}}"#,
+    );
+    let out_a = lpm_with_registry(&project_a, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert_ok(&out_a, "cold ordinary install");
+    let lock_a = project_a.read_file("lpm.lock");
+
+    // Warm the metadata cache via an explicit --before resolve in the same HOME, then reinstall fresh.
+    let project_b = TempProject::empty(
+        r#"{"name":"det-app","version":"1.0.0","dependencies":{"det-lock-pkg":"1.0.0"}}"#,
+    );
+    let warm = lpm_with_registry(&project_b, &mock.url())
+        .args(["resolve", "det-lock-pkg@1.0.0", "--before", "2026-01-01"])
+        .output()
+        .unwrap();
+    assert_ok(&warm, "warm cache via resolve --before");
+    let out_b = lpm_with_registry(&project_b, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert_ok(&out_b, "warm ordinary install");
+    let lock_b = project_b.read_file("lpm.lock");
+
+    assert!(
+        !lock_a.contains("registry-published-at") && !lock_b.contains("registry-published-at"),
+        "ordinary installs must not record incidental publish times"
+    );
+    assert_eq!(
+        lock_a, lock_b,
+        "cold and warm ordinary installs must emit identical lpm.lock files"
+    );
+}

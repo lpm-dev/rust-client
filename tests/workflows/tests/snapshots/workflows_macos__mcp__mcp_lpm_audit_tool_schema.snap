@@ -1,0 +1,50 @@
+---
+source: tests/workflows/tests/harnesses/../mcp.rs
+expression: "audit_tool[\"inputSchema\"]"
+---
+{
+  "type": "object",
+  "properties": {
+    "projectPath": {
+      "type": "string",
+      "description": "Absolute path of the project's directory, which holds its package.json or Package.swift."
+    },
+    "detail": {
+      "type": "string",
+      "enum": [
+        "summary",
+        "full"
+      ],
+      "description": "Report detail level: \"summary\" (default) keeps all vulnerabilities, counts, coverage, and non-capability issues while collapsing capabilities by rule; \"full\" returns the full CLI JSON report."
+    },
+    "failOn": {
+      "type": "string",
+      "enum": [
+        "vuln",
+        "behavior",
+        "all"
+      ],
+      "description": "Optional `--fail-on` policy passed to `lpm audit` (e.g., \"vuln\" skips source scanning and only checks vulnerabilities)."
+    },
+    "level": {
+      "type": "string",
+      "enum": [
+        "info",
+        "low",
+        "moderate",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "description": "Optional minimum severity (`--level`) for reported findings."
+    },
+    "query": {
+      "type": "string",
+      "description": "Optional `lpm query` selector (`--query`) restricting which installed packages are audited."
+    }
+  },
+  "required": [
+    "projectPath"
+  ],
+  "additionalProperties": false
+}

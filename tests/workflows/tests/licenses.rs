@@ -870,3 +870,116 @@ fn package_for_version<'a>(
             && package["version"] == serde_json::json!(version)
     })
 }
+
+#[test]
+fn legacy_license_arrays_and_copyleft_expressions_agree_across_licenses_and_query() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "license-agreement-app",
+            "version": "1.0.0",
+            "license": "MIT",
+            "dependencies": {
+                "legacy-array-pkg": "1.0.0",
+                "dual-permissive-pkg": "1.0.0",
+                "epl-pkg": "1.0.0",
+                "unrecognized-or-pkg": "1.0.0"
+            }
+        }"#,
+    );
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    for name in [
+        "legacy-array-pkg",
+        "dual-permissive-pkg",
+        "epl-pkg",
+        "unrecognized-or-pkg",
+    ] {
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            ..Default::default()
+        });
+    }
+    support::finalize_exact_lockfile_fixture(
+        &mut lockfile,
+        &[
+            ("legacy-array-pkg", "legacy-array-pkg", "1.0.0"),
+            ("dual-permissive-pkg", "dual-permissive-pkg", "1.0.0"),
+            ("epl-pkg", "epl-pkg", "1.0.0"),
+            ("unrecognized-or-pkg", "unrecognized-or-pkg", "1.0.0"),
+        ],
+    );
+    lockfile
+        .write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .expect("write lockfile");
+
+    project.write_file(
+        "node_modules/legacy-array-pkg/package.json",
+        r#"{"name":"legacy-array-pkg","version":"1.0.0","licenses":[{"type":"MIT"},{"type":"GPL-3.0-only"}]}"#,
+    );
+    project.write_file(
+        "node_modules/dual-permissive-pkg/package.json",
+        r#"{"name":"dual-permissive-pkg","version":"1.0.0","license":"MIT OR GPL-3.0-or-later"}"#,
+    );
+    project.write_file(
+        "node_modules/epl-pkg/package.json",
+        r#"{"name":"epl-pkg","version":"1.0.0","license":"EPL-2.0"}"#,
+    );
+    project.write_file(
+        "node_modules/unrecognized-or-pkg/package.json",
+        r#"{"name":"unrecognized-or-pkg","version":"1.0.0","license":"GPL-3.0-only OR Commercial"}"#,
+    );
+
+    let licenses_out = lpm(&project)
+        .args(["licenses", "--json"])
+        .output()
+        .expect("run lpm licenses --json");
+    assert!(
+        licenses_out.status.success(),
+        "lpm licenses --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&licenses_out.stdout),
+        String::from_utf8_lossy(&licenses_out.stderr)
+    );
+    let licenses_json: serde_json::Value = serde_json::from_slice(&licenses_out.stdout).unwrap();
+    let mut licenses_copyleft: Vec<String> = licenses_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|pkg| pkg["copyleft"] == serde_json::json!(true))
+        .filter_map(|pkg| pkg["name"].as_str().map(str::to_owned))
+        .collect();
+    licenses_copyleft.sort();
+    assert_eq!(
+        licenses_copyleft,
+        vec!["epl-pkg", "legacy-array-pkg", "unrecognized-or-pkg"],
+        "licenses copyleft set mismatch: {licenses_json:#}"
+    );
+    assert_eq!(
+        package_for_version(&licenses_json, "legacy-array-pkg", "1.0.0")
+            .and_then(|pkg| pkg["license_expression"].as_str()),
+        Some("GPL-3.0-only AND MIT")
+    );
+
+    let query_out = lpm(&project)
+        .args(["--json", "query", ":copyleft"])
+        .output()
+        .expect("run lpm query :copyleft --json");
+    assert!(
+        query_out.status.success(),
+        "lpm query :copyleft failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&query_out.stdout),
+        String::from_utf8_lossy(&query_out.stderr)
+    );
+    let query_json: serde_json::Value = serde_json::from_slice(&query_out.stdout).unwrap();
+    let mut query_copyleft: Vec<String> = query_json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|pkg| pkg["name"].as_str().map(str::to_owned))
+        .collect();
+    query_copyleft.sort();
+    assert_eq!(
+        query_copyleft, licenses_copyleft,
+        "query :copyleft must agree with lpm licenses: {query_json:#}"
+    );
+}

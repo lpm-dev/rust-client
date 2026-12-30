@@ -109,21 +109,22 @@ fn write_post_install_hash_for_workspace_projection(
     )
     .map(|(pkg, _)| pkg)
     .unwrap_or_default();
-    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+    let file_link_input = crate::install_state::collect_installed_file_link_manifest_input(
         project_dir,
         &pkg,
         lpm_store::StoreVersion::from_env(),
+        crate::install_state::LockRootPeerHint::Known(projection.uses_root_peer_providers),
     );
     let platform = lpm_store::v2::PlatformTuple::current();
     let mut stream_err: Option<lpm_lockfile::LockfileError> = None;
-    let hash = crate::install_state::compute_install_hash_v10_streamed(
+    let hash = crate::install_state::compute_install_hash_v10_streamed_with_manifests(
         &pkg,
         |hasher| {
             if let Err(err) = (projection.stream_projection)(hasher) {
                 stream_err = Some(err);
             }
         },
-        file_link_bytes.as_ref(),
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,
@@ -404,16 +405,20 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_stamp,
         ))
     });
-    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+    let file_link_input = crate::install_state::collect_installed_file_link_manifest_input(
         project_dir,
         &pkg,
         lpm_store::StoreVersion::from_env(),
+        crate::install_state::LockRootPeerHint::FromContent(&lock.content),
     );
     let platform = lpm_store::v2::PlatformTuple::current();
-    let hash = crate::install_state::compute_install_hash_v10(
+    let hash = crate::install_state::compute_install_hash_v10_streamed_with_manifests(
         &pkg,
-        &lock.content,
-        file_link_bytes.as_ref(),
+        |hasher| {
+            use sha2::Digest as _;
+            hasher.update(lock.content.as_bytes());
+        },
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,

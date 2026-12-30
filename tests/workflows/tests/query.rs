@@ -1799,3 +1799,205 @@ async fn query_trusts_the_npmrc_cafile_of_the_lpm_registry_it_reads() {
         String::from_utf8_lossy(&human.stderr)
     );
 }
+
+#[test]
+fn mermaid_styles_each_matched_node_separately() {
+    let project = TempProject::empty(
+        r#"{"name":"mermaid-app","version":"1.0.0","dependencies":{"eval-a":"1.0.0","eval-b":"1.0.0","clean-c":"1.0.0"}}"#,
+    );
+    seed_pkg_with_source(&project, "eval-a", "1.0.0", SRC_EVAL);
+    seed_pkg_with_source(&project, "eval-b", "1.0.0", SRC_EVAL);
+    seed_pkg_with_source(&project, "clean-c", "1.0.0", SRC_CLEAN);
+
+    let output = lpm(&project)
+        .args(["query", ":eval", "--format", "mermaid"])
+        .output()
+        .expect("run lpm query --format mermaid");
+    assert!(
+        output.status.success(),
+        "mermaid query failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let style_lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("style "))
+        .collect();
+    assert_eq!(
+        style_lines.len(),
+        2,
+        "each matched node must have its own Mermaid style line:\n{stdout}"
+    );
+    for line in &style_lines {
+        let target = line
+            .strip_prefix("style ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(
+            !target.contains(','),
+            "Mermaid style directive must not join multiple node IDs with commas: {line}"
+        );
+    }
+}
+
+#[test]
+fn size_selector_accepts_binary_unit_names() {
+    let project = TempProject::empty(
+        r#"{"name":"size-units","version":"1.0.0","dependencies":{"big-pkg":"1.0.0","small-pkg":"1.0.0"}}"#,
+    );
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "big-pkg".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        unpacked_size: std::num::NonZeroU64::new(2 * 1024 * 1024),
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "small-pkg".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        unpacked_size: std::num::NonZeroU64::new(512),
+        ..Default::default()
+    });
+    support::finalize_exact_lockfile_fixture(
+        &mut lockfile,
+        &[
+            ("big-pkg", "big-pkg", "1.0.0"),
+            ("small-pkg", "small-pkg", "1.0.0"),
+        ],
+    );
+    lockfile
+        .write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .expect("write lockfile");
+
+    let output = lpm(&project)
+        .args(["--json", "query", ":size(>1MiB)", "--from-lockfile"])
+        .output()
+        .expect("run lpm query :size(>1MiB)");
+    assert!(
+        output.status.success(),
+        "binary unit size query failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<&str> = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["big-pkg"], "{report:#}");
+}
+
+#[tokio::test]
+async fn query_age_hydrates_missing_publish_times_without_leaking_private_names() {
+    let mock = MockRegistry::start().await;
+    let recent_ts = (lpm_common::Timestamp::now() - lpm_common::timestamp::Duration::days(2))
+        .to_rfc3339_milliseconds();
+    let tarball = support::mock_registry::make_tarball("public-recent", "1.0.0");
+    let mut packument = mock.package_metadata("public-recent", "1.0.0", &tarball);
+    packument["time"] = serde_json::json!({
+        "created": recent_ts,
+        "modified": recent_ts,
+        "1.0.0": recent_ts,
+    });
+    Mock::given(method("GET"))
+        .and(path("/public-recent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&packument))
+        .mount(mock.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "age-query-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "public-recent": "1.0.0",
+                "@corp/private-secret": "1.0.0"
+            }
+        }"#,
+    );
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "public-recent".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://registry.npmjs.org".to_string()),
+        ..Default::default()
+    });
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        name: "@corp/private-secret".to_string(),
+        version: "1.0.0".to_string(),
+        source: Some("registry+https://npm.internal.corp.example".to_string()),
+        ..Default::default()
+    });
+    support::finalize_exact_lockfile_fixture(
+        &mut lockfile,
+        &[
+            ("public-recent", "public-recent", "1.0.0"),
+            ("@corp/private-secret", "@corp/private-secret", "1.0.0"),
+        ],
+    );
+    lockfile
+        .write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .expect("write lockfile");
+    seed_pkg_with_source(&project, "public-recent", "1.0.0", SRC_CLEAN);
+    seed_pkg_with_source(&project, "@corp/private-secret", "1.0.0", SRC_CLEAN);
+
+    // Offline `--from-lockfile` sends zero requests and leaves both undecided.
+    let offline = support::lpm_with_registry(&project, &mock.url())
+        .args(["--json", "query", ":age(<30d)", "--from-lockfile"])
+        .output()
+        .expect("run offline query :age(<30d)");
+    assert!(
+        offline.status.success(),
+        "offline query failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&offline.stdout),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let offline_json: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(offline_json["count"], 0, "{offline_json:#}");
+    assert_eq!(offline_json["undecided"], 2, "{offline_json:#}");
+    assert!(
+        mock.server().received_requests().await.unwrap().is_empty(),
+        "--from-lockfile must not make network requests"
+    );
+
+    // Online query hydrates public-recent on demand and never leaks @corp/private-secret.
+    let online = support::lpm_with_registry(&project, &mock.url())
+        .args(["--json", "query", ":age(<30d)", "--explain"])
+        .output()
+        .expect("run online query :age(<30d)");
+    assert!(
+        online.status.success(),
+        "online query failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&online.stdout),
+        String::from_utf8_lossy(&online.stderr)
+    );
+    let online_json: serde_json::Value = serde_json::from_slice(&online.stdout).unwrap();
+    assert_eq!(online_json["count"], 1, "{online_json:#}");
+    assert_eq!(
+        online_json["packages"][0]["name"], "public-recent",
+        "{online_json:#}"
+    );
+    assert_eq!(online_json["undecided"], 1, "{online_json:#}");
+
+    let received = mock.server().received_requests().await.unwrap();
+    assert!(
+        received
+            .iter()
+            .any(|req| req.url.path() == "/public-recent"),
+        "expected hydration request for public-recent"
+    );
+    assert!(
+        received
+            .iter()
+            .all(|req| !req.url.path().contains("private-secret")),
+        "private package name must never be sent to the npm registry: {received:#?}"
+    );
+}

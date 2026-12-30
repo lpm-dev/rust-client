@@ -497,7 +497,7 @@ impl SizeComparison {
         let digit_end = rest.bytes().take_while(u8::is_ascii_digit).count();
         if digit_end == 0 {
             return Err(format!(
-                "invalid size value '{raw}': expected a non-negative integer before the unit (B, KB, MB, GB)"
+                "invalid size value '{raw}': expected a non-negative integer before the unit (B, KB, KiB, MB, MiB, GB, GiB)"
             ));
         }
         let amount = rest[..digit_end]
@@ -506,12 +506,12 @@ impl SizeComparison {
         let unit_str = rest[digit_end..].trim();
         let unit = match unit_str.to_ascii_lowercase().as_str() {
             "" | "b" => SizeUnit::Bytes,
-            "k" | "kb" => SizeUnit::Kilobytes,
-            "m" | "mb" => SizeUnit::Megabytes,
-            "g" | "gb" => SizeUnit::Gigabytes,
+            "k" | "kb" | "kib" => SizeUnit::Kilobytes,
+            "m" | "mb" | "mib" => SizeUnit::Megabytes,
+            "g" | "gb" | "gib" => SizeUnit::Gigabytes,
             _ => {
                 return Err(format!(
-                    "invalid size unit '{unit_str}' in '{raw}': expected one of B, KB, MB, GB"
+                    "invalid size unit '{unit_str}' in '{raw}': expected one of B, KB, KiB, MB, MiB, GB, GiB"
                 ));
             }
         };
@@ -651,7 +651,11 @@ pub enum Selector {
     Size(SizeComparison),
     /// Match platform restrictions (`:platform(linux, arm64)`)
     Platform(Vec<String>),
-    /// Match compatibility with a runtime engine version (`:engine(node, "20.0.0")`)
+    /// Match compatibility with a runtime engine version (`:engine(node, "20.0.0")`).
+    ///
+    /// Packages that declare no `engines` constraint are treated as compatible
+    /// (matching) so `:not(:engine(node, "20"))` selects only packages whose
+    /// declared range excludes Node 20.
     Engine {
         engine: EngineKind,
         target: lpm_semver::Version,
@@ -3302,6 +3306,7 @@ pub struct PackageLockfileFacts<'a> {
     pub is_signed: Option<bool>,
     pub has_integrity: Option<bool>,
     pub published_at_secs: Option<i64>,
+    pub publish_time_unavailable_reason: Option<&'a str>,
     pub unpacked_size: Option<u64>,
     pub platform: Option<PackagePlatformFacts<'a>>,
     /// `None`: lockfile does not carry engine constraints; `Some(None)`: no
@@ -5632,6 +5637,13 @@ fn unknown_reason_for_leaf(selector: &Selector, pkg: &PackageContext<'_>) -> Str
             | PseudoClass::Direct
             | PseudoClass::Transitive,
         ) => format!("dependency scope unknown in lockfile for '{selector}'"),
+        Selector::Age(_) => match pkg
+            .lockfile
+            .and_then(|lf| lf.publish_time_unavailable_reason)
+        {
+            Some(reason) => format!("{reason} for '{selector}'"),
+            None => format!("publish timestamp not recorded in lockfile for '{selector}'"),
+        },
         Selector::PseudoClass(
             PseudoClass::Patched
             | PseudoClass::Provenance
@@ -5645,7 +5657,6 @@ fn unknown_reason_for_leaf(selector: &Selector, pkg: &PackageContext<'_>) -> Str
         )
         | Selector::SourceType(_)
         | Selector::Provenance(_)
-        | Selector::Age(_)
         | Selector::Size(_)
         | Selector::Platform(_)
         | Selector::Engine { .. } => {
@@ -8209,6 +8220,7 @@ mod tests {
             is_signed: Some(true),
             has_integrity: Some(true),
             published_at_secs: Some(1_700_000_000),
+            publish_time_unavailable_reason: None,
             unpacked_size: Some(2 * 1024 * 1024),
             platform: Some(PackagePlatformFacts {
                 os: &os,
@@ -9357,5 +9369,30 @@ mod tests {
 
         let nested = parse_selector(":has(#a #b), #c  #d").unwrap();
         assert_eq!(nested, parse_selector(":has(#a >> #b), #c >> #d").unwrap());
+    }
+
+    #[test]
+    fn size_selector_accepts_binary_unit_names() {
+        let kib = SizeComparison::parse(">=2KiB").unwrap();
+        assert_eq!(kib.bytes, 2 * 1024);
+        assert_eq!(kib.unit, SizeUnit::Kilobytes);
+
+        let mib = SizeComparison::parse(">10MiB").unwrap();
+        assert_eq!(mib.bytes, 10 * 1024 * 1024);
+        assert_eq!(mib.unit, SizeUnit::Megabytes);
+
+        let gib = SizeComparison::parse("<=1GiB").unwrap();
+        assert_eq!(gib.bytes, 1024 * 1024 * 1024);
+        assert_eq!(gib.unit, SizeUnit::Gigabytes);
+
+        assert!(parse_selector(":size(>512KiB)").is_ok());
+        assert!(parse_selector(":size(<=4MiB)").is_ok());
+        assert!(parse_selector(":size(<1GiB)").is_ok());
+
+        let err = SizeComparison::parse(">5TB").unwrap_err();
+        assert!(
+            err.contains("KiB") && err.contains("MiB") && err.contains("GiB"),
+            "{err}"
+        );
     }
 }

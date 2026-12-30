@@ -40,6 +40,7 @@ mod sigstore_verify;
 mod swift_manifest;
 mod tool_pin_validation;
 mod tsc_status;
+mod upgrade_constraints;
 mod upgrade_engine;
 mod verify_deps;
 mod xcode_project;

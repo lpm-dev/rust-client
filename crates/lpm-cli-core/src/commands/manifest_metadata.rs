@@ -114,6 +114,7 @@ pub(crate) fn extract_manifest_metadata(value: &Value) -> ManifestMetadata {
         value.get("repository"),
         value.get("author"),
         value.get("license"),
+        value.get("licence"),
         value.get("licenses"),
     )
 }
@@ -127,6 +128,7 @@ pub(crate) fn extract_manifest_metadata_from_registry(
         version.repository.as_ref(),
         version.author.as_ref(),
         version.license.as_ref(),
+        None,
         version.licenses.as_ref(),
     )
 }
@@ -137,21 +139,18 @@ fn extract_manifest_metadata_fields(
     repository: Option<&Value>,
     author: Option<&Value>,
     license: Option<&Value>,
+    licence: Option<&Value>,
     licenses_field: Option<&Value>,
 ) -> ManifestMetadata {
     let description = description.filter(|s| !s.is_empty()).map(str::to_string);
     let homepage = homepage.filter(|s| !s.is_empty()).map(str::to_string);
     let repository = repository.and_then(extract_urlish);
     let author = author.and_then(extract_author);
-    let mut licenses = Vec::new();
-    if let Some(license) = license {
-        collect_licenses(license, &mut licenses);
-    }
-    if let Some(license) = licenses_field {
-        collect_licenses(license, &mut licenses);
-    }
-    licenses.sort();
-    licenses.dedup();
+    let licenses = lpm_security::license::extract_manifest_licenses_from_fields(
+        license,
+        licence,
+        licenses_field,
+    );
     ManifestMetadata {
         description,
         licenses,
@@ -847,30 +846,6 @@ pub(crate) fn package_artifact_key(package: &LockedPackage) -> String {
     key
 }
 
-fn collect_licenses(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
-        Value::Object(obj) => {
-            if let Some(s) = obj
-                .get("type")
-                .or_else(|| obj.get("name"))
-                .or_else(|| obj.get("url"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push(s.to_string());
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_licenses(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn extract_urlish(value: &Value) -> Option<String> {
     match value {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
@@ -1452,23 +1427,8 @@ fn locked_package_matches_current_platform(package: &LockedPackage) -> bool {
 }
 
 pub(crate) fn license_expression_from_list(licenses: &[String]) -> String {
-    if licenses.is_empty() {
-        return "NOASSERTION".to_string();
-    }
-    if licenses.len() == 1 {
-        return licenses[0].clone();
-    }
-    licenses
-        .iter()
-        .map(|license| {
-            if license.contains(char::is_whitespace) {
-                format!("({license})")
-            } else {
-                license.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
+    lpm_security::license::join_license_expressions(licenses)
+        .unwrap_or_else(|| "NOASSERTION".to_string())
 }
 
 #[cfg(test)]

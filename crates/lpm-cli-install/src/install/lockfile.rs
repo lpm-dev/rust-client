@@ -815,8 +815,169 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
     Ok(())
 }
 
+pub(super) fn select_lockfile_install_plan_deferring_frozen_before(
+    input: LockfileSelectionInput<'_>,
+) -> Result<Option<LockfileFastPath>, LpmError> {
+    let enforce_before_cutoff = !input.frozen_lockfile_active;
+    select_lockfile_install_plan_inner(input, enforce_before_cutoff)
+}
+
+pub(super) async fn hydrate_and_enforce_before_cutoff(
+    packages: &mut [InstallPackage],
+    client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
+    before_cutoff_nanos: Option<i128>,
+) -> Result<(), LpmError> {
+    if before_cutoff_nanos.is_none() {
+        return Ok(());
+    }
+    hydrate_missing_publish_times_in_memory(packages, client, route_table).await?;
+    enforce_before_cutoff_on_install_packages(packages, before_cutoff_nanos)
+}
+
+fn normalized_registry_base_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let path = parsed.path().trim_end_matches('/');
+    Some(format!("{origin}{path}"))
+}
+
+fn is_public_npm_root_origin(url: &str) -> bool {
+    crate::npm_public_source::is_public_npm_origin(url)
+        && reqwest::Url::parse(url.trim())
+            .ok()
+            .is_some_and(|parsed| parsed.path().trim_end_matches('/').is_empty())
+}
+
+fn npm_origin_matches_route(
+    origin: &str,
+    route: &lpm_registry::UpstreamRoute,
+    client: &RegistryClient,
+) -> Option<String> {
+    let origin_key = normalized_registry_base_url(origin)?;
+    let matches = match route {
+        lpm_registry::UpstreamRoute::NpmDirect => {
+            normalized_registry_base_url(client.npm_registry_url())
+                .is_some_and(|configured| configured == origin_key)
+                || (is_public_npm_root_origin(client.npm_registry_url())
+                    && is_public_npm_root_origin(origin))
+        }
+        lpm_registry::UpstreamRoute::LpmWorker => {
+            is_public_npm_root_origin(origin)
+                || crate::npm_public_source::is_lpm_registry_origin(origin, client)
+        }
+        lpm_registry::UpstreamRoute::Custom { target, .. } => {
+            normalized_registry_base_url(&target.base_url)
+                .is_some_and(|configured| configured == origin_key)
+        }
+    };
+    matches.then_some(origin_key)
+}
+
+async fn hydrate_missing_publish_times_in_memory(
+    packages: &mut [InstallPackage],
+    client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
+) -> Result<(), LpmError> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    let mut missing_npm: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    let mut authorized_npm_origins: HashMap<String, Vec<String>> = HashMap::new();
+    let mut missing_lpm: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for pkg in packages.iter() {
+        if pkg.registry_published_at.is_some() {
+            continue;
+        }
+        let Some(origin) = pkg.source.strip_prefix("registry+") else {
+            continue;
+        };
+        if pkg.is_lpm {
+            if crate::npm_public_source::is_lpm_registry_origin(origin, client) {
+                missing_lpm.insert(pkg.name.clone());
+            }
+        } else {
+            let route = route_table.route_for_package(&pkg.name);
+            if let Some(origin_key) = npm_origin_matches_route(origin, &route, client) {
+                missing_npm.entry(pkg.name.clone()).or_insert(None);
+                let origins = authorized_npm_origins.entry(pkg.name.clone()).or_default();
+                if !origins.contains(&origin_key) {
+                    origins.push(origin_key);
+                }
+            }
+        }
+    }
+    if missing_npm.is_empty() && missing_lpm.is_empty() {
+        return Ok(());
+    }
+    let hydrated_npm_raw = if missing_npm.is_empty() {
+        HashMap::new()
+    } else {
+        crate::release_age_config::hydrate_missing_publish_times(client, route_table, &missing_npm)
+            .await?
+    };
+    let mut hydrated_npm: HashMap<(String, String), Arc<lpm_registry::ReleaseTimeMetadata>> =
+        HashMap::new();
+    for (name, rt) in hydrated_npm_raw {
+        if let Some(origins) = authorized_npm_origins.get(&name) {
+            for origin_key in origins {
+                hydrated_npm.insert((origin_key.clone(), name.clone()), Arc::clone(&rt));
+            }
+        }
+    }
+
+    const LPM_HYDRATE_CONCURRENCY: usize = 16;
+    let lpm_results: Vec<(String, lpm_registry::PackageMetadata)> =
+        futures::stream::iter(missing_lpm.into_iter().map(|name| async move {
+            let parsed = lpm_common::PackageName::parse(&name)?;
+            let meta = client.get_package_metadata(&parsed).await?;
+            Ok::<(String, lpm_registry::PackageMetadata), LpmError>((name, meta))
+        }))
+        .buffer_unordered(LPM_HYDRATE_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let hydrated_lpm: HashMap<String, lpm_registry::PackageMetadata> =
+        lpm_results.into_iter().collect();
+
+    for pkg in packages.iter_mut() {
+        if pkg.registry_published_at.is_some() {
+            continue;
+        }
+        let Some(origin) = pkg.source.strip_prefix("registry+") else {
+            continue;
+        };
+        if pkg.is_lpm {
+            if crate::npm_public_source::is_lpm_registry_origin(origin, client)
+                && let Some(ts) = hydrated_lpm
+                    .get(&pkg.name)
+                    .and_then(|meta| meta.time.get(&pkg.version))
+            {
+                pkg.registry_published_at = Some(ts.clone());
+            }
+        } else if let Some(origin_key) = normalized_registry_base_url(origin)
+            && let Some(ts) = hydrated_npm
+                .get(&(origin_key, pkg.name.clone()))
+                .and_then(|rt| rt.time.get(&pkg.version))
+        {
+            pkg.registry_published_at = Some(ts.clone());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn select_lockfile_install_plan(
     input: LockfileSelectionInput<'_>,
+) -> Result<Option<LockfileFastPath>, LpmError> {
+    select_lockfile_install_plan_inner(input, true)
+}
+
+fn select_lockfile_install_plan_inner(
+    input: LockfileSelectionInput<'_>,
+    enforce_before_cutoff: bool,
 ) -> Result<Option<LockfileFastPath>, LpmError> {
     // A replay of rows that don't record the copies would link stale or
     // missing ones, and its own checks would blame the rows' sources.
@@ -906,7 +1067,12 @@ pub(super) fn select_lockfile_install_plan(
             input.workspace_members,
             input.block_exotic_subdeps,
         )?;
-        enforce_before_cutoff_on_install_packages(&candidate.packages, input.before_cutoff_nanos)?;
+        if enforce_before_cutoff {
+            enforce_before_cutoff_on_install_packages(
+                &candidate.packages,
+                input.before_cutoff_nanos,
+            )?;
+        }
         if lockfile_needs_scoped_peer_refresh_with_install_packages(
             &candidate.lockfile,
             &candidate.packages,
@@ -1142,10 +1308,18 @@ impl OnlineLockfileWritePhaseResult {
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_fresh_resolved_lockfile(
     input: &OnlineLockfileWritePhaseInput<'_>,
 ) -> Result<lpm_lockfile::Lockfile, LpmError> {
-    fresh_resolved_lockfile(input)
+    fresh_resolved_lockfile_with_policy(input, false)
+}
+
+pub(super) fn build_fresh_resolved_lockfile_with_publish_time_policy(
+    input: &OnlineLockfileWritePhaseInput<'_>,
+    record_publish_times: bool,
+) -> Result<lpm_lockfile::Lockfile, LpmError> {
+    fresh_resolved_lockfile_with_policy(input, record_publish_times)
 }
 
 pub(super) fn persist_lockfile_without_linking(
@@ -1169,13 +1343,21 @@ pub(super) fn persist_lockfile_without_linking(
     Ok(true)
 }
 
-pub(super) fn run_online_lockfile_write_phase(
+pub(super) fn run_online_lockfile_write_phase_with_publish_time_policy(
     input: OnlineLockfileWritePhaseInput<'_>,
+    record_publish_times: bool,
+) -> Result<OnlineLockfileWritePhaseResult, LpmError> {
+    run_online_lockfile_write_phase_inner(input, record_publish_times)
+}
+
+fn run_online_lockfile_write_phase_inner(
+    input: OnlineLockfileWritePhaseInput<'_>,
+    record_publish_times: bool,
 ) -> Result<OnlineLockfileWritePhaseResult, LpmError> {
     let mut result = OnlineLockfileWritePhaseResult::default();
 
     if !input.used_lockfile {
-        let lockfile = fresh_resolved_lockfile(&input)?;
+        let lockfile = fresh_resolved_lockfile_with_policy(&input, record_publish_times)?;
         if input.skip_write_when_unchanged
             && !workspace_lockfile::active()
             && !input.obsolete_binary_lockfile
@@ -1236,8 +1418,9 @@ pub(super) fn run_online_lockfile_write_phase(
     Ok(result)
 }
 
-fn fresh_resolved_lockfile(
+fn fresh_resolved_lockfile_with_policy(
     input: &OnlineLockfileWritePhaseInput<'_>,
+    record_publish_times: bool,
 ) -> Result<lpm_lockfile::Lockfile, LpmError> {
     let mut lockfile = lpm_lockfile::Lockfile::new_with_resolver(input.resolved_with);
     lockfile.metadata.auto_isolated_peer_conflicts = input.auto_isolated_peer_conflicts;
@@ -1247,12 +1430,28 @@ fn fresh_resolved_lockfile(
     let prior_unpacked_sizes = prior_lockfile.as_ref().map_or_else(HashMap::new, |prior| {
         index_prior_unpacked_sizes(&prior.packages)
     });
+    let prior_published_at = prior_lockfile.as_ref().map_or_else(HashMap::new, |prior| {
+        index_prior_published_at_from_lockfile(prior)
+    });
+    let workspace_prior_published_at: std::cell::OnceCell<
+        Option<Arc<workspace_lockfile::WorkspacePublishTimeMap>>,
+    > = std::cell::OnceCell::new();
 
     let mut locked_packages = Vec::with_capacity(persisted_packages.len());
     for package in persisted_packages {
         verify_local_manifest_fingerprint(input.project_dir, package)?;
         let mut locked_package = locked_package_from_install_package(package);
         preserve_prior_unpacked_size(&mut locked_package, &prior_unpacked_sizes);
+        normalize_locked_publish_time_with_workspace_fallback(
+            &mut locked_package,
+            record_publish_times,
+            &prior_published_at,
+            || {
+                workspace_prior_published_at
+                    .get_or_init(workspace_lockfile::active_existing_publish_times)
+                    .as_deref()
+            },
+        );
         locked_packages.push(locked_package);
     }
     lockfile.set_packages(locked_packages);
@@ -1580,6 +1779,113 @@ fn preserve_prior_unpacked_size(
         .and_then(|identity| prior_unpacked_sizes.get(&identity).copied());
 }
 
+type PublishTimeIdentity<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+pub(super) fn publish_time_identity(
+    package: &lpm_lockfile::LockedPackage,
+) -> Option<PublishTimeIdentity<'_>> {
+    let source = package
+        .source
+        .as_deref()
+        .filter(|source| source.starts_with("registry+") && !source.is_empty())?;
+    let integrity = package
+        .integrity
+        .as_deref()
+        .filter(|integrity| !integrity.is_empty())?;
+    Some((
+        package.name.as_str(),
+        package.version.as_str(),
+        source,
+        integrity,
+    ))
+}
+
+fn index_prior_published_at_from_lockfile(
+    prior: &lpm_lockfile::Lockfile,
+) -> HashMap<PublishTimeIdentity<'_>, &str> {
+    let mut times = HashMap::with_capacity(prior.packages.len() + prior.workspace_packages.len());
+    for package in prior
+        .packages
+        .iter()
+        .chain(prior.workspace_packages.values())
+    {
+        if let (Some(identity), Some(published_at)) = (
+            publish_time_identity(package),
+            package.registry_published_at.as_deref(),
+        ) {
+            times.entry(identity).or_insert(published_at);
+        }
+    }
+    times
+}
+
+#[cfg(test)]
+fn index_prior_published_at(
+    prior_packages: &[lpm_lockfile::LockedPackage],
+) -> HashMap<PublishTimeIdentity<'_>, &str> {
+    let mut times = HashMap::with_capacity(prior_packages.len());
+    for package in prior_packages {
+        if let (Some(identity), Some(published_at)) = (
+            publish_time_identity(package),
+            package.registry_published_at.as_deref(),
+        ) {
+            times.entry(identity).or_insert(published_at);
+        }
+    }
+    times
+}
+
+#[cfg(test)]
+fn normalize_locked_publish_time(
+    package: &mut lpm_lockfile::LockedPackage,
+    record_publish_times: bool,
+    prior_published_at: &HashMap<PublishTimeIdentity<'_>, &str>,
+) {
+    normalize_locked_publish_time_with_workspace_fallback(
+        package,
+        record_publish_times,
+        prior_published_at,
+        || None,
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn normalize_locked_publish_time_with_workspace_fallback<'a>(
+    package: &mut lpm_lockfile::LockedPackage,
+    record_publish_times: bool,
+    prior_published_at: &HashMap<PublishTimeIdentity<'_>, &str>,
+    workspace_fallback: impl FnOnce() -> Option<&'a workspace_lockfile::WorkspacePublishTimeMap>,
+) {
+    let identity = publish_time_identity(package);
+    let direct_prior = if prior_published_at.is_empty() {
+        None
+    } else {
+        identity.and_then(|id| prior_published_at.get(&id).copied())
+    };
+    let lookup_workspace_fallback = || -> Option<String> {
+        let (n, v, s, i) = identity?;
+        let map = workspace_fallback()?;
+        if map.is_empty() {
+            return None;
+        }
+        map.get(&(n.to_string(), v.to_string(), s.to_string(), i.to_string()))
+            .cloned()
+    };
+    if record_publish_times || package.name.starts_with("@lpm.dev/") {
+        if package.registry_published_at.is_none() {
+            if let Some(ts) = direct_prior {
+                package.registry_published_at = Some(ts.to_string());
+            } else if let Some(ts) = lookup_workspace_fallback() {
+                package.registry_published_at = Some(ts);
+            }
+        }
+    } else if let Some(ts) = direct_prior {
+        package.registry_published_at = Some(ts.to_string());
+    } else {
+        package.registry_published_at = lookup_workspace_fallback();
+    }
+}
+
 #[cfg(test)]
 mod unpacked_size_preservation_tests {
     use super::*;
@@ -1649,6 +1955,37 @@ mod unpacked_size_preservation_tests {
 
             assert_eq!(current.unpacked_size, None);
         }
+    }
+
+    #[test]
+    fn a_lockfile_does_not_depend_on_cached_publish_times() {
+        let prior_empty = HashMap::new();
+        let mut ordinary = registry_package(None);
+        ordinary.registry_published_at = Some("2025-01-01T00:00:00.000Z".to_string());
+        normalize_locked_publish_time(&mut ordinary, false, &prior_empty);
+        assert_eq!(ordinary.registry_published_at, None);
+
+        // When a policy requires publish times, the fetched timestamp is kept.
+        let mut policy_row = registry_package(None);
+        policy_row.registry_published_at = Some("2025-01-01T00:00:00.000Z".to_string());
+        normalize_locked_publish_time(&mut policy_row, true, &prior_empty);
+        assert_eq!(
+            policy_row.registry_published_at.as_deref(),
+            Some("2025-01-01T00:00:00.000Z")
+        );
+
+        // When the prior lockfile row already recorded a timestamp for the same
+        // artifact identity, an ordinary install preserves it.
+        let mut prior = registry_package(None);
+        prior.registry_published_at = Some("2024-06-01T00:00:00.000Z".to_string());
+        let prior_times = index_prior_published_at(std::slice::from_ref(&prior));
+        let mut preserved = registry_package(None);
+        preserved.registry_published_at = Some("2025-01-01T00:00:00.000Z".to_string());
+        normalize_locked_publish_time(&mut preserved, false, &prior_times);
+        assert_eq!(
+            preserved.registry_published_at.as_deref(),
+            Some("2024-06-01T00:00:00.000Z")
+        );
     }
 }
 
@@ -10133,5 +10470,426 @@ mod rewrite_notice_tests {
                 "{remote} must be counted as an unencrypted remote HTTP source"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_publish_times_propagates_lpm_fetch_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.down"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_cache_dir(None);
+        let mut pkgs = vec![InstallPackage {
+            instance_id: None,
+            name: "@lpm.dev/acme.down".into(),
+            version: "1.0.0".into(),
+            source: format!("registry+{}", server.uri()),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            root_link_names: None,
+            is_direct: false,
+            is_lpm: true,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        }];
+        let err = hydrate_missing_publish_times_in_memory(
+            &mut pkgs,
+            &client,
+            &lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        )
+        .await
+        .expect_err(
+            "503 from LPM metadata endpoint must surface as an error, not missing publish time",
+        );
+        assert!(
+            !err.to_string().contains("no publish timestamp"),
+            "transport error must not be disguised as missing timestamp: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_publish_times_does_not_assign_trusted_timestamp_to_foreign_origin() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/shared-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "shared-pkg",
+                "time": { "1.0.0": "2020-01-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@lpm.dev/acme.widget",
+                "versions": { "1.0.0": { "name": "@lpm.dev/acme.widget", "version": "1.0.0" } },
+                "time": { "1.0.0": "2020-01-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None);
+        let mk_pkg = |name: &str, source: String, is_lpm: bool| InstallPackage {
+            instance_id: None,
+            name: name.into(),
+            version: "1.0.0".into(),
+            source,
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            root_link_names: None,
+            is_direct: false,
+            is_lpm,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let mut pkgs = vec![
+            mk_pkg("shared-pkg", format!("registry+{}", server.uri()), false),
+            mk_pkg(
+                "shared-pkg",
+                "registry+https://foreign.example.com".into(),
+                false,
+            ),
+            mk_pkg(
+                "@lpm.dev/acme.widget",
+                format!("registry+{}", server.uri()),
+                true,
+            ),
+            mk_pkg(
+                "@lpm.dev/acme.widget",
+                "registry+https://foreign.example.com".into(),
+                true,
+            ),
+        ];
+
+        hydrate_missing_publish_times_in_memory(
+            &mut pkgs,
+            &client,
+            &lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            pkgs[0].registry_published_at.as_deref(),
+            Some("2020-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            pkgs[1].registry_published_at, None,
+            "trusted npm publish time must NEVER overwrite a foreign-origin instance"
+        );
+        assert_eq!(
+            pkgs[2].registry_published_at.as_deref(),
+            Some("2020-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            pkgs[3].registry_published_at, None,
+            "trusted @lpm.dev publish time must NEVER overwrite a foreign-origin instance"
+        );
+    }
+
+    #[test]
+    fn workspace_packages_prior_publish_times_preserved_when_packages_vec_empty() {
+        let mut ws_lf = lpm_lockfile::Lockfile::default();
+        ws_lf.workspace_packages.insert(
+            "rx-dom@19.1.0".into(),
+            lpm_lockfile::LockedPackage {
+                name: "rx-dom".into(),
+                version: "19.1.0".into(),
+                source: Some("registry+https://registry.npmjs.org".into()),
+                integrity: Some("sha512-rxdom".into()),
+                registry_published_at: Some("2020-01-01T00:00:00.000Z".into()),
+                ..Default::default()
+            },
+        );
+        let indexed = index_prior_published_at_from_lockfile(&ws_lf);
+        let mut current = lpm_lockfile::LockedPackage {
+            name: "rx-dom".into(),
+            version: "19.1.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some("sha512-rxdom".into()),
+            registry_published_at: None,
+            ..Default::default()
+        };
+        normalize_locked_publish_time(&mut current, false, &indexed);
+        assert_eq!(
+            current.registry_published_at.as_deref(),
+            Some("2020-01-01T00:00:00.000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_publish_times_isolates_same_host_different_path_feeds() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/npm/feed-a/shared-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "shared-pkg",
+                "time": { "1.0.0": "2020-01-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        let feed_a_url = format!("{}/api/npm/feed-a", server.uri());
+        let feed_b_url = format!("{}/api/npm/feed-b", server.uri());
+        let npmrc_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            npmrc_dir.path().join(".npmrc"),
+            format!("registry={feed_a_url}\n"),
+        )
+        .unwrap();
+        let route_table = lpm_registry::RouteTable::from_env_and_filesystem(npmrc_dir.path())
+            .expect("route table");
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None);
+
+        let mk_pkg = |source: String| InstallPackage {
+            instance_id: None,
+            name: "shared-pkg".into(),
+            version: "1.0.0".into(),
+            source,
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            root_link_names: None,
+            is_direct: false,
+            is_lpm: false,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let mut pkgs = vec![
+            mk_pkg(format!("registry+{feed_a_url}")),
+            mk_pkg(format!("registry+{feed_b_url}")),
+        ];
+
+        hydrate_missing_publish_times_in_memory(&mut pkgs, &client, &route_table)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            pkgs[0].registry_published_at.as_deref(),
+            Some("2020-01-01T00:00:00.000Z"),
+            "matching path-prefixed custom feed must hydrate"
+        );
+        assert_eq!(
+            pkgs[1].registry_published_at, None,
+            "different path-prefixed feed on the same host must NOT receive feed-a's publish time"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_install_inherits_prior_publish_time_from_coordinator_workspace_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"@ws/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/b/package.json"),
+            r#"{"name":"@ws/b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let valid_integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let rx_id = lpm_common::PackageInstanceId::derive("rx-dom", "19.1.0", "", "rx-dom");
+        let mut a_lf = lpm_lockfile::Lockfile::new();
+        a_lf.set_packages(vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(rx_id),
+            name: "rx-dom".into(),
+            version: "19.1.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(valid_integrity.into()),
+            tarball: Some("https://registry.npmjs.org/rx-dom/-/rx-dom-19.1.0.tgz".into()),
+            registry_published_at: Some("2020-01-01T00:00:00.000Z".into()),
+            ..Default::default()
+        }]);
+        a_lf.root_resolutions.insert(
+            "rx-dom".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "rx-dom".into(),
+                version: "19.1.0".into(),
+                source: Some("registry+https://registry.npmjs.org".into()),
+                instance_id: Some(rx_id),
+            },
+        );
+        a_lf.importers.insert(
+            ".".into(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([(
+                    "rx-dom".into(),
+                    "^19.0.0".into(),
+                )]),
+                ..Default::default()
+            },
+        );
+        let b_lf = lpm_lockfile::Lockfile::new();
+        let mut ws_lf = lpm_lockfile::Lockfile::new();
+        ws_lf.absorb_importer("packages/a", a_lf).unwrap();
+        ws_lf.absorb_importer("packages/b", b_lf).unwrap();
+        assert!(
+            !ws_lf.workspace_packages.is_empty(),
+            "workspace union must store rx-dom in workspace_packages"
+        );
+        std::fs::write(root.join("lpm.lock"), ws_lf.to_toml().unwrap()).unwrap();
+
+        let member_b = root.join("packages/b");
+        let nonexistent_member_lock = member_b.join("lpm.lock");
+        assert!(
+            !nonexistent_member_lock.exists(),
+            "member lockfile must not exist on disk in workspace mode"
+        );
+
+        let pkg = InstallPackage {
+            instance_id: None,
+            name: "rx-dom".into(),
+            version: "19.1.0".into(),
+            source: "registry+https://registry.npmjs.org".into(),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            root_link_names: None,
+            is_direct: true,
+            is_lpm: false,
+            optional_dependencies: None,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: Some(valid_integrity.into()),
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional: false,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let deps = HashMap::new();
+        let removed_peers = std::collections::BTreeMap::new();
+        let linked_members = HashMap::new();
+        let patches = lpm_lockfile::LockfilePatches::default();
+        let snapshot = lpm_lockfile::ImporterSnapshot::default();
+        let provenance = std::collections::BTreeMap::new();
+        let fresh_urls = HashMap::new();
+        let proven_pins = HashMap::new();
+        let repaired_integrities = HashMap::new();
+
+        let generated = workspace_lockfile::scope_member_install(&member_b, async {
+            let first_cache = workspace_lockfile::active_existing_publish_times()
+                .expect("active workspace coordinator publish times");
+            let second_cache = workspace_lockfile::active_existing_publish_times()
+                .expect("active workspace coordinator publish times");
+            assert!(
+                Arc::ptr_eq(&first_cache, &second_cache),
+                "coordinator publish-time index must be built once and reused via Arc"
+            );
+            let input = OnlineLockfileWritePhaseInput {
+                project_dir: &member_b,
+                lockfile_path: &nonexistent_member_lock,
+                used_lockfile: false,
+                resolved_with: "lpm-test",
+                auto_isolated_peer_conflicts: false,
+                packages_for_lockfile: std::slice::from_ref(&pkg),
+                deps: &deps,
+                ambient_peer_installs_for_lockfile: &[],
+                removed_peers_for_lockfile: &removed_peers,
+                catalog_resolutions: &[],
+                dependency_catalog_resolution_count: 0,
+                linked_member_versions: &linked_members,
+                override_catalog_resolutions: &[],
+                applied_overrides: &[],
+                current_lockfile_patches: &patches,
+                current_importer_snapshot: &snapshot,
+                verified_provenance: &provenance,
+                frozen_lockfile_active: false,
+                fast_path_lockfile: None,
+                fresh_urls: &fresh_urls,
+                proven_pins: &proven_pins,
+                repaired_integrities: &repaired_integrities,
+                unrecordable_tarball_hints: 0,
+                obsolete_binary_lockfile: false,
+                skip_write_when_unchanged: false,
+                json_output: false,
+            };
+            fresh_resolved_lockfile_with_policy(&input, false)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            generated.packages[0].registry_published_at.as_deref(),
+            Some("2020-01-01T00:00:00.000Z"),
+            "member install must inherit registry_published_at from active coordinator workspace_packages without reading nonexistent <member>/lpm.lock"
+        );
     }
 }

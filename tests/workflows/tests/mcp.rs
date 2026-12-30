@@ -1421,3 +1421,105 @@ async fn mcp_serve_tells_a_listen_stream_opened_after_the_registry_tools_arrived
         json!(listen)
     );
 }
+
+#[tokio::test]
+async fn mcp_serve_lpm_audit_schema_and_summary_match_snapshots() {
+    let editor = TempProject::empty(r#"{"name":"editor-workspace","version":"1.0.0"}"#);
+    let project = TempProject::empty(
+        r#"{
+            "name": "mcp-audit-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "cap-pkg": "1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "node_modules/cap-pkg/package.json",
+        r#"{"name":"cap-pkg","version":"1.0.0","license":"MIT","main":"index.js"}"#,
+    );
+    project.write_file(
+        "node_modules/cap-pkg/index.js",
+        "module.exports = function run(code) { return eval(code); };\n",
+    );
+
+    let registry = MockRegistry::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "vulns": [{
+                    "id": "GHSA-mcp-summary-0001",
+                    "summary": "Example vulnerability in cap-pkg",
+                    "database_specific": { "severity": "HIGH" },
+                    "affected": [{
+                        "package": { "name": "cap-pkg", "ecosystem": "npm" },
+                        "ranges": [{
+                            "type": "SEMVER",
+                            "events": [
+                                { "introduced": "0" },
+                                { "fixed": "1.0.1" }
+                            ]
+                        }]
+                    }]
+                }]
+            }]
+        })))
+        .mount(registry.server())
+        .await;
+
+    let mut command = lpm_spawnable_with_registry(&editor, &registry.url());
+    command.env("LPM_OSV_URL", format!("{}/v1/querybatch", registry.url()));
+    let mut server = McpServer::spawn_command(command, true);
+
+    let listed = server.request("tools/list", json!({}));
+    let audit_tool = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "lpm_audit")
+        .expect("lpm_audit tool definition");
+    insta::assert_json_snapshot!("mcp_lpm_audit_tool_schema", audit_tool["inputSchema"]);
+
+    let (_summary_res, summary_text) = server.call(
+        "lpm_audit",
+        json!({
+            "projectPath": project.path().to_str().unwrap(),
+        }),
+    );
+    let summary_json: Value = serde_json::from_str(&summary_text)
+        .unwrap_or_else(|e| panic!("lpm_audit summary must be valid JSON: {e}\n{summary_text}"));
+    assert_eq!(summary_json["detail"], "summary", "{summary_json:#}");
+    assert_eq!(summary_json["truncated"], true, "{summary_json:#}");
+    assert_eq!(summary_json["osv_vulnerabilities"], 1, "{summary_json:#}");
+    assert!(
+        summary_json["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|c| c["rule_id"] == "eval")),
+        "summary must collapse capabilities into grouped counts: {summary_json:#}"
+    );
+    insta::assert_json_snapshot!("mcp_lpm_audit_summary_envelope", summary_json, {
+        ".packages[].instance_id" => "[INSTANCE_ID]",
+        ".packages[].path" => "[PACKAGE_PATH]",
+    });
+
+    let (_full_res, full_text) = server.call(
+        "lpm_audit",
+        json!({
+            "projectPath": project.path().to_str().unwrap(),
+            "detail": "full",
+        }),
+    );
+    let full_json: Value = serde_json::from_str(&full_text)
+        .unwrap_or_else(|e| panic!("lpm_audit full must be valid JSON: {e}\n{full_text}"));
+    assert!(
+        full_json.get("detail").is_none(),
+        "full detail must return the raw audit envelope: {full_json:#}"
+    );
+    assert!(
+        full_json["packages"][0]["capabilities"][0]["evidence"]
+            .as_array()
+            .is_some_and(|ev| !ev.is_empty()),
+        "full detail must preserve per-package capability evidence: {full_json:#}"
+    );
+}

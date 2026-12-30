@@ -166,7 +166,7 @@ Secret scans fail on any secret finding. Incomplete scans fail for the enabled s
     #[arg(long, conflicts_with = "secrets")]
     pub(crate) no_ignores: bool,
 
-    /// Fail if any configured `lpm.audit.ignore` entry is expired or unused.
+    /// Fail if any configured `lpm.audit.ignore` entry is expired, unused, or missing a reason or expiry.
     #[arg(long, conflicts_with_all = ["secrets", "fix", "no_ignores"])]
     pub(crate) strict_ignores: bool,
 
@@ -180,7 +180,13 @@ pub(crate) struct QueryArgs {
     /// Selector expression (e.g., ":eval", ":scripts:not(:built)", ":root > :network").
     #[arg(
         required_unless_present_any = ["count", "check"],
-        value_parser = commands::query::parse_query_selector
+        value_parser = commands::query::parse_query_selector,
+        long_help = "Selector expression (e.g., \":eval\", \":scripts:not(:built)\", \":root > :network\").\n\n\
+Notes on compatibility and size selectors:\n\
+  :engine(node, \"<ver>\") — tests compatibility with Node <ver>; packages with no declared\n\
+                           `engines.node` constraint match as compatible so `:not(:engine(...))`\n\
+                           selects only incompatible packages.\n\
+  :size(<op><n><unit>)   — supports B, KB, KiB, MB, MiB, GB, and GiB (1024-based units)."
     )]
     pub(crate) selector: Option<commands::query::QuerySelector>,
 

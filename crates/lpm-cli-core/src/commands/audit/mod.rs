@@ -363,6 +363,9 @@ pub async fn run(
         apply_ambient_expired_fail,
     );
 
+    let verdict =
+        evaluate_audit_policy_verdict(&results, &osv_vulns, &ignore_eval, fail_policy, fail_on);
+
     if discovery.packages.is_empty() {
         if json_output {
             print_json_report(
@@ -374,6 +377,7 @@ pub async fn run(
                 &behavioral_results,
                 &ignore_eval,
                 require_behavioral_coverage,
+                &verdict,
             )?;
         } else {
             if let Some(match_set) = query_match_set.as_ref() {
@@ -416,6 +420,7 @@ pub async fn run(
             &behavioral_results,
             &ignore_eval,
             require_behavioral_coverage,
+            &verdict,
         )?;
     } else {
         // Human-readable output — three-tier separation
@@ -466,6 +471,7 @@ pub async fn run(
             checked_lpm,
             osv_degraded_reason.is_some(),
             &ignore_eval,
+            &verdict,
         );
     }
 
@@ -475,44 +481,82 @@ pub async fn run(
         return Err(LpmError::ExitCode(1));
     }
 
-    let ignore_policy_failed = !ignore_eval.policy_failures.is_empty();
-
-    // ── Exit code: non-zero based on --fail-on policy ──
-    let has_vulns = !osv_vulns.is_empty();
-    // Critical behaviors: obfuscation, protestware (always a failure signal)
-    let has_critical_behavior = results
-        .iter()
-        .any(|r| r.issues.iter().any(|i| i.severity == "critical"));
-    // High behaviors: eval, child_process, shell, dynamic_require
-    // Only triggers failure when --fail-on behavior or --fail-on all is explicit
-    let has_high_behavior = results
-        .iter()
-        .any(|r| r.issues.iter().any(|i| i.severity == "high"));
-
-    let should_fail = ignore_policy_failed
-        || match fail_policy {
-            FailPolicy::Vuln => has_vulns,
-            FailPolicy::Behavior => has_critical_behavior || has_high_behavior,
-            FailPolicy::Secrets => false,
-            // Default (All): critical behaviors + vulns. High behaviors only
-            // trigger failure when --fail-on is explicitly specified, to avoid
-            // breaking existing CI pipelines that tolerate eval() usage.
-            FailPolicy::All => {
-                if fail_on.is_some() {
-                    // Explicit --fail-on all: include high behaviors
-                    has_vulns || has_critical_behavior || has_high_behavior
-                } else {
-                    // Implicit default: backward-compatible (critical + vulns only)
-                    has_vulns || has_critical_behavior
-                }
-            }
-        };
-
-    if should_fail {
+    if verdict.should_fail {
         return Err(LpmError::ExitCode(1));
     }
 
     Ok(())
+}
+
+#[derive(Debug, Default)]
+pub(in crate::commands::audit) struct AuditPolicyVerdict {
+    pub(in crate::commands::audit) should_fail: bool,
+    pub(in crate::commands::audit) behavior_failed: bool,
+    pub(in crate::commands::audit) fail_on_flag: Option<&'static str>,
+    pub(in crate::commands::audit) high_capability_packages: usize,
+    pub(in crate::commands::audit) policy_failures: Vec<&'static str>,
+}
+
+fn evaluate_audit_policy_verdict(
+    results: &[types::AuditResult],
+    osv_vulns: &[osv::OsvVulnerability],
+    ignore_eval: &ignore::AuditIgnoreEvaluation,
+    fail_policy: FailPolicy,
+    explicit_fail_on: Option<FailPolicy>,
+) -> AuditPolicyVerdict {
+    let has_vulns = !osv_vulns.is_empty();
+    let has_critical_behavior = results
+        .iter()
+        .any(|r| r.issues.iter().any(|i| i.severity == "critical"));
+    let has_high_behavior = results
+        .iter()
+        .any(|r| r.issues.iter().any(|i| i.severity == "high"));
+    let high_capability_packages = results
+        .iter()
+        .filter(|r| {
+            r.issues
+                .iter()
+                .any(|i| i.is_capability() && i.severity == "high")
+        })
+        .count();
+
+    let vuln_failed = has_vulns && matches!(fail_policy, FailPolicy::Vuln | FailPolicy::All);
+    let behavior_failed = match fail_policy {
+        FailPolicy::Behavior => has_critical_behavior || has_high_behavior,
+        FailPolicy::All => {
+            if explicit_fail_on.is_some() {
+                has_critical_behavior || has_high_behavior
+            } else {
+                has_critical_behavior
+            }
+        }
+        FailPolicy::Vuln | FailPolicy::Secrets => false,
+    };
+
+    let fail_on_flag = match explicit_fail_on {
+        Some(FailPolicy::Behavior) => Some("--fail-on behavior"),
+        Some(FailPolicy::All) => Some("--fail-on all"),
+        Some(FailPolicy::Vuln) => Some("--fail-on vuln"),
+        Some(FailPolicy::Secrets) => Some("--fail-on secrets"),
+        None => None,
+    };
+
+    let mut policy_failures = Vec::new();
+    if vuln_failed {
+        policy_failures.push("vulnerabilities");
+    }
+    if behavior_failed {
+        policy_failures.push("behavior");
+    }
+    policy_failures.extend(ignore_eval.policy_failures.iter().copied());
+
+    AuditPolicyVerdict {
+        should_fail: !policy_failures.is_empty(),
+        behavior_failed,
+        fail_on_flag,
+        high_capability_packages,
+        policy_failures,
+    }
 }
 
 fn unused_ignore_skip_warning(
