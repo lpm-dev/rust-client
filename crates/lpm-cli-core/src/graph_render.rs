@@ -30,6 +30,7 @@ pub struct DepNode {
 pub enum Registry {
     Lpm,
     Npm,
+    Workspace,
     Unknown,
 }
 
@@ -278,6 +279,31 @@ impl DepGraph {
             roots,
             stats,
         }
+    }
+
+    pub(crate) fn add_workspace_node(
+        &mut self,
+        key: String,
+        name: String,
+        version: String,
+        is_direct: bool,
+        dependencies: Vec<String>,
+    ) {
+        self.nodes.insert(
+            key,
+            DepNode {
+                name,
+                version,
+                lockfile_index: None,
+                registry: Registry::Workspace,
+                depth: 0,
+                is_direct,
+                is_duplicate: false,
+                is_root: false,
+                is_project_root: false,
+                dependencies,
+            },
+        );
     }
 
     /// The plan for listing the paths from the graph's roots to every
@@ -1622,6 +1648,7 @@ pub fn write_dot<W: Write>(mut writer: W, graph: &DepGraph) -> io::Result<()> {
         let color = match (&node.registry, node.is_duplicate) {
             (_, true) => "#f59e0b",
             (Registry::Lpm, _) => "#10b981",
+            (Registry::Workspace, _) => "#3b82f6",
             _ => "#6b7280",
         };
         writer.write_all(b"  \"")?;
@@ -1805,6 +1832,7 @@ impl Serialize for GraphJsonNode<'_> {
         let registry = match self.node.registry {
             Registry::Lpm => "lpm",
             Registry::Npm => "npm",
+            Registry::Workspace => "workspace",
             Registry::Unknown => "unknown",
         };
         node.serialize_field("registry", registry)?;

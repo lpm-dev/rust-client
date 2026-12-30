@@ -17,6 +17,8 @@ pub(super) struct ManagedCheckCache {
 pub(super) struct Arguments {
     pub(super) values: Vec<String>,
     pub(super) watch: bool,
+    pub(super) auto_build: bool,
+    pub(super) info_only: bool,
     pub(super) managed_cache: Option<ManagedCheckCache>,
     _snapshots: Option<tempfile::TempDir>,
 }
@@ -35,6 +37,7 @@ struct Audit {
     all: bool,
     version: bool,
     show_config: bool,
+    incompatible_with_build: Option<String>,
     bytes: usize,
     tokens: usize,
     stack: Vec<PathBuf>,
@@ -70,11 +73,55 @@ impl Arguments {
         } else {
             audit.version || audit.help || audit.all || audit.show_config
         };
+        let info_only = if audit.build {
+            audit.help
+        } else {
+            audit.version || audit.help || audit.show_config
+        };
         if (!audit.build && audit.init) || (audit.build && audit.clean && !finite) {
             return Err(usage_error(
                 "lpm check does not create configuration or clean build outputs; run the compiler directly for --init or --clean",
             ));
         }
+
+        let mut auto_build = false;
+        if !audit.build && !finite && !(audit.has_positional_files && audit.project.is_none()) {
+            let config_target = resolve_tsconfig_target(cwd, audit.project.as_deref());
+            if is_solution_tsconfig(&config_target) {
+                if let Some(flag) = audit.incompatible_with_build.as_deref() {
+                    return Err(usage_error(format!(
+                        "cannot pass `{flag}` with a project-references tsconfig.json ({}); project references require `--build`, which does not accept compiler-only flags",
+                        config_target.display()
+                    )));
+                }
+                if audit.clean {
+                    return Err(usage_error(
+                        "lpm check does not create configuration or clean build outputs; run the compiler directly for --init or --clean",
+                    ));
+                }
+                if let Some(project_target) = audit.project.as_deref() {
+                    strip_project_flag(&mut values);
+                    values.insert(0, "--build".into());
+                    values.insert(1, project_target.to_owned());
+                } else if config_target
+                    .parent()
+                    .is_some_and(|parent| !lpm_workspace::is_same_directory(parent, cwd))
+                {
+                    values.insert(0, "--build".into());
+                    values.insert(
+                        1,
+                        lpm_common::symlink::windows_plain_path(&config_target)
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                } else {
+                    values.insert(0, "--build".into());
+                }
+                audit.build = true;
+                auto_build = true;
+            }
+        }
+
         // A dangling value option can consume one flag. The second always sets noEmit.
         values.extend(["--noEmit".into(), "--noEmit".into()]);
         let managed_cache = if audit.incremental
@@ -124,10 +171,257 @@ impl Arguments {
         Ok(Self {
             values,
             watch: audit.watch && !finite,
+            auto_build,
+            info_only,
             managed_cache,
             _snapshots: audit.snapshots,
         })
     }
+}
+
+fn strip_project_flag(values: &mut Vec<String>) {
+    let mut out = Vec::with_capacity(values.len());
+    let mut idx = 0;
+    while idx < values.len() {
+        if let Some(name) = option_name(&values[idx])
+            && matches!(name.as_str(), "p" | "project")
+        {
+            idx += 2;
+            continue;
+        }
+        out.push(values[idx].clone());
+        idx += 1;
+    }
+    *values = out;
+}
+
+fn is_build_compatible_option(name: &str) -> bool {
+    matches!(
+        name,
+        "b" | "build"
+            | "v"
+            | "verbose"
+            | "d"
+            | "dry"
+            | "f"
+            | "force"
+            | "c"
+            | "clean"
+            | "i"
+            | "incremental"
+            | "w"
+            | "watch"
+            | "preservewatchoutput"
+            | "pretty"
+            | "stopbuildonerrors"
+            | "noemit"
+            | "h"
+            | "help"
+            | "?"
+            | "p"
+            | "project"
+    )
+}
+
+const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 16;
+
+fn is_solution_tsconfig(tsconfig_path: &Path) -> bool {
+    let Some(root_value) = read_tsconfig_jsonc(tsconfig_path) else {
+        return false;
+    };
+    let has_non_empty_references = root_value
+        .get("references")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|refs| !refs.is_empty());
+    if !has_non_empty_references {
+        return false;
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let (effective_files, effective_include) =
+        resolve_effective_files_and_include(tsconfig_path, &root_value, &mut visited, 0);
+    matches!(effective_files.as_deref(), Some([]))
+        && matches!(effective_include.as_deref(), None | Some([]))
+}
+
+fn resolve_effective_files_and_include(
+    tsconfig_path: &Path,
+    value: &serde_json::Value,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let canon = tsconfig_path
+        .canonicalize()
+        .unwrap_or_else(|_| tsconfig_path.to_path_buf());
+    if depth > MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(canon) {
+        return (None, None);
+    }
+    let mut files: Option<Vec<String>> = None;
+    let mut include: Option<Vec<String>> = None;
+
+    if let Some(extends_val) = value.get("extends") {
+        let parents: Vec<&str> = match extends_val {
+            serde_json::Value::String(single) => vec![single.as_str()],
+            serde_json::Value::Array(items) => {
+                items.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        let base_dir = tsconfig_path.parent().unwrap_or_else(|| Path::new("."));
+        for parent_spec in parents {
+            if let Some(parent_path) = resolve_extends_tsconfig_path(base_dir, parent_spec)
+                && let Some(parent_val) = read_tsconfig_jsonc(&parent_path)
+            {
+                let (p_files, p_include) = resolve_effective_files_and_include(
+                    &parent_path,
+                    &parent_val,
+                    visited,
+                    depth + 1,
+                );
+                if p_files.is_some() {
+                    files = p_files;
+                }
+                if p_include.is_some() {
+                    include = p_include;
+                }
+            }
+        }
+    }
+
+    if let Some(own_files) = value.get("files").and_then(serde_json::Value::as_array) {
+        files = Some(
+            own_files
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        );
+    }
+    if let Some(own_include) = value.get("include").and_then(serde_json::Value::as_array) {
+        include = Some(
+            own_include
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        );
+    }
+    (files, include)
+}
+
+fn resolve_extends_tsconfig_path(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+    if !(spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/')) {
+        return None;
+    }
+    let candidate = base_dir.join(spec);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if !spec.ends_with(".json") {
+        let mut with_json = candidate.as_os_str().to_os_string();
+        with_json.push(".json");
+        let with_json = PathBuf::from(with_json);
+        if with_json.is_file() {
+            return Some(with_json);
+        }
+    }
+    let nested = candidate.join("tsconfig.json");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    None
+}
+
+fn read_tsconfig_jsonc(path: &Path) -> Option<serde_json::Value> {
+    let (raw, _) =
+        lpm_common::read_text_regular_file_capped_with_metadata(path, 256 * 1024).ok()?;
+    let text = lpm_common::strip_utf8_bom_str(&raw);
+    let cleaned = strip_jsonc_comments_and_trailing_commas(text);
+    serde_json::from_str(&cleaned).ok()
+}
+
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += ch_len;
+        } else if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            no_comments.push(ch);
+            i += ch_len;
+        }
+    }
+
+    // Strip trailing commas before `}` or `]`.
+    let nc_bytes = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while j < nc_bytes.len() {
+        let ch = no_comments[j..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            j += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            j += ch_len;
+        } else if ch == ',' {
+            let mut k = j + 1;
+            while k < nc_bytes.len() && nc_bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nc_bytes.len() && matches!(nc_bytes[k], b'}' | b']') {
+                j += ch_len;
+            } else {
+                out.push(ch);
+                j += ch_len;
+            }
+        } else {
+            out.push(ch);
+            j += ch_len;
+        }
+    }
+    out
 }
 
 fn resolve_tsconfig_target(cwd: &Path, project_arg: Option<&str>) -> PathBuf {
@@ -246,6 +540,12 @@ impl Audit {
                 "version" | "v" if !self.build => self.version = value,
                 "showconfig" => self.show_config = value,
                 _ => {}
+            }
+            if !self.build
+                && self.incompatible_with_build.is_none()
+                && !is_build_compatible_option(&name)
+            {
+                self.incompatible_with_build = Some(args[index].clone());
             }
             let consumed = match arity(&name, engine) {
                 Arity::Scalar => next.is_some(),
@@ -565,5 +865,98 @@ mod tests {
                 .iter()
                 .any(|a| a == "--tsBuildInfoFile")
         );
+    }
+
+    #[test]
+    fn solution_tsconfig_prepends_build_and_rejects_incompatible_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"solution"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{
+              // Base disables files
+              "files": [],
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+              "extends": "./tsconfig.base.json",
+              "references": [{ "path": "./tsconfig.app.json" }],
+            }"#,
+        )
+        .unwrap();
+
+        let prepared = Arguments::prepare(root, &[], CheckEngine::Tsc).unwrap();
+        assert!(prepared.auto_build);
+        assert_eq!(prepared.values.first().map(String::as_str), Some("--build"));
+        assert!(prepared.values.iter().any(|v| v == "--noEmit"));
+
+        let err = Arguments::prepare(root, &["--strict".into()], CheckEngine::Tsc)
+            .err()
+            .expect("compiler-only flag with solution tsconfig must error");
+        assert!(
+            err.to_string().contains("--strict") && err.to_string().contains("--build"),
+            "unexpected error: {err}"
+        );
+
+        let inc_prepared = Arguments::prepare(root, &["--incremental".into()], CheckEngine::Tsc)
+            .expect("--incremental must be accepted with solution tsconfig --build");
+        assert!(inc_prepared.auto_build);
+        assert_eq!(
+            inc_prepared.values.first().map(String::as_str),
+            Some("--build")
+        );
+        assert!(inc_prepared.values.iter().any(|v| v == "--incremental"));
+        assert!(
+            inc_prepared.managed_cache.is_none(),
+            "--build mode must not inject --tsBuildInfoFile"
+        );
+    }
+
+    #[test]
+    fn solution_tsconfig_handles_nx_empty_include_extensionless_base_and_ancestor_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"nx-solution"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.base.json"),
+            r#"{"files": [], "include": []}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends": "./tsconfig.base", "references": [{"path": "./tsconfig.app.json"}]}"#,
+        )
+        .unwrap();
+
+        let prepared = Arguments::prepare(&nested, &[], CheckEngine::Tsc).unwrap();
+        assert!(prepared.auto_build);
+        assert_eq!(prepared.values.first().map(String::as_str), Some("--build"));
+        let expected_tsconfig = root.canonicalize().unwrap().join("tsconfig.json");
+        assert_eq!(
+            prepared.values.get(1).map(String::as_str),
+            Some(expected_tsconfig.to_string_lossy().as_ref()),
+            "ancestor solution tsconfig path must be passed to --build"
+        );
+    }
+
+    #[test]
+    fn help_and_version_flags_mark_info_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), r#"{"name":"t"}"#).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+
+        let help = Arguments::prepare(root, &["--help".into()], CheckEngine::Tsc).unwrap();
+        assert!(help.info_only);
+        let version = Arguments::prepare(root, &["--version".into()], CheckEngine::Tsc).unwrap();
+        assert!(version.info_only);
+        let normal = Arguments::prepare(root, &[], CheckEngine::Tsc).unwrap();
+        assert!(!normal.info_only);
     }
 }

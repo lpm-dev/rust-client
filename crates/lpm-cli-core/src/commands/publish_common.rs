@@ -9263,6 +9263,7 @@ mod tests {
             root: root_dir.to_path_buf(),
             root_package,
             members: ws_members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 

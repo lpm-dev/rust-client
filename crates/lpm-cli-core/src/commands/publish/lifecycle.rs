@@ -1164,6 +1164,7 @@ mod read_cache_tests {
                     root: root.to_path_buf(),
                     root_package: lpm_workspace::PackageJson::default(),
                     members: Vec::new(),
+                    skipped_member_symlinks: Vec::new(),
                 }))
             })
             .unwrap()

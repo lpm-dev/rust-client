@@ -144,6 +144,37 @@ struct InstalledPackage {
 struct PackageRoots {
     project: PathBuf,
     allowed: Vec<PathBuf>,
+    ws_root_targets: Vec<PathBuf>,
+    sibling_members: Vec<PathBuf>,
+}
+
+fn path_contains_node_modules(rel: &Path) -> bool {
+    rel.components()
+        .any(|c| c == std::path::Component::Normal(std::ffi::OsStr::new("node_modules")))
+}
+
+fn workspace_root_publish_directory(ws_root: &Path) -> Option<PathBuf> {
+    let text = lpm_common::read_text_file_capped(
+        &ws_root.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&text)).ok()?;
+    let dir = manifest
+        .get("publishConfig")
+        .and_then(|pc| pc.get("directory"))
+        .and_then(serde_json::Value::as_str)?;
+    if !lpm_runner::lpm_json::is_safe_relative_subpath_str(dir) {
+        return None;
+    }
+    let canonical_root = ws_root.canonicalize().ok()?;
+    let canonical_dir = ws_root.join(dir).canonicalize().ok()?;
+    let rel = canonical_dir.strip_prefix(&canonical_root).ok()?;
+    if path_contains_node_modules(rel) {
+        return None;
+    }
+    Some(canonical_dir)
 }
 
 const PARALLEL_SECRET_SCAN_THRESHOLD: usize = 8;
@@ -285,87 +316,176 @@ fn discover_installed_packages(
     project_dir: &Path,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<Vec<InstalledPackage>, LpmError> {
-    let node_modules = project_dir.join("node_modules");
-    let metadata = std::fs::symlink_metadata(&node_modules).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            LpmError::NotFound("no node_modules found. Run `lpm install` first.".into())
-        } else {
-            LpmError::Audit(format!("failed to inspect node_modules: {error}"))
-        }
-    })?;
-    if !metadata.is_dir() || lpm_common::is_symlink_or_junction(&metadata) {
-        return Err(LpmError::ProjectLayout(
-            "project node_modules must be a real directory before secrets can be audited".into(),
-        ));
-    }
-
-    let project = project_dir.canonicalize().map_err(LpmError::Io)?;
-    let canonical_node_modules = node_modules.canonicalize().map_err(LpmError::Io)?;
-    let mut roots = PackageRoots {
-        project,
-        allowed: vec![canonical_node_modules.clone()],
-    };
-    for root in [
-        project_dir.join(".lpm/wrappers"),
-        project_dir.join(".lpm/hoisted"),
-        lpm_root.store_root(),
-    ] {
-        if let Ok(canonical) = root.canonicalize()
-            && !roots.allowed.contains(&canonical)
+    let workspace = lpm_workspace::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    let canonical_workspace_root = workspace
+        .as_ref()
+        .and_then(|ws| ws.root.canonicalize().ok());
+    let mut ws_root_targets = Vec::new();
+    if let Some(ref ws_root) = canonical_workspace_root {
+        ws_root_targets.push(ws_root.clone());
+        if let Some(ref ws) = workspace
+            && let Some(publish_dir) = workspace_root_publish_directory(&ws.root)
+            && !ws_root_targets.contains(&publish_dir)
         {
-            roots.allowed.push(canonical);
+            ws_root_targets.push(publish_dir);
         }
     }
+    let declared_member_dirs: Vec<PathBuf> = workspace
+        .as_ref()
+        .map(|ws| {
+            ws.members
+                .iter()
+                .filter_map(|member| member.path.canonicalize().ok())
+                .filter(|dir| canonical_workspace_root.as_ref() != Some(dir))
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let mut node_modules_queue = VecDeque::from([canonical_node_modules]);
+    let scan_dirs: Vec<PathBuf> = match lpm_lockfile::ImporterSet::read(
+        project_dir,
+        lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+    ) {
+        Ok(importer_set) if importer_set.covers_workspace() => {
+            let mut dirs = Vec::new();
+            for importer in importer_set.importers() {
+                let dir = importer_set.importer_dir(importer);
+                if dir.is_dir() {
+                    dirs.push(dir);
+                }
+            }
+            if dirs.is_empty() {
+                vec![project_dir.to_path_buf()]
+            } else {
+                dirs
+            }
+        }
+        _ => vec![project_dir.to_path_buf()],
+    };
+
+    let is_workspace_multi_dir = scan_dirs.len() > 1;
     let mut visited_node_modules = HashSet::new();
     let mut visited_packages = HashSet::new();
     let mut packages = Vec::new();
+    let mut found_any_node_modules = false;
 
-    while let Some(directory) = node_modules_queue.pop_front() {
-        let Some(directory) = canonicalize_scannable_directory(&directory, &roots)? else {
-            continue;
+    for target_dir in &scan_dirs {
+        let node_modules = target_dir.join("node_modules");
+        let metadata = match std::fs::symlink_metadata(&node_modules) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if is_workspace_multi_dir {
+                    continue;
+                }
+                return Err(LpmError::NotFound(
+                    "no node_modules found. Run `lpm install` first.".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(LpmError::Audit(format!(
+                    "failed to inspect node_modules: {error}"
+                )));
+            }
         };
-        if !visited_node_modules.insert(directory.clone()) {
-            continue;
+        if !metadata.is_dir() || lpm_common::is_symlink_or_junction(&metadata) {
+            return Err(LpmError::ProjectLayout(
+                "project node_modules must be a real directory before secrets can be audited"
+                    .into(),
+            ));
         }
-        let entries = std::fs::read_dir(&directory).map_err(|error| {
-            LpmError::Audit(format!(
-                "failed to read installed package directory {}: {error}",
-                directory.display()
-            ))
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                LpmError::Audit(format!(
-                    "failed to enumerate installed packages in {}: {error}",
-                    lpm_common::sanitize_terminal_inline(&directory.display().to_string())
-                ))
-            })?;
-            let entry_name = entry.file_name().to_string_lossy().to_string();
-            if entry_name.starts_with('.') {
+        found_any_node_modules = true;
+
+        let project = target_dir.canonicalize().map_err(LpmError::Io)?;
+        let canonical_node_modules = node_modules.canonicalize().map_err(LpmError::Io)?;
+        let sibling_members: Vec<PathBuf> = declared_member_dirs
+            .iter()
+            .filter(|member| **member != project)
+            .cloned()
+            .collect();
+        let mut roots = PackageRoots {
+            project: project.clone(),
+            allowed: vec![canonical_node_modules.clone()],
+            ws_root_targets: ws_root_targets.clone(),
+            sibling_members,
+        };
+        for root in [
+            target_dir.join(".lpm/wrappers"),
+            target_dir.join(".lpm/hoisted"),
+            lpm_root.store_root(),
+        ] {
+            if let Ok(canonical) = root.canonicalize()
+                && !roots.allowed.contains(&canonical)
+            {
+                roots.allowed.push(canonical);
+            }
+        }
+        if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(target_dir)
+            && let Some(virtual_store_root) = manifest.resolve_virtual_store_root(target_dir)
+            && let Ok(canonical_store) = virtual_store_root.canonicalize()
+        {
+            let within_boundary = canonical_workspace_root
+                .as_ref()
+                .is_some_and(|ws_root| canonical_store.starts_with(ws_root))
+                || canonical_store.starts_with(&project);
+            if within_boundary && !roots.allowed.contains(&canonical_store) {
+                roots.allowed.push(canonical_store);
+            }
+        }
+
+        let mut node_modules_queue = VecDeque::from([canonical_node_modules]);
+
+        while let Some(directory) = node_modules_queue.pop_front() {
+            let Some(directory) = canonicalize_scannable_directory(&directory, &roots)? else {
+                continue;
+            };
+            if !visited_node_modules.insert(directory.clone()) {
                 continue;
             }
-            if entry_name.starts_with('@') {
-                collect_scope_packages(
-                    &entry.path(),
-                    &entry_name,
-                    &roots,
-                    &mut visited_packages,
-                    &mut node_modules_queue,
-                    &mut packages,
-                )?;
-            } else {
-                collect_package(
-                    &entry.path(),
-                    &entry_name,
-                    &roots,
-                    &mut visited_packages,
-                    &mut node_modules_queue,
-                    &mut packages,
-                )?;
+            let entries = std::fs::read_dir(&directory).map_err(|error| {
+                LpmError::Audit(format!(
+                    "failed to read installed package directory {}: {error}",
+                    directory.display()
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    LpmError::Audit(format!(
+                        "failed to enumerate installed packages in {}: {error}",
+                        lpm_common::sanitize_terminal_inline(&directory.display().to_string())
+                    ))
+                })?;
+                let entry_name = entry.file_name().to_string_lossy().to_string();
+                if entry_name.starts_with('.') {
+                    continue;
+                }
+                if entry_name.starts_with('@') {
+                    collect_scope_packages(
+                        &entry.path(),
+                        &entry_name,
+                        &roots,
+                        &mut visited_packages,
+                        &mut node_modules_queue,
+                        &mut packages,
+                    )?;
+                } else {
+                    collect_package(
+                        &entry.path(),
+                        &entry_name,
+                        &roots,
+                        &mut visited_packages,
+                        &mut node_modules_queue,
+                        &mut packages,
+                    )?;
+                }
             }
         }
+    }
+
+    if !found_any_node_modules {
+        return Err(LpmError::NotFound(
+            "no node_modules found. Run `lpm install` first.".into(),
+        ));
     }
 
     Ok(packages)
@@ -474,7 +594,20 @@ fn canonicalize_scannable_directory(
     if roots.allowed.iter().any(|root| canonical.starts_with(root)) {
         return Ok(Some(canonical));
     }
-    if canonical.starts_with(&roots.project) {
+    if canonical
+        .strip_prefix(&roots.project)
+        .is_ok_and(|rel| !path_contains_node_modules(rel))
+    {
+        return Ok(None);
+    }
+    if roots.ws_root_targets.contains(&canonical) {
+        return Ok(None);
+    }
+    if roots.sibling_members.iter().any(|member| {
+        canonical
+            .strip_prefix(member)
+            .is_ok_and(|rel| !path_contains_node_modules(rel))
+    }) {
         return Ok(None);
     }
     Err(LpmError::Audit(format!(
@@ -619,5 +752,100 @@ mod tests {
             let locked = packages[idx].directory.join("unreadable.js");
             let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_discovery_skips_declared_sibling_workspace_member_and_rejects_external_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let app = ws.join("packages/app");
+        let lib = ws.join("packages/lib");
+        let outside = dir.path().join("outside-pkg");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"name":"outside","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Symlink to declared sibling workspace member and its publishConfig.directory
+        // subdirectory must both be skipped cleanly.
+        let lib_dist = lib.join("dist");
+        std::fs::create_dir_all(&lib_dist).unwrap();
+        std::fs::write(
+            lib_dist.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        symlink("../../lib", app.join("node_modules/lib")).unwrap();
+        symlink("../../lib/dist", app.join("node_modules/lib-dist")).unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join("lpm-home"));
+        let discovered = discover_installed_packages(&app, &lpm_root).unwrap();
+        assert!(discovered.is_empty());
+
+        // Symlink escaping outside workspace root must still fail.
+        symlink(&outside, app.join("node_modules/outside")).unwrap();
+        let err = discover_installed_packages(&app, &lpm_root)
+            .err()
+            .expect("external symlink must be rejected");
+        assert!(
+            err.to_string().contains("outside approved package roots"),
+            "unexpected error: {err}"
+        );
+        std::fs::remove_file(app.join("node_modules/outside")).unwrap();
+
+        // Exact workspace root symlink is allowed (skipped), while an arbitrary
+        // non-member subdirectory inside workspace root must be rejected.
+        symlink(&ws, app.join("node_modules/root-pkg")).unwrap();
+        assert!(
+            discover_installed_packages(&app, &lpm_root)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::remove_file(app.join("node_modules/root-pkg")).unwrap();
+
+        let arbitrary = ws.join("unlisted-dir");
+        std::fs::create_dir_all(&arbitrary).unwrap();
+        symlink(&arbitrary, app.join("node_modules/arbitrary")).unwrap();
+        let err = discover_installed_packages(&app, &lpm_root)
+            .err()
+            .expect("symlink to arbitrary non-member workspace subdir must be rejected");
+        assert!(
+            err.to_string().contains("outside approved package roots"),
+            "unexpected error: {err}"
+        );
+        std::fs::remove_file(app.join("node_modules/arbitrary")).unwrap();
+
+        // Symlink traversing into a sibling member's node_modules must be rejected.
+        let sibling_nm_pkg = lib.join("node_modules/injected");
+        std::fs::create_dir_all(&sibling_nm_pkg).unwrap();
+        symlink(&sibling_nm_pkg, app.join("node_modules/injected")).unwrap();
+        let err = discover_installed_packages(&app, &lpm_root)
+            .err()
+            .expect("symlink into sibling member node_modules must be rejected");
+        assert!(
+            err.to_string().contains("outside approved package roots"),
+            "unexpected error: {err}"
+        );
     }
 }

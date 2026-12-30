@@ -1022,6 +1022,7 @@ mod tests {
                 member("web", &["auth", "ui-button"]),
                 member("admin", &["auth", "ui-card"]),
             ],
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -1351,6 +1352,7 @@ mod tests {
                 member("lib", &["core"]),
                 member("core", &[]),
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &ws.root);
@@ -1380,6 +1382,7 @@ mod tests {
                 member("a", &["b"]),
                 member("c", &["a"]),
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &ws.root);
@@ -1425,6 +1428,7 @@ mod tests {
                 member("project-1", &["project-3"]),
                 member_with_sections("project-4", &[], &["project-3"], &[], &[]),
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::with_options(
@@ -1703,6 +1707,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members: vec![member("foo", &[])],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1723,6 +1728,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members: vec![member("foo", &[])],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1750,6 +1756,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1770,6 +1777,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members: vec![member("foo", &[])],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1806,6 +1814,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members: vec![member("foo", &[])],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1838,6 +1847,7 @@ mod tests {
             root: workspace_root.clone(),
             root_package: PackageJson::default(),
             members: vec![member("foo", &[])],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -1888,6 +1898,7 @@ mod tests {
             root: PathBuf::from("/workspace"),
             root_package: PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -2046,6 +2057,7 @@ mod tests {
                     ..Default::default()
                 },
             }],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::new(&graph, &workspace_root);
@@ -2080,6 +2092,7 @@ mod tests {
                 member("seed-a", &["shared", "only-a"]),
                 member("seed-b", &["shared", "only-b"]),
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         let custom_graph = WorkspaceGraph::from_workspace(&ws);
         let custom_engine = FilterEngine::new(&custom_graph, &ws.root);
@@ -2155,6 +2168,7 @@ mod tests {
                 member("dev-leaf", &[]),
                 member_with_sections("app", &["prod-leaf"], &["dev-leaf"], &[], &[]),
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         let graph = WorkspaceGraph::from_workspace(&ws);
         let engine = FilterEngine::with_options(

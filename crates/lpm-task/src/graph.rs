@@ -531,6 +531,7 @@ mod tests {
             root: PathBuf::from("/"),
             root_package: PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 

@@ -13999,3 +13999,561 @@ async fn filtered_workspace_replay_omitting_root_bails_when_root_has_cleanup_unu
         "filtered replay omitting root must bail out of consolidated replay when root enables cleanupUnusedCatalogs"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_workspace_member_warns_on_install_and_up_to_date_and_names_target_in_error() {
+    use std::os::unix::fs::symlink;
+
+    let external_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        external_dir.path().join("package.json"),
+        r#"{"name":"@ext/linked-lib","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "symlink-member-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+    symlink(
+        external_dir.path(),
+        project.path().join("packages/linked-lib"),
+    )
+    .unwrap();
+
+    let ext_str = external_dir.path().to_string_lossy().to_string();
+    let redact_warnings = |warnings: &serde_json::Value| -> serde_json::Value {
+        let mut cloned = warnings.clone();
+        if let Some(arr) = cloned.as_array_mut() {
+            for item in arr {
+                if let Some(target) = item.get("target").and_then(|v| v.as_str()) {
+                    item["target"] = serde_json::json!(target.replace(&ext_str, "<EXTERNAL_DIR>"));
+                }
+                if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
+                    item["message"] = serde_json::json!(msg.replace(&ext_str, "<EXTERNAL_DIR>"));
+                }
+            }
+        }
+        cloned
+    };
+
+    // 1. Fresh install emits structured warning in JSON.
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "fresh install with symlinked member");
+    let first_json = support::assertions::parse_json_output(&first.stdout);
+    let first_warnings = first_json["warning_details"]
+        .as_array()
+        .expect("fresh install must emit warning_details");
+    let symlink_warnings: Vec<_> = first_warnings
+        .iter()
+        .filter(|w| w["code"] == "workspace_member_symlink_skipped")
+        .cloned()
+        .collect();
+    assert_eq!(symlink_warnings.len(), 1, "{first_json:#}");
+    assert_eq!(symlink_warnings[0]["path"], "packages/linked-lib");
+    assert_eq!(symlink_warnings[0]["target"], ext_str);
+    assert!(
+        first_json["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("packages/linked-lib"))
+            })),
+        "fresh install must also include human-readable warning string: {first_json:#}"
+    );
+    insta::assert_json_snapshot!(
+        redact_warnings(&serde_json::Value::Array(symlink_warnings)),
+        @r#"
+    [
+      {
+        "code": "workspace_member_symlink_skipped",
+        "path": "packages/linked-lib",
+        "target": "<EXTERNAL_DIR>",
+        "message": "Skipped symlinked workspace member 'packages/linked-lib' (target: '<EXTERNAL_DIR>'); workspace members must be real directories inside the workspace root. Move the package to a real path or use a `link:` dependency."
+      }
+    ]
+    "#
+    );
+
+    // 2. Up-to-date fast path STILL emits the structured warning in JSON.
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "up-to-date install with symlinked member");
+    let second_json = support::assertions::parse_json_output(&second.stdout);
+    assert_eq!(second_json["up_to_date"], true, "{second_json:#}");
+    let noop_warnings: Vec<_> = second_json["warning_details"]
+        .as_array()
+        .expect("up-to-date report must emit warning_details")
+        .iter()
+        .filter(|w| w["code"] == "workspace_member_symlink_skipped")
+        .cloned()
+        .collect();
+    assert_eq!(noop_warnings.len(), 1, "{second_json:#}");
+    assert_eq!(noop_warnings[0]["path"], "packages/linked-lib");
+    assert!(
+        second_json["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("packages/linked-lib"))
+            })),
+        "up-to-date report must also include human-readable warning string: {second_json:#}"
+    );
+    insta::assert_json_snapshot!(
+        redact_warnings(&serde_json::Value::Array(noop_warnings)),
+        @r#"
+    [
+      {
+        "code": "workspace_member_symlink_skipped",
+        "path": "packages/linked-lib",
+        "target": "<EXTERNAL_DIR>",
+        "message": "Skipped symlinked workspace member 'packages/linked-lib' (target: '<EXTERNAL_DIR>'); workspace members must be real directories inside the workspace root. Move the package to a real path or use a `link:` dependency."
+      }
+    ]
+    "#
+    );
+
+    // 3. `lpm doctor --json` surfaces `workspace_member_symlink_skipped`.
+    let doctor = lpm(&project).args(["doctor", "--json"]).output().unwrap();
+    let doctor_json = support::assertions::parse_json_output(&doctor.stdout);
+    let doctor_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "workspace_member_symlink_skipped")
+        .unwrap_or_else(|| {
+            panic!("expected workspace_member_symlink_skipped check: {doctor_json:#}")
+        });
+    assert_eq!(doctor_check["severity"], "warn");
+
+    // 4. `workspace:*` dependency on the skipped symlinked package names the skipped symlink and target.
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ext/linked-lib":"workspace:*"}}"#,
+    );
+    let failed = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("packages/linked-lib")
+            && stderr.contains(&ext_str)
+            && stderr.contains("link:"),
+        "error should name skipped symlink path, target, and suggest link:, got:\n{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deleted_workspace_member_dangling_symlink_is_cleaned_up_on_reinstall() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "dangling-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"1.0.0","private":true}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*"}}"#,
+    );
+
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "initial workspace install");
+    let link_path = project.path().join("packages/app/node_modules/@ws/lib");
+    assert!(
+        std::fs::symlink_metadata(&link_path).is_ok(),
+        "expected workspace member link"
+    );
+
+    // Delete member and remove dependency, then reinstall.
+    std::fs::remove_dir_all(project.path().join("packages/lib")).unwrap();
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "reinstall after deleting workspace member");
+    assert!(
+        std::fs::symlink_metadata(&link_path).is_err(),
+        "dangling symlink for deleted workspace member must be removed"
+    );
+}
+
+#[test]
+fn non_semver_workspace_member_version_links_cleanly() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "non-semver-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"private","private":true}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*"}}"#,
+    );
+
+    let out = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&out, "workspace install with non-semver member version");
+    assert!(
+        project
+            .path()
+            .join("packages/app/node_modules/@ws/lib/package.json")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_in_workspace_member_dir_rejected_before_linking_node_modules() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "backslash-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/good/package.json",
+        r#"{"name":"@ws/good","version":"1.0.0","private":true}"#,
+    );
+    let bad_dir = project.path().join("packages").join(r"bad\name");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(
+        bad_dir.join("package.json"),
+        r#"{"name":"@ws/bad","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let out = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("backslash") && stderr.contains(r"bad\name"),
+        "expected backslash error naming offending folder, got:\n{stderr}"
+    );
+    assert!(
+        !project.path().join("packages/good/node_modules").exists(),
+        "rejection must happen before linking node_modules"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_commands_cover_member_dependencies_end_to_end() {
+    let mock = MockRegistry::start().await;
+    let alpha_tarball = make_tarball("alpha", "1.0.0");
+    let beta_tarball = make_tarball("beta", "2.0.0");
+    mock.with_package("alpha", "1.0.0", &alpha_tarball).await;
+    mock.with_package("beta", "2.0.0", &beta_tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-coverage-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"1.0.0","private":true,"dependencies":{"alpha":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*","beta":"^2.0.0"}}"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&install, "workspace install for root coverage");
+
+    // 1. `lpm licenses --json` at root sees both member dependencies.
+    let licenses_out = lpm(&project).args(["licenses", "--json"]).output().unwrap();
+    assert!(
+        licenses_out.status.success(),
+        "licenses failed: {}",
+        String::from_utf8_lossy(&licenses_out.stderr)
+    );
+    let licenses_str = String::from_utf8_lossy(&licenses_out.stdout);
+    assert!(
+        licenses_str.contains("\"alpha\"") && licenses_str.contains("\"beta\""),
+        "licenses at workspace root must include member deps:\n{licenses_str}"
+    );
+
+    // 2. `lpm sbom` at root sees both member dependencies.
+    let sbom_out = lpm(&project).args(["sbom"]).output().unwrap();
+    assert!(
+        sbom_out.status.success(),
+        "sbom failed: {}",
+        String::from_utf8_lossy(&sbom_out.stderr)
+    );
+    let sbom_str = String::from_utf8_lossy(&sbom_out.stdout);
+    assert!(
+        sbom_str.contains("\"alpha\"") && sbom_str.contains("\"beta\""),
+        "sbom at workspace root must include member deps:\n{sbom_str}"
+    );
+
+    // 3. `lpm graph --json` and `lpm why alpha --json` at root traverse member deps.
+    let graph_out = lpm(&project).args(["graph", "--json"]).output().unwrap();
+    assert!(
+        graph_out.status.success(),
+        "graph failed: {}",
+        String::from_utf8_lossy(&graph_out.stderr)
+    );
+    let graph_str = String::from_utf8_lossy(&graph_out.stdout);
+    assert!(
+        graph_str.contains("\"alpha\"") && graph_str.contains("\"beta\""),
+        "graph at workspace root must include member deps:\n{graph_str}"
+    );
+
+    let why_out = lpm(&project)
+        .args(["why", "alpha", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        why_out.status.success(),
+        "why alpha failed: {}",
+        String::from_utf8_lossy(&why_out.stderr)
+    );
+    let why_str = String::from_utf8_lossy(&why_out.stdout);
+    assert!(
+        why_str.contains("alpha"),
+        "why at workspace root must find member dep alpha:\n{why_str}"
+    );
+
+    // 4. `lpm query` at root sees member deps and `--against lpm.lock` reports zero `:added`.
+    let query_all = lpm(&project)
+        .args(["query", "*", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        query_all.status.success(),
+        "query * failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&query_all.stdout),
+        String::from_utf8_lossy(&query_all.stderr)
+    );
+    let query_all_str = String::from_utf8_lossy(&query_all.stdout);
+    assert!(
+        query_all_str.contains("\"alpha\"") && query_all_str.contains("\"beta\""),
+        "query * at workspace root must include member deps:\n{query_all_str}"
+    );
+
+    let query_added = lpm(&project)
+        .args(["query", ":added", "--against", "lpm.lock", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        query_added.status.success(),
+        "query :added --against failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&query_added.stdout),
+        String::from_utf8_lossy(&query_added.stderr)
+    );
+    let query_added_json = support::assertions::parse_json_output(&query_added.stdout);
+    assert_eq!(
+        query_added_json["count"].as_u64(),
+        Some(0),
+        "workspace members must not falsely report as :added against identical lpm.lock: {query_added_json:#}"
+    );
+
+    // 5. `lpm doctor --json` catches member lockfile drift when a member adds an unlocked dep.
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*","beta":"^2.0.0","gamma":"^1.0.0"}}"#,
+    );
+    let doctor_out = lpm(&project).args(["doctor", "--json"]).output().unwrap();
+    let doctor_json = support::assertions::parse_json_output(&doctor_out.stdout);
+    let sync_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("deps_sync_"))
+        })
+        .expect("expected deps_sync check in doctor output");
+    assert_ne!(
+        sync_check["severity"], "pass",
+        "doctor at workspace root must flag member lockfile drift: {sync_check:#}"
+    );
+    assert!(
+        sync_check["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("packages/app")),
+        "doctor drift check must name drifted member packages/app: {sync_check:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_symlinked_literal_member_with_real_dir_invalidates_up_to_date() {
+    use std::os::unix::fs::symlink;
+
+    let external_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        external_dir.path().join("package.json"),
+        r#"{"name":"@ws/literal-lib","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "literal-symlink-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/app", "packages/literal-lib"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+    symlink(
+        external_dir.path(),
+        project.path().join("packages/literal-lib"),
+    )
+    .unwrap();
+
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "initial install with literal symlinked member");
+
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "up-to-date install with literal symlinked member");
+    let second_json = support::assertions::parse_json_output(&second.stdout);
+    assert_eq!(second_json["up_to_date"], true, "{second_json:#}");
+
+    // Replace the symlink with a real directory containing a workspace member.
+    std::fs::remove_file(project.path().join("packages/literal-lib")).unwrap();
+    project.write_file(
+        "packages/literal-lib/package.json",
+        r#"{"name":"@ws/literal-lib","version":"1.0.0","private":true}"#,
+    );
+
+    let third = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&third, "install after replacing symlink with real dir");
+    let third_json = support::assertions::parse_json_output(&third.stdout);
+    assert_ne!(
+        third_json["up_to_date"], true,
+        "replacing symlinked literal member with real directory must invalidate up-to-date: {third_json:#}"
+    );
+    assert!(
+        third_json["warning_details"]
+            .as_array()
+            .is_none_or(|arr| arr
+                .iter()
+                .all(|w| w["code"] != "workspace_member_symlink_skipped")),
+        "warning must disappear once symlink is replaced by a real directory: {third_json:#}"
+    );
+}

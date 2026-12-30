@@ -78,7 +78,7 @@ pub use approval::{
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
 pub use approval::{
-    preflight_strict_committed_project_approvals,
+    preflight_project_trust_candidate_authorized, preflight_strict_committed_project_approvals,
     record_project_trust_candidate_authorized_from_managed_flow,
     record_strict_committed_project_approvals,
 };
@@ -131,7 +131,7 @@ pub use posture::{
     load_authorized_posture, load_effective_authorized_posture,
     load_effective_authorized_posture_readonly, load_security_status, persist_authorized_posture,
 };
-pub use project_state::authorized_capability_user_bound;
+pub use project_state::{ProjectPolicyStateSnapshot, authorized_capability_user_bound};
 pub use signed_store::repair_security_state;
 pub use signed_store::{
     has_existing_keyring_signed_security_state, has_existing_signed_security_state,

@@ -37,7 +37,7 @@ pub use compat::{
 pub use discovery::{
     DirectoryIdentity, EnvContractWorkspace, LpmHomeAtProjectState, OpenWorkspaceRoot,
     PnpmReleaseAge, PnpmWorkspacePatchSettings, PublishProjectionContext,
-    PublishWorkspaceGeneration, Workspace, WorkspaceDiscoveryWatchSnapshot,
+    PublishWorkspaceGeneration, SkippedMemberSymlink, Workspace, WorkspaceDiscoveryWatchSnapshot,
     WorkspaceDiscoveryWatchTargets, WorkspaceLocation, WorkspaceMember, WorkspaceMemberMatcher,
     WorkspaceWatchTimestamp, WorkspaceWatchedDir,
     capture_publish_workspace_generation_from_open_root, collect_all_dependencies,

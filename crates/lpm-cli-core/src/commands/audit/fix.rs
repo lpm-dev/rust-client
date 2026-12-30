@@ -56,6 +56,644 @@ pub async fn run_fix(
     run_fix_inner(client, project_dir, json_output, dry_run, no_ignores).await
 }
 
+struct WorkspaceMemberFixState {
+    dir: PathBuf,
+    pkg_json_path: PathBuf,
+    original_content: Vec<u8>,
+    doc: serde_json::Value,
+    planned: Vec<AuditFixPlan>,
+}
+
+fn is_workspace_protocol_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed.starts_with("workspace:")
+        || (trimmed.starts_with("npm:") && trimmed.contains("@workspace:"))
+}
+
+fn merge_firewall_bypass_security_json(
+    records: &[crate::commands::install::FirewallBypassRecord],
+) -> Option<serde_json::Value> {
+    let mut mode: Option<serde_json::Value> = None;
+    let mut bypassed: Vec<serde_json::Value> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for record in records {
+        let Some(security) = record.security_json() else {
+            continue;
+        };
+        if mode.is_none() {
+            mode = security
+                .get("firewall")
+                .and_then(|fw| fw.get("mode"))
+                .cloned();
+        }
+        for entry in record.bypassed_json() {
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let version = entry
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if seen.insert((name, version)) {
+                bypassed.push(entry);
+            }
+        }
+    }
+    if bypassed.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "firewall": {
+            "mode": mode.unwrap_or(serde_json::Value::Null),
+            "bypassed": bypassed,
+        }
+    }))
+}
+
+fn locked_package_for_merged_lookup<'a>(
+    locked: &'a lpm_lockfile::LockedPackage,
+    instance_id_remap: &HashMap<lpm_common::PackageInstanceId, lpm_common::PackageInstanceId>,
+) -> std::borrow::Cow<'a, lpm_lockfile::LockedPackage> {
+    if let Some(orig_id) = locked.instance_id
+        && let Some(&mapped_id) = instance_id_remap.get(&orig_id)
+        && mapped_id != orig_id
+    {
+        let mut cloned = locked.clone();
+        cloned.instance_id = Some(mapped_id);
+        return std::borrow::Cow::Owned(cloned);
+    }
+    std::borrow::Cow::Borrowed(locked)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workspace_fix_inner(
+    client: &RegistryClient,
+    project_dir: &Path,
+    discovery: discovery::DiscoveryResult,
+    snapshot: discovery::LpmLockfileSnapshot,
+    started_at: std::time::Instant,
+    json_output: bool,
+    dry_run: bool,
+    no_ignores: bool,
+) -> Result<(), LpmError> {
+    let retained_lockfile_path = snapshot.path;
+    let lockfile_content = snapshot.content.to_vec();
+    let root_importer = snapshot.root_importer;
+    let excluded_workspace_members = snapshot.excluded_workspace_members;
+
+    let lockfile_owner = discovery
+        .lockfile_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(discovery.project_root.as_path());
+    let audit_config = if no_ignores {
+        lpm_workspace::AuditConfig::default()
+    } else {
+        super::ignore::load_project_audit_config(project_dir, Some(lockfile_owner), true)?.config
+    };
+    let now_unix = lpm_common::Timestamp::now().unix_seconds();
+
+    if discovery.packages.is_empty() {
+        emit_audit_fix_report_with_security(
+            &[],
+            &[],
+            0,
+            dry_run,
+            json_output,
+            started_at.elapsed(),
+            None,
+        )?;
+        return Ok(());
+    }
+
+    let osv_outcome = run_osv_scan(&discovery.packages, true).await;
+    if let Some(reason) = osv_outcome.degraded_reason {
+        return Err(LpmError::Network(format!(
+            "`lpm audit fix` cannot safely choose patched versions because the OSV scan degraded: {reason}"
+        )));
+    }
+    let all_osv_vulns = osv_outcome.vulns;
+    let ignore_matcher = super::ignore::IgnoreMatcher::new(&audit_config, now_unix, no_ignores);
+    let mut ignored_count = 0usize;
+    let mut active_osv_vulns: Vec<&OsvVulnerability> = Vec::with_capacity(all_osv_vulns.len());
+    let mut active_vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> =
+        HashMap::new();
+    let mut all_vulns_by_instance: HashMap<(String, String), Vec<&OsvVulnerability>> =
+        HashMap::new();
+    for vuln in &all_osv_vulns {
+        all_vulns_by_instance
+            .entry((vuln.package.clone(), vuln.version.clone()))
+            .or_default()
+            .push(vuln);
+        if ignore_matcher.is_ignored(&vuln.id, &vuln.aliases, &vuln.package, &vuln.version) {
+            ignored_count += 1;
+        } else {
+            active_osv_vulns.push(vuln);
+            active_vulns_by_instance
+                .entry((vuln.package.clone(), vuln.version.clone()))
+                .or_default()
+                .push(vuln);
+        }
+    }
+
+    let all_lpm_advisories = LpmDependencyAdvisories::new(&discovery.packages, &all_osv_vulns);
+    let active_lpm_advisories_owned = (ignored_count > 0)
+        .then(|| LpmDependencyAdvisories::from_refs(&discovery.packages, &active_osv_vulns));
+    let active_lpm_advisories = active_lpm_advisories_owned
+        .as_ref()
+        .unwrap_or(&all_lpm_advisories);
+    let mut dependency_metadata = DependencyCache::new();
+
+    let mut target_projections: Vec<(
+        PathBuf,
+        std::sync::Arc<lpm_lockfile::Lockfile>,
+        HashMap<lpm_common::PackageInstanceId, lpm_common::PackageInstanceId>,
+    )> = Vec::with_capacity(discovery.workspace_members.len() + 1);
+    if let Some((root_lf, root_remap)) = root_importer {
+        target_projections.push((project_dir.to_path_buf(), root_lf, root_remap));
+    }
+    for member in discovery.workspace_members {
+        target_projections.push((
+            member.project_root,
+            member.lockfile,
+            member.instance_id_remap,
+        ));
+    }
+
+    let mut member_inputs = Vec::new();
+    let mut combined_reads = crate::commands::registry_reads::RegistryReads::NONE;
+    for (member_dir, member_lockfile, instance_id_remap) in target_projections {
+        let member_pkg_path = member_dir.join("package.json");
+        let original_content = match lpm_common::read_file_capped(
+            &member_pkg_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let doc: serde_json::Value =
+            serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_content))?;
+        let root_index = LockfileRootIndex::new(Some(&member_lockfile));
+        let reads = audit_fix_registry_reads_with_remap(
+            &member_dir,
+            &doc,
+            &member_lockfile,
+            &root_index,
+            &instance_id_remap,
+            &active_vulns_by_instance,
+            active_lpm_advisories,
+            client,
+        );
+        combined_reads.lpm |= reads.lpm;
+        combined_reads.npm |= reads.npm;
+        member_inputs.push((
+            member_dir,
+            member_pkg_path,
+            original_content,
+            doc,
+            member_lockfile,
+            instance_id_remap,
+        ));
+    }
+
+    let read_context = if combined_reads.lpm || combined_reads.npm {
+        let context = crate::commands::registry_reads::prepare_registry_read_context(
+            client,
+            project_dir,
+            combined_reads,
+        )?;
+        if !json_output {
+            context.announce();
+        }
+        Some(context)
+    } else {
+        None
+    };
+    let client = read_context
+        .as_ref()
+        .map_or(client, |context| &context.client);
+
+    let mut member_states: Vec<WorkspaceMemberFixState> = Vec::new();
+    let mut all_planned = Vec::new();
+    let mut all_skipped = Vec::new();
+
+    // Vulnerable packages belonging to stale, symlinked, or undeclared lockfile
+    // importers must never be silently dropped or mutated on disk: record them
+    // as skipped using only the in-memory lockfile projection so audit fix exits
+    // non-zero without dereferencing the excluded path.
+    let mut seen_excluded_skips: HashSet<(String, String, String)> = HashSet::new();
+    for excluded in &excluded_workspace_members {
+        for pkg in &excluded.lockfile.packages {
+            let has_osv = active_vulns_by_instance
+                .get(&(pkg.name.clone(), pkg.version.clone()))
+                .is_some_and(|vulns| !vulns.is_empty());
+            let has_lpm_advisory = pkg.name.starts_with("@lpm.dev/") && {
+                let merged_locked =
+                    locked_package_for_merged_lookup(pkg, &excluded.instance_id_remap);
+                !active_lpm_advisories.of(merged_locked.as_ref()).is_empty()
+            };
+            if (has_osv || has_lpm_advisory)
+                && seen_excluded_skips.insert((
+                    excluded.importer.clone(),
+                    pkg.name.clone(),
+                    pkg.version.clone(),
+                ))
+            {
+                all_skipped.push(AuditFixSkipped {
+                    name: format!("{} ({})", pkg.name, excluded.importer),
+                    reason: format!(
+                        "workspace member `{}` is no longer a declared real workspace directory (stale or symlinked) and will not be modified",
+                        excluded.importer
+                    ),
+                });
+            }
+        }
+    }
+
+    for (member_dir, member_pkg_path, original_content, doc, member_lockfile, instance_id_remap) in
+        member_inputs
+    {
+        let root_index = LockfileRootIndex::new(Some(&member_lockfile));
+        let mut member_planned = Vec::new();
+        for dep in audit_fix_direct_deps_from_value(&doc) {
+            if is_workspace_protocol_spec(&dep.current_range) {
+                continue;
+            }
+            let target_name = dep.target_name.as_str();
+            let locked_package = match select_installed_direct_locked_package(
+                &member_dir,
+                &member_lockfile,
+                &root_index,
+                &dep.local_name,
+                target_name,
+            ) {
+                Ok(package) => package,
+                Err(reason) => {
+                    all_skipped.push(AuditFixSkipped {
+                        name: dep.local_name,
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            let merged_locked =
+                locked_package_for_merged_lookup(locked_package, &instance_id_remap);
+            let installed_version = &locked_package.version;
+            let is_lpm_package = target_name.starts_with("@lpm.dev/");
+            let active_lpm_dependency_advisories = if is_lpm_package {
+                let advisories = active_lpm_advisories.of(merged_locked.as_ref());
+                if advisories.is_empty() {
+                    continue;
+                }
+                advisories
+            } else {
+                &[]
+            };
+            let npm_active_vulns = if is_lpm_package {
+                None
+            } else {
+                let Some(vulns) = active_vulns_by_instance
+                    .get(&(target_name.to_string(), installed_version.clone()))
+                else {
+                    continue;
+                };
+                Some(vulns)
+            };
+            if let Some(reason) = dep.unsupported_reason.clone() {
+                all_skipped.push(AuditFixSkipped {
+                    name: dep.local_name,
+                    reason,
+                });
+                continue;
+            }
+            let npm_source = if is_lpm_package {
+                None
+            } else {
+                match locked_package_npm_metadata_source(locked_package, client) {
+                    Some(source) => Some(source),
+                    None => {
+                        all_skipped.push(AuditFixSkipped {
+                            name: dep.local_name,
+                            reason: "lockfile source is not public npm or the configured LPM registry; refusing to disclose the name to npm metadata endpoints".into(),
+                        });
+                        continue;
+                    }
+                }
+            };
+            let metadata = match fetch_audit_fix_metadata(client, target_name, npm_source).await {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    all_skipped.push(AuditFixSkipped {
+                        name: dep.local_name,
+                        reason: format!("metadata lookup failed: {err}"),
+                    });
+                    continue;
+                }
+            };
+            if let Some(installed) = metadata.version(installed_version)
+                && let Err(error) = super::registry::validate_registry_version(
+                    target_name,
+                    installed_version,
+                    installed,
+                )
+            {
+                all_skipped.push(AuditFixSkipped {
+                    name: dep.local_name,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+            let (target, vulnerability_ids) = if is_lpm_package {
+                if metadata.version(installed_version).is_none() {
+                    all_skipped.push(AuditFixSkipped {
+                        name: dep.local_name,
+                        reason: format!(
+                            "registry metadata omitted installed version {target_name}@{installed_version}"
+                        ),
+                    });
+                    continue;
+                }
+                match choose_lpm_audit_fix_target(
+                    client,
+                    &member_lockfile,
+                    target_name,
+                    installed_version,
+                    &metadata,
+                    all_lpm_advisories.of(merged_locked.as_ref()),
+                    &ignore_matcher,
+                    &mut dependency_metadata,
+                    true,
+                )
+                .await
+                {
+                    Ok(target) => (target, advisory_ids(active_lpm_dependency_advisories)),
+                    Err(reason) => {
+                        all_skipped.push(AuditFixSkipped {
+                            name: dep.local_name,
+                            reason,
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                let active_vulns = npm_active_vulns.expect("set for npm packages");
+                let candidate_vulns = all_vulns_by_instance
+                    .get(&(target_name.to_string(), installed_version.clone()))
+                    .map_or(active_vulns.as_slice(), Vec::as_slice);
+                match choose_verified_audit_fix_target(
+                    target_name,
+                    installed_version,
+                    &metadata,
+                    candidate_vulns,
+                    &audit_config,
+                    now_unix,
+                    no_ignores,
+                    &ignore_matcher,
+                    json_output,
+                )
+                .await
+                {
+                    Ok(target) => (
+                        target,
+                        active_vulns
+                            .iter()
+                            .map(|vulnerability| vulnerability.id.clone())
+                            .collect(),
+                    ),
+                    Err(reason) => {
+                        all_skipped.push(AuditFixSkipped {
+                            name: dep.local_name,
+                            reason,
+                        });
+                        continue;
+                    }
+                }
+            };
+            let new_range = match audit_fix_range_for_target(&dep.current_range, &target) {
+                Ok(range) => range,
+                Err(reason) => {
+                    all_skipped.push(AuditFixSkipped {
+                        name: dep.local_name,
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            let plan = AuditFixPlan {
+                name: dep.local_name,
+                target_name: target_name.to_string(),
+                from: installed_version.clone(),
+                to: target.clone(),
+                current_range: dep.current_range.clone(),
+                new_range,
+                dependency_key: dep.dependency_key,
+                is_dev: dep.is_dev,
+                is_optional: dep.is_optional,
+                vulnerability_ids,
+            };
+            all_planned.push(plan.clone());
+            member_planned.push(plan);
+        }
+        if !member_planned.is_empty() {
+            member_states.push(WorkspaceMemberFixState {
+                dir: member_dir,
+                pkg_json_path: member_pkg_path,
+                original_content,
+                doc,
+                planned: member_planned,
+            });
+        }
+    }
+
+    all_planned.sort_by(|a, b| a.name.cmp(&b.name));
+    all_skipped.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if all_planned.is_empty() || dry_run {
+        emit_audit_fix_report(
+            &all_planned,
+            &all_skipped,
+            ignored_count,
+            dry_run,
+            json_output,
+            started_at.elapsed(),
+            &crate::commands::install::FirewallBypassRecord::default(),
+        )?;
+        return audit_fix_completion(&all_skipped);
+    }
+
+    let changed_dirs: Vec<PathBuf> = member_states.iter().map(|m| m.dir.clone()).collect();
+    let install_hash_paths: Vec<PathBuf> = member_states
+        .iter()
+        .map(|m| m.dir.join(".lpm").join("install-hash"))
+        .collect();
+    let mut modified_member_count: usize = 0;
+    let mut started_install_member_idx: Option<usize> = None;
+
+    let fix_result = crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
+        crate::commands::install::workspace_lockfile::scope_workspace_mutation_if_present(
+            project_dir,
+            &changed_dirs,
+            async {
+                let lockfile_path =
+                    crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
+                if lockfile_path != retained_lockfile_path {
+                    return Err(LpmError::ProjectFile(
+                        "the active lpm.lock changed while audit fixes were being planned; no changes were applied"
+                            .to_string(),
+                    ));
+                }
+                let lockfile_binary_path = lockfile_path.with_extension("lockb");
+                let mut snapshots: Vec<(&Path, &[u8])> = Vec::with_capacity(member_states.len() + 1);
+                for member in &member_states {
+                    snapshots.push((
+                        member.pkg_json_path.as_path(),
+                        member.original_content.as_slice(),
+                    ));
+                }
+                snapshots.push((lockfile_path.as_path(), lockfile_content.as_slice()));
+                let install_hash_refs: Vec<&Path> =
+                    install_hash_paths.iter().map(PathBuf::as_path).collect();
+                maybe_test_pause_before_transaction_snapshot();
+                let transaction =
+                    crate::manifest_tx::ManifestTransaction::snapshot_install_state_if_unchanged(
+                        &snapshots,
+                        &[lockfile_binary_path.as_path()],
+                        &install_hash_refs,
+                    )
+                    .map_err(|error| {
+                        LpmError::ProjectFile(format!(
+                            "package.json or lpm.lock changed while audit fix was planning; no changes were applied: {error}"
+                        ))
+                    })?;
+
+                for member in &mut member_states {
+                    apply_audit_fixes_to_manifest(&mut member.doc, &member.planned)?;
+                    let updated_content = serde_json::to_string_pretty(&member.doc)?;
+                    lpm_common::write_file_atomic(
+                        &member.pkg_json_path,
+                        format!("{updated_content}\n"),
+                    )
+                    .map_err(LpmError::Io)?;
+                }
+
+                let mut bypass_records = Vec::new();
+                let mut completions = Vec::with_capacity(member_states.len());
+                for (member_idx, member) in member_states.iter().enumerate() {
+                    started_install_member_idx = Some(member_idx);
+                    let install =
+                        crate::commands::install::run_silent_for_audit_fix(client, &member.dir)
+                            .await;
+                    if !json_output {
+                        install.firewall_bypassed.print();
+                    }
+                    let completion = match install.result {
+                        Ok(completion) => completion,
+                        Err(error) => {
+                            if !json_output {
+                                if let LpmError::NpmFirewallBlocked(blocked) = &error {
+                                    for line in
+                                        crate::cli::npm_firewall_block_package_lines(blocked)
+                                    {
+                                        install_ui::detail_line(line);
+                                    }
+                                }
+                                install_ui::warn("install failed — restored original package.json");
+                            }
+                            return Err(error);
+                        }
+                    };
+                    modified_member_count = member_idx + 1;
+                    bypass_records.push(install.firewall_bypassed);
+                    verify_audit_fixes(
+                        client,
+                        &member.dir,
+                        &member.planned,
+                        &audit_config,
+                        now_unix,
+                        no_ignores,
+                    )
+                    .await?;
+                    completions.push(completion);
+                }
+
+                crate::commands::install::workspace_lockfile::commit_manifest_transaction(
+                    transaction,
+                );
+                Ok((bypass_records, completions))
+            },
+        ),
+    )
+    .await;
+
+    let (bypass_records, completions) = match fix_result {
+        Ok(ok) => ok,
+        Err(error) => {
+            // When a member fails with `NpmFirewallBlocked`, that member itself was
+            // refused before touching its `node_modules`, but any earlier members
+            // (`0..modified_member_count`) already installed updated packages and
+            // MUST be restored. For all other errors, restore every member whose
+            // install started (`0..=started_idx`).
+            let restore_count = if matches!(error, LpmError::NpmFirewallBlocked(_)) {
+                modified_member_count
+            } else {
+                started_install_member_idx
+                    .map_or(0, |idx| idx + 1)
+                    .max(modified_member_count)
+            };
+            for (member, hash_path) in member_states
+                .iter()
+                .zip(&install_hash_paths)
+                .take(restore_count)
+            {
+                let _ = audit_fix_remove_optional_file(hash_path);
+                let restore = crate::commands::install::run_silent_frozen_restore_for_audit_fix(
+                    client,
+                    &member.dir,
+                    true,
+                )
+                .await;
+                if let Err(offline_err) = restore.result {
+                    let online_restore =
+                        crate::commands::install::run_silent_frozen_restore_for_audit_fix(
+                            client,
+                            &member.dir,
+                            false,
+                        )
+                        .await;
+                    if let Err(online_err) = online_restore.result {
+                        let detail = format!(
+                            "{error}; additionally, restoring node_modules failed (offline: {offline_err}; online: {online_err}) — run `lpm install --frozen-lockfile` to resync node_modules"
+                        );
+                        return Err(LpmError::Audit(detail));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    for completion in completions {
+        completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+    }
+
+    let combined_security = merge_firewall_bypass_security_json(&bypass_records);
+    emit_audit_fix_report_with_security(
+        &all_planned,
+        &all_skipped,
+        ignored_count,
+        dry_run,
+        json_output,
+        started_at.elapsed(),
+        combined_security,
+    )?;
+    audit_fix_completion(&all_skipped)
+}
+
 async fn run_fix_inner(
     client: &RegistryClient,
     project_dir: &Path,
@@ -78,7 +716,7 @@ async fn run_fix_inner(
     let mut doc: serde_json::Value =
         serde_json::from_slice(lpm_common::strip_utf8_bom_bytes(&original_content))?;
 
-    let (discovery, snapshot) = match discovery::discover_packages_retaining_lpm_lockfile(
+    let (discovery, snapshot) = match discovery::discover_packages_retaining_lpm_lockfile_for_fix(
         project_dir,
     )? {
         SnapshotDiscovery::Lpm {
@@ -93,6 +731,20 @@ async fn run_fix_inner(
             )));
         }
     };
+
+    if !discovery.workspace_members.is_empty() || !snapshot.excluded_workspace_members.is_empty() {
+        return run_workspace_fix_inner(
+            client,
+            project_dir,
+            discovery,
+            snapshot,
+            started_at,
+            json_output,
+            dry_run,
+            no_ignores,
+        )
+        .await;
+    }
 
     let lockfile_owner = discovery
         .lockfile_path
@@ -192,6 +844,9 @@ async fn run_fix_inner(
         .as_ref()
         .map_or(client, |context| &context.client);
     for dep in audit_fix_direct_deps_from_value(&doc) {
+        if is_workspace_protocol_spec(&dep.current_range) {
+            continue;
+        }
         let target_name = dep.target_name.as_str();
         let locked_package = match select_installed_direct_locked_package(
             project_dir,
@@ -733,9 +1388,33 @@ fn audit_fix_registry_reads(
     lpm_advisories: &LpmDependencyAdvisories<'_>,
     client: &RegistryClient,
 ) -> crate::commands::registry_reads::RegistryReads {
+    let empty_remap = HashMap::new();
+    audit_fix_registry_reads_with_remap(
+        project_dir,
+        doc,
+        lockfile,
+        root_index,
+        &empty_remap,
+        vulns_by_instance,
+        lpm_advisories,
+        client,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_fix_registry_reads_with_remap(
+    project_dir: &Path,
+    doc: &serde_json::Value,
+    lockfile: &lpm_lockfile::Lockfile,
+    root_index: &LockfileRootIndex<'_>,
+    instance_id_remap: &HashMap<lpm_common::PackageInstanceId, lpm_common::PackageInstanceId>,
+    vulns_by_instance: &HashMap<(String, String), Vec<&OsvVulnerability>>,
+    lpm_advisories: &LpmDependencyAdvisories<'_>,
+    client: &RegistryClient,
+) -> crate::commands::registry_reads::RegistryReads {
     let mut reads = crate::commands::registry_reads::RegistryReads::NONE;
     for dep in audit_fix_direct_deps_from_value(doc) {
-        if dep.unsupported_reason.is_some() {
+        if dep.unsupported_reason.is_some() || is_workspace_protocol_spec(&dep.current_range) {
             continue;
         }
         let Ok(locked_package) = select_installed_direct_locked_package(
@@ -747,8 +1426,9 @@ fn audit_fix_registry_reads(
         ) else {
             continue;
         };
+        let merged_locked = locked_package_for_merged_lookup(locked_package, instance_id_remap);
         if dep.target_name.starts_with("@lpm.dev/") {
-            if !lpm_advisories.of(locked_package).is_empty() {
+            if !lpm_advisories.of(merged_locked.as_ref()).is_empty() {
                 reads.lpm = true;
                 reads.npm = true;
             }
@@ -1537,6 +2217,26 @@ fn emit_audit_fix_report(
     elapsed: std::time::Duration,
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
 ) -> Result<(), LpmError> {
+    emit_audit_fix_report_with_security(
+        fixes,
+        skipped,
+        ignored_vulnerabilities,
+        dry_run,
+        json_output,
+        elapsed,
+        firewall_bypassed.security_json(),
+    )
+}
+
+fn emit_audit_fix_report_with_security(
+    fixes: &[AuditFixPlan],
+    skipped: &[AuditFixSkipped],
+    ignored_vulnerabilities: usize,
+    dry_run: bool,
+    json_output: bool,
+    elapsed: std::time::Duration,
+    security_json: Option<serde_json::Value>,
+) -> Result<(), LpmError> {
     if json_output {
         let packages: Vec<_> = fixes
             .iter()
@@ -1567,7 +2267,7 @@ fn emit_audit_fix_report(
             "skipped": skipped_json,
             "elapsed_ms": elapsed.as_millis(),
         });
-        if let Some(security) = firewall_bypassed.security_json() {
+        if let Some(security) = security_json {
             report["security"] = security;
         }
         crate::commands::install::attach_lockfile_libc_report(&mut report);
@@ -2343,5 +3043,31 @@ mod tests {
             "module.exports = '1.0.0';\n",
             "node_modules must be restored when audit fix fails during install"
         );
+    }
+
+    #[test]
+    fn workspace_protocol_specs_are_skipped_and_remapped_ids_translate() {
+        assert!(is_workspace_protocol_spec("workspace:*"));
+        assert!(is_workspace_protocol_spec("workspace:^"));
+        assert!(is_workspace_protocol_spec("npm:@ws/lib@workspace:*"));
+        assert!(!is_workspace_protocol_spec("^1.2.3"));
+        assert!(!is_workspace_protocol_spec("npm:lodash@^4.17.21"));
+
+        let orig_id = lpm_common::PackageInstanceId::derive("pkg", "1.0.0", "", "node_modules/pkg");
+        let mapped_id = lpm_common::PackageInstanceId::derive(
+            "pkg",
+            "1.0.0",
+            "",
+            "packages/b/node_modules/pkg",
+        );
+        let locked = lpm_lockfile::LockedPackage {
+            name: "pkg".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(orig_id),
+            ..Default::default()
+        };
+        let remap = HashMap::from([(orig_id, mapped_id)]);
+        let translated = locked_package_for_merged_lookup(&locked, &remap);
+        assert_eq!(translated.instance_id, Some(mapped_id));
     }
 }

@@ -1129,7 +1129,8 @@ pub(super) fn workspace_member_index(
         return Ok(Arc::clone(&NO_WORKSPACE_MEMBERS));
     };
     crate::workspace_discovery_cache::memoized(workspace, || {
-        all_workspace_members(Some(workspace)).map(WorkspaceMemberIndex::new)
+        all_workspace_members(Some(workspace))
+            .map(|members| WorkspaceMemberIndex::from_workspace(workspace, members))
     })
 }
 
@@ -1149,9 +1150,21 @@ pub(super) struct WorkspaceMemberIndex {
     by_name: HashMap<String, Vec<usize>>,
     by_canonical_dir: std::sync::OnceLock<HashMap<PathBuf, usize>>,
     base_cache_entries: std::sync::OnceLock<Vec<BaseWorkspaceCacheEntry>>,
+    workspace_root: Option<PathBuf>,
+    skipped_member_symlinks: Vec<lpm_workspace::SkippedMemberSymlink>,
 }
 
 impl WorkspaceMemberIndex {
+    pub(super) fn from_workspace(
+        workspace: &lpm_workspace::Workspace,
+        members: Vec<WorkspaceMemberLink>,
+    ) -> Self {
+        let mut index = Self::new(members);
+        index.workspace_root = Some(workspace.root.clone());
+        index.skipped_member_symlinks = workspace.skipped_member_symlinks.clone();
+        index
+    }
+
     pub(super) fn new(members: Vec<WorkspaceMemberLink>) -> Self {
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(members.len());
         for (index, member) in members.iter().enumerate() {
@@ -1162,6 +1175,8 @@ impl WorkspaceMemberIndex {
             by_name,
             by_canonical_dir: std::sync::OnceLock::new(),
             base_cache_entries: std::sync::OnceLock::new(),
+            workspace_root: None,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -1316,7 +1331,7 @@ pub(super) fn all_workspace_members(
         let Some(name) = package.name.as_deref() else {
             continue;
         };
-        let version = package.version.as_deref().unwrap_or("0.0.0");
+        let version = package.workspace_version();
         validate_workspace_package_identity(name, version)?;
         links.push(WorkspaceMemberLink {
             name: name.to_string(),
@@ -1489,7 +1504,7 @@ pub(super) fn build_declared_workspace_identities(
         let Some(name) = package.name.as_deref() else {
             continue;
         };
-        let version = package.version.as_deref().unwrap_or("0.0.0");
+        let version = package.workspace_version();
         if let Ok(canonical) = crate::workspace_discovery_cache::canonicalize_cached(path) {
             identities.insert((canonical, name.to_string(), version.to_string()));
         }
@@ -1516,7 +1531,7 @@ pub(super) fn is_declared_workspace_package_source(
 
     linkable_workspace_packages(&workspace).any(|(package, path)| {
         package.name.as_deref() == Some(package_name)
-            && package.version.as_deref().unwrap_or("0.0.0") == package_version
+            && package.workspace_version() == package_version
             && (crate::workspace_discovery_cache::canonicalize_cached(path)
                 .is_ok_and(|path| path == source_dir)
                 || (package.publish_config.directory.is_some()
@@ -1720,10 +1735,12 @@ pub(super) fn extract_workspace_protocol_deps(
                 target_name,
                 linkable_workspace_packages(workspace)
                     .filter_map(|(package, _)| package.name.as_deref()),
+                Some(workspace.root.as_path()),
+                &workspace.skipped_member_symlinks,
             )
         })?;
 
-        let version = package.version.as_deref().unwrap_or("0.0.0").to_string();
+        let version = package.workspace_version().to_string();
         validate_workspace_package_identity(target_name, &version)?;
         lpm_workspace::validate_workspace_protocol_version(target_name, range, &version)
             .map_err(LpmError::Workspace)?;
@@ -1775,6 +1792,8 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
                     range,
                     target_name,
                     members.members().iter().map(|member| member.name.as_str()),
+                    members.workspace_root.as_deref(),
+                    &members.skipped_member_symlinks,
                 ));
             }
             Err(paths) => {
@@ -1802,10 +1821,66 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
     Ok(extracted)
 }
 
+pub(super) fn emit_skipped_member_symlink_warnings(
+    skipped: &[lpm_workspace::SkippedMemberSymlink],
+    json_output: bool,
+) {
+    for entry in skipped {
+        let message = format!(
+            "Skipped symlinked workspace member '{}' (target: '{}'); workspace members must be real directories inside the workspace root. Move the package to a real path or use a `link:` dependency.",
+            entry.path, entry.target
+        );
+        super::report_capture::push_structured_warning(serde_json::json!({
+            "code": "workspace_member_symlink_skipped",
+            "path": entry.path,
+            "target": entry.target,
+            "message": message,
+        }));
+        if !json_output {
+            crate::install_ui::warn_untrusted(&message);
+        }
+    }
+}
+
+fn find_skipped_symlink_providing_package<'a>(
+    workspace_root: Option<&Path>,
+    skipped_symlinks: &'a [lpm_workspace::SkippedMemberSymlink],
+    target_name: &str,
+) -> Option<&'a lpm_workspace::SkippedMemberSymlink> {
+    let ws_root = workspace_root?;
+    for entry in skipped_symlinks {
+        let target_path = Path::new(&entry.target);
+        let resolved_dir = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            let link_path = ws_root.join(&entry.path);
+            link_path.parent().unwrap_or(ws_root).join(target_path)
+        };
+        let manifest_path = resolved_dir.join("package.json");
+        let Ok((content, _)) = lpm_common::read_text_regular_file_capped_with_metadata(
+            &manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(value) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+        else {
+            continue;
+        };
+        if value.get("name").and_then(serde_json::Value::as_str) == Some(target_name) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 fn not_a_workspace_member<'a>(
     range: &str,
     name: &str,
     available: impl Iterator<Item = &'a str>,
+    workspace_root: Option<&Path>,
+    skipped_symlinks: &[lpm_workspace::SkippedMemberSymlink],
 ) -> LpmError {
     let mut available: Vec<&str> = available.collect();
     available.sort_unstable();
@@ -1814,6 +1889,14 @@ fn not_a_workspace_member<'a>(
     } else {
         available.join(", ")
     };
+    if let Some(skipped) =
+        find_skipped_symlink_providing_package(workspace_root, skipped_symlinks, name)
+    {
+        return LpmError::Workspace(format!(
+            "{range} references package '{name}', which is located at symlinked workspace member '{}' (target: '{}') and was skipped because workspace members cannot be symlinks. Use the real directory path or a `link:` dependency instead. Available members: {available}",
+            skipped.path, skipped.target
+        ));
+    }
     LpmError::Workspace(format!(
         "{range} references package '{name}' which is not a workspace member. \
          Available members: {available}"

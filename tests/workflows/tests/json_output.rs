@@ -6444,3 +6444,86 @@ async fn workspace_member_add_on_conflicted_lockfile_fails_cleanly_before_linkin
         "refused member add must not mutate packages/a/package.json: {member_a_pkg}"
     );
 }
+
+#[test]
+fn verify_filter_no_match_warns_in_json_and_fails_with_fail_if_no_match() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "verify-filter-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+
+    let install = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+
+    // Without --fail-if-no-match: succeeds with structured no_packages_matched warning.
+    let warn_out = lpm(&project)
+        .args(["verify", "--filter", "nonexistent-pkg", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        warn_out.status.success(),
+        "verify --filter no-match without --fail-if-no-match should exit 0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr),
+    );
+    let warn_json = parse_json_output(&warn_out.stdout);
+    assert_eq!(warn_json["success"], true);
+    let warnings = warn_json["warnings"]
+        .as_array()
+        .expect("expected warnings array");
+    assert_eq!(warnings.len(), 1, "{warn_json:#}");
+    assert_eq!(warnings[0]["code"], "no_packages_matched");
+    assert_eq!(warnings[0]["message"], "No packages matched");
+    assert_eq!(
+        warnings[0]["filters"],
+        serde_json::json!(["nonexistent-pkg"])
+    );
+    insta::assert_json_snapshot!(
+        warn_json["warnings"],
+        { "[].hint" => "[filter-hint]" },
+        @r#"
+    [
+      {
+        "code": "no_packages_matched",
+        "message": "No packages matched",
+        "filters": [
+          "nonexistent-pkg"
+        ],
+        "hint": "[filter-hint]"
+      }
+    ]
+    "#
+    );
+
+    // With --fail-if-no-match: exits 1 with structured error_code and warning.
+    let fail_out = lpm(&project)
+        .args([
+            "verify",
+            "--filter",
+            "nonexistent-pkg",
+            "--fail-if-no-match",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json = parse_json_output(&fail_out.stdout);
+    assert_eq!(fail_json["success"], false);
+    assert_eq!(fail_json["error_code"], "no_packages_matched");
+}

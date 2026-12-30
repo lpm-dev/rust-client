@@ -1645,7 +1645,15 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
             };
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
-            match commands::check::try_check_sync(&cwd, &args.args, args.engine, cli.json) {
+            let mut forwarded = args.args.clone();
+            if args.incremental
+                && !forwarded
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-i" | "--incremental"))
+            {
+                forwarded.push("--incremental".to_string());
+            }
+            match commands::check::try_check_sync(&cwd, &forwarded, args.engine, cli.json) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -4028,6 +4036,7 @@ async fn async_main(
                         // so can consult it for green-tier promotion
                         // without another signature change.
                         effective,
+                        cli_override,
                         // standalone `lpm rebuild` has no
                         // install-time advisor context — only the trust
                         // manifest authorises execution here. The ephemeral
@@ -4652,8 +4661,16 @@ async fn async_main(
                 fail_if_no_match,
                 engine,
                 grouped,
-                args,
+                incremental,
+                mut args,
             } = *args;
+            if incremental
+                && !args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-i" | "--incremental"))
+            {
+                args.push("--incremental".to_string());
+            }
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
             if all || affected || !filter.is_empty() || !filter_prod.is_empty() {
@@ -5691,6 +5708,7 @@ async fn async_main(
             let bare_verify = args.affected.is_none()
                 && args.base.is_none()
                 && args.filter.is_empty()
+                && !args.fail_if_no_match
                 && !args.no_cache
                 && !cli.json;
             if bare_verify && commands::run::script_or_task_exists(&cwd, "verify")? {
@@ -5709,6 +5727,7 @@ async fn async_main(
                         affected: args.affected.clone(),
                         base: args.base.clone(),
                         filters: args.filter.clone(),
+                        fail_if_no_match: args.fail_if_no_match,
                         no_cache: args.no_cache,
                         json: cli.json,
                         registry_url: Some(client.base_url().to_string()),

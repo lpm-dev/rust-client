@@ -761,7 +761,7 @@ pub struct CatalogSnapshotEntry {
 ///
 /// Fields are optional for serde tolerance, matching the registry wire
 /// type. Signature verification treats partial entries as unusable.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct LockedRegistrySignature {
     #[serde(default)]
     pub keyid: Option<String>,

@@ -164,6 +164,18 @@ pub struct PackageJson {
 }
 
 impl PackageJson {
+    /// Returns this package's version when present and valid semver, or
+    /// `"0.0.0"` when missing or non-semver. Used when comparing workspace
+    /// member versions for local linking; publishing still validates raw
+    /// `self.version`.
+    pub fn workspace_version(&self) -> &str {
+        self.version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty() && lpm_semver::Version::parse(version).is_ok())
+            .unwrap_or("0.0.0")
+    }
+
     /// The specifier an install uses for the dependency the project declares
     /// as `name`: from `optionalDependencies`, else `dependencies`, else
     /// `devDependencies`, else `peerDependencies`.
@@ -4738,5 +4750,29 @@ mod tests {
                 ("tool".to_string(), "exact.js".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn workspace_version_falls_back_to_zero_when_missing_or_non_semver() {
+        let missing = PackageJson::default();
+        assert_eq!(missing.workspace_version(), "0.0.0");
+
+        let empty = PackageJson {
+            version: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(empty.workspace_version(), "0.0.0");
+
+        let non_semver = PackageJson {
+            version: Some("private".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(non_semver.workspace_version(), "0.0.0");
+
+        let valid = PackageJson {
+            version: Some("1.2.3-beta.1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(valid.workspace_version(), "1.2.3-beta.1");
     }
 }

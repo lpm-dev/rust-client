@@ -849,6 +849,7 @@ mod tests {
                     package: lpm_workspace::read_package_json(&app.join("package.json")).unwrap(),
                 },
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         (tmp, workspace)
     }

@@ -14,7 +14,7 @@ use clap::ValueEnum;
 use futures::stream::{self, StreamExt as _};
 use lpm_common::provenance::{ProvenanceSnapshot, ProvenanceStatus};
 use lpm_common::{LpmError, LpmRoot};
-use lpm_lockfile::{LockedPackage, Lockfile};
+use lpm_lockfile::{ImporterScope, ImporterSet, LockedPackage, Lockfile};
 use lpm_registry::RegistryClient;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
@@ -110,14 +110,15 @@ pub async fn run(
         install_ui::yellow(sbom_format_title(format)),
     ));
 
-    let selected = Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-        LpmError::NotFound(format!(
-            "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
-        ))
-    })?;
-    let mut selected_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
-    if selected.importer != "." {
-        selected_dir.push(&selected.importer);
+    let mut importer_set = ImporterSet::read(project_dir, ImporterScope::SelectedOrAllAtRoot)
+        .map_err(|e| {
+            LpmError::NotFound(format!(
+                "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
+            ))
+        })?;
+    let selected_dir = importer_set.selected_dir();
+    if importer_set.selected_importer() == "." {
+        crate::commands::licenses::apply_workspace_focus_and_verify_installed(&mut importer_set)?;
     }
     let query_match_set = match query {
         Some(selector) => {
@@ -128,7 +129,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
-                    include_workspace_members: false,
+                    include_workspace_members: importer_set.covers_workspace(),
                 },
             )
             .await?;
@@ -138,16 +139,35 @@ pub async fn run(
         None => None,
     };
     let root_json = read_json_file(&selected_dir.join("package.json"))?;
-    let document = build_document(
-        client,
-        &selected_dir,
-        root_json,
-        selected.lockfile,
-        format,
-        registry,
-        query_match_set.as_ref(),
-    )
-    .await?;
+    let document = if importer_set.covers_workspace() {
+        build_workspace_document(
+            client,
+            &importer_set,
+            root_json,
+            format,
+            registry,
+            query_match_set.as_ref(),
+        )
+        .await?
+    } else {
+        let lockfile = importer_set
+            .project(importer_set.selected_importer())
+            .map_err(|e| {
+                LpmError::NotFound(format!(
+                    "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
+                ))
+            })?;
+        build_document(
+            client,
+            &selected_dir,
+            root_json,
+            lockfile,
+            format,
+            registry,
+            query_match_set.as_ref(),
+        )
+        .await?
+    };
     print_sbom_summary(project_dir, &document, format, output);
     emit_sbom(project_dir, &document, format, output)?;
 
@@ -222,6 +242,294 @@ fn metadata_inclusion_line(document: &SbomDocument) -> &'static str {
         (false, true) => "Included provenance metadata",
         (false, false) => "Included lockfile metadata",
     }
+}
+
+async fn build_workspace_document(
+    client: &RegistryClient,
+    importer_set: &ImporterSet,
+    root_json: Value,
+    format: SbomFormat,
+    registry: bool,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+) -> Result<SbomDocument, LpmError> {
+    let project_dir = importer_set.root_dir();
+    let root_name = root_json
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            project_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "project".to_string());
+    let root_version = root_json
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("0.0.0")
+        .to_string();
+    let root_metadata = extract_manifest_metadata(&root_json);
+    let generated_at = lpm_common::Timestamp::now().to_rfc3339_seconds();
+
+    if query_filter.is_some_and(|set| set.matched.is_empty()) {
+        return Ok(SbomDocument {
+            root_name,
+            root_version,
+            root_metadata,
+            root_dependency_indices: Vec::new(),
+            components: Vec::new(),
+            dependencies: Vec::new(),
+            generated_at,
+        });
+    }
+
+    let merged = importer_set.merge().map_err(|e| {
+        LpmError::Lockfile(format!(
+            "failed to merge workspace lockfile {}: {e}",
+            importer_set.lockfile_path().display()
+        ))
+    })?;
+
+    let pkg_count = merged.lockfile.packages.len();
+    let mut per_package_meta: Vec<ManifestMetadata> = vec![ManifestMetadata::default(); pkg_count];
+    let mut per_package_scope: Vec<Option<ComponentScope>> = vec![None; pkg_count];
+    let mut per_package_seen_active: Vec<bool> = vec![false; pkg_count];
+    let mut per_package_seen_skipped: Vec<bool> = vec![false; pkg_count];
+    let mut combined_roots: Vec<(String, usize, ComponentScope)> = Vec::new();
+
+    for member in &merged.members {
+        if member.lockfile.packages.is_empty() {
+            continue;
+        }
+        let member_dir = importer_set.importer_dir(&member.importer);
+        let member_json = if member.importer == "." {
+            root_json.clone()
+        } else {
+            read_json_file(&member_dir.join("package.json"))?
+        };
+        let member_indexes = PackageIndexes::new(&member.lockfile.packages);
+        let member_roots = selected_roots(&member_json, &member.lockfile, &member_indexes);
+        let member_adjacency = package_adjacency(&member.lockfile.packages, &member_indexes);
+        let local_metadata = match query_filter {
+            Some(match_set) => {
+                let include = |package: &LockedPackage| {
+                    match_set.matches_locked_package_for_importer(
+                        package,
+                        member.remapped_optional_instance_id(package.instance_id),
+                        &member.importer,
+                    )
+                };
+                crate::commands::manifest_metadata::read_installed_manifest_metadata_with_graph_filtered(
+                    &member_dir,
+                    &member.lockfile,
+                    &member_indexes,
+                    &member_roots,
+                    &member_adjacency,
+                    Some(&include),
+                )
+            }
+            None => read_installed_manifest_metadata_with_graph(
+                &member_dir,
+                &member.lockfile,
+                &member_indexes,
+                &member_roots,
+                &member_adjacency,
+            ),
+        }
+        .map_err(|err| {
+            if member.importer == "." {
+                err
+            } else {
+                LpmError::NotFound(format!(
+                    "workspace member `{}` is not installed: {err}",
+                    member.importer
+                ))
+            }
+        })?;
+        let member_scopes =
+            package_scopes_from_graph(&member.lockfile, &member_roots, &member_adjacency);
+        for (local_name, member_idx, scope) in member_roots {
+            let merged_idx = member.package_index_map[member_idx];
+            combined_roots.push((local_name, merged_idx, scope));
+        }
+        for (member_idx, package) in member.lockfile.packages.iter().enumerate() {
+            let merged_idx = member.package_index_map[member_idx];
+            if local_metadata.is_platform_skipped(package) {
+                per_package_seen_skipped[merged_idx] = true;
+                continue;
+            }
+            per_package_seen_active[merged_idx] = true;
+            if let Some(meta) = local_metadata.get(package) {
+                per_package_meta[merged_idx].merge_missing_from(meta);
+            }
+            if let Some(scope) = member_scopes.get(member_idx).copied().flatten()
+                && per_package_scope[merged_idx].is_none_or(|existing| scope > existing)
+            {
+                per_package_scope[merged_idx] = Some(scope);
+            }
+        }
+    }
+
+    // Release member projections before unwrapping so single-importer merges
+    // move `lockfile` without deep-cloning.
+    drop(merged.members);
+    let mut lockfile = std::sync::Arc::unwrap_or_clone(merged.lockfile);
+    let lockfile_patches = std::mem::take(&mut lockfile.patches);
+
+    let mut old_to_retained: Vec<Option<usize>> = vec![None; pkg_count];
+    let mut retained_packages = Vec::with_capacity(pkg_count);
+    let mut retained_meta = Vec::with_capacity(pkg_count);
+    let mut retained_scopes = Vec::with_capacity(pkg_count);
+
+    for (idx, package) in lockfile.packages.into_iter().enumerate() {
+        let is_platform_skipped = per_package_seen_skipped[idx] && !per_package_seen_active[idx];
+        if is_platform_skipped {
+            continue;
+        }
+        if query_filter.is_some_and(|set| !set.matches_locked_package(&package)) {
+            continue;
+        }
+        let new_idx = retained_packages.len();
+        old_to_retained[idx] = Some(new_idx);
+        retained_packages.push(package);
+        retained_meta.push(std::mem::take(&mut per_package_meta[idx]));
+        retained_scopes.push(per_package_scope[idx]);
+    }
+    lockfile.packages = retained_packages;
+    let roots: Vec<_> = combined_roots
+        .into_iter()
+        .filter_map(|(name, idx, scope)| old_to_retained[idx].map(|new_idx| (name, new_idx, scope)))
+        .collect();
+    let indexes = PackageIndexes::new(&lockfile.packages);
+    let adjacency = package_adjacency(&lockfile.packages, &indexes);
+
+    let (mut registry_metadata, mut provenance_metadata) = if registry {
+        fetch_registry_and_provenance(client, project_dir, &lockfile.packages).await?
+    } else {
+        (
+            BTreeMap::new(),
+            collect_offline_provenance_metadata(&lockfile.packages, &lockfile.provenance)?,
+        )
+    };
+
+    let include_spdx_id = format == SbomFormat::Spdx;
+    let mut bom_refs = Vec::with_capacity(lockfile.packages.len());
+    let mut spdx_ids = Vec::with_capacity(if include_spdx_id {
+        lockfile.packages.len()
+    } else {
+        0
+    });
+    for package in &lockfile.packages {
+        let (bom_ref, spdx_id) = package_refs_for_sbom(package, include_spdx_id);
+        bom_refs.push(bom_ref);
+        if include_spdx_id {
+            spdx_ids.push(spdx_id);
+        }
+    }
+
+    let mut indexed_components = Vec::with_capacity(lockfile.packages.len());
+    let mut spdx_iter = spdx_ids.into_iter();
+    let need_artifact_key = !registry_metadata.is_empty() || !provenance_metadata.is_empty();
+    let parsed_patches: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile_patches
+        .iter()
+        .map(|(k, v)| {
+            let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+            Ok((k.clone(), parsed, v))
+        })
+        .collect::<Result<Vec<_>, LpmError>>()?;
+    let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
+
+    for (index, ((package, bom_ref), mut metadata)) in lockfile
+        .packages
+        .into_iter()
+        .zip(bom_refs)
+        .zip(retained_meta)
+        .enumerate()
+    {
+        let key = need_artifact_key.then(|| package_artifact_key(&package));
+        if let Some(key) = key.as_deref()
+            && let Some(registry_meta) = registry_metadata.get(key)
+        {
+            metadata.merge_missing_from(registry_meta);
+        }
+
+        let patch = if !patch_index.is_empty() {
+            patch_index
+                .resolve(&package.name, &package.version)?
+                .map(|(_, _, record)| PatchMetadata {
+                    path: record.path.clone(),
+                    original_integrity: record.original_integrity.clone().or_else(|| {
+                        record
+                            .applied
+                            .get(&package.version)
+                            .map(|applied| applied.original_integrity.clone())
+                    }),
+                    patch_sha256: record.sha256.clone(),
+                })
+        } else {
+            None
+        };
+        let provenance = key
+            .as_deref()
+            .and_then(|k| provenance_metadata.get(k).cloned());
+
+        indexed_components.push((
+            index,
+            SbomComponent {
+                spdx_id: spdx_iter.next().unwrap_or_default(),
+                purl: purl_for_package(&package.name, &package.version),
+                provenance,
+                package,
+                bom_ref,
+                scope: retained_scopes[index].unwrap_or(ComponentScope::Required),
+                metadata,
+                patch,
+            },
+        ));
+    }
+    registry_metadata.clear();
+    provenance_metadata.clear();
+    indexed_components.sort_by(|left, right| left.1.bom_ref.cmp(&right.1.bom_ref));
+
+    let mut old_to_new = vec![0usize; indexed_components.len()];
+    let mut orig_index_by_sorted = Vec::with_capacity(indexed_components.len());
+    let mut components = Vec::with_capacity(indexed_components.len());
+    for (new_idx, (orig_idx, component)) in indexed_components.into_iter().enumerate() {
+        old_to_new[orig_idx] = new_idx;
+        orig_index_by_sorted.push(orig_idx);
+        components.push(component);
+    }
+
+    let mut root_dependency_indices: Vec<usize> = roots
+        .iter()
+        .map(|(_, index, _)| old_to_new[*index])
+        .collect();
+    root_dependency_indices.sort_unstable();
+    root_dependency_indices.dedup_by(|a, b| components[*a].bom_ref == components[*b].bom_ref);
+
+    let dependencies = dependency_graph_from_sorted_components(
+        &components,
+        &orig_index_by_sorted,
+        &old_to_new,
+        &adjacency,
+    );
+
+    Ok(SbomDocument {
+        root_name,
+        root_version,
+        root_metadata,
+        root_dependency_indices,
+        components,
+        dependencies,
+        generated_at,
+    })
 }
 
 async fn build_document(

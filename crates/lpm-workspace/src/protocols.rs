@@ -124,14 +124,14 @@ pub fn resolve_workspace_protocol(
     let mut member_versions: HashMap<&str, &str> = HashMap::new();
     let mut duplicate_names: HashSet<&str> = HashSet::new();
     if let Some(root_name) = workspace.root_package.name.as_deref() {
-        let root_version = workspace.root_package.version.as_deref().unwrap_or("0.0.0");
+        let root_version = workspace.root_package.workspace_version();
         member_versions.insert(root_name, root_version);
     }
     for member in &workspace.members {
         let Some(name) = member.package.name.as_deref() else {
             continue;
         };
-        let version = member.package.version.as_deref().unwrap_or("0.0.0");
+        let version = member.package.workspace_version();
         if member_versions.insert(name, version).is_some() {
             duplicate_names.insert(name);
         }
@@ -381,6 +381,7 @@ mod tests {
             root,
             root_package,
             members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -504,6 +505,7 @@ mod tests {
                     ..Default::default()
                 },
             }],
+            skipped_member_symlinks: Vec::new(),
         };
         let mut deps = HashMap::from([("no-ver".to_string(), "workspace:*".to_string())]);
         resolve_workspace_protocol(&mut deps, &ws).unwrap();

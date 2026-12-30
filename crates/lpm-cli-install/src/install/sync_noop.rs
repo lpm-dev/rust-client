@@ -1366,6 +1366,8 @@ struct WorkspaceSyncNoopState {
     glob_parent_dirs: Vec<DirStamp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     absent_scan_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_member_symlinks: Vec<lpm_workspace::SkippedMemberSymlink>,
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
 
@@ -1373,6 +1375,7 @@ use crate::install_state::current_platform_key;
 
 pub struct WorkspaceSyncNoopHit {
     pub targets: Vec<WorkspaceSyncNoopTarget>,
+    pub skipped_member_symlinks: Vec<lpm_workspace::SkippedMemberSymlink>,
 }
 
 #[derive(Clone, Copy)]
@@ -1419,6 +1422,25 @@ pub enum WorkspaceFastFreshness {
         workspace: Option<std::sync::Arc<lpm_workspace::Workspace>>,
     },
     Unavailable,
+}
+
+fn skipped_member_symlinks_unchanged(
+    workspace_root: &Path,
+    skipped: &[lpm_workspace::SkippedMemberSymlink],
+) -> bool {
+    for entry in skipped {
+        if !lpm_runner::lpm_json::is_safe_relative_subpath_str(&entry.path) {
+            return false;
+        }
+        let path = workspace_root.join(&entry.path);
+        let Ok(target) = std::fs::read_link(&path) else {
+            return false;
+        };
+        if target.to_string_lossy() != entry.target {
+            return false;
+        }
+    }
+    true
 }
 
 fn absent_scan_root_is_missing(workspace_root: &Path, rel: &str) -> bool {
@@ -1777,6 +1799,9 @@ fn check_workspace_fresh_fast_inner(
                 break;
             }
         }
+    }
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+        return WorkspaceFastFreshness::Stale;
     }
 
     let (discovered_workspace, updated_watch_dirs, updated_absent_roots) = if dir_stamp_changed {
@@ -3064,6 +3089,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             root_lpm_toml,
             glob_parent_dirs,
             absent_scan_roots,
+            skipped_member_symlinks: workspace.skipped_member_symlinks.clone(),
             targets,
         })
     })();
@@ -3170,6 +3196,9 @@ pub fn try_workspace_up_to_date(
         if !absent_scan_root_is_missing(workspace_root, absent_rel) {
             return Ok(None);
         }
+    }
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+        return Ok(None);
     }
 
     let package_json = lpm_common::strip_utf8_bom_str(pkg_content);
@@ -3861,6 +3890,7 @@ pub fn try_workspace_up_to_date(
     }
     Ok(Some(WorkspaceSyncNoopHit {
         targets: state.targets,
+        skipped_member_symlinks: state.skipped_member_symlinks,
     }))
 }
 
@@ -3871,6 +3901,7 @@ pub fn emit_workspace_sync_noop_report(
     elapsed_ms: u64,
     root_package_json: Option<&str>,
 ) {
+    super::workspace::emit_skipped_member_symlink_warnings(&hit.skipped_member_symlinks, mode.json);
     if super::is_node_env_production() {
         let root_selected = hit.targets.iter().any(|target| target.rel_path == ".");
         let root_has_dev_deps = root_selected
@@ -6523,6 +6554,7 @@ mod tests {
                 unshared_packages: unshared_record.clone(),
                 glob_parent_dirs: Vec::new(),
                 absent_scan_roots: Vec::new(),
+                skipped_member_symlinks: Vec::new(),
                 targets: vec![
                     super::WorkspaceSyncNoopTarget {
                         name: "ws-root".to_string(),
@@ -6671,6 +6703,7 @@ mod tests {
             unshared_packages: unshared_record,
             glob_parent_dirs: Vec::new(),
             absent_scan_roots: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
             targets: vec![super::WorkspaceSyncNoopTarget {
                 name: "ws-root".to_string(),
                 rel_path: ".".to_string(),

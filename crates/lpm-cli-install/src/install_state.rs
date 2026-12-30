@@ -2450,9 +2450,6 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
     if lpm_linker::v2::detect_foreign_package_manager(project_dir).is_some() {
         return false;
     }
-    if !declared_workspace_links_intact(project_dir, nm) {
-        return false;
-    }
     if !lpm_linker::v2::workspace_member_bin_shims_intact(project_dir) {
         return false;
     }
@@ -2463,6 +2460,8 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
         else {
             return false;
         };
+        let mut hoisted_root_entries =
+            std::collections::HashSet::with_capacity(hoisted_manifest.entries.len());
         for entry in &hoisted_manifest.entries {
             let mut path = nm.to_path_buf();
             for seg in entry.rel_path.split('/') {
@@ -2478,6 +2477,14 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
             } else if !lmeta.is_dir() || lpm_common::is_symlink_or_junction(&lmeta) {
                 return false;
             }
+            if !entry.rel_path.contains("/node_modules/") {
+                hoisted_root_entries.insert(entry.rel_path.as_str());
+            }
+        }
+        if !declared_workspace_links_intact(project_dir, nm, |name| {
+            hoisted_root_entries.contains(name)
+        }) {
+            return false;
         }
         return bin_shims_intact(
             project_dir,
@@ -2489,6 +2496,11 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
     let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir) else {
         return false;
     };
+    if !declared_workspace_links_intact(project_dir, nm, |name| {
+        manifest.root_entries.contains(name)
+    }) {
+        return false;
+    }
     let Some(store_root) = manifest.resolve_virtual_store_root(project_dir) else {
         return false;
     };
@@ -2719,7 +2731,46 @@ fn spec_is_workspace_link(spec: &str) -> bool {
         || (trimmed.starts_with("npm:") && trimmed.contains("@workspace:"))
 }
 
-fn declared_workspace_links_intact(project_dir: &Path, nm: &Path) -> bool {
+fn spec_links_to_workspace_member(
+    name: &str,
+    spec: &str,
+    workspace_members: &std::collections::HashMap<&str, &str>,
+) -> bool {
+    if spec_is_workspace_link(spec) {
+        return true;
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (target_name, range_str) = if let Some(rest) = trimmed.strip_prefix("npm:") {
+        match rest.rsplit_once('@') {
+            Some((pkg, range)) if !pkg.is_empty() && !range.is_empty() => (pkg, range),
+            _ => return false,
+        }
+    } else {
+        (name, trimmed)
+    };
+    let Some(member_version_str) = workspace_members.get(target_name) else {
+        return false;
+    };
+    if range_str == "*" || range_str == "latest" {
+        return true;
+    }
+    let Ok(range) = lpm_resolver::NpmRange::parse(range_str) else {
+        return false;
+    };
+    let Ok(version) = lpm_resolver::NpmVersion::parse(member_version_str) else {
+        return false;
+    };
+    range.satisfies(&version)
+}
+
+fn declared_workspace_links_intact(
+    project_dir: &Path,
+    nm: &Path,
+    is_tracked_root_entry: impl Fn(&str) -> bool,
+) -> bool {
     let pkg_path = project_dir.join("package.json");
     let Ok(content) =
         lpm_common::read_text_file_capped(&pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
@@ -2747,21 +2798,54 @@ fn declared_workspace_links_intact(project_dir: &Path, nm: &Path) -> bool {
         .into_iter()
         .flatten(),
     );
+
+    let link_intact = |name: &str| {
+        let link_path = nm.join(name);
+        std::fs::metadata(&link_path).is_ok_and(|meta| meta.is_dir())
+    };
+
+    // Only probe non-`workspace:` dependencies absent from the ownership
+    // manifest (workspace member symlinks are linked outside `root_entries`),
+    // avoiding per-dependency syscalls on healthy standalone/hoisted installs.
+    let mut broken_non_workspace_deps: Vec<(&str, &str)> = Vec::new();
     for (name, spec) in deps_iter {
-        if !spec_is_workspace_link(spec)
-            || pkg.optional_dependencies.contains_key(name)
+        if pkg.optional_dependencies.contains_key(name)
             || !lpm_common::is_safe_node_modules_entry_name(name)
         {
             continue;
         }
-        let link_path = nm.join(name);
-        let Ok(lmeta) = std::fs::symlink_metadata(&link_path) else {
-            return false;
-        };
-        if !lpm_common::is_symlink_or_junction(&lmeta) && !lmeta.is_dir() {
-            return false;
+        if spec_is_workspace_link(spec) {
+            if !link_intact(name) {
+                return false;
+            }
+        } else if !is_tracked_root_entry(name) && !link_intact(name) {
+            broken_non_workspace_deps.push((name.as_str(), spec.as_str()));
         }
-        if !std::fs::metadata(&link_path).is_ok_and(|meta| meta.is_dir()) {
+    }
+
+    if broken_non_workspace_deps.is_empty() {
+        return true;
+    }
+
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    let workspace_members: std::collections::HashMap<&str, &str> = workspace
+        .as_ref()
+        .map(|ws| {
+            ws.members
+                .iter()
+                .filter(|m| !lpm_workspace::is_same_directory(&m.path, project_dir))
+                .filter_map(|m| {
+                    let name = m.package.name.as_deref()?;
+                    Some((name, m.package.workspace_version()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (name, spec) in broken_non_workspace_deps {
+        if spec_links_to_workspace_member(name, spec, &workspace_members) {
             return false;
         }
     }

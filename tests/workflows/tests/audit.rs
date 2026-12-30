@@ -2039,6 +2039,285 @@ async fn workspace_member_audit_fix_preserves_the_sibling_root_lockfile_projecti
     assert!(!app_dir.join("lpm.lockb").exists());
 }
 
+#[tokio::test]
+async fn workspace_root_audit_fix_repairs_member_dep_and_skips_workspace_links() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-audit-fix-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"1.0.0","private":true}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*","vuln-pkg":"1.0.0"}}"#,
+    );
+
+    let mock = MockRegistry::start().await;
+    let vulnerable = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "vuln-pkg",
+            "version": "1.0.0",
+            "license": "MIT",
+            "main": "index.js"
+        }),
+        &[],
+    );
+    let fixed = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "vuln-pkg",
+            "version": "1.0.1",
+            "license": "MIT",
+            "main": "index.js"
+        }),
+        &[],
+    );
+    mock.with_full_package_metadata(
+        "vuln-pkg",
+        "1.0.1",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(vulnerable)),
+            ("1.0.1", serde_json::json!({}), Some(fixed)),
+        ],
+    )
+    .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .assert()
+        .success();
+    mark_lockfile_package_as_public_npm(&project, "vuln-pkg");
+
+    mock.with_osv_querybatch(vec![vec![osv_fixed_vuln(
+        "GHSA-root-ws-fix",
+        "vuln-pkg",
+        "1.0.1",
+    )]])
+    .await;
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    command.env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()));
+    let output = command
+        .args(["--json", "audit", "fix"])
+        .output()
+        .expect("run audit fix from workspace root");
+    assert!(
+        output.status.success(),
+        "workspace root audit fix failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report:#}");
+    assert_eq!(report["fixed"], 1, "{report:#}");
+    assert_eq!(
+        report["skipped"].as_array().map(Vec::len),
+        Some(0),
+        "workspace:* deps must not be reported as skipped: {report:#}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&project.read_file("packages/app/package.json"))
+            .unwrap()["dependencies"]["vuln-pkg"],
+        "1.0.1"
+    );
+    let updated = lpm_lockfile::Lockfile::read_fast(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        updated
+            .project_importer("packages/app")
+            .unwrap()
+            .find_package("vuln-pkg")
+            .map(|p| p.version.as_str()),
+        Some("1.0.1")
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_audit_fix_fails_on_malformed_sibling_package_json() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-audit-fix-malformed-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"vuln-pkg":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/other/package.json",
+        r#"{"name":"@ws/other","version":"1.0.0","private":true}"#,
+    );
+
+    let mock = MockRegistry::start().await;
+    let vulnerable = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "vuln-pkg",
+            "version": "1.0.0",
+            "license": "MIT",
+            "main": "index.js"
+        }),
+        &[],
+    );
+    mock.with_full_package_metadata(
+        "vuln-pkg",
+        "1.0.0",
+        &[("1.0.0", serde_json::json!({}), Some(vulnerable))],
+    )
+    .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .assert()
+        .success();
+
+    // Corrupt a sibling member's package.json after install, and mount an empty
+    // OSV response so the failure can only come from malformed manifest discovery.
+    project.write_file("packages/other/package.json", "{ malformed json");
+    mock.with_osv_querybatch(vec![]).await;
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    command.env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()));
+    let output = command
+        .args(["--json", "audit", "fix"])
+        .output()
+        .expect("run audit fix with malformed sibling package.json");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "audit fix must exit non-zero when workspace discovery encounters a malformed sibling manifest:\nstdout={stdout}\nstderr={stderr}",
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("packages/other") || combined.contains("package.json"),
+        "error output must identify the malformed sibling manifest rather than an unrelated failure:\n{combined}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_root_audit_fix_skips_symlinked_stale_member_and_exits_nonzero() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-audit-fix-symlink-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/stale/package.json",
+        r#"{"name":"@ws/stale","version":"1.0.0","private":true,"dependencies":{"vuln-pkg":"1.0.0"}}"#,
+    );
+
+    let mock = MockRegistry::start().await;
+    let vulnerable = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "vuln-pkg",
+            "version": "1.0.0",
+            "license": "MIT",
+            "main": "index.js"
+        }),
+        &[],
+    );
+    let fixed = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "vuln-pkg",
+            "version": "1.0.1",
+            "license": "MIT",
+            "main": "index.js"
+        }),
+        &[],
+    );
+    mock.with_full_package_metadata(
+        "vuln-pkg",
+        "1.0.1",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(vulnerable)),
+            ("1.0.1", serde_json::json!({}), Some(fixed)),
+        ],
+    )
+    .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .assert()
+        .success();
+    mark_lockfile_package_as_public_npm(&project, "vuln-pkg");
+
+    // Replace the sole workspace member with a symlink to an external directory
+    // containing a manifest we must never mutate.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_pkg_json = outside.path().join("package.json");
+    let outside_original = r#"{"name":"@outside/pkg","version":"1.0.0","private":true,"dependencies":{"vuln-pkg":"1.0.0"}}"#;
+    std::fs::write(&outside_pkg_json, outside_original).unwrap();
+    std::fs::remove_dir_all(project.path().join("packages/stale")).unwrap();
+    symlink(outside.path(), project.path().join("packages/stale")).unwrap();
+
+    mock.with_osv_querybatch(vec![vec![osv_fixed_vuln(
+        "GHSA-symlink-stale-vuln",
+        "vuln-pkg",
+        "1.0.1",
+    )]])
+    .await;
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    command.env("LPM_OSV_URL", format!("{}/v1/querybatch", mock.url()));
+    let output = command
+        .args(["--json", "audit", "fix"])
+        .output()
+        .expect("run audit fix when sole member was replaced by a symlink");
+    assert!(
+        !output.status.success(),
+        "audit fix must exit non-zero when a vulnerable lockfile importer is a skipped symlink:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["success"], false, "{report:#}");
+    let skipped = report["skipped"].as_array().expect("skipped array");
+    assert!(
+        skipped.iter().any(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("vuln-pkg"))
+                && entry["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("packages/stale"))
+        }),
+        "skipped list must record vulnerable package in excluded symlinked member: {report:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_pkg_json).unwrap(),
+        outside_original,
+        "symlink target package.json must never be mutated by audit fix"
+    );
+}
+
 /// `audit fix` in a member opens the workspace transaction before its install
 /// runs, so it must recover what a version 13 workspace lockfile lost first.
 #[tokio::test]

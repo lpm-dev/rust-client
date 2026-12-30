@@ -559,21 +559,24 @@ fn compute_stale_keys(
 /// Read the resolved-tree package names and `(name, version)` pairs from
 /// `lpm.lock`.
 fn installed_packages_from_lockfile(project_dir: &Path) -> Result<InstalledLockPackages, LpmError> {
-    let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
+    let importer_set = lpm_lockfile::ImporterSet::read(
+        project_dir,
+        lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+    )
+    .map_err(|e| {
+        LpmError::NotFound(format!(
+            "no usable lpm.lock found — run `lpm install` before pruning trust entries: {e}"
+        ))
+    })?;
+    let packages = importer_set.distinct_packages().map_err(|e| {
         LpmError::NotFound(format!(
             "no usable lpm.lock found — run `lpm install` before pruning trust entries: {e}"
         ))
     })?;
     let mut installed = InstalledLockPackages::default();
-    for pkg in lockfile
-        .packages
-        .iter()
-        .chain(lockfile.workspace_packages.values())
-    {
+    for pkg in packages {
         installed.names.insert(pkg.name.clone());
-        installed
-            .name_versions
-            .insert((pkg.name.clone(), pkg.version.clone()));
+        installed.name_versions.insert((pkg.name, pkg.version));
     }
     Ok(installed)
 }
@@ -1381,6 +1384,30 @@ mod tests {
             stale,
             vec!["esbuild@0.24.0".to_string()],
             "workspace root trust prune must keep member-locked esbuild@0.25.0 and prune stale esbuild@0.24.0"
+        );
+
+        // Inside a sibling member that does NOT depend on esbuild, esbuild@0.25.0 is stale.
+        let other = dir.path().join("packages/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("package.json"),
+            r#"{"name":"other","version":"1.0.0","lpm":{"trustedDependencies":{"esbuild@0.25.0":{"integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","scriptHash":"sha256-0000000000000000000000000000000000000000000000000000000000000000"}}}}"#,
+        )
+        .unwrap();
+        let other_lock = lpm_lockfile::Lockfile::new();
+        let mut updated_ws = lpm_lockfile::Lockfile::read_full_for_project(dir.path()).unwrap();
+        updated_ws
+            .absorb_importer("packages/other", other_lock)
+            .unwrap();
+        updated_ws
+            .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let (_, other_stale) = load_prune_state(&other).unwrap();
+        assert_eq!(
+            other_stale,
+            vec!["esbuild@0.25.0".to_string()],
+            "member trust prune must scope to that member's own projection"
         );
     }
 }

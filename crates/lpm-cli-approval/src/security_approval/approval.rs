@@ -676,6 +676,72 @@ pub fn ensure_project_trust_candidate_authorized(
     ensure_project_policy_candidate_authorized(project_dir, &current, json_output, source)
 }
 
+/// Validates unlock authorization for a project trust candidate without
+/// persisting any approval files, so multi-member workspace approval flows can
+/// preflight every dirty member before mutating any state on disk.
+pub fn preflight_project_trust_candidate_authorized(
+    project_dir: &Path,
+    trusted: &lpm_workspace::TrustedDependencies,
+    json_output: bool,
+    source: ApprovalSource,
+) -> Result<(), LpmError> {
+    let current = candidate_project_policy_state(project_dir, trusted)?;
+    let approved = load_approved_project_policy_state(project_dir)?;
+    let required_scopes = project_policy_required_scopes(&current, &approved);
+    if required_scopes.is_empty() {
+        return Ok(());
+    }
+    if super::committed_approvals::try_authorize_committed_approvals_for_project(
+        project_dir,
+        &current,
+        false,
+    )? {
+        return Ok(());
+    }
+    let mut missing_scopes = Vec::new();
+    for scope in &required_scopes {
+        if !has_active_project_unlock(*scope, project_dir, None, &[])? {
+            missing_scopes.push(*scope);
+        }
+    }
+    if missing_scopes.is_empty() {
+        return Ok(());
+    }
+    let message = "project trust or capability state changed outside an LPM-managed approval flow";
+    record_audit_event(
+        AuditRecord::new(
+            "guarded-attempt",
+            false,
+            missing_scopes
+                .iter()
+                .map(|scope| scope.as_str().to_string())
+                .collect(),
+        )
+        .project_root(canonical_project_root(project_dir))
+        .source(source)
+        .detail(message),
+    );
+    if matches!(source, ApprovalSource::CliFlag) && !is_automation(json_output) {
+        for scope in &missing_scopes {
+            prompt_for_unlock(
+                *scope,
+                project_dir,
+                DEFAULT_UNLOCK_TTL_SECS,
+                None,
+                &[],
+                message,
+            )?;
+        }
+        Ok(())
+    } else {
+        Err(approval_required_for_scopes(
+            message,
+            &missing_scopes,
+            Some(canonical_project_root(project_dir)),
+        ))
+    }
+}
+
 pub fn ensure_project_scope_candidate_authorized(
     project_dir: &Path,
     trusted_scopes: &[String],

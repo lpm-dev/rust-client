@@ -712,6 +712,7 @@ mod tests {
             root: directory.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
         let builds = AtomicUsize::new(0);
@@ -747,6 +748,7 @@ mod tests {
             root: directory.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
         let scoped_cache = Arc::clone(&cache);
@@ -768,6 +770,7 @@ mod tests {
             root: root.to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         })
     }
 
@@ -876,6 +879,7 @@ mod tests {
             root: root.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
 
@@ -959,6 +963,7 @@ mod tests {
                     ..lpm_workspace::PackageJson::default()
                 },
             }],
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
 

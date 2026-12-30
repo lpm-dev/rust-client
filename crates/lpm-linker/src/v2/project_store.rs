@@ -3809,6 +3809,9 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
     }
 
     let mut deferred_foreign_markers: Vec<PathBuf> = Vec::new();
+    let ws_root_canon = workspace_root
+        .as_ref()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()));
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -3877,13 +3880,13 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
                     && previous_manifest
                         .as_ref()
                         .is_some_and(|prev| prev.root_entries.contains(name_str.as_ref())))
-                || is_lpm_managed_symlink(&path, workspace_root.as_deref())
+                || is_lpm_managed_symlink_with_canon_root(&path, ws_root_canon.as_deref())
         } else {
             // No manifest and no foreign marker (npm <= 6, bun, npm workspace
             // member, or legacy LPM): remove LPM/workspace symlinks, legacy LPM
             // metadata, and non-dot package dirs containing `package.json`,
             // while preserving dot-dirs and package-less user directories.
-            is_lpm_managed_symlink(&path, workspace_root.as_deref())
+            is_lpm_managed_symlink_with_canon_root(&path, ws_root_canon.as_deref())
                 || name_str == ".lpm-metadata.json"
                 || (!is_dot_entry && is_real_dir && path.join("package.json").is_file())
         };
@@ -3917,6 +3920,8 @@ fn reconcile_scoped_dir_with_ownership(
             scope_dir.display()
         ))
     })?;
+    let ws_root_canon =
+        workspace_root.map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     let mut remaining = 0usize;
     for entry in entries.flatten() {
         let child_path = entry.path();
@@ -3948,9 +3953,9 @@ fn reconcile_scoped_dir_with_ownership(
             previous_hoisted_slots.contains(&full_name)
                 || (is_link
                     && previous_manifest.is_some_and(|prev| prev.root_entries.contains(&full_name)))
-                || is_lpm_managed_symlink(&child_path, workspace_root)
+                || is_lpm_managed_symlink_with_canon_root(&child_path, ws_root_canon.as_deref())
         } else {
-            is_lpm_managed_symlink(&child_path, workspace_root)
+            is_lpm_managed_symlink_with_canon_root(&child_path, ws_root_canon.as_deref())
                 || (is_real_dir && child_path.join("package.json").is_file())
         };
         if should_remove {
@@ -3963,6 +3968,24 @@ fn reconcile_scoped_dir_with_ownership(
 }
 
 pub fn is_lpm_managed_symlink(path: &Path, workspace_root: Option<&Path>) -> bool {
+    let ws_root_canon =
+        workspace_root.map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    is_lpm_managed_symlink_with_canon_root(path, ws_root_canon.as_deref())
+}
+
+fn has_workspace_member_links_record(entry_path: &Path) -> bool {
+    for ancestor in entry_path.ancestors().skip(1) {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("node_modules") {
+            return ancestor
+                .join(".lpm")
+                .join(super::bin_shims::WORKSPACE_MEMBER_LINKS_RECORD)
+                .is_file();
+        }
+    }
+    false
+}
+
+fn is_lpm_managed_symlink_with_canon_root(path: &Path, ws_root_canon: Option<&Path>) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
     };
@@ -3981,13 +4004,36 @@ pub fn is_lpm_managed_symlink(path: &Path, workspace_root: Option<&Path>) -> boo
         return true;
     }
     // Workspace member symlinks resolve to a directory inside the owning
-    // workspace root that holds a `package.json`.
-    if let Some(ws_root) = workspace_root
-        && let Ok(resolved) = path.canonicalize()
-        && resolved.starts_with(ws_root)
-        && resolved.join("package.json").is_file()
-    {
-        return true;
+    // workspace root that holds a `package.json`. For legacy trees that predate
+    // `.workspace-member-links`, also recognize dangling symlinks whose lexically
+    // resolved target lies inside the workspace root and outside `node_modules`.
+    if let Some(ws_root_canon) = ws_root_canon {
+        if let Ok(resolved) = path.canonicalize()
+            && resolved.starts_with(ws_root_canon)
+            && resolved.join("package.json").is_file()
+        {
+            return true;
+        }
+        if !has_workspace_member_links_record(path)
+            && matches!(std::fs::metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+            && let Some(parent) = path.parent()
+            && let Ok(parent_canon) = parent.canonicalize()
+        {
+            let raw_resolved = if target.is_absolute() {
+                target.clone()
+            } else {
+                parent_canon.join(&target)
+            };
+            let normalized = normalize_lexical_path(&raw_resolved);
+            if let Ok(rel_to_ws) = normalized.strip_prefix(ws_root_canon)
+                && !rel_to_ws.as_os_str().is_empty()
+                && !rel_to_ws
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(p) if p == "node_modules"))
+            {
+                return true;
+            }
+        }
     }
     false
 }
@@ -4015,6 +4061,7 @@ pub(super) fn prune_stale_project_store_entries(
             || name_str == PROJECT_HIDDEN_NODE_MODULES
             || name_str == ".workspace-member-bins"
             || name_str == ".workspace-member-bins-unbuilt"
+            || name_str == ".workspace-member-links"
             || name_str == ".package-copies"
             || name_str == ".ephemeral-compat-claims"
         {
@@ -6196,5 +6243,98 @@ mod tests {
                 "subsequent tightened Copy member after copy_verified must skip redundant rewrite"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_workspace_member_symlink_is_managed_and_recorded_links_clean_up() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let app = ws.join("packages/app");
+        let lib = ws.join("packages/lib");
+        let user_target = dir.path().join("user-custom");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&user_target).unwrap();
+        std::fs::write(
+            lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // 1. In a legacy tree WITHOUT `.workspace-member-links`, a dangling symlink
+        // inside the workspace root is recognized as LPM-managed, while one outside is not.
+        let lib_link = app.join("node_modules/lib");
+        symlink("../../lib", &lib_link).unwrap();
+        std::fs::remove_dir_all(&lib).unwrap();
+        assert!(is_lpm_managed_symlink(&lib_link, Some(&ws)));
+
+        let outside_link = app.join("node_modules/outside");
+        symlink("../../../../nowhere-outside", &outside_link).unwrap();
+        assert!(!is_lpm_managed_symlink(&outside_link, Some(&ws)));
+        std::fs::remove_file(&outside_link).unwrap();
+
+        // 2. Recreate lib, link & record in `.workspace-member-links`. Once the record
+        // exists, an unrecorded dangling symlink inside the workspace root is NOT treated
+        // as LPM-managed by the legacy heuristic, while the recorded link is cleaned up.
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let sources = [crate::v2::WorkspaceMemberBinSource {
+            link_name: "lib",
+            folder: &lib,
+        }];
+        crate::v2::link_workspace_member_bins(&app, &sources).unwrap();
+        assert!(
+            app.join("node_modules/.lpm/.workspace-member-links")
+                .is_file()
+        );
+        let user_dangling = app.join("node_modules/user-dangling");
+        symlink("../../missing-user-dir", &user_dangling).unwrap();
+        assert!(
+            !is_lpm_managed_symlink(&user_dangling, Some(&ws)),
+            "unrecorded dangling symlink must not be deleted once .workspace-member-links exists"
+        );
+        std::fs::remove_file(&user_dangling).unwrap();
+
+        // 3. Deleting lib and removing the last workspace member cleans up the recorded link.
+        std::fs::remove_dir_all(&lib).unwrap();
+        crate::v2::link_workspace_member_bins(&app, &[]).unwrap();
+        assert!(std::fs::symlink_metadata(&lib_link).is_err());
+        assert!(
+            !app.join("node_modules/.lpm/.workspace-member-links")
+                .exists()
+        );
+
+        // 4. User-replaced symlink whose target changed is preserved.
+        let lib2 = ws.join("packages/lib2");
+        std::fs::create_dir_all(&lib2).unwrap();
+        std::fs::write(
+            lib2.join("package.json"),
+            r#"{"name":"lib2","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let lib2_link = app.join("node_modules/lib2");
+        symlink("../../lib2", &lib2_link).unwrap();
+        crate::v2::link_workspace_member_bins(
+            &app,
+            &[crate::v2::WorkspaceMemberBinSource {
+                link_name: "lib2",
+                folder: &lib2,
+            }],
+        )
+        .unwrap();
+        std::fs::remove_file(&lib2_link).unwrap();
+        symlink(&user_target, &lib2_link).unwrap();
+        crate::v2::link_workspace_member_bins(&app, &[]).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&lib2_link).is_ok(),
+            "user-created symlink with changed target must be preserved"
+        );
     }
 }

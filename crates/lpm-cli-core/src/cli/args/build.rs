@@ -130,6 +130,9 @@ pub(crate) struct CheckArgs {
     /// invocations (shares global/ambient scope across grouped members).
     #[arg(long)]
     pub(crate) grouped: bool,
+    /// Enable incremental type-checking (forwarded to the compiler).
+    #[arg(short = 'i', long)]
+    pub(crate) incremental: bool,
     /// Extra arguments passed to the selected engine.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
@@ -767,6 +770,9 @@ pub(crate) struct VerifyArgs {
     /// Filter workspace packages to verify (repeatable).
     #[arg(long, short = 'F', value_name = "EXPR", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
+    /// Exit non-zero if no workspace package matches the filter set.
+    #[arg(long)]
+    pub(crate) fail_if_no_match: bool,
     /// Bypass task cache during verification.
     #[arg(long)]
     pub(crate) no_cache: bool,

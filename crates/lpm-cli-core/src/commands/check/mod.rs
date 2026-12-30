@@ -77,15 +77,47 @@ async fn run(
     super::tool_execution::run(command, stdio, signals).await
 }
 
+fn is_tsc_build_no_emit_unsupported(outcome: &ToolOutcome) -> bool {
+    let check_text = |text: &str| {
+        (text.contains("TS5072") && text.contains("noEmit"))
+            || text.contains("Option 'noEmit' cannot be specified with option 'build'")
+            || (text.contains("noEmit") && text.contains("cannot be specified with option 'build'"))
+    };
+    check_text(&outcome.captured.stdout) || check_text(&outcome.captured.stderr)
+}
+
+fn replay_captured_stdio(outcome: &ToolOutcome) {
+    use std::io::Write as _;
+    if !outcome.captured.stdout.is_empty() {
+        let _ = std::io::stdout().write_all(outcome.captured.stdout.as_bytes());
+    }
+    if !outcome.captured.stderr.is_empty() {
+        let _ = std::io::stderr().write_all(outcome.captured.stderr.as_bytes());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_check(
     cwd: &Path,
     outcome: ToolOutcome,
     elapsed: std::time::Duration,
     signals: &ExecutionSignals,
     json_output: bool,
+    auto_build: bool,
+    info_only: bool,
+    replayed_capture: bool,
 ) -> Result<(), LpmError> {
+    if auto_build && outcome.exit_code != Some(0) && is_tsc_build_no_emit_unsupported(&outcome) {
+        return Err(LpmError::Config(
+            "TypeScript < 5.6 does not support `--build --noEmit` for project-references tsconfigs; upgrade TypeScript to >= 5.6 or run `lpm check --engine tsgo`"
+                .to_string(),
+        ));
+    }
     if json_output {
         return finish_single_tool(cwd, outcome, elapsed, signals);
+    }
+    if replayed_capture {
+        replay_captured_stdio(&outcome);
     }
     signals.check()?;
     if let Some(code) = outcome.exit_code
@@ -94,7 +126,9 @@ fn finish_check(
         super::tools_ui::failed("typecheck", code);
     }
     outcome.into_result()?;
-    super::tools_ui::done_typecheck(elapsed);
+    if !info_only {
+        super::tools_ui::done_typecheck(elapsed);
+    }
     Ok(())
 }
 
@@ -385,14 +419,27 @@ pub fn try_check_sync(
     }
     let signals = ExecutionSignals::new()?;
     let start = std::time::Instant::now();
-    let stdio = if json_output {
+    let capture_for_build = !json_output
+        && task.arguments.auto_build
+        && !task.arguments.watch
+        && matches!(engine, CheckEngine::Tsc);
+    let stdio = if json_output || capture_for_build {
         StdioMode::Capture
     } else {
         StdioMode::Inherit
     };
     let command = build_check_command(cwd, &task);
     let outcome = super::tool_execution::run_sync(command, stdio, &signals);
-    finish_check(cwd, outcome, start.elapsed(), &signals, json_output)?;
+    finish_check(
+        cwd,
+        outcome,
+        start.elapsed(),
+        &signals,
+        json_output,
+        task.arguments.auto_build,
+        task.arguments.info_only,
+        capture_for_build,
+    )?;
     Ok(Some(()))
 }
 
@@ -433,13 +480,26 @@ pub async fn check(
     }
     let signals = Arc::new(ExecutionSignals::new()?);
     let start = std::time::Instant::now();
-    let stdio = if json_output {
+    let capture_for_build = !json_output
+        && task.arguments.auto_build
+        && !task.arguments.watch
+        && matches!(engine, CheckEngine::Tsc);
+    let stdio = if json_output || capture_for_build {
         StdioMode::Capture
     } else {
         StdioMode::Inherit
     };
     let outcome = run(cwd, &task, stdio, Arc::clone(&signals)).await;
-    finish_check(cwd, outcome, start.elapsed(), &signals, json_output)
+    finish_check(
+        cwd,
+        outcome,
+        start.elapsed(),
+        &signals,
+        json_output,
+        task.arguments.auto_build,
+        task.arguments.info_only,
+        capture_for_build,
+    )
 }
 
 fn validate_watch(watch: bool, selected: usize, json: bool) -> Result<(), LpmError> {
@@ -622,7 +682,7 @@ pub async fn workspace(
                 let Ok(plan) = plan else {
                     return None;
                 };
-                if !matches!(plan.engine, CheckEngine::Tsgo) {
+                if !matches!(plan.engine, CheckEngine::Tsgo) || plan.arguments.auto_build {
                     return None;
                 }
                 if !tsgo_entries.get(&plan.tsgo_pin).is_some_and(Result::is_ok) {

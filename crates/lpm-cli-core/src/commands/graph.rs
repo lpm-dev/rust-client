@@ -58,10 +58,9 @@ pub fn run_local_sync(
     } else {
         format
     };
-    let (selected_project_dir, lockfile) = load_selected_lockfile(project_dir)?;
+    let loaded = load_selected_lockfile(project_dir)?;
     run_with_loaded_lockfile(
-        &selected_project_dir,
-        &lockfile,
+        &loaded,
         package,
         why,
         why_path_limit,
@@ -120,8 +119,8 @@ pub async fn run(
     } else {
         format
     };
-    let (selected_project_dir, lockfile) = load_selected_lockfile(project_dir)?;
-    let project_dir = selected_project_dir.as_path();
+    let loaded = load_selected_lockfile(project_dir)?;
+    let project_dir = loaded.selected_project_dir.as_path();
 
     // Evaluate `--query` before building/pruning the graph so undecided or
     // failing selectors abort immediately without graph construction work.
@@ -134,7 +133,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
-                    include_workspace_members: false,
+                    include_workspace_members: loaded.importer_set.covers_workspace(),
                 },
             )
             .await?;
@@ -145,8 +144,7 @@ pub async fn run(
     };
 
     run_with_loaded_lockfile(
-        project_dir,
-        &lockfile,
+        &loaded,
         package,
         why,
         why_path_limit,
@@ -161,26 +159,31 @@ pub async fn run(
     )
 }
 
-fn load_selected_lockfile(
-    project_dir: &Path,
-) -> Result<(std::path::PathBuf, lpm_lockfile::Lockfile), LpmError> {
-    let selected =
-        lpm_lockfile::Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-            LpmError::Lockfile(format!(
-                "no usable lpm.lock found. Run `lpm install` first: {e}"
-            ))
-        })?;
-    let mut selected_project_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
-    if selected.importer != "." {
-        selected_project_dir.push(&selected.importer);
-    }
-    Ok((selected_project_dir, selected.lockfile))
+struct LoadedGraphLockfile {
+    selected_project_dir: std::path::PathBuf,
+    importer_set: lpm_lockfile::ImporterSet,
+}
+
+fn load_selected_lockfile(project_dir: &Path) -> Result<LoadedGraphLockfile, LpmError> {
+    let importer_set = lpm_lockfile::ImporterSet::read(
+        project_dir,
+        lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+    )
+    .map_err(|e| {
+        LpmError::Lockfile(format!(
+            "no usable lpm.lock found. Run `lpm install` first: {e}"
+        ))
+    })?;
+    let selected_project_dir = importer_set.selected_dir();
+    Ok(LoadedGraphLockfile {
+        selected_project_dir,
+        importer_set,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_with_loaded_lockfile(
-    project_dir: &Path,
-    lockfile: &lpm_lockfile::Lockfile,
+    loaded: &LoadedGraphLockfile,
     package: Option<&str>,
     why: Option<&str>,
     why_path_limit: Option<usize>,
@@ -193,6 +196,7 @@ fn run_with_loaded_lockfile(
     json_output: bool,
     no_open: bool,
 ) -> Result<(), LpmError> {
+    let project_dir = loaded.selected_project_dir.as_path();
     // Read package.json once, reuse for both direct deps and root name
     let pkg_json_path = project_dir.join("package.json");
     let pkg_json: Option<serde_json::Map<String, serde_json::Value>> =
@@ -213,29 +217,6 @@ fn run_with_loaded_lockfile(
             }
         };
 
-    let direct_deps = if let Some(ref pkg) = pkg_json {
-        let mut deps = HashSet::new();
-        if !dev_only && let Some(d) = pkg.get("dependencies").and_then(|d| d.as_object()) {
-            for key in d.keys() {
-                deps.insert(key.clone());
-            }
-        }
-        if !dev_only && let Some(d) = pkg.get("optionalDependencies").and_then(|d| d.as_object()) {
-            for key in d.keys() {
-                deps.insert(key.clone());
-            }
-        }
-        if !prod_only && let Some(d) = pkg.get("devDependencies").and_then(|d| d.as_object()) {
-            for key in d.keys() {
-                deps.insert(key.clone());
-            }
-        }
-        deps
-    } else {
-        // No package.json — treat all lockfile packages as roots
-        lockfile.packages.iter().map(|p| p.name.clone()).collect()
-    };
-
     // Get root package name from the already-parsed package.json
     let root_name = if let Some(ref pkg) = pkg_json {
         let name = pkg
@@ -251,7 +232,13 @@ fn run_with_loaded_lockfile(
         "project@0.0.0".to_string()
     };
 
-    let mut graph = build_graph(lockfile, &direct_deps, &root_name, pkg_json.is_some())?;
+    let (lockfile, mut graph) = build_project_or_workspace_graph(
+        loaded,
+        pkg_json.as_ref(),
+        &root_name,
+        prod_only,
+        dev_only,
+    )?;
     let mut mutated = false;
     let mut depths_dirty = false;
 
@@ -499,6 +486,440 @@ fn open_graph_output_directory(project_dir: &Path) -> Result<cap_std::fs::Dir, L
             },
         )?;
     lpm_common::ensure_project_state_dir_in(&project_root, project_dir).map_err(LpmError::Io)
+}
+
+fn direct_deps_from_manifest(
+    pkg: &serde_json::Map<String, serde_json::Value>,
+    prod_only: bool,
+    dev_only: bool,
+) -> HashSet<String> {
+    let mut deps = HashSet::new();
+    if !dev_only && let Some(d) = pkg.get("dependencies").and_then(|d| d.as_object()) {
+        for key in d.keys() {
+            deps.insert(key.clone());
+        }
+    }
+    if !dev_only && let Some(d) = pkg.get("optionalDependencies").and_then(|d| d.as_object()) {
+        for key in d.keys() {
+            deps.insert(key.clone());
+        }
+    }
+    if !prod_only && let Some(d) = pkg.get("devDependencies").and_then(|d| d.as_object()) {
+        for key in d.keys() {
+            deps.insert(key.clone());
+        }
+    }
+    deps
+}
+
+fn direct_dep_specs_from_package_json(
+    pkg: &lpm_workspace::PackageJson,
+    prod_only: bool,
+    dev_only: bool,
+) -> Vec<(&str, &str)> {
+    let mut specs = Vec::new();
+    if !dev_only {
+        for (name, spec) in &pkg.dependencies {
+            specs.push((name.as_str(), spec.as_str()));
+        }
+        for (name, spec) in &pkg.optional_dependencies {
+            specs.push((name.as_str(), spec.as_str()));
+        }
+    }
+    if !prod_only {
+        for (name, spec) in &pkg.dev_dependencies {
+            specs.push((name.as_str(), spec.as_str()));
+        }
+    }
+    specs
+}
+
+fn resolve_workspace_member_target<'a>(
+    local: &'a str,
+    spec: &'a str,
+    members_by_name: &'a HashMap<String, (String, &'a lpm_workspace::WorkspaceMember)>,
+) -> Option<(&'a str, &'a lpm_workspace::WorkspaceMember)> {
+    let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix("workspace:") {
+        let target_name = if let Some((pkg_part, _range_part)) = rest.rsplit_once('@')
+            && !pkg_part.is_empty()
+            && !rest.starts_with('^')
+            && !rest.starts_with('~')
+            && !rest.starts_with('*')
+        {
+            pkg_part
+        } else {
+            local
+        };
+        let (imp, member) = members_by_name.get(target_name)?;
+        return Some((imp.as_str(), *member));
+    }
+    if let Some(rest) = trimmed.strip_prefix("npm:")
+        && let Some((pkg_name, range)) = rest.rsplit_once('@')
+        && !pkg_name.is_empty()
+    {
+        if range.starts_with("workspace:") {
+            let (imp, member) = members_by_name.get(pkg_name)?;
+            return Some((imp.as_str(), *member));
+        }
+        let (imp, member) = members_by_name.get(pkg_name)?;
+        if range_matches_workspace_member(range, member.package.workspace_version()) {
+            return Some((imp.as_str(), *member));
+        }
+        return None;
+    }
+    let (imp, member) = members_by_name.get(local)?;
+    if range_matches_workspace_member(trimmed, member.package.workspace_version()) {
+        return Some((imp.as_str(), *member));
+    }
+    None
+}
+
+fn range_matches_workspace_member(range_str: &str, member_version: &str) -> bool {
+    let range_str = range_str.trim();
+    if range_str == "*" || range_str == "latest" {
+        return true;
+    }
+    let Ok(range) = lpm_resolver::NpmRange::parse(range_str) else {
+        return false;
+    };
+    let Ok(version) = lpm_resolver::NpmVersion::parse(member_version) else {
+        return false;
+    };
+    range.satisfies(&version)
+}
+
+fn build_project_or_workspace_graph(
+    loaded: &LoadedGraphLockfile,
+    pkg_json: Option<&serde_json::Map<String, serde_json::Value>>,
+    root_name: &str,
+    prod_only: bool,
+    dev_only: bool,
+) -> Result<(lpm_lockfile::Lockfile, DepGraph), LpmError> {
+    let workspace = lpm_workspace::discover_workspace(&loaded.selected_project_dir)
+        .ok()
+        .flatten();
+    let ws_members_by_name: HashMap<String, (String, &lpm_workspace::WorkspaceMember)> = workspace
+        .as_ref()
+        .map(|ws| {
+            ws.members
+                .iter()
+                .filter_map(|member| {
+                    let importer = crate::commands::licenses::workspace_member_importer_key(
+                        &ws.root,
+                        &member.path,
+                    )?;
+                    let name = member.package.name.clone()?;
+                    Some((name, (importer, member)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ws_members_by_importer: HashMap<String, &lpm_workspace::WorkspaceMember> =
+        ws_members_by_name
+            .values()
+            .map(|(importer, member)| (importer.clone(), *member))
+            .collect();
+
+    // Determine reachable workspace members (cycle-guarded BFS) when inside a
+    // member, or all workspace members when at the workspace root.
+    let mut reachable_member_importers: Vec<String> = Vec::new();
+    let mut member_ws_edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut root_ws_edges: Vec<String> = Vec::new();
+
+    if loaded.importer_set.covers_workspace() {
+        let mut seen = HashSet::new();
+        for importer in loaded.importer_set.importers() {
+            if importer != "." && seen.insert(importer.clone()) {
+                reachable_member_importers.push(importer.clone());
+            }
+        }
+        if let Some(ws) = workspace.as_ref() {
+            for member in &ws.members {
+                if let Some(imp) =
+                    crate::commands::licenses::workspace_member_importer_key(&ws.root, &member.path)
+                    && seen.insert(imp.clone())
+                {
+                    reachable_member_importers.push(imp);
+                }
+            }
+        }
+        reachable_member_importers.sort();
+        for imp in &reachable_member_importers {
+            if let Some(member) = ws_members_by_importer.get(imp) {
+                let mut edges = Vec::new();
+                for (local, spec) in
+                    direct_dep_specs_from_package_json(&member.package, prod_only, dev_only)
+                {
+                    if let Some((target_imp, _)) =
+                        resolve_workspace_member_target(local, spec, &ws_members_by_name)
+                        && target_imp != imp
+                    {
+                        edges.push(target_imp.to_string());
+                    }
+                }
+                edges.sort();
+                edges.dedup();
+                member_ws_edges.insert(imp.clone(), edges);
+            }
+        }
+        root_ws_edges = reachable_member_importers.clone();
+    } else if let Some(ws) = workspace.as_ref()
+        && let Some(selected_member) = ws
+            .members
+            .iter()
+            .find(|m| lpm_workspace::is_same_directory(&m.path, &loaded.selected_project_dir))
+    {
+        let selected_imp = loaded.importer_set.selected_importer().to_string();
+        let mut visited: HashSet<String> = HashSet::from([selected_imp]);
+        let mut queue: VecDeque<(String, &lpm_workspace::WorkspaceMember)> = VecDeque::new();
+        for (local, spec) in
+            direct_dep_specs_from_package_json(&selected_member.package, prod_only, dev_only)
+        {
+            if let Some((target_imp, target_member)) =
+                resolve_workspace_member_target(local, spec, &ws_members_by_name)
+            {
+                root_ws_edges.push(target_imp.to_string());
+                if visited.insert(target_imp.to_string()) {
+                    reachable_member_importers.push(target_imp.to_string());
+                    queue.push_back((target_imp.to_string(), target_member));
+                }
+            }
+        }
+        root_ws_edges.sort();
+        root_ws_edges.dedup();
+        while let Some((cur_imp, cur_member)) = queue.pop_front() {
+            let mut edges = Vec::new();
+            // Transitive workspace siblings contribute only their runtime
+            // dependencies — never their devDependencies.
+            for (local, spec) in
+                direct_dep_specs_from_package_json(&cur_member.package, true, false)
+            {
+                if let Some((target_imp, target_member)) =
+                    resolve_workspace_member_target(local, spec, &ws_members_by_name)
+                {
+                    edges.push(target_imp.to_string());
+                    if visited.insert(target_imp.to_string()) {
+                        reachable_member_importers.push(target_imp.to_string());
+                        queue.push_back((target_imp.to_string(), target_member));
+                    }
+                }
+            }
+            edges.sort();
+            edges.dedup();
+            member_ws_edges.insert(cur_imp, edges);
+        }
+    }
+
+    if !loaded.importer_set.covers_workspace() && reachable_member_importers.is_empty() {
+        let lockfile = loaded
+            .importer_set
+            .project(loaded.importer_set.selected_importer())
+            .map_err(|e| {
+                LpmError::Lockfile(format!(
+                    "no usable lpm.lock found. Run `lpm install` first: {e}"
+                ))
+            })?;
+        let direct_deps = match pkg_json {
+            Some(pkg) => direct_deps_from_manifest(pkg, prod_only, dev_only),
+            None => lockfile.packages.iter().map(|p| p.name.clone()).collect(),
+        };
+        let graph = build_graph(&lockfile, &direct_deps, root_name, pkg_json.is_some())?;
+        return Ok((lockfile, graph));
+    }
+
+    // Build an ImporterSet covering either all workspace importers (at root)
+    // or the selected member + all reachable workspace:* members.
+    let mut effective_set = if loaded.importer_set.covers_workspace() {
+        loaded.importer_set.clone()
+    } else {
+        let full = loaded.importer_set.full_lockfile().clone();
+        let mut set = lpm_lockfile::ImporterSet::from_validated(
+            loaded.importer_set.lockfile_path().to_path_buf(),
+            ".".to_string(),
+            full,
+            lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+        );
+        let mut keep: HashSet<String> =
+            HashSet::from([loaded.importer_set.selected_importer().to_string()]);
+        keep.extend(reachable_member_importers.iter().cloned());
+        set.retain_importers(|imp| keep.contains(imp));
+        set
+    };
+    if effective_set.importers().is_empty() {
+        effective_set = loaded.importer_set.clone();
+    }
+
+    let mut merged = effective_set.merge().map_err(|e| {
+        LpmError::Lockfile(format!(
+            "failed to merge workspace lockfile {}: {e}",
+            loaded.importer_set.lockfile_path().display()
+        ))
+    })?;
+    merged.members.clear();
+    let lockfile = std::sync::Arc::unwrap_or_clone(merged.lockfile);
+    let packages = &lockfile.packages;
+    let indexes = super::manifest_metadata::graph::PackageIndexes::new(packages);
+    let exact =
+        lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+    let adjacency = if exact {
+        super::manifest_metadata::graph::package_adjacency(packages, &indexes)
+    } else {
+        let mut adjacency = Vec::with_capacity(packages.len());
+        for package in packages {
+            let mut children = Vec::new();
+            for peers in [false, true] {
+                let targets = super::manifest_metadata::graph::unique_package_targets_for_kind(
+                    package, &indexes, peers,
+                )
+                .map_err(|local| {
+                    LpmError::Lockfile(format!(
+                        "legacy lockfile has an ambiguous target for {}@{} dependency {}. Run `lpm install` online to record exact package instances",
+                        sanitize_terminal_inline(&package.name),
+                        sanitize_terminal_inline(&package.version),
+                        sanitize_terminal_inline(local)
+                    ))
+                })?;
+                children.extend(targets.into_iter().map(|(_, index)| index));
+            }
+            children.sort_unstable();
+            children.dedup();
+            adjacency.push(children);
+        }
+        adjacency
+    };
+
+    let selected_imp = loaded.importer_set.selected_importer();
+    let root_matches_filter = |scope: lpm_lockfile::MergedRootScope| {
+        if prod_only {
+            scope != lpm_lockfile::MergedRootScope::Dev
+        } else if dev_only {
+            scope == lpm_lockfile::MergedRootScope::Dev
+        } else {
+            true
+        }
+    };
+
+    let mut direct_indices: HashSet<usize> = HashSet::new();
+    let mut member_direct_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for root in &merged.roots {
+        if root.importer == selected_imp {
+            if !root_matches_filter(root.scope) {
+                continue;
+            }
+            direct_indices.insert(root.package_index);
+        } else if ws_members_by_importer.contains_key(&root.importer) {
+            // When running inside a member, reachable sibling members only
+            // contribute their runtime dependencies (never devDependencies).
+            if !loaded.importer_set.covers_workspace()
+                && root.scope == lpm_lockfile::MergedRootScope::Dev
+            {
+                continue;
+            }
+            if loaded.importer_set.covers_workspace() && !root_matches_filter(root.scope) {
+                continue;
+            }
+            member_direct_indices
+                .entry(root.importer.clone())
+                .or_default()
+                .push(root.package_index);
+        } else {
+            if !root_matches_filter(root.scope) {
+                continue;
+            }
+            // Importer present in lockfile without a workspace manifest entry:
+            // attach directly to the synthetic root so nothing is dropped.
+            direct_indices.insert(root.package_index);
+        }
+    }
+
+    let mut graph =
+        DepGraph::from_indexed_packages(packages, &direct_indices, &adjacency, root_name);
+
+    // Build index -> node key lookup in one O(N) pass over graph nodes.
+    let mut pkg_key_by_index: Vec<Option<String>> = vec![None; packages.len()];
+    for (key, node) in &graph.nodes {
+        if let Some(idx) = node.lockfile_index
+            && idx < pkg_key_by_index.len()
+        {
+            pkg_key_by_index[idx] = Some(key.clone());
+        }
+    }
+
+    // Assign stable keys to reachable workspace member nodes.
+    let mut ws_node_keys: HashMap<String, String> = HashMap::new();
+    for imp in &reachable_member_importers {
+        let Some(member) = ws_members_by_importer.get(imp) else {
+            continue;
+        };
+        let version = member.package.version.as_deref().unwrap_or("0.0.0");
+        let name = member.package.name.as_deref().unwrap_or(imp.as_str());
+        let base = format!("{name}@{version}");
+        let key = if graph.nodes.contains_key(&base)
+            || ws_node_keys.values().any(|existing| existing == &base)
+        {
+            format!("{base}#workspace:{imp}")
+        } else {
+            base
+        };
+        ws_node_keys.insert(imp.clone(), key);
+    }
+
+    let root_ws_set: HashSet<&str> = root_ws_edges.iter().map(String::as_str).collect();
+    for imp in &reachable_member_importers {
+        let Some(member) = ws_members_by_importer.get(imp) else {
+            continue;
+        };
+        let Some(node_key) = ws_node_keys.get(imp).cloned() else {
+            continue;
+        };
+        let mut deps = Vec::new();
+        if let Some(ext_indices) = member_direct_indices.get(imp) {
+            for &idx in ext_indices {
+                if let Some(pkg_key) = pkg_key_by_index[idx].as_ref() {
+                    deps.push(pkg_key.clone());
+                }
+            }
+        }
+        if let Some(ws_targets) = member_ws_edges.get(imp) {
+            for target_imp in ws_targets {
+                if let Some(target_key) = ws_node_keys.get(target_imp) {
+                    deps.push(target_key.clone());
+                }
+            }
+        }
+        deps.sort_unstable();
+        deps.dedup();
+        let version = member
+            .package
+            .version
+            .as_deref()
+            .unwrap_or("0.0.0")
+            .to_string();
+        let name = member.package.name.clone().unwrap_or_else(|| imp.clone());
+        graph.add_workspace_node(
+            node_key,
+            name,
+            version,
+            root_ws_set.contains(imp.as_str()),
+            deps,
+        );
+    }
+
+    if let Some(root_key) = graph.roots.first().cloned()
+        && let Some(root_node) = graph.nodes.get_mut(&root_key)
+    {
+        for imp in &root_ws_edges {
+            if let Some(ws_key) = ws_node_keys.get(imp) {
+                root_node.dependencies.push(ws_key.clone());
+            }
+        }
+        root_node.dependencies.sort_unstable();
+        root_node.dependencies.dedup();
+    }
+
+    graph_render::recompute_stats(&mut graph);
+    Ok((lockfile, graph))
 }
 
 fn build_graph(
@@ -1481,6 +1902,35 @@ mod tests {
             std::fs::read(&existing_path).unwrap(),
             b"previous-graph-html",
             "existing graph.html must remain intact when flush fails"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_member_target_handles_aliases_and_semver_bounds() {
+        let member = lpm_workspace::WorkspaceMember {
+            path: std::path::PathBuf::from("/ws/packages/lib"),
+            package: lpm_workspace::PackageJson {
+                name: Some("@ws/lib".into()),
+                version: Some("1.2.0".into()),
+                ..Default::default()
+            },
+        };
+        let members_by_name =
+            HashMap::from([("@ws/lib".to_string(), ("packages/lib".to_string(), &member))]);
+
+        assert_eq!(
+            resolve_workspace_member_target("lib-alias", "workspace:@ws/lib@*", &members_by_name)
+                .map(|(imp, _)| imp),
+            Some("packages/lib")
+        );
+        assert_eq!(
+            resolve_workspace_member_target("@ws/lib", "^1.0.0", &members_by_name)
+                .map(|(imp, _)| imp),
+            Some("packages/lib")
+        );
+        assert!(
+            resolve_workspace_member_target("@ws/lib", "^2.0.0", &members_by_name).is_none(),
+            "non-matching semver range must not create a false workspace edge"
         );
     }
 }

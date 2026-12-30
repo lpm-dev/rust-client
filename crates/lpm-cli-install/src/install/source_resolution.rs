@@ -254,10 +254,7 @@ fn parse_local_manifest_identity(
                 "{source_label} has no `name` field in package.json"
             ))
         })?;
-    let version = manifest
-        .version
-        .clone()
-        .unwrap_or_else(|| "0.0.0".to_string());
+    let version = manifest.workspace_version().to_string();
     lpm_lockfile::Lockfile::validate_package_name_and_version(&name, &version).map_err(
         |error| {
             LpmError::DependencySource(format!(

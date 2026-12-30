@@ -581,6 +581,10 @@ async fn run_selected_workspace_install(
                 ));
             }
             if options.emit_summary {
+                workspace::emit_skipped_member_symlink_warnings(
+                    &workspace.skipped_member_symlinks,
+                    options.json_output,
+                );
                 let setup_timing = RecursiveSetupTiming {
                     total_ms: duration_ms(command_started.elapsed()),
                     discovery_ms,
@@ -743,6 +747,12 @@ async fn run_selected_workspace_install(
         let lockfile_coordinator_started = Instant::now();
         if commits_lockfile {
             super::report_capture::clear_pending_structured_warnings();
+        }
+        if options.emit_summary {
+            workspace::emit_skipped_member_symlink_warnings(
+                &workspace.skipped_member_symlinks,
+                options.json_output,
+            );
         }
         let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
             Some(coordinator) => coordinator,
@@ -6316,6 +6326,7 @@ mod tests {
             root: root.to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -6936,6 +6947,7 @@ mod tests {
             root: PathBuf::from("/ws"),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         });
 
         assert!(policy.parallel_fresh());
@@ -7504,6 +7516,7 @@ mod tests {
             root: root.to_path_buf(),
             root_package: package,
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -7548,6 +7561,7 @@ mod tests {
                     package: consumer,
                 },
             ],
+            skipped_member_symlinks: Vec::new(),
         }
     }
 

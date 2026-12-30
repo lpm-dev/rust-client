@@ -521,7 +521,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             if let Some(folder) = local_folder(row)
                 && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
                 && self.package(project).name.as_deref() == Some(row.name.as_str())
-                && self.package(project).version.as_deref().unwrap_or("0.0.0") == row.version
+                && self.package(project).workspace_version() == row.version
             {
                 reached.push(project);
             }

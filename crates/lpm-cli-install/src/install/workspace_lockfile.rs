@@ -3314,6 +3314,12 @@ pub(super) fn importer_key(root: &Path, target: &Path) -> Result<String, LpmErro
                 target.display()
             ))
         })?;
+        if value.contains('\\') {
+            return Err(LpmError::Workspace(format!(
+                "workspace member directory '{}' contains a backslash (`\\`), which is not supported in workspace paths",
+                relative.display()
+            )));
+        }
         if !importer.is_empty() {
             importer.push('/');
         }

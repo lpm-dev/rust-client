@@ -1,9 +1,18 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::WorkspaceError;
 use crate::package_json::{LpmConfig, PackageJson, WorkspacesConfig, read_package_json};
+
+/// A symlinked workspace member directory skipped during workspace discovery.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SkippedMemberSymlink {
+    /// Path relative to the workspace root using forward slashes.
+    pub path: String,
+    /// Raw symlink target string.
+    pub target: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -13,6 +22,8 @@ pub struct Workspace {
     pub root_package: PackageJson,
     /// Discovered member packages.
     pub members: Vec<WorkspaceMember>,
+    /// Symlinked directories matching workspace globs that were skipped.
+    pub skipped_member_symlinks: Vec<SkippedMemberSymlink>,
 }
 
 /// A single workspace member package.
@@ -34,6 +45,7 @@ struct WorkspaceMemberScan {
     directory_paths: Vec<PathBuf>,
     absent_scan_roots: Vec<PathBuf>,
     dir_generations: HashMap<PathBuf, WorkspaceMetadataGeneration>,
+    skipped_member_symlinks: Vec<SkippedMemberSymlink>,
 }
 
 /// Relative directories, discovered member paths, and absent glob scan roots
@@ -224,12 +236,14 @@ pub fn discover_workspace(start_dir: &Path) -> Result<Option<Workspace>, Workspa
                     {
                         merge_yarnrc_catalogs(&mut root_package, &yarnrc_catalogs);
                     }
-                    let members = discover_members(&current, &globs)?;
+                    let (members, skipped_member_symlinks) =
+                        discover_members_with_skipped(&current, &globs)?;
                     warn_on_member_catalogs(&members);
                     let workspace = Workspace {
                         root: current.clone(),
                         root_package,
                         members,
+                        skipped_member_symlinks,
                     };
 
                     let start_is_root = original_start == workspace.root;
@@ -609,6 +623,7 @@ pub fn discover_workspace_for_env_contracts(
             root,
             root_package,
             members,
+            skipped_member_symlinks: Vec::new(),
         },
         unreadable_members,
         unreadable_member_names,
@@ -768,6 +783,7 @@ where
         root: root_path.to_path_buf(),
         root_package,
         members,
+        skipped_member_symlinks: member_scan.skipped_member_symlinks.clone(),
     };
     let start_is_root = start_dir == root_path;
     let start_is_member = workspace
@@ -1104,6 +1120,7 @@ pub fn read_publish_projection_from_open_root(
         root: root_path.to_path_buf(),
         root_package: root_package.clone(),
         members,
+        skipped_member_symlinks: Vec::new(),
     })
 }
 
@@ -3654,10 +3671,64 @@ fn warn_on_member_catalogs(members: &[WorkspaceMember]) {
     }
 }
 
+fn posix_relative_string(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn symlink_target_display(path: &Path) -> String {
+    std::fs::read_link(path)
+        .map(|target| target.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn symlink_points_to_dir_or_dangling(path: &Path) -> bool {
+    std::fs::metadata(path).map_or(true, |meta| meta.is_dir())
+}
+
+fn reject_backslash_in_member_relative_path(relative: &Path) -> Result<(), WorkspaceError> {
+    if relative.components().any(|component| {
+        matches!(component, std::path::Component::Normal(part) if part.to_string_lossy().contains('\\'))
+    }) {
+        return Err(WorkspaceError::Parse(format!(
+            "workspace member directory '{}' contains a backslash (`\\`), which is not supported in workspace paths",
+            relative.display()
+        )));
+    }
+    Ok(())
+}
+
+fn find_first_symlink_ancestor(root: &Path, target: &Path) -> Option<(PathBuf, String)> {
+    let rel = target.strip_prefix(root).ok()?;
+    let mut current = root.to_path_buf();
+    let mut rel_prefix = PathBuf::new();
+    for component in rel.components() {
+        let std::path::Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        rel_prefix.push(part);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| path_is_link_or_reparse(&meta)) {
+            return Some((rel_prefix, symlink_target_display(&current)));
+        }
+    }
+    None
+}
+
 /// Discover workspace member packages matching the given glob patterns.
-fn discover_members(root: &Path, globs: &[String]) -> Result<Vec<WorkspaceMember>, WorkspaceError> {
+fn discover_members_with_skipped(
+    root: &Path,
+    globs: &[String],
+) -> Result<(Vec<WorkspaceMember>, Vec<SkippedMemberSymlink>), WorkspaceError> {
     let (inclusions, exclusions) = compile_workspace_globs(root, globs)?;
-    let mut matched_manifests = collect_member_manifest_paths(root, &inclusions, &exclusions)?;
+    let (mut matched_manifests, mut skipped_symlinks) =
+        collect_member_manifest_paths_with_stat_and_skipped(root, &inclusions, &exclusions, true)?;
     matched_manifests.sort_by(|left, right| left.0.cmp(&right.0));
     matched_manifests.dedup_by(|right, left| {
         if left.0 == right.0 {
@@ -3685,6 +3756,7 @@ fn discover_members(root: &Path, globs: &[String]) -> Result<Vec<WorkspaceMember
 
     let mut verified_paths = Vec::with_capacity(matched_manifests.len());
     for (pkg_json_path, needs_canonical) in matched_manifests {
+        let member_dir = pkg_json_path.parent().unwrap_or(&pkg_json_path);
         let must_canonicalize = needs_canonical || open_root.is_none();
         if must_canonicalize {
             let canonical_match = pkg_json_path
@@ -3697,13 +3769,26 @@ fn discover_members(root: &Path, globs: &[String]) -> Result<Vec<WorkspaceMember
                     canonical_root = %root_canon().display(),
                     "skipping workspace member outside project root"
                 );
+                if let Some((symlink_rel, target)) = find_first_symlink_ancestor(root, member_dir) {
+                    skipped_symlinks.push(SkippedMemberSymlink {
+                        path: posix_relative_string(&symlink_rel),
+                        target,
+                    });
+                }
                 continue;
             }
+        }
+        if let Ok(rel_member_dir) = member_dir.strip_prefix(root) {
+            reject_backslash_in_member_relative_path(rel_member_dir)?;
         }
         verified_paths.push((pkg_json_path, must_canonicalize));
     }
 
-    read_workspace_members(root, open_root.as_ref(), &canonical_root, verified_paths)
+    skipped_symlinks.sort();
+    skipped_symlinks.dedup();
+    let members =
+        read_workspace_members(root, open_root.as_ref(), &canonical_root, verified_paths)?;
+    Ok((members, skipped_symlinks))
 }
 
 /// Inspect why `open_relative_directory_strict` failed: returns `true` when an
@@ -3936,11 +4021,45 @@ fn path_is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// On Windows, distinguishes actual symlink (`IO_REPARSE_TAG_SYMLINK`) and
+/// junction/mount-point (`IO_REPARSE_TAG_MOUNT_POINT`) reparse points from
+/// non-link reparse points such as cloud placeholders.
+fn path_is_symlink_or_junction(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return std::fs::read_link(path).is_ok();
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn inspect_scan_root(root: &Path, scan_root: &Path) -> Result<Option<bool>, WorkspaceError> {
+    let mut skipped = Vec::new();
+    inspect_scan_root_with_skipped(root, scan_root, &mut skipped)
+}
+
+fn inspect_scan_root_with_skipped(
+    root: &Path,
+    scan_root: &Path,
+    skipped: &mut Vec<SkippedMemberSymlink>,
+) -> Result<Option<bool>, WorkspaceError> {
     let relative = scan_root.strip_prefix(root).unwrap_or(Path::new(""));
     let mut has_normal_components = false;
     let mut has_symlink = false;
     let mut prefix = root.to_path_buf();
+    let mut rel_prefix = PathBuf::new();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(part) = component else {
@@ -3948,20 +4067,25 @@ fn inspect_scan_root(root: &Path, scan_root: &Path) -> Result<Option<bool>, Work
         };
         has_normal_components = true;
         prefix.push(part);
+        rel_prefix.push(part);
         let is_last = components
             .peek()
             .is_none_or(|next| !matches!(next, std::path::Component::Normal(_)));
         match std::fs::symlink_metadata(&prefix) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
+                if path_is_symlink_or_junction(&prefix, &metadata) {
                     if is_last {
+                        if symlink_points_to_dir_or_dangling(&prefix) {
+                            skipped.push(SkippedMemberSymlink {
+                                path: posix_relative_string(&rel_prefix),
+                                target: symlink_target_display(&prefix),
+                            });
+                        }
                         return Ok(None);
                     }
                     has_symlink = true;
                 } else if !metadata.file_type().is_dir() {
                     return Ok(None);
-                } else if path_is_link_or_reparse(&metadata) {
-                    has_symlink = true;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3976,7 +4100,7 @@ fn inspect_scan_root(root: &Path, scan_root: &Path) -> Result<Option<bool>, Work
     if !has_normal_components {
         match std::fs::symlink_metadata(scan_root) {
             Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
-                if path_is_link_or_reparse(&metadata) {
+                if path_is_symlink_or_junction(scan_root, &metadata) {
                     has_symlink = true;
                 }
             }
@@ -4055,22 +4179,26 @@ fn push_manifest_if_present(
     }
 }
 
-fn collect_member_manifest_paths(
-    root: &Path,
-    inclusions: &[WorkspaceGlob],
-    exclusions: &[WorkspaceGlob],
-) -> Result<Vec<(PathBuf, bool)>, WorkspaceError> {
-    collect_member_manifest_paths_with_stat(root, inclusions, exclusions, true)
-}
-
 fn collect_member_manifest_paths_with_stat(
     root: &Path,
     inclusions: &[WorkspaceGlob],
     exclusions: &[WorkspaceGlob],
     stat_manifest: bool,
 ) -> Result<Vec<(PathBuf, bool)>, WorkspaceError> {
+    collect_member_manifest_paths_with_stat_and_skipped(root, inclusions, exclusions, stat_manifest)
+        .map(|(manifests, _)| manifests)
+}
+
+type CollectedMemberManifests = (Vec<(PathBuf, bool)>, Vec<SkippedMemberSymlink>);
+
+fn collect_member_manifest_paths_with_stat_and_skipped(
+    root: &Path,
+    inclusions: &[WorkspaceGlob],
+    exclusions: &[WorkspaceGlob],
+    stat_manifest: bool,
+) -> Result<CollectedMemberManifests, WorkspaceError> {
     if inclusions.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let match_options = glob::MatchOptions {
         case_sensitive: true,
@@ -4107,6 +4235,7 @@ fn collect_member_manifest_paths_with_stat(
     }
 
     let mut manifests = Vec::new();
+    let mut skipped_symlinks = Vec::new();
 
     // Evaluate exact literal inclusions directly in O(1) each with zero
     // cross-inclusion matching or directory-traversal state.
@@ -4123,7 +4252,9 @@ fn collect_member_manifest_paths_with_stat(
             if relative.as_os_str().is_empty() || is_excluded(relative) {
                 continue;
             }
-            if let Some(dir_has_symlink) = inspect_scan_root(root, &inclusion.scan_root)? {
+            if let Some(dir_has_symlink) =
+                inspect_scan_root_with_skipped(root, &inclusion.scan_root, &mut skipped_symlinks)?
+            {
                 if stat_manifest {
                     push_manifest_if_present(
                         &inclusion.scan_root,
@@ -4138,7 +4269,7 @@ fn collect_member_manifest_paths_with_stat(
     }
 
     if wildcard_inclusions.is_empty() {
-        return Ok(manifests);
+        return Ok((manifests, skipped_symlinks));
     }
 
     // Traverse shallower and deeper/unbounded wildcard roots first so overlapping
@@ -4209,7 +4340,11 @@ fn collect_member_manifest_paths_with_stat(
         let has_symlink = match scan_root_status.get(inclusion.scan_root.as_path()) {
             Some(status) => *status,
             None => {
-                let status = inspect_scan_root(root, &inclusion.scan_root)?;
+                let status = inspect_scan_root_with_skipped(
+                    root,
+                    &inclusion.scan_root,
+                    &mut skipped_symlinks,
+                )?;
                 scan_root_status.insert(inclusion.scan_root.as_path(), status);
                 status
             }
@@ -4312,12 +4447,52 @@ fn collect_member_manifest_paths_with_stat(
                         entry.path().display()
                     ))
                 })?;
+                let entry_meta = {
+                    #[cfg(windows)]
+                    {
+                        entry.metadata().ok()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        None::<std::fs::Metadata>
+                    }
+                };
+                let is_symlink_entry = file_type.is_symlink() || {
+                    #[cfg(windows)]
+                    {
+                        entry_meta.as_ref().is_some_and(|metadata| {
+                            path_is_symlink_or_junction(&entry.path(), metadata)
+                        })
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = &entry_meta;
+                        false
+                    }
+                };
+                if is_symlink_entry && entry.file_name() != "node_modules" {
+                    let child_path = entry.path();
+                    if let Ok(child_rel) = child_path.strip_prefix(root)
+                        && !is_excluded(child_rel)
+                        && wildcard_inclusions
+                            .iter()
+                            .any(|inc| inc.matches_directory(child_rel, match_options))
+                        && symlink_points_to_dir_or_dangling(&child_path)
+                    {
+                        skipped_symlinks.push(SkippedMemberSymlink {
+                            path: posix_relative_string(child_rel),
+                            target: symlink_target_display(&child_path),
+                        });
+                    }
+                    continue;
+                }
                 if file_type.is_dir() && entry.file_name() != "node_modules" {
                     let child_path = entry.path();
                     #[cfg(windows)]
                     let child_has_symlink = dir_has_symlink
-                        || std::fs::symlink_metadata(&child_path)
-                            .map_or(true, |metadata| path_is_link_or_reparse(&metadata));
+                        || entry_meta.as_ref().is_none_or(|metadata| {
+                            path_is_symlink_or_junction(&child_path, metadata)
+                        });
                     #[cfg(not(windows))]
                     let child_has_symlink = dir_has_symlink;
                     pending.push((child_path, next_depth, next_remaining, child_has_symlink));
@@ -4326,7 +4501,7 @@ fn collect_member_manifest_paths_with_stat(
         }
     }
 
-    Ok(manifests)
+    Ok((manifests, skipped_symlinks))
 }
 
 fn retain_workspace_scan_path(path: &Path, bytes: &mut usize) -> Result<(), WorkspaceError> {
@@ -4363,6 +4538,12 @@ fn discover_member_paths_from_open_root_with_options(
     let mut directories = std::collections::BTreeSet::new();
     let mut absent_scan_roots = std::collections::BTreeSet::new();
     let mut dir_generations = HashMap::new();
+    let root_generation = if capture_dir_generations {
+        Some(capture_open_dir_generation(root_dir, Path::new(""))?)
+    } else {
+        None
+    };
+    let mut skipped_member_symlinks: Vec<SkippedMemberSymlink> = Vec::new();
     let match_options = glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,
@@ -4380,18 +4561,50 @@ fn discover_member_paths_from_open_root_with_options(
                 ))
             })?
             .to_path_buf();
-        let Some(scan_dir) = (if capture_dir_generations {
-            open_relative_directory_capturing_ancestors(
+        let scan_open = if capture_dir_generations {
+            open_relative_directory_capturing_ancestors_recording_symlink(
+                root_path,
                 root_dir,
                 &scan_relative,
                 &mut dir_generations,
+                &mut skipped_member_symlinks,
             )?
         } else {
-            open_relative_directory(root_dir, &scan_relative)?
-        }) else {
+            open_relative_directory_recording_symlink(
+                root_path,
+                root_dir,
+                &scan_relative,
+                &mut skipped_member_symlinks,
+            )?
+        };
+        let Some(scan_dir) = scan_open else {
             if !scan_relative.as_os_str().is_empty() {
-                retain_workspace_scan_path(&scan_relative, &mut retained_path_bytes)?;
-                absent_scan_roots.insert(scan_relative);
+                let scan_rel = posix_relative_string(&scan_relative);
+                if let Some(skipped) = skipped_member_symlinks.iter().find(|s| {
+                    scan_rel == s.path
+                        || scan_rel
+                            .strip_prefix(s.path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }) {
+                    let parent = match skipped.path.rsplit_once('/') {
+                        Some((prefix, _)) => prefix
+                            .split('/')
+                            .fold(PathBuf::new(), |acc, seg| acc.join(seg)),
+                        None => PathBuf::new(),
+                    };
+                    retain_workspace_scan_path(&parent, &mut retained_path_bytes)?;
+                    directories.insert(parent.clone());
+                    if let Some(root_gen) = root_generation.as_ref()
+                        && parent.as_os_str().is_empty()
+                    {
+                        dir_generations
+                            .entry(parent)
+                            .or_insert_with(|| root_gen.clone());
+                    }
+                } else {
+                    retain_workspace_scan_path(&scan_relative, &mut retained_path_bytes)?;
+                    absent_scan_roots.insert(scan_relative);
+                }
             }
             continue;
         };
@@ -4427,6 +4640,7 @@ fn discover_member_paths_from_open_root_with_options(
                     Ok(metadata)
                         if metadata.is_file() && !metadata_is_link_or_reparse(&metadata) =>
                     {
+                        reject_backslash_in_member_relative_path(&relative)?;
                         retain_workspace_scan_path(&relative, &mut retained_path_bytes)?;
                         members.insert(relative.clone());
                     }
@@ -4477,7 +4691,22 @@ fn discover_member_paths_from_open_root_with_options(
                 // Fast-path via readdir `d_type` skips `lstat` on every regular
                 // file; Windows reparse points and unknown d_types still stat.
                 let file_type = entry.file_type().ok();
-                if file_type.is_some_and(|ft| ft.is_file() || ft.is_symlink()) {
+                if file_type.is_some_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                if file_type.is_some_and(|ft| ft.is_symlink()) {
+                    let child = relative.join(&name);
+                    if inclusion.matches_directory(&child, match_options)
+                        && !exclusions
+                            .iter()
+                            .any(|exclusion| exclusion.matches_relative_directory(&child))
+                        && symlink_points_to_dir_or_dangling(&root_path.join(&child))
+                    {
+                        skipped_member_symlinks.push(SkippedMemberSymlink {
+                            path: posix_relative_string(&child),
+                            target: symlink_target_display(&root_path.join(&child)),
+                        });
+                    }
                     continue;
                 }
                 #[cfg(not(windows))]
@@ -4495,7 +4724,22 @@ fn discover_member_paths_from_open_root_with_options(
                                     root_path.join(&relative).join(&name).display()
                                 ))
                             })?;
-                    if metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                    if metadata_is_link_or_reparse(&metadata) {
+                        let child = relative.join(&name);
+                        if inclusion.matches_directory(&child, match_options)
+                            && !exclusions
+                                .iter()
+                                .any(|exclusion| exclusion.matches_relative_directory(&child))
+                            && symlink_points_to_dir_or_dangling(&root_path.join(&child))
+                        {
+                            skipped_member_symlinks.push(SkippedMemberSymlink {
+                                path: posix_relative_string(&child),
+                                target: symlink_target_display(&root_path.join(&child)),
+                            });
+                        }
+                        continue;
+                    }
+                    if !metadata.is_dir() {
                         continue;
                     }
                 }
@@ -4505,18 +4749,23 @@ fn discover_member_paths_from_open_root_with_options(
             }
         }
     }
+    skipped_member_symlinks.sort();
+    skipped_member_symlinks.dedup();
     Ok(WorkspaceMemberScan {
         member_paths: members.into_iter().collect(),
         directory_paths: directories.into_iter().collect(),
         absent_scan_roots: absent_scan_roots.into_iter().collect(),
         dir_generations,
+        skipped_member_symlinks,
     })
 }
 
-fn open_relative_directory_capturing_ancestors(
+fn open_relative_directory_capturing_ancestors_recording_symlink(
+    root_path: &Path,
     root: &cap_std::fs::Dir,
     relative: &Path,
     dir_generations: &mut HashMap<PathBuf, WorkspaceMetadataGeneration>,
+    skipped: &mut Vec<SkippedMemberSymlink>,
 ) -> Result<Option<cap_std::fs::Dir>, WorkspaceError> {
     use cap_fs_ext::DirExt as _;
 
@@ -4541,6 +4790,69 @@ fn open_relative_directory_capturing_ancestors(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
+                if directory
+                    .symlink_metadata(name)
+                    .is_ok_and(|meta| metadata_is_link_or_reparse(&meta))
+                {
+                    let mut symlink_rel = current_rel.clone();
+                    symlink_rel.push(name);
+                    let full_path = root_path.join(&symlink_rel);
+                    if symlink_points_to_dir_or_dangling(&full_path) {
+                        skipped.push(SkippedMemberSymlink {
+                            path: posix_relative_string(&symlink_rel),
+                            target: symlink_target_display(&full_path),
+                        });
+                    }
+                    return Ok(None);
+                }
+                return Err(WorkspaceError::Io(format!(
+                    "failed to open workspace directory {} safely: {error}",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(Some(directory))
+}
+
+fn open_relative_directory_recording_symlink(
+    root_path: &Path,
+    root: &cap_std::fs::Dir,
+    relative: &Path,
+    skipped: &mut Vec<SkippedMemberSymlink>,
+) -> Result<Option<cap_std::fs::Dir>, WorkspaceError> {
+    use cap_fs_ext::DirExt as _;
+
+    let mut directory = root.try_clone().map_err(|error| {
+        WorkspaceError::Io(format!("failed to clone workspace root handle: {error}"))
+    })?;
+    let mut current_rel = PathBuf::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        match directory.open_dir_nofollow(name) {
+            Ok(child) => {
+                current_rel.push(name);
+                directory = child;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                if directory
+                    .symlink_metadata(name)
+                    .is_ok_and(|meta| metadata_is_link_or_reparse(&meta))
+                {
+                    let mut symlink_rel = current_rel.clone();
+                    symlink_rel.push(name);
+                    let full_path = root_path.join(&symlink_rel);
+                    if symlink_points_to_dir_or_dangling(&full_path) {
+                        skipped.push(SkippedMemberSymlink {
+                            path: posix_relative_string(&symlink_rel),
+                            target: symlink_target_display(&full_path),
+                        });
+                    }
+                    return Ok(None);
+                }
                 return Err(WorkspaceError::Io(format!(
                     "failed to open workspace directory {} safely: {error}",
                     relative.display()
@@ -7029,6 +7341,130 @@ catalogs:
                 .iter()
                 .map(|m| m.package.name.as_deref())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_workspace_records_skipped_wildcard_and_literal_member_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let external = dir.path().join("external-lib");
+        fs::create_dir_all(root.join("packages/real")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        create_package_json(
+            &root,
+            r#"{"name":"root","private":true,"workspaces":["packages/*","linked-literal"]}"#,
+        );
+        create_package_json(
+            &root.join("packages/real"),
+            r#"{"name":"real-pkg","version":"1.0.0"}"#,
+        );
+        create_package_json(&external, r#"{"name":"ext-pkg","version":"1.0.0"}"#);
+
+        symlink(&external, root.join("packages/linked-wild")).unwrap();
+        symlink(&external, root.join("linked-literal")).unwrap();
+
+        let ws = discover_workspace(&root).unwrap().unwrap();
+        assert_eq!(ws.members.len(), 1);
+        assert_eq!(ws.members[0].package.name.as_deref(), Some("real-pkg"));
+        let skipped_paths: Vec<&str> = ws
+            .skipped_member_symlinks
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(
+            skipped_paths,
+            vec!["linked-literal", "packages/linked-wild"]
+        );
+
+        let open_root =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let ws_open = discover_workspace_from_open_root(&root, &open_root, &root)
+            .unwrap()
+            .unwrap();
+        let open_skipped_paths: Vec<&str> = ws_open
+            .skipped_member_symlinks
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(
+            open_skipped_paths,
+            vec!["linked-literal", "packages/linked-wild"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_workspace_rejects_member_directory_containing_backslash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bad_dir = root.join("packages").join(r"bad\name");
+        fs::create_dir_all(&bad_dir).unwrap();
+        create_package_json(
+            root,
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        create_package_json(&bad_dir, r#"{"name":"bad-pkg","version":"1.0.0"}"#);
+
+        let err = discover_workspace(root).unwrap_err();
+        assert!(
+            err.to_string().contains("backslash") && err.to_string().contains(r"bad\name"),
+            "expected backslash error naming offending folder, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_workspace_watches_parent_of_symlinked_scan_root_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let external_packages = dir.path().join("external-packages");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(external_packages.join("app")).unwrap();
+        create_package_json(
+            &root,
+            r#"{"name":"root","private":true,"workspaces":["packages/app"]}"#,
+        );
+        create_package_json(
+            &external_packages.join("app"),
+            r#"{"name":"ext-app","version":"1.0.0"}"#,
+        );
+        symlink(&external_packages, root.join("packages")).unwrap();
+
+        let ws = discover_workspace(&root).unwrap().unwrap();
+        assert!(ws.members.is_empty());
+        assert_eq!(ws.skipped_member_symlinks.len(), 1);
+        assert_eq!(ws.skipped_member_symlinks[0].path, "packages");
+
+        let watch = workspace_discovery_watch_targets(&root).unwrap();
+        assert!(
+            watch.absent_scan_roots.is_empty(),
+            "symlinked ancestor must not be recorded as an absent scan root: {:?}",
+            watch.absent_scan_roots
+        );
+        assert!(
+            watch.existing_dirs.iter().any(|d| d.as_os_str().is_empty()),
+            "workspace root parent of symlinked ancestor must be watched: {:?}",
+            watch.existing_dirs
+        );
+
+        let snapshot = workspace_discovery_watch_snapshot(&root)
+            .expect("watch snapshot must capture workspace root generation for top-level symlink");
+        assert!(
+            snapshot.absent_scan_roots.is_empty(),
+            "symlinked top-level ancestor must not appear in snapshot absent_scan_roots"
+        );
+        assert!(
+            snapshot
+                .existing_dirs
+                .iter()
+                .any(|d| d.rel_path.as_os_str().is_empty()),
+            "watch snapshot must include workspace root directory timestamp"
         );
     }
 }

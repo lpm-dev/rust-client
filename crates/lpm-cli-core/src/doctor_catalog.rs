@@ -852,6 +852,18 @@ pub static DEPS_SYNC_DRIFT: CheckEntry = CheckEntry {
     auto_fix: Some(DoctorFix::InstallProject),
 };
 
+pub static WORKSPACE_MEMBER_SYMLINK_SKIPPED: CheckEntry = CheckEntry {
+    code: "workspace_member_symlink_skipped",
+    name: "Workspace members",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A symlinked directory matching workspace globs was skipped during discovery.",
+    when_fires: "A workspace member path is a symlink rather than a real directory inside the workspace root.",
+    remediation: "Move the package into the workspace at a real directory path or reference it with a `link:` dependency.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static LOCAL_SOURCE_DIR_OK: CheckEntry = CheckEntry {
     code: "local_source_dir_ok",
     name: "Local sources",
@@ -2302,6 +2314,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &DEPLOY_OUTPUT_DEPENDENCIES_IGNORED,
     &DEPS_SYNC_CLEAN,
     &DEPS_SYNC_DRIFT,
+    &WORKSPACE_MEMBER_SYMLINK_SKIPPED,
     &LOCAL_SOURCE_DIR_OK,
     &LOCAL_SOURCE_TARBALL_OK,
     &LOCAL_SOURCE_DIR_NO_PKG,

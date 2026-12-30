@@ -38,6 +38,7 @@ pub struct VerifyOptions {
     pub affected: Option<String>,
     pub base: Option<String>,
     pub filters: Vec<String>,
+    pub fail_if_no_match: bool,
     pub no_cache: bool,
     pub json: bool,
     pub registry_url: Option<String>,
@@ -270,6 +271,53 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
             return emit_focus_exclusion_verify(scope, *exclusion, total_start, options.json);
         }
     };
+
+    let mut initial_warnings: Vec<serde_json::Value> = Vec::new();
+    if !options.filters.is_empty() && plan.selected_indices.is_empty() {
+        let hint = super::filter::format_no_match_hint_for_sets(&options.filters, &[]);
+        let mut warning = serde_json::json!({
+            "code": "no_packages_matched",
+            "message": "No packages matched",
+            "filters": options.filters,
+        });
+        if let Some(hint_text) = hint.as_deref() {
+            warning["hint"] = serde_json::json!(hint_text);
+        }
+        if options.fail_if_no_match {
+            if options.json {
+                let report = VerifyReport {
+                    success: false,
+                    error: Some(
+                        "no workspace packages matched the filter (--fail-if-no-match)".to_string(),
+                    ),
+                    error_code: Some("no_packages_matched"),
+                    focus: plan.focus.clone(),
+                    scope,
+                    steps: Vec::new(),
+                    failures: Vec::new(),
+                    warnings: vec![warning],
+                    log_path: None,
+                    remediation: None,
+                    duration_ms: total_start.elapsed().as_millis() as u64,
+                };
+                let serialized = serde_json::to_string_pretty(&report)?;
+                println!("{serialized}");
+                return Err(LpmError::ExitCode(1));
+            }
+            install_ui::warn("No packages matched");
+            if let Some(hint_text) = hint {
+                eprintln!("\n{hint_text}\n");
+            }
+            return Err(LpmError::ExitCode(1));
+        }
+        if !options.json {
+            install_ui::warn("No packages matched");
+            if let Some(hint_text) = hint {
+                eprintln!("\n{hint_text}\n");
+            }
+        }
+        initial_warnings.push(warning);
+    }
 
     if lpm_runner::script::verify_active_matches_root(&root_dir) {
         return Err(LpmError::Task(
@@ -637,13 +685,14 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     }
     steps.extend(stage_steps);
     failures.extend(stage_failures);
+    initial_warnings.extend(stage_warnings);
 
     finish_verify(
         scope,
         focus_envelope,
         steps,
         failures,
-        stage_warnings,
+        initial_warnings,
         log_writer,
         total_start,
         options.json,

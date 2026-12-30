@@ -223,6 +223,7 @@ where
     }
     move_leading_recursive_flag_after_install(&mut args);
     hoist_bundle_flags_before_positionals(&mut args);
+    hoist_check_flags_before_positionals(&mut args);
     insert_run_file_command_for_naked_source(&mut args);
     insert_passthrough_separator_for_child_commands(&mut args);
     args
@@ -283,6 +284,73 @@ fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
                 break;
             }
             if let Some(width) = bundle_flag_width(token)
+                && cursor + width <= args.len()
+                && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
+            {
+                let end = cursor + width;
+                hoisted.extend_from_slice(&args[cursor..end]);
+                cursor = end;
+            } else {
+                rest.push(args[cursor].clone());
+                cursor += 1;
+            }
+        }
+        args.truncate(sub_start);
+        args.extend(hoisted);
+        args.extend(rest);
+        return;
+    }
+}
+
+fn check_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--grouped" | "--json" | "-i"
+        | "--incremental" => Some(1),
+        "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--engine" => Some(2),
+        value
+            if value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--engine=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn hoist_check_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        if arg != std::ffi::OsStr::new("check") {
+            return;
+        }
+        let sub_start = index + 1;
+        let mut cursor = sub_start;
+        let mut hoisted = Vec::new();
+        let mut rest = Vec::new();
+        while cursor < args.len() {
+            let token = args[cursor].as_os_str();
+            if token == std::ffi::OsStr::new("--") {
+                rest.extend_from_slice(&args[cursor..]);
+                break;
+            }
+            if let Some(width) = check_flag_width(token)
                 && cursor + width <= args.len()
                 && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
             {
@@ -2748,6 +2816,46 @@ mod tests {
                 assert_eq!(args.args, vec!["-v", "-V"]);
             }
             _ => panic!("expected Run command"),
+        }
+    }
+
+    #[test]
+    fn check_hoists_lpm_flags_and_supports_incremental_with_all_or_passthrough() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let parsed_all = parse(&["lpm", "check", "-i", "--all"]);
+        match parsed_all.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(args.all);
+                assert!(args.args.is_empty());
+            }
+            _ => panic!("expected Check command"),
+        }
+
+        let parsed_passthrough = parse(&["lpm", "check", "-i", "--", "-p", "tsconfig.app.json"]);
+        match parsed_passthrough.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(!args.all);
+                assert_eq!(args.args, vec!["-p", "tsconfig.app.json"]);
+            }
+            _ => panic!("expected Check command"),
+        }
+
+        let parsed_trailing_all = parse(&["lpm", "check", "src/index.ts", "--all", "-i"]);
+        match parsed_trailing_all.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(args.all);
+                assert_eq!(args.args, vec!["src/index.ts"]);
+            }
+            _ => panic!("expected Check command"),
         }
     }
 }

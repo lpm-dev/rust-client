@@ -663,6 +663,7 @@ const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 /// bin is left out, so a project without any pays one failed open to check
 /// (see [`workspace_member_bins_ready`]).
 const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
+pub(super) const WORKSPACE_MEMBER_LINKS_RECORD: &str = ".workspace-member-links";
 
 /// Whether the member bins a project's last linking left out because their
 /// scripts weren't built still have none. `false` once a member has built
@@ -1028,6 +1029,7 @@ fn write_member_shims(
     let state_dir = project_node_modules.join(".lpm");
     let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
     let state_dir_is_real = is_real_dir(&state_dir)?;
+    reconcile_workspace_member_links(project_node_modules, &state_dir, state_dir_is_real, linked)?;
     record_unbuilt_member_bins(&state_dir, state_dir_is_real, unbuilt, linked)?;
     let previous = if state_dir_is_real {
         read_member_bins_record(&record_path)
@@ -1092,6 +1094,92 @@ fn write_member_shims(
         write_member_bins_record(&record_path, &owned)?;
     }
     Ok(owned.len())
+}
+
+fn read_workspace_member_links_record(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(content) =
+        lpm_common::read_text_file_capped_nofollow(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for line in content.lines() {
+        let Some((name, target)) = line.split_once('\t') else {
+            continue;
+        };
+        if crate::validation::is_safe_node_modules_entry_name(name) && !target.is_empty() {
+            map.insert(name.to_string(), target.to_string());
+        }
+    }
+    map
+}
+
+fn reconcile_workspace_member_links(
+    project_node_modules: &Path,
+    state_dir: &Path,
+    state_dir_is_real: bool,
+    linked: &[&str],
+) -> Result<(), LpmError> {
+    let record_path = state_dir.join(WORKSPACE_MEMBER_LINKS_RECORD);
+    let previous = if state_dir_is_real {
+        read_workspace_member_links_record(&record_path)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let mut current = std::collections::BTreeMap::new();
+    for &link_name in linked {
+        if !crate::validation::is_safe_node_modules_entry_name(link_name)
+            || link_name.contains(['\t', '\n', '\r'])
+        {
+            continue;
+        }
+        let link_path = project_node_modules.join(link_name);
+        if let Ok(raw_target) = std::fs::read_link(&link_path) {
+            let target_str = raw_target.to_string_lossy().into_owned();
+            if !target_str.is_empty() && !target_str.contains(['\n', '\r']) {
+                current.insert(link_name.to_string(), target_str);
+            }
+        }
+    }
+
+    for (old_name, old_target) in &previous {
+        if current.contains_key(old_name) {
+            continue;
+        }
+        let link_path = project_node_modules.join(old_name);
+        if std::fs::read_link(&link_path)
+            .ok()
+            .is_some_and(|raw| raw.to_string_lossy() == old_target.as_str())
+        {
+            remove_node_modules_entry(&link_path, "stale workspace member symlink")?;
+            if old_name.starts_with('@')
+                && let Some(scope_dir) = link_path.parent()
+                && scope_dir != project_node_modules
+            {
+                let _ = std::fs::remove_dir(scope_dir);
+            }
+        }
+    }
+
+    if current == previous {
+        return Ok(());
+    }
+    if current.is_empty() {
+        if state_dir_is_real && !previous.is_empty() {
+            remove_member_bins_record(&record_path)?;
+        }
+        return Ok(());
+    }
+    let mut content = String::new();
+    for (name, target) in &current {
+        content.push_str(name);
+        content.push('\t');
+        content.push_str(target);
+        content.push('\n');
+    }
+    crate::validation::ensure_child_dir(state_dir, "project state")?;
+    lpm_common::write_file_atomic(&record_path, content.as_bytes()).map_err(LpmError::Io)
 }
 
 /// Keep the record of the `unbuilt` member scripts in `state_dir`, or take

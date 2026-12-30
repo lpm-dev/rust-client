@@ -636,6 +636,24 @@ async fn run_inner(
         checks.push(sync_check);
     }
 
+    if let Some(ws) = workspace.as_ref()
+        && lpm_workspace::is_same_directory(&ws.root, project_dir)
+        && !ws.skipped_member_symlinks.is_empty()
+    {
+        let details: Vec<String> = ws
+            .skipped_member_symlinks
+            .iter()
+            .map(|entry| format!("{} -> {}", entry.path, entry.target))
+            .collect();
+        checks.push(Check::warn(
+            &doctor_catalog::WORKSPACE_MEMBER_SYMLINK_SKIPPED,
+            &format!(
+                "skipped symlinked workspace member(s): {} — move to a real directory or use a `link:` dependency",
+                details.join(", ")
+            ),
+        ));
+    }
+
     // 6c-audit. `lpm.audit` ignore rules (project + inherited workspace root).
     // Evaluated after `lockfile_task` completes so we reuse the parsed
     // `DiagnosticLockfile` (and avoid blocking the Tokio runtime thread).

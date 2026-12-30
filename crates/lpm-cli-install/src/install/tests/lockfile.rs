@@ -452,6 +452,7 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
         root: std::path::PathBuf::from("/workspace"),
         root_package,
         members: Vec::new(),
+        skipped_member_symlinks: Vec::new(),
     };
     let mut member_package = lpm_workspace::PackageJson {
         overrides: HashMap::from([("shared-npm".to_string(), "2.0.0".to_string())]),
@@ -751,6 +752,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
                 package: other_pkg,
             },
         ],
+        skipped_member_symlinks: Vec::new(),
     };
 
     let mut catalogs = Vec::new();
@@ -898,6 +900,7 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
         root: root.clone(),
         root_package: root_pkg.clone(),
         members: Vec::new(),
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -1315,6 +1318,7 @@ fn local_override_precedence_normalizes_selectors_evicts_shadowed_and_rejects_pr
                 ..Default::default()
             },
         }],
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let ws_state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -1453,6 +1457,7 @@ fn member_ref_and_catalog_local_overrides_resolve_relative_to_workspace_root_and
             path: member_dir,
             package: member_pkg,
         }],
+        skipped_member_symlinks: Vec::new(),
     };
 
     let root_snap = compute_root_override_snapshots(&workspace)
@@ -1695,6 +1700,7 @@ fn prepare_override_resolution_state_expands_workspace_alias_override_targets() 
                 ..Default::default()
             },
         }],
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -3904,6 +3910,7 @@ fn online_lockfile_replay_rejects_workspace_member_identity_substitution() {
                     .expect("parse substitute manifest"),
             },
         ],
+        skipped_member_symlinks: Vec::new(),
     };
     let package = locked_directory_package("expected", "1.0.0", "packages/substitute");
 
@@ -4040,6 +4047,7 @@ fn replay_reaches_a_local_source_only_through_workspace_packages_the_lockfile_in
                     .expect("read member manifest"),
             })
             .collect(),
+        skipped_member_symlinks: Vec::new(),
     };
     let fingerprinted = |name: &str, path: &str, dir: &Path| {
         let mut package = locked_directory_package(name, "1.0.0", path);

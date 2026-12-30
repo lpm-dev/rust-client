@@ -789,12 +789,24 @@ impl QueryMatchSet {
         if self.matched.is_empty() {
             return false;
         }
+        let sources_match = |matched_source: Option<&str>, candidate_source: Option<&str>| {
+            if matched_source == candidate_source {
+                return true;
+            }
+            match (matched_source, candidate_source) {
+                (Some(a), Some(b)) => {
+                    lpm_lockfile::normalize_source_for_importer(".", a)
+                        == lpm_lockfile::normalize_source_for_importer(".", b)
+                }
+                _ => false,
+            }
+        };
         if let Some(id) = instance_id {
             return self.instance_to_index.get(&id).is_some_and(|&idx| {
                 let m = &self.matched[idx];
                 m.name == name
                     && m.version == version
-                    && m.source.as_deref() == source
+                    && sources_match(m.source.as_deref(), source)
                     && m.integrity.as_deref() == integrity
             });
         }
@@ -803,18 +815,39 @@ impl QueryMatchSet {
                 let m = &self.matched[idx];
                 m.instance_id.is_none()
                     && m.version == version
-                    && m.source.as_deref() == source
+                    && sources_match(m.source.as_deref(), source)
                     && m.integrity.as_deref() == integrity
             })
         })
     }
 
     pub(crate) fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool {
+        self.matches_locked_package_with_instance_id(lp, lp.instance_id)
+    }
+
+    pub(crate) fn matches_locked_package_with_instance_id(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+    ) -> bool {
+        self.matches_locked_package_for_importer(lp, instance_id, ".")
+    }
+
+    pub(crate) fn matches_locked_package_for_importer(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+        importer: &str,
+    ) -> bool {
+        let normalized_source = lp
+            .source
+            .as_deref()
+            .map(|src| lpm_lockfile::normalize_source_for_importer(importer, src));
         self.matches_node_identity(
             &lp.name,
             &lp.version,
-            lp.instance_id,
-            lp.source.as_deref(),
+            instance_id,
+            normalized_source.as_deref(),
             lp.integrity.as_deref(),
         )
     }
@@ -831,6 +864,23 @@ impl crate::commands::rebuild::RebuildQueryMatcher for QueryMatchSet {
 
     fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool {
         QueryMatchSet::matches_locked_package(self, lp)
+    }
+
+    fn matches_locked_package_with_instance_id(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+    ) -> bool {
+        QueryMatchSet::matches_locked_package_with_instance_id(self, lp, instance_id)
+    }
+
+    fn matches_locked_package_for_importer(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+        importer: &str,
+    ) -> bool {
+        QueryMatchSet::matches_locked_package_for_importer(self, lp, instance_id, importer)
     }
 }
 
@@ -942,7 +992,10 @@ pub(crate) async fn evaluate_project_query(
         client,
         project_dir,
         selector,
-        QueryEvalOptions::default(),
+        QueryEvalOptions {
+            include_workspace_members: true,
+            ..QueryEvalOptions::default()
+        },
     )
     .await?;
     Ok(evaluation.match_set)
@@ -1562,7 +1615,7 @@ pub(crate) async fn evaluate_named_checks(
             from_lockfile,
             keep_inventory_absent: requirements.inventory_fields.any() && !from_lockfile,
             include_workspace_root: parsed.parsed.uses_workspace_root(),
-            include_workspace_members: false,
+            include_workspace_members: true,
         };
         prepared.push(PreparedCheck {
             output_index,
@@ -5781,12 +5834,13 @@ fn parse_baseline_lockfile(
                 "expected UTF-8 `lpm.lock` baseline for `--against`.".into(),
             ));
         };
-        let parsed_baseline =
-            lpm_lockfile::Lockfile::from_toml(&baseline_text).map_err(|error| {
+        let parsed_validated =
+            lpm_lockfile::ValidatedLockfile::from_toml(&baseline_text).map_err(|error| {
                 LpmError::Query(format!(
                     "failed to parse baseline `lpm.lock` from `--against {against}`: {error}"
                 ))
             })?;
+        let parsed_baseline = parsed_validated.as_lockfile();
 
         let lockfile_dir = discovery
             .lockfile_path
@@ -5796,9 +5850,38 @@ fn parse_baseline_lockfile(
         let importer_key = resolve_lpm_importer_key(&discovery.project_root, lockfile_dir)?;
         let has_root_importer = parsed_baseline.importers.contains_key(".");
 
-        let mut baseline_lf = if !parsed_baseline.importers.is_empty() {
+        let mut baseline_lf = if parsed_baseline.has_workspace_projections() {
+            if importer_key == "." {
+                let importer_set = lpm_lockfile::ImporterSet::from_validated(
+                    lockfile_dir.join(lpm_lockfile::LOCKFILE_NAME),
+                    importer_key.clone(),
+                    parsed_validated.clone(),
+                    lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+                );
+                let mut merged = importer_set.merge().map_err(|error| {
+                    LpmError::Query(format!(
+                        "failed to merge baseline workspace lockfile from `--against {against}`: {error}"
+                    ))
+                })?;
+                merged.members.clear();
+                std::sync::Arc::unwrap_or_clone(merged.lockfile)
+            } else if parsed_baseline.importers.contains_key(&importer_key) {
+                parsed_validated
+                    .project_importer(&importer_key)
+                    .map_err(|error| {
+                        LpmError::Query(format!(
+                            "failed to project baseline importer '{importer_key}': {error}"
+                        ))
+                    })?
+            } else {
+                lpm_lockfile::Lockfile {
+                    metadata: parsed_baseline.metadata.clone(),
+                    ..Default::default()
+                }
+            }
+        } else if !parsed_baseline.importers.is_empty() {
             if parsed_baseline.importers.contains_key(&importer_key) {
-                parsed_baseline
+                parsed_validated
                     .project_importer(&importer_key)
                     .map_err(|error| {
                         LpmError::Query(format!(
@@ -5816,7 +5899,9 @@ fn parse_baseline_lockfile(
                 "baseline `lpm.lock` from `--against {against}` has no workspace importer projections for '{importer_key}'"
             )));
         } else {
-            return Ok(ParsedBaselineLockfile::Lpm(Box::new(parsed_baseline)));
+            return Ok(ParsedBaselineLockfile::Lpm(Box::new(
+                parsed_baseline.clone(),
+            )));
         };
 
         // Mirror workspace-root augmentation performed on the current graph when
@@ -11019,5 +11104,52 @@ mod tests {
                 "ordering ({direct_importer}, {ambient_importer}) must not promote dev ambient peer react@19 to :prod"
             );
         }
+    }
+
+    #[test]
+    fn query_match_set_normalizes_relative_local_sources_across_member_depths() {
+        let id = lpm_common::PackageInstanceId::derive("shared-local", "1.0.0", "directory", "1");
+        let match_set = QueryMatchSet {
+            selector: "*".into(),
+            matched: vec![MatchedPackageIdentity {
+                name: "shared-local".into(),
+                version: "1.0.0".into(),
+                path: "packages/a/node_modules/shared-local".into(),
+                local_source_dir: None,
+                source: Some("directory+shared".into()),
+                integrity: None,
+                instance_id: Some(id),
+            }],
+            undecided_count: 0,
+            instance_to_index: HashMap::from([(id, 0)]),
+            indices_by_name: HashMap::from([("shared-local".into(), vec![0])]),
+            ambiguous_artifact_keys: HashSet::new(),
+        };
+
+        let lp_a = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../shared".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+        let lp_b = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../../shared".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+        let lp_other = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../other".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+
+        assert!(match_set.matches_locked_package_for_importer(&lp_a, Some(id), "packages/a"));
+        assert!(match_set.matches_locked_package_for_importer(&lp_b, Some(id), "apps/web/sub"));
+        assert!(!match_set.matches_locked_package_for_importer(&lp_other, Some(id), "packages/a"));
     }
 }

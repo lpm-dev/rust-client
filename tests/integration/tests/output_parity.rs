@@ -278,6 +278,7 @@ fn workspace_protocol_all_variants() {
                 ..Default::default()
             },
         }],
+        skipped_member_symlinks: Vec::new(),
     };
 
     // workspace:*

@@ -9,6 +9,7 @@
 mod conflict;
 mod error;
 mod fixed_point;
+mod importer_set;
 mod io;
 mod libc_verification;
 mod model;
@@ -25,6 +26,10 @@ pub use conflict::{
 };
 pub use error::LockfileError;
 pub use fixed_point::{verify_frozen_fixed_point, verify_frozen_fixed_point_for_layout};
+pub use importer_set::{
+    ImporterScope, ImporterSet, MergedImporterLockfile, MergedMemberProjection, MergedRoot,
+    MergedRootScope, disambiguate_member_instance_id, normalize_source_for_importer,
+};
 pub use io::{
     ProjectLockfile, ProjectLockfileView, lockfile_version_from_header,
     read_lockfile_version_from_header, remove_obsolete_binary_lockfile,

@@ -761,7 +761,7 @@ fn locate_project_document(project_root: &Path) -> Result<PathBuf, LockfileError
 
 /// Where a project view starts looking for its lockfile: the project's own
 /// lockfile directory, or the nearest directory with a manifest.
-fn project_view_root(project_dir: &Path) -> &Path {
+pub(crate) fn project_view_root(project_dir: &Path) -> &Path {
     if project_dir.join(LOCKFILE_NAME).exists() {
         project_dir
     } else {
@@ -772,14 +772,17 @@ fn project_view_root(project_dir: &Path) -> &Path {
     }
 }
 
-struct ProjectDocument<C = String> {
-    path: PathBuf,
-    importer: String,
-    lockfile: ValidatedLockfile,
-    content: C,
+pub(crate) struct ProjectDocument<C = String> {
+    pub(crate) path: PathBuf,
+    pub(crate) importer: String,
+    pub(crate) lockfile: ValidatedLockfile,
+    #[allow(dead_code)]
+    pub(crate) content: C,
 }
 
-fn read_project_document(project_root: &Path) -> Result<ProjectDocument<String>, LockfileError> {
+pub(crate) fn read_project_document(
+    project_root: &Path,
+) -> Result<ProjectDocument<String>, LockfileError> {
     read_project_document_with(project_root, |path| {
         let content = read_authoritative_toml(path)?;
         let lockfile = ValidatedLockfile::from_toml(&content)?;
@@ -787,7 +790,9 @@ fn read_project_document(project_root: &Path) -> Result<ProjectDocument<String>,
     })
 }
 
-fn read_project_document_shared(project_root: &Path) -> Result<ProjectDocument<()>, LockfileError> {
+pub(crate) fn read_project_document_shared(
+    project_root: &Path,
+) -> Result<ProjectDocument<()>, LockfileError> {
     read_project_document_with(project_root, |path| {
         ValidatedLockfile::read_fast(path).map(|lockfile| ((), lockfile))
     })

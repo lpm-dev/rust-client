@@ -472,22 +472,22 @@ impl RebuildRunReport {
     }
 }
 
-pub(super) fn select_named_packages<'a>(
-    packages: &'a [ScriptablePackage],
+pub(super) fn select_named_package_mask(
+    package_names: &[&str],
     requests: &[String],
-) -> Result<Vec<&'a ScriptablePackage>, lpm_common::LpmError> {
-    let mut names: HashMap<&str, Vec<usize>> = HashMap::with_capacity(packages.len());
+) -> Result<Vec<bool>, lpm_common::LpmError> {
+    let mut names: HashMap<&str, Vec<usize>> = HashMap::with_capacity(package_names.len());
     let mut suffixes: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (index, package) in packages.iter().enumerate() {
-        names.entry(&package.name).or_default().push(index);
-        for (offset, _) in package.name.match_indices('.') {
+    for (index, &package_name) in package_names.iter().enumerate() {
+        names.entry(package_name).or_default().push(index);
+        for (offset, _) in package_name.match_indices('.') {
             suffixes
-                .entry(&package.name[offset + 1..])
+                .entry(&package_name[offset + 1..])
                 .or_default()
-                .insert(&package.name);
+                .insert(package_name);
         }
     }
-    let mut selected = vec![false; packages.len()];
+    let mut selected = vec![false; package_names.len()];
     let mut missing = Vec::new();
     let mut seen = HashSet::with_capacity(requests.len());
     for request in requests {
@@ -525,6 +525,15 @@ pub(super) fn select_named_packages<'a>(
             missing.join(", ")
         )));
     }
+    Ok(selected)
+}
+
+pub(super) fn select_named_packages<'a>(
+    packages: &'a [ScriptablePackage],
+    requests: &[String],
+) -> Result<Vec<&'a ScriptablePackage>, lpm_common::LpmError> {
+    let package_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    let selected = select_named_package_mask(&package_names, requests)?;
     Ok(packages
         .iter()
         .zip(selected)
