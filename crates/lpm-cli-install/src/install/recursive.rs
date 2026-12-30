@@ -1727,6 +1727,8 @@ async fn run_selected_workspace_install(
                 return Err(rolled_back);
             }
         }
+        let had_deferred_optional_prunes =
+            materialization_coordinator.had_deferred_shared_optional_prunes();
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         let (reconciled_hidden_fallback, shared_workspace_scan) =
             if !dedupe_skip_workspace_mutation {
@@ -1738,12 +1740,13 @@ async fn run_selected_workspace_install(
                 // flag was cached. Fall back to the full disk scan so cached
                 // flags cannot outlive mutations.
                 let fallback_cache = (!any_script_ran.load(Ordering::Acquire)
-                    && !materialization_coordinator.any_dependency_script_ran())
+                    && !materialization_coordinator.any_dependency_script_ran()
+                    && !had_deferred_optional_prunes)
                 .then_some(&in_memory_fallback);
                 match reconcile_workspace_hidden_fallback_before_commit_with_cache(
                     &workspace_root,
                     &workspace.members,
-                    targets_changed_state,
+                    targets_changed_state || had_deferred_optional_prunes,
                     fallback_cache,
                     options.linker_override,
                 ) {
@@ -1849,7 +1852,29 @@ async fn run_selected_workspace_install(
             }
         }
         workspace_project_state_coordinator.commit();
-        if !dedupe_skip_workspace_mutation && targets_changed_state {
+        if !dedupe_skip_workspace_mutation && had_deferred_optional_prunes {
+            // Apply shared-store optional dependency link removals only after
+            // validation and lockfile commit succeed (so rollbacks never strip
+            // dep links from prior installations) and only when no surviving
+            // importer still owns the omitted provider store key.
+            let importer_dirs: Vec<PathBuf> = workspace
+                .members
+                .iter()
+                .map(|member| member.path.clone())
+                .collect();
+            if let Err(error) = materialization_coordinator.apply_deferred_shared_optional_prunes(
+                &workspace_root,
+                &importer_dirs,
+                shared_workspace_scan.as_ref(),
+            ) {
+                tracing::warn!(
+                    "failed to prune deferred optional dependency links in shared workspace store: {error}"
+                );
+            }
+        }
+        if !dedupe_skip_workspace_mutation
+            && (targets_changed_state || had_deferred_optional_prunes)
+        {
             let installed_paths: Vec<&Path> =
                 outcomes.iter().map(|o| o.path.as_path()).collect();
             finalize_workspace_virtual_stores_after_commit(
@@ -1857,7 +1882,7 @@ async fn run_selected_workspace_install(
                 &workspace.members,
                 &installed_paths,
                 shared_workspace_scan.as_ref(),
-                shared_virtual_store_created.is_some(),
+                shared_virtual_store_created.is_some() && !had_deferred_optional_prunes,
                 options.linker_override,
             );
         }

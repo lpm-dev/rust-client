@@ -705,6 +705,13 @@ fn canonicalize_store_root_key(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct DeferredSharedOptionalPrune {
+    pub nm_dir: std::path::PathBuf,
+    pub slot: String,
+    pub provider_store_key: Option<String>,
+}
+
 pub struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     shared_v2_stores: StdMutex<HashMap<SharedV2StoreKey, Arc<lpm_store::v2::Store>>>,
@@ -736,6 +743,8 @@ pub struct WorkspaceMaterializationCoordinator {
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
     allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
     dependency_script_ran: std::sync::atomic::AtomicBool,
+    had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool,
+    deferred_shared_optional_prunes: StdMutex<HashSet<DeferredSharedOptionalPrune>>,
     shared_virtual_stores_created_fresh: StdMutex<HashSet<std::path::PathBuf>>,
     shared_store_index_entries: StdMutex<HashMap<std::path::PathBuf, SharedStoreIndexPending>>,
     shared_fallback_entries: dashmap::DashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>,
@@ -797,6 +806,8 @@ impl WorkspaceMaterializationCoordinator {
             links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
             dependency_script_ran: std::sync::atomic::AtomicBool::new(false),
+            had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool::new(false),
+            deferred_shared_optional_prunes: StdMutex::new(HashSet::new()),
             shared_virtual_stores_created_fresh: StdMutex::new(HashSet::new()),
             shared_store_index_entries: StdMutex::new(HashMap::new()),
             shared_fallback_entries: dashmap::DashMap::new(),
@@ -829,6 +840,79 @@ impl WorkspaceMaterializationCoordinator {
     pub(super) fn any_dependency_script_ran(&self) -> bool {
         self.dependency_script_ran
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn note_deferred_shared_optional_prune(&self) {
+        self.had_deferred_shared_optional_prunes
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn record_deferred_shared_optional_prune(
+        &self,
+        nm_dir: std::path::PathBuf,
+        slot: String,
+        provider_store_key: Option<String>,
+    ) {
+        self.note_deferred_shared_optional_prune();
+        let mut guard = self
+            .deferred_shared_optional_prunes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(DeferredSharedOptionalPrune {
+            nm_dir,
+            slot,
+            provider_store_key,
+        });
+    }
+
+    pub(super) fn had_deferred_shared_optional_prunes(&self) -> bool {
+        self.had_deferred_shared_optional_prunes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn take_deferred_shared_optional_prunes(&self) -> Vec<DeferredSharedOptionalPrune> {
+        let mut guard = self
+            .deferred_shared_optional_prunes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries: Vec<DeferredSharedOptionalPrune> = guard.drain().collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    /// Applies deferred shared-store optional dependency link removals after
+    /// workspace validation and lockfile commit succeed. A consumer's link to a
+    /// provider store key is removed only when no surviving importer in the
+    /// workspace still owns that provider store key.
+    pub(super) fn apply_deferred_shared_optional_prunes(
+        &self,
+        workspace_root: &std::path::Path,
+        importer_dirs: &[std::path::PathBuf],
+        shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
+    ) -> Result<(), lpm_common::LpmError> {
+        let prunes = self.take_deferred_shared_optional_prunes();
+        if prunes.is_empty() {
+            return Ok(());
+        }
+        let owned_scan;
+        let scan = match shared_scan {
+            Some(scan) => scan,
+            None => {
+                owned_scan =
+                    lpm_linker::v2::scan_shared_workspace_ownership(workspace_root, importer_dirs);
+                &owned_scan
+            }
+        };
+        for prune in prunes {
+            let Some(provider_key) = prune.provider_store_key.as_deref() else {
+                continue;
+            };
+            if !scan.key_is_unreferenced(provider_key) {
+                continue;
+            }
+            super::linking::remove_scoped_node_modules_entry(&prune.nm_dir, &prune.slot)?;
+        }
+        Ok(())
     }
 
     pub(super) fn set_workspace_root(&self, root: std::path::PathBuf) {

@@ -79,13 +79,15 @@ pub use self::script_execution::{
 #[cfg(test)]
 use self::scripts::toposort_packages;
 use self::scripts::{
-    BUILD_MARKER, BuildCacheMetrics, FailureOutput, PackageFailure, ScriptablePackage,
+    BUILD_MARKER, BuildCacheMetrics, BuiltPackageSummary, FailureOutput, PackageFailure,
+    RebuildWarning, ScriptablePackage, SkippedPackage, collect_skipped_packages,
     count_untrusted_unbuilt, package_build_layers, print_approvals_a_dry_run_left,
     read_lifecycle_scripts, rebuild_dry_run_envelope, rebuild_package_label,
     rebuild_summary_envelope, run_reaches_the_sandbox, scripts_word, select_named_package_mask,
-    select_named_packages, warn_stale_trusted_deps, widen_to_build_by_policy,
+    select_named_packages, sort_and_dedup_skipped, warn_stale_trusted_deps,
+    widen_to_build_by_policy,
 };
-pub use self::scripts::{RebuildPackageIdentity, RebuildRunReport};
+pub use self::scripts::{OptionalBuildFailure, RebuildPackageIdentity, RebuildRunReport};
 pub use self::trust::TrustReason;
 #[cfg(test)]
 use self::trust::evaluate_trust;
@@ -122,8 +124,12 @@ pub(crate) fn package_has_valid_build_marker(pkg_dir: &Path, script_hash: &str) 
 struct PackageExecutionResult {
     successes: usize,
     failures: Vec<PackageFailure>,
+    optional_failures: Vec<OptionalBuildFailure>,
+    warnings: Vec<RebuildWarning>,
     completed_scripts: usize,
     built_packages: Vec<RebuildPackageIdentity>,
+    built_store_paths: Vec<PathBuf>,
+    already_built_packages: Vec<SkippedPackage>,
     build_cache: BuildCacheMetrics,
     /// The linked folders the package's scripts ran without, each with why.
     withheld_links: Vec<(PathBuf, lifecycle_tools::WithheldReason)>,
@@ -276,8 +282,12 @@ struct WorkspacePathSummary {
 struct MemberExecutionSummary {
     successes: usize,
     failures: Vec<PackageFailure>,
+    optional_failures: Vec<OptionalBuildFailure>,
+    warnings: Vec<RebuildWarning>,
     completed_scripts: usize,
     built_packages: Vec<RebuildPackageIdentity>,
+    built_store_paths: Vec<PathBuf>,
+    already_built_packages: Vec<SkippedPackage>,
     build_cache_metrics: BuildCacheMetrics,
     withheld_links: Vec<(PathBuf, &'static str)>,
 }
@@ -350,6 +360,8 @@ pub fn run<'fut>(
                     None,
                     ProvenanceCheck::Lockfile,
                     true,
+                    false,
+                    true,
                 )
                 .await
             },
@@ -401,6 +413,8 @@ pub fn run_with_report<'fut>(
             policy_project_dir,
             provenance_check,
             false,
+            specific_packages.is_empty(),
+            false,
         )
         .await
     })
@@ -429,6 +443,8 @@ async fn run_with_report_and_query(
     policy_project_dir: Option<&Path>,
     provenance_check: ProvenanceCheck,
     expand_workspace_at_root: bool,
+    allow_optional_build_failures: bool,
+    reconcile_bins_after_build: bool,
 ) -> Result<RebuildRunReport, LpmError> {
     // hold the shared store lock across rebuild —
     // it traverses store package dirs to read package.json, compute
@@ -465,6 +481,8 @@ async fn run_with_report_and_query(
                 advisor_approvals,
                 emit_summary,
                 provenance_check,
+                allow_optional_build_failures,
+                reconcile_bins_after_build,
             ),
         )
         .await;
@@ -489,6 +507,8 @@ async fn run_with_report_and_query(
             emit_summary,
             effective_policy_dir,
             provenance_check,
+            allow_optional_build_failures,
+            reconcile_bins_after_build,
         ),
     )
     .await
@@ -515,6 +535,8 @@ async fn run_workspace_under_store_lock(
     >,
     emit_summary: bool,
     provenance_check: ProvenanceCheck,
+    allow_optional_build_failures: bool,
+    reconcile_bins_after_build: bool,
 ) -> Result<RebuildRunReport, LpmError> {
     let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
     let cancelled = crate::install_recovery::cancellation_flag();
@@ -532,10 +554,13 @@ async fn run_workspace_under_store_lock(
     if deny_all || root_config.deny_all {
         if json_output {
             let mut report = if dry_run {
-                rebuild_dry_run_envelope(&[], &[], force_security_floor)
+                rebuild_dry_run_envelope(&[], &[], &[], &[], force_security_floor)
             } else {
                 rebuild_summary_envelope(
                     0,
+                    &[],
+                    &[],
+                    &[],
                     &[],
                     force_security_floor,
                     &BuildCacheMetrics::default(),
@@ -813,6 +838,7 @@ async fn run_workspace_under_store_lock(
                     build_marker_key,
                     is_trusted,
                     trust_reason,
+                    is_exclusively_optional: lp.optional,
                 });
                 scriptable_query_matched.push(matches_query);
             }
@@ -1053,6 +1079,27 @@ async fn run_workspace_under_store_lock(
         member.to_build_indices = to_build_indices;
     }
 
+    // A shared physical package is exclusively optional only if EVERY member
+    // referencing it reaches it exclusively through optionalDependencies.
+    let mut required_store_paths: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    for member in &planned_members {
+        for pkg in &member.scriptable_packages {
+            if !pkg.is_exclusively_optional {
+                required_store_paths.insert(pkg.store_path.clone());
+            }
+        }
+    }
+    if !required_store_paths.is_empty() {
+        for member in &mut planned_members {
+            for pkg in &mut member.scriptable_packages {
+                if required_store_paths.contains(&pkg.store_path) {
+                    pkg.is_exclusively_optional = false;
+                }
+            }
+        }
+    }
+
     let mut path_summaries: std::collections::HashMap<PathBuf, WorkspacePathSummary> =
         std::collections::HashMap::new();
     for member in &planned_members {
@@ -1096,10 +1143,41 @@ async fn run_workspace_under_store_lock(
         })
         .collect();
 
+    let workspace_targeted_paths: Option<std::collections::HashSet<&Path>> =
+        if !specific_packages.is_empty() || query_filter.is_some() {
+            let mut set = std::collections::HashSet::new();
+            for (member, raw_indices) in planned_members.iter().zip(&raw_selected_per_member) {
+                for &idx in raw_indices {
+                    set.insert(member.scriptable_packages[idx].store_path.as_path());
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
+    let mut workspace_skipped = collect_skipped_packages(
+        planned_members.iter().flat_map(|member| {
+            member
+                .scriptable_packages
+                .iter()
+                .map(move |pkg| (pkg, member.effective_policy))
+        }),
+        &all_to_build,
+        workspace_targeted_paths.as_ref(),
+        force,
+        all,
+        specific_packages.is_empty(),
+    );
+
     if dry_run {
         if json_output {
-            let json =
-                rebuild_dry_run_envelope(&all_to_build, &dry_run_approvals, force_security_floor);
+            let json = rebuild_dry_run_envelope(
+                &all_to_build,
+                &workspace_skipped,
+                &[],
+                &dry_run_approvals,
+                force_security_floor,
+            );
             if emit_summary {
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
             }
@@ -1190,6 +1268,9 @@ async fn run_workspace_under_store_lock(
             let json = rebuild_summary_envelope(
                 0,
                 &[],
+                &[],
+                &workspace_skipped,
+                &[],
                 force_security_floor,
                 &BuildCacheMetrics::default(),
             );
@@ -1266,8 +1347,14 @@ async fn run_workspace_under_store_lock(
     let mut successes = 0usize;
     let mut completed_scripts = 0usize;
     let mut failures = Vec::new();
+    let mut warnings = Vec::new();
     let mut build_cache_metrics = BuildCacheMetrics::default();
     let mut withheld_links = Vec::new();
+    let mut rebuilt_store_paths: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    let mut rebuilt_instance_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+        std::collections::HashSet::new();
+    let mut emitted_env_filter_warning = false;
 
     for member in &mut planned_members {
         if member.to_build_indices.is_empty() {
@@ -1297,25 +1384,84 @@ async fn run_workspace_under_store_lock(
             strict_sandbox,
             sandbox_log,
             provenance_check,
+            allow_optional_build_failures,
+            emitted_env_filter_warning,
             &cancelled,
             preflighted,
         )?;
         successes += summary.successes;
         completed_scripts += summary.completed_scripts;
         failures.extend(summary.failures);
+        for warning in summary.warnings {
+            if warning.code == "lifecycle_env_filtered" {
+                emitted_env_filter_warning = true;
+            }
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        workspace_skipped.extend(summary.already_built_packages);
         build_cache_metrics.merge(summary.build_cache_metrics);
         withheld_links.extend(summary.withheld_links);
+        for path in summary.built_store_paths {
+            rebuilt_store_paths.insert(path.canonicalize().unwrap_or(path));
+        }
+        for identity in &summary.built_packages {
+            if let Some(id) = identity.3 {
+                rebuilt_instance_ids.insert(id);
+            }
+        }
         combined_report
             .built_packages
             .extend(summary.built_packages);
+        combined_report
+            .optional_failures
+            .extend(summary.optional_failures);
+    }
+    sort_and_dedup_skipped(&mut workspace_skipped);
+
+    if reconcile_bins_after_build
+        && !dry_run
+        && (!rebuilt_store_paths.is_empty() || !rebuilt_instance_ids.is_empty())
+    {
+        for member in &planned_members {
+            let member_uses_rebuilt = member.scriptable_packages.iter().any(|pkg| {
+                pkg.instance_id
+                    .is_some_and(|id| rebuilt_instance_ids.contains(&id))
+                    || rebuilt_store_paths.contains(
+                        &pkg.store_path
+                            .canonicalize()
+                            .unwrap_or_else(|_| pkg.store_path.clone()),
+                    )
+            }) || member.lockfile.root_resolutions.values().any(|res| {
+                res.instance_id
+                    .is_some_and(|id| rebuilt_instance_ids.contains(&id))
+            });
+            if member_uses_rebuilt {
+                reconcile_bins_for_rebuilt_packages(
+                    &member.member_dir,
+                    &member.lockfile,
+                    &rebuilt_instance_ids,
+                    &rebuilt_store_paths,
+                )?;
+            }
+        }
     }
 
+    let built_summaries: Vec<BuiltPackageSummary> = combined_report
+        .built_packages
+        .iter()
+        .map(BuiltPackageSummary::from_identity)
+        .collect();
     if json_output {
         withheld_links.sort_unstable();
         withheld_links.dedup();
         let mut json = rebuild_summary_envelope(
             successes,
             &failures,
+            &built_summaries,
+            &workspace_skipped,
+            &warnings,
             force_security_floor,
             &build_cache_metrics,
         );
@@ -1406,6 +1552,8 @@ async fn run_under_store_lock(
     emit_summary: bool,
     policy_project_dir: &Path,
     provenance_check: ProvenanceCheck,
+    allow_optional_build_failures: bool,
+    reconcile_bins_after_build: bool,
 ) -> Result<RebuildRunReport, LpmError> {
     let global_config = lpm_cli_config::GlobalConfig::load_checked()?;
     let cancelled = crate::install_recovery::cancellation_flag();
@@ -1434,9 +1582,17 @@ async fn run_under_store_lock(
                 .get_bool("force-security-floor")
                 .unwrap_or(false);
             let mut report = if dry_run {
-                rebuild_dry_run_envelope(&[], &[], force_floor)
+                rebuild_dry_run_envelope(&[], &[], &[], &[], force_floor)
             } else {
-                rebuild_summary_envelope(0, &[], force_floor, &BuildCacheMetrics::default())
+                rebuild_summary_envelope(
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    force_floor,
+                    &BuildCacheMetrics::default(),
+                )
             };
             report["denied_all"] = serde_json::json!(true);
             if emit_summary {
@@ -1506,10 +1662,13 @@ async fn run_under_store_lock(
     {
         if json_output {
             let result = if dry_run {
-                rebuild_dry_run_envelope(&[], &[], force_security_floor)
+                rebuild_dry_run_envelope(&[], &[], &[], &[], force_security_floor)
             } else {
                 rebuild_summary_envelope(
                     0,
+                    &[],
+                    &[],
+                    &[],
                     &[],
                     force_security_floor,
                     &BuildCacheMetrics::default(),
@@ -1719,6 +1878,7 @@ async fn run_under_store_lock(
                 build_marker_key,
                 is_trusted,
                 trust_reason,
+                is_exclusively_optional: lp.optional,
             });
             scriptable_query_matched.push(matches_query);
         }
@@ -1749,10 +1909,13 @@ async fn run_under_store_lock(
     if scriptable_packages.is_empty() && specific_packages.is_empty() {
         if json_output {
             let result = if dry_run {
-                rebuild_dry_run_envelope(&[], &[], force_security_floor)
+                rebuild_dry_run_envelope(&[], &[], &[], &[], force_security_floor)
             } else {
                 rebuild_summary_envelope(
                     0,
+                    &[],
+                    &[],
+                    &[],
                     &[],
                     force_security_floor,
                     &BuildCacheMetrics::default(),
@@ -1791,6 +1954,17 @@ async fn run_under_store_lock(
     } else {
         widen_to_build_by_policy(&scriptable_packages, all, effective_policy)
     };
+    let standalone_targeted_paths: Option<std::collections::HashSet<&Path>> =
+        if query_filter.is_some() || !specific_packages.is_empty() {
+            Some(
+                selected_for_policy
+                    .iter()
+                    .map(|pkg| pkg.store_path.as_path())
+                    .collect(),
+            )
+        } else {
+            None
+        };
     if (all || !specific_packages.is_empty() || query_filter.is_some())
         && effective_policy != ScriptPolicy::Allow
         && selected_for_policy
@@ -1879,13 +2053,33 @@ async fn run_under_store_lock(
         Vec::new()
     };
 
+    let mut skipped_packages = collect_skipped_packages(
+        scriptable_packages
+            .iter()
+            .map(|pkg| (pkg, effective_policy)),
+        &to_build,
+        standalone_targeted_paths.as_ref(),
+        force,
+        all,
+        specific_packages.is_empty(),
+    );
+
     if to_build.is_empty() {
         if json_output {
             let result = if dry_run {
-                rebuild_dry_run_envelope(&to_build, &dry_run_approvals, force_security_floor)
+                rebuild_dry_run_envelope(
+                    &to_build,
+                    &skipped_packages,
+                    &[],
+                    &dry_run_approvals,
+                    force_security_floor,
+                )
             } else {
                 rebuild_summary_envelope(
                     0,
+                    &[],
+                    &[],
+                    &skipped_packages,
                     &[],
                     force_security_floor,
                     &BuildCacheMetrics::default(),
@@ -2009,6 +2203,7 @@ async fn run_under_store_lock(
         return Ok(RebuildRunReport {
             covered_packages,
             built_packages: Vec::new(),
+            optional_failures: Vec::new(),
         });
     }
 
@@ -2017,8 +2212,13 @@ async fn run_under_store_lock(
     // Dry run — show what would be executed
     if dry_run {
         if json_output {
-            let json =
-                rebuild_dry_run_envelope(&to_build, &dry_run_approvals, force_security_floor);
+            let json = rebuild_dry_run_envelope(
+                &to_build,
+                &skipped_packages,
+                &[],
+                &dry_run_approvals,
+                force_security_floor,
+            );
             if emit_summary {
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
             }
@@ -2073,6 +2273,7 @@ async fn run_under_store_lock(
         return Ok(RebuildRunReport {
             covered_packages,
             built_packages: Vec::new(),
+            optional_failures: Vec::new(),
         });
     }
 
@@ -2170,8 +2371,12 @@ async fn run_under_store_lock(
     let MemberExecutionSummary {
         successes,
         failures,
+        optional_failures,
+        warnings,
         completed_scripts,
         built_packages,
+        built_store_paths,
+        already_built_packages,
         build_cache_metrics,
         mut withheld_links,
     } = execute_rebuild_packages(
@@ -2191,10 +2396,35 @@ async fn run_under_store_lock(
         strict_sandbox,
         sandbox_log,
         provenance_check,
+        allow_optional_build_failures,
+        false,
         &cancelled,
         None,
     )?;
+    if !already_built_packages.is_empty() {
+        skipped_packages.extend(already_built_packages);
+        sort_and_dedup_skipped(&mut skipped_packages);
+    }
 
+    if reconcile_bins_after_build && !dry_run && !built_packages.is_empty() {
+        let rebuilt_instance_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+            built_packages.iter().filter_map(|id| id.3).collect();
+        let rebuilt_store_paths: std::collections::HashSet<PathBuf> = built_store_paths
+            .into_iter()
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect();
+        reconcile_bins_for_rebuilt_packages(
+            project_dir,
+            lockfile,
+            &rebuilt_instance_ids,
+            &rebuilt_store_paths,
+        )?;
+    }
+
+    let built_summaries: Vec<BuiltPackageSummary> = built_packages
+        .iter()
+        .map(BuiltPackageSummary::from_identity)
+        .collect();
     // Summary
     if json_output {
         withheld_links.sort_unstable();
@@ -2202,6 +2432,9 @@ async fn run_under_store_lock(
         let mut json = rebuild_summary_envelope(
             successes,
             &failures,
+            &built_summaries,
+            &skipped_packages,
+            &warnings,
             force_security_floor,
             &build_cache_metrics,
         );
@@ -2262,6 +2495,7 @@ async fn run_under_store_lock(
         Ok(RebuildRunReport {
             covered_packages,
             built_packages,
+            optional_failures,
         })
     }
 }
@@ -2285,15 +2519,21 @@ fn execute_rebuild_packages(
     sandbox_log: bool,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     provenance_check: ProvenanceCheck,
+    allow_optional_build_failures: bool,
+    suppress_human_env_filter_warning: bool,
     cancelled: &std::sync::atomic::AtomicBool,
     preflighted: Option<PreflightedExecution>,
 ) -> Result<MemberExecutionSummary, LpmError> {
     let total_to_build: usize = to_build_layers.iter().map(Vec::len).sum();
     let mut successes = 0usize;
     let mut failures = Vec::new();
+    let mut optional_failures = Vec::new();
+    let mut warnings = Vec::new();
     let mut completed_scripts = 0usize;
     let mut build_cache_metrics = BuildCacheMetrics::default();
     let mut built_packages = Vec::with_capacity(total_to_build);
+    let mut built_store_paths = Vec::with_capacity(total_to_build);
+    let mut already_built_packages = Vec::new();
     let mut withheld_links = Vec::new();
     let package_label_width = to_build_layers
         .iter()
@@ -2336,10 +2576,10 @@ fn execute_rebuild_packages(
     );
 
     let managed_runtime_bins = managed_runtime_bin_dirs(&managed_runtime_hint);
-    let managed_runtime_read_roots = managed_runtime_sandbox_read_roots(&managed_runtime_bins);
+    let mut managed_runtime_read_roots = managed_runtime_sandbox_read_roots(&managed_runtime_bins);
 
-    let mut sanitized_env = if scrub_env {
-        sandbox_env::build_env_with_approved_names(&requested_capabilities.pass_env)
+    let (mut sanitized_env, filtered_env_names) = if scrub_env {
+        sandbox_env::build_env_with_approved_names_report(&requested_capabilities.pass_env)
             .map_err(LpmError::PackageJson)?
     } else {
         tracing::warn!(
@@ -2370,14 +2610,35 @@ fn execute_rebuild_packages(
                 );
             }
         }
-        std::env::vars_os()
+        let full_env = std::env::vars_os()
             .filter(|(k, _)| {
                 !k.eq_ignore_ascii_case(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
                     && !k.eq_ignore_ascii_case(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
                     && !k.eq_ignore_ascii_case(lpm_common::child_env::LPM_SESSION_LOG_FILE_ENV)
             })
-            .collect::<sandbox_env::ChildEnvironment>()
+            .collect::<sandbox_env::ChildEnvironment>();
+        (full_env, Vec::new())
     };
+    if !filtered_env_names.is_empty() {
+        let joined = filtered_env_names.join(", ");
+        let remediation = "Approve specific variables under `lpm.scripts.passEnv` in package.json and run `lpm security unlock capability-widen --project .`.".to_string();
+        if !json_output && !suppress_human_env_filter_warning {
+            install_ui::warn_untrusted(&format!(
+                "Withheld environment variable(s) from lifecycle scripts: {joined}. {remediation}"
+            ));
+        }
+        warnings.push(RebuildWarning {
+            package: None,
+            version: None,
+            phase: None,
+            code: "lifecycle_env_filtered",
+            message: format!("Withheld environment variable(s) from lifecycle scripts: {joined}"),
+            posture: None,
+            confidence: "verified_policy",
+            names: filtered_env_names,
+            remediation: Some(remediation),
+        });
+    }
     prepend_managed_runtime_bins_to_env(&mut sanitized_env, &managed_runtime_bins);
     let unix_socket_connect_allow = sandbox_env::unix_socket_connect_allow(
         requested_capabilities
@@ -2422,6 +2683,24 @@ fn execute_rebuild_packages(
         )),
         project_dir,
     );
+    let volta_home_env = std::env::var_os("VOLTA_HOME").map(PathBuf::from);
+    let selected_runtime = resolve_selected_lifecycle_runtime(
+        &host_tools,
+        &managed_runtime_bins,
+        &home_dir,
+        project_dir,
+        volta_home_env.as_deref(),
+    )?;
+    managed_runtime_read_roots.extend(selected_runtime.read_roots);
+    managed_runtime_read_roots.sort();
+    managed_runtime_read_roots.dedup();
+    if let Some(volta_home) = selected_runtime.volta_home
+        && !sanitized_env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("VOLTA_HOME"))
+    {
+        sanitized_env.insert("VOLTA_HOME".into(), volta_home.into_os_string());
+    }
 
     if !matches!(sandbox_mode, SandboxMode::Disabled) {
         let prepare_spec = lpm_sandbox::SandboxSpec {
@@ -2517,6 +2796,20 @@ fn execute_rebuild_packages(
         requested_capabilities,
     );
     build_cache_metrics.preparation_ms = elapsed_millis(cache_preparation_start.elapsed());
+    let active_node_version: Option<String> = build_cache_invocation
+        .as_ref()
+        .map(|inv| inv.runtime_version().to_string())
+        .or_else(|| {
+            sandbox_options
+                .deny_outbound_network
+                .then(|| {
+                    probe_active_node_version(
+                        selected_runtime.invocation_path.as_deref(),
+                        &sanitized_env,
+                    )
+                })
+                .flatten()
+        });
 
     if !json_output
         && let Some(line) =
@@ -2565,6 +2858,10 @@ fn execute_rebuild_packages(
         })?;
 
     let mut previous_layer_dirs: Vec<PathBuf> = Vec::new();
+    let mut failed_optional_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+        std::collections::HashSet::new();
+    let mut failed_optional_coords: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for layer in to_build_layers {
         if let Some(invocation) = &build_cache_invocation
             && !previous_layer_dirs.is_empty()
@@ -2584,6 +2881,25 @@ fn execute_rebuild_packages(
                         let mut result = PackageExecutionResult::default();
                         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                             result.failures.push(PackageFailure::interrupted(pkg));
+                            return result;
+                        }
+                        if pkg.is_exclusively_optional
+                            && let Some(failed_dep) = optional_pkg_has_failed_required_dep(
+                                pkg,
+                                lockfile,
+                                &failed_optional_ids,
+                                &failed_optional_coords,
+                            )
+                        {
+                            result.optional_failures.push(OptionalBuildFailure {
+                                name: pkg.name.clone(),
+                                version: pkg.version.clone(),
+                                instance_id: pkg.instance_id,
+                                script: "dependencies".to_string(),
+                                reason: format!(
+                                    "required dependency {failed_dep} failed to build"
+                                ),
+                            });
                             return result;
                         }
                         let mut script_failure = None;
@@ -2703,7 +3019,7 @@ fn execute_rebuild_packages(
                                 } else {
                                     virtual_store.paths().links_root()
                                 };
-                                lifecycle_tools::LifecycleTools::prepare(
+                                lifecycle_tools::LifecycleTools::prepare_with_lockfile(
                                     &live_pkg_dir,
                                     pkg.graph_key_digest.as_deref(),
                                     &active_links_root,
@@ -2712,6 +3028,7 @@ fn execute_rebuild_packages(
                                     Some(&host_tools),
                                     workspace_folders,
                                     flat_hoisted_tool_index.as_ref(),
+                                    Some(lockfile),
                                 )
                             }) {
                             Ok(tools) => tools,
@@ -2809,11 +3126,17 @@ fn execute_rebuild_packages(
                             match (current_marker_key.as_deref(), build_key.as_ref()) {
                                 (Some(marker_key), Some(key)) if marker_key == key.as_str() => {
                                     result.build_cache.local_state_hits += 1;
+                                    result
+                                        .already_built_packages
+                                        .push(SkippedPackage::already_built(pkg));
                                     return result;
                                 }
                                 (Some(marker_key), None)
                                     if Some(marker_key) == lifecycle_hash.as_deref() =>
                                 {
+                                    result
+                                        .already_built_packages
+                                        .push(SkippedPackage::already_built(pkg));
                                     return result;
                                 }
                                 _ => {
@@ -2881,6 +3204,7 @@ fn execute_rebuild_packages(
                                                 pkg.integrity.clone(),
                                                 pkg.instance_id,
                                             ));
+                                            result.built_store_paths.push(pkg.store_path.clone());
                                             return result;
                                         }
                                         Err(error) => {
@@ -3012,6 +3336,51 @@ fn execute_rebuild_packages(
                         }
                         let lifecycle_start = std::time::Instant::now();
                         let mut prepared_scripts: Option<PreparedPackageScripts> = None;
+                        let mut optional_script_failed = false;
+
+                        if matches!(sandbox_mode, SandboxMode::Enforce) && !read_project_full {
+                            let withheld_configs = withheld_puppeteer_configs(
+                                &pkg.name,
+                                project_dir,
+                                &extra_secret_read_allow,
+                            );
+                            if !withheld_configs.is_empty() {
+                                let joined = withheld_configs.join(", ");
+                                let remediation = format!(
+                                    "Add `\"sandboxReadAllow\": [{}]` under `lpm.scripts` in package.json (plus `sandboxWriteDirs` if `cacheDirectory` writes inside the project) and run `lpm security unlock capability-widen --project .`, or approve `PUPPETEER_SKIP_DOWNLOAD` via `lpm.scripts.passEnv`.",
+                                    withheld_configs
+                                        .iter()
+                                        .map(|c| format!("\"{c}\""))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                                let message = format!(
+                                    "{}@{}: project configuration ({joined}) is withheld by the narrow project-read sandbox, so settings like `skipDownload` or `cacheDirectory` will not be read by the install script",
+                                    pkg.name, pkg.version
+                                );
+                                if !json_output {
+                                    install_ui::warn_untrusted(&format!(
+                                        "{message}. {remediation}"
+                                    ));
+                                }
+                                result.warnings.push(RebuildWarning {
+                                    package: Some(pkg.name.clone()),
+                                    version: Some(pkg.version.clone()),
+                                    phase: None,
+                                    code: "withheld_project_config",
+                                    message,
+                                    posture: Some(sandbox_posture_label(
+                                        sandbox_mode,
+                                        &effective_sandbox_posture,
+                                        &package_sandbox_options,
+                                    )),
+                                    confidence: "verified_policy",
+                                    names: withheld_configs,
+                                    remediation: Some(remediation),
+                                });
+                            }
+                        }
+
                         for phase in EXECUTED_INSTALL_PHASES {
                             let cmd = match pkg.scripts.get(*phase) {
                                 Some(c) => c,
@@ -3039,6 +3408,7 @@ fn execute_rebuild_packages(
                                         &extra_write_dirs,
                                         &extra_secret_read_allow,
                                         &managed_runtime_read_roots,
+                                        active_node_version.as_deref(),
                                         &store_root,
                                         &home_dir,
                                         &script_tmpdir,
@@ -3060,7 +3430,7 @@ fn execute_rebuild_packages(
                             };
 
                             match phase_result {
-                                Ok(()) => {
+                                Ok(observation) => {
                                     if !json_output {
                                         let label = format!(
                                             "{:<package_label_width$}",
@@ -3072,6 +3442,31 @@ fn execute_rebuild_packages(
                                             label,
                                             install_ui::dim(phase),
                                         ));
+                                    }
+                                    let post_warnings = collect_post_success_warnings(
+                                        pkg,
+                                        phase,
+                                        project_dir,
+                                        sandbox_mode,
+                                        &effective_sandbox_posture,
+                                        &package_sandbox_options,
+                                        read_project_full,
+                                        &extra_secret_read_allow,
+                                        &extra_write_dirs,
+                                        &observation,
+                                    );
+                                    for warning in post_warnings {
+                                        if !json_output {
+                                            if let Some(remediation) = &warning.remediation {
+                                                install_ui::warn_untrusted(&format!(
+                                                    "{}. {remediation}",
+                                                    warning.message
+                                                ));
+                                            } else {
+                                                install_ui::warn_untrusted(&warning.message);
+                                            }
+                                        }
+                                        result.warnings.push(warning);
                                     }
                                     result.completed_scripts += 1;
                                 }
@@ -3108,11 +3503,67 @@ fn execute_rebuild_packages(
                                     ) {
                                         hints.push(hint);
                                     }
+                                    let (diag_hints, diag_warnings) =
+                                        collect_failure_hints_and_warnings(
+                                            pkg,
+                                            phase,
+                                            project_dir,
+                                            sandbox_mode,
+                                            &effective_sandbox_posture,
+                                            &package_sandbox_options,
+                                            read_project_full,
+                                            &extra_secret_read_allow,
+                                            e.observation(),
+                                        );
+                                    hints.extend(diag_hints);
+                                    result.warnings.extend(diag_warnings);
+
+                                    if allow_optional_build_failures
+                                        && pkg.is_exclusively_optional
+                                        && e.is_child_exit()
+                                    {
+                                        let reason = e.reason().to_string();
+                                        let message = format!(
+                                            "Optional dependency {}@{} failed during `{phase}` ({reason}) and will be skipped",
+                                            pkg.name, pkg.version
+                                        );
+                                        if !json_output {
+                                            install_ui::warn_untrusted(&message);
+                                        }
+                                        result.warnings.push(RebuildWarning {
+                                            package: Some(pkg.name.clone()),
+                                            version: Some(pkg.version.clone()),
+                                            phase: Some((*phase).to_string()),
+                                            code: "optional_dependency_build_failed",
+                                            message,
+                                            posture: Some(sandbox_posture_label(
+                                                sandbox_mode,
+                                                &effective_sandbox_posture,
+                                                &package_sandbox_options,
+                                            )),
+                                            confidence: "verified_policy",
+                                            names: Vec::new(),
+                                            remediation: None,
+                                        });
+                                        result.optional_failures.push(OptionalBuildFailure {
+                                            name: pkg.name.clone(),
+                                            version: pkg.version.clone(),
+                                            instance_id: pkg.instance_id,
+                                            script: (*phase).to_string(),
+                                            reason,
+                                        });
+                                        optional_script_failed = true;
+                                        break;
+                                    }
                                     script_failure =
                                         Some(failed.script(pkg, phase, e.reason(), hints));
                                     break;
                                 }
                             }
+                        }
+
+                        if optional_script_failed {
+                            return result;
                         }
 
                         if script_failure.is_none()
@@ -3159,6 +3610,7 @@ fn execute_rebuild_packages(
                                 pkg.integrity.clone(),
                                 pkg.instance_id,
                             ));
+                            result.built_store_paths.push(pkg.store_path.clone());
                             return result;
                         };
                         result.failures.push(script_failure);
@@ -3177,10 +3629,53 @@ fn execute_rebuild_packages(
         for result in layer_results {
             successes += result.successes;
             failures.extend(result.failures);
+            for opt_fail in &result.optional_failures {
+                if let Some(id) = opt_fail.instance_id {
+                    failed_optional_ids.insert(id);
+                }
+                failed_optional_coords.insert((opt_fail.name.clone(), opt_fail.version.clone()));
+            }
+            optional_failures.extend(result.optional_failures);
+            warnings.extend(result.warnings);
             completed_scripts += result.completed_scripts;
             built_packages.extend(result.built_packages);
+            built_store_paths.extend(result.built_store_paths);
+            already_built_packages.extend(result.already_built_packages);
             build_cache_metrics.merge(result.build_cache);
             withheld_links.extend(result.withheld_links);
+        }
+        if allow_optional_build_failures
+            && (!failed_optional_ids.is_empty() || !failed_optional_coords.is_empty())
+        {
+            expand_failed_optional_closure_in_lockfile(
+                lockfile,
+                |lp| {
+                    if let Some(id) = lp.instance_id
+                        && let Some(baselines) = baseline_index.lookup_all_by_instance(id)
+                        && let Some(first) = baselines.first()
+                    {
+                        return Some(first.package_dir.clone());
+                    }
+                    let integrity = lp.integrity.as_deref().filter(|s| !s.is_empty());
+                    if let Some(b) = lpm_store::find_installed_package_baseline_by_identity_indexed(
+                        baseline_index,
+                        &lpm_root,
+                        &lp.name,
+                        &lp.version,
+                        integrity,
+                    ) {
+                        return Some(b.package_dir);
+                    }
+                    scripts::package_baseline_dir_indexed(
+                        baseline_index,
+                        &lpm_root,
+                        &lp.name,
+                        &lp.version,
+                    )
+                },
+                &mut failed_optional_ids,
+                &mut failed_optional_coords,
+            );
         }
         previous_layer_dirs.extend(layer.iter().map(|package| package.store_path.clone()));
         previous_layer_dirs.extend(active_layer_directories);
@@ -3196,8 +3691,12 @@ fn execute_rebuild_packages(
     Ok(MemberExecutionSummary {
         successes,
         failures,
+        optional_failures,
+        warnings,
         completed_scripts,
         built_packages,
+        built_store_paths,
+        already_built_packages,
         build_cache_metrics,
         withheld_links,
     })
@@ -3318,6 +3817,931 @@ fn managed_runtime_sandbox_read_roots(bin_dirs: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+struct SelectedLifecycleRuntime {
+    invocation_path: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    selected_node: Option<PathBuf>,
+    read_roots: Vec<PathBuf>,
+    volta_home: Option<PathBuf>,
+}
+
+fn parse_locked_dep_entry(entry: &str) -> Option<(&str, &str)> {
+    let at = entry.rfind('@')?;
+    if at == 0 || at + 1 >= entry.len() {
+        return None;
+    }
+    Some((&entry[..at], &entry[at + 1..]))
+}
+
+fn locked_pkg_has_candidate_failed_dep(
+    lp: &lpm_lockfile::LockedPackage,
+    failed_optional_ids: &std::collections::HashSet<lpm_common::PackageInstanceId>,
+    failed_optional_coords: &std::collections::HashSet<(String, String)>,
+) -> bool {
+    if lp
+        .dependency_targets
+        .values()
+        .any(|dep_id| failed_optional_ids.contains(dep_id))
+    {
+        return true;
+    }
+    lp.dependencies.iter().any(|dep_entry| {
+        let Some((local, dep_version)) = parse_locked_dep_entry(dep_entry) else {
+            return false;
+        };
+        if lp.dependency_targets.contains_key(local) {
+            return false;
+        }
+        let target_name = lp
+            .alias_dependencies
+            .iter()
+            .find(|[alias, _]| alias == local)
+            .map_or(local, |[_, target]| target.as_str());
+        failed_optional_coords
+            .iter()
+            .any(|(name, version)| name == target_name && version == dep_version)
+    })
+}
+
+fn locked_pkg_optional_slots(
+    lp: &lpm_lockfile::LockedPackage,
+    lockfile_version: u32,
+    pkg_dir: Option<&Path>,
+) -> Option<std::collections::HashSet<String>> {
+    if lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+        || (lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+            && !lp.optional_dependencies.is_empty())
+    {
+        return Some(lp.optional_dependencies.iter().cloned().collect());
+    }
+    pkg_dir.and_then(crate::commands::install::read_optional_dep_slots_from_pkg_dir)
+}
+
+fn locked_pkg_failed_required_dep(
+    lp: &lpm_lockfile::LockedPackage,
+    lockfile_version: u32,
+    pkg_dir: Option<&Path>,
+    failed_optional_ids: &std::collections::HashSet<lpm_common::PackageInstanceId>,
+    failed_optional_coords: &std::collections::HashSet<(String, String)>,
+) -> Option<String> {
+    if failed_optional_ids.is_empty() && failed_optional_coords.is_empty() {
+        return None;
+    }
+    let opt_slots = locked_pkg_optional_slots(lp, lockfile_version, pkg_dir)?;
+    for (local, dep_id) in &lp.dependency_targets {
+        if opt_slots.contains(local.as_str()) {
+            continue;
+        }
+        if failed_optional_ids.contains(dep_id) {
+            return Some(local.clone());
+        }
+    }
+    for dep_entry in &lp.dependencies {
+        let Some((local, dep_version)) = parse_locked_dep_entry(dep_entry) else {
+            continue;
+        };
+        if lp.dependency_targets.contains_key(local) || opt_slots.contains(local) {
+            continue;
+        }
+        let target_name = lp
+            .alias_dependencies
+            .iter()
+            .find(|[alias, _]| alias == local)
+            .map_or(local, |[_, target]| target.as_str());
+        if failed_optional_coords
+            .iter()
+            .any(|(name, version)| name == target_name && version == dep_version)
+        {
+            return Some(format!("{target_name}@{dep_version}"));
+        }
+    }
+    None
+}
+
+fn expand_failed_optional_closure_in_lockfile(
+    lockfile: &lpm_lockfile::Lockfile,
+    resolve_pkg_dir: impl Fn(&lpm_lockfile::LockedPackage) -> Option<PathBuf>,
+    failed_optional_ids: &mut std::collections::HashSet<lpm_common::PackageInstanceId>,
+    failed_optional_coords: &mut std::collections::HashSet<(String, String)>,
+) {
+    if failed_optional_ids.is_empty() && failed_optional_coords.is_empty() {
+        return;
+    }
+    let lockfile_version = lockfile.metadata.lockfile_version;
+    loop {
+        let mut added = false;
+        for lp in &lockfile.packages {
+            if !lp.optional {
+                continue;
+            }
+            let already_failed = lp
+                .instance_id
+                .is_some_and(|id| failed_optional_ids.contains(&id))
+                || (lp.instance_id.is_none()
+                    && failed_optional_coords
+                        .iter()
+                        .any(|(name, version)| name == &lp.name && version == &lp.version));
+            if already_failed
+                || !locked_pkg_has_candidate_failed_dep(
+                    lp,
+                    failed_optional_ids,
+                    failed_optional_coords,
+                )
+            {
+                continue;
+            }
+            let pkg_dir = if lockfile_version
+                < lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+                && lp.optional_dependencies.is_empty()
+            {
+                resolve_pkg_dir(lp)
+            } else {
+                None
+            };
+            if locked_pkg_failed_required_dep(
+                lp,
+                lockfile_version,
+                pkg_dir.as_deref(),
+                failed_optional_ids,
+                failed_optional_coords,
+            )
+            .is_some()
+            {
+                if let Some(id) = lp.instance_id {
+                    failed_optional_ids.insert(id);
+                }
+                failed_optional_coords.insert((lp.name.clone(), lp.version.clone()));
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+}
+
+fn optional_pkg_has_failed_required_dep(
+    pkg: &ScriptablePackage,
+    lockfile: &lpm_lockfile::Lockfile,
+    failed_optional_ids: &std::collections::HashSet<lpm_common::PackageInstanceId>,
+    failed_optional_coords: &std::collections::HashSet<(String, String)>,
+) -> Option<String> {
+    if failed_optional_ids.is_empty() && failed_optional_coords.is_empty() {
+        return None;
+    }
+    let lp = if let Some(id) = pkg.instance_id {
+        lockfile.packages.iter().find(|p| p.instance_id == Some(id))
+    } else {
+        lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == pkg.name && p.version == pkg.version)
+    }?;
+    locked_pkg_failed_required_dep(
+        lp,
+        lockfile.metadata.lockfile_version,
+        Some(&pkg.store_path),
+        failed_optional_ids,
+        failed_optional_coords,
+    )
+}
+
+fn node_candidate_filenames() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["node.exe", "node.cmd", "node.bat"]
+    } else {
+        &["node"]
+    }
+}
+
+fn path_is_executable_file(path: &Path) -> Result<bool, std::io::Error> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        Ok(meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(true)
+    }
+}
+
+fn probe_active_node_version(
+    invocation_path: Option<&Path>,
+    sanitized_env: &sandbox_env::ChildEnvironment,
+) -> Option<String> {
+    let node = invocation_path?;
+    build_cache::probe_node_version_bounded(node, sanitized_env)
+}
+
+/// Resolves the active `node` executable for lifecycle scripts so the sandbox
+/// grants narrow read-only access to custom Node installations (such as fnm,
+/// asdf, mise, custom prefixes, or Volta) without ever widening to `$HOME`,
+/// `~/.local`, `~/.config`, `~/Library`, `/` or anything inside `project_dir`.
+/// Follows standard PATH search semantics (skipping directories, dangling
+/// symlinks, symlink loops, unreadable entries, and non-executable files),
+/// while failing loudly if an explicitly configured managed runtime binary
+/// exists yet cannot execute.
+fn resolve_selected_lifecycle_runtime(
+    host_path: &std::ffi::OsStr,
+    managed_runtime_bins: &[PathBuf],
+    home_dir: &Path,
+    project_dir: &Path,
+    volta_home_env: Option<&Path>,
+) -> Result<SelectedLifecycleRuntime, LpmError> {
+    for dir in managed_runtime_bins {
+        for name in node_candidate_filenames() {
+            let candidate = dir.join(name);
+            if candidate.symlink_metadata().is_err() {
+                continue;
+            }
+            let executable = path_is_executable_file(&candidate).map_err(|error| {
+                LpmError::Runtime(format!(
+                    "selected Node runtime at {} is unavailable ({error}); refusing to fall back to a different Node on PATH",
+                    candidate.display()
+                ))
+            })?;
+            if !executable {
+                return Err(LpmError::Runtime(format!(
+                    "selected Node runtime at {} is not executable; refusing to fall back to a different Node on PATH",
+                    candidate.display()
+                )));
+            }
+            return build_selected_runtime_grants(
+                &candidate,
+                home_dir,
+                project_dir,
+                volta_home_env,
+            );
+        }
+    }
+
+    for dir in std::env::split_paths(host_path) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        for name in node_candidate_filenames() {
+            let candidate = dir.join(name);
+            if candidate.symlink_metadata().is_err() {
+                continue;
+            }
+            let Ok(true) = path_is_executable_file(&candidate) else {
+                continue;
+            };
+            if let Ok(resolved) =
+                build_selected_runtime_grants(&candidate, home_dir, project_dir, volta_home_env)
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+    Ok(SelectedLifecycleRuntime::default())
+}
+
+fn build_selected_runtime_grants(
+    candidate: &Path,
+    home_dir: &Path,
+    project_dir: &Path,
+    volta_home_env: Option<&Path>,
+) -> Result<SelectedLifecycleRuntime, LpmError> {
+    let canonical = candidate.canonicalize().map_err(|error| {
+        LpmError::Runtime(format!(
+            "failed to resolve selected Node runtime {}: {error}",
+            candidate.display()
+        ))
+    })?;
+    let mut out = SelectedLifecycleRuntime {
+        invocation_path: Some(candidate.to_path_buf()),
+        selected_node: Some(canonical.clone()),
+        read_roots: Vec::new(),
+        volta_home: None,
+    };
+
+    // Detect Volta before calling `safe_runtime_read_root` so `~/.volta`
+    // itself is never granted as a broad read root — only its four narrow
+    // runtime subdirectories (plus `hooks.json` if present as a regular file)
+    // are added.
+    if let Some(volta_home) =
+        detect_volta_home_for_shim(candidate, &canonical, home_dir, project_dir, volta_home_env)
+    {
+        for rel in [
+            ["bin"].as_slice(),
+            ["tools", "user"].as_slice(),
+            ["tools", "image"].as_slice(),
+            ["tools", "inventory"].as_slice(),
+        ] {
+            let mut sub = volta_home.clone();
+            for part in rel {
+                sub.push(part);
+            }
+            out.read_roots.push(sub);
+        }
+        let hooks_file = volta_home.join("hooks.json");
+        if hooks_file
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            out.read_roots.push(hooks_file);
+        }
+        let canon_volta = volta_home
+            .canonicalize()
+            .unwrap_or_else(|_| volta_home.clone());
+        if !canonical.starts_with(&canon_volta)
+            && !canonical.starts_with(&volta_home)
+            && let Some(root) = safe_runtime_read_root(&canonical, home_dir, project_dir)
+        {
+            out.read_roots.push(root);
+        }
+        out.volta_home = Some(volta_home);
+    } else {
+        for path in [candidate, canonical.as_path()] {
+            if let Some(root) = safe_runtime_read_root(path, home_dir, project_dir) {
+                out.read_roots.push(root);
+            }
+        }
+    }
+
+    out.read_roots.sort();
+    out.read_roots.dedup();
+    Ok(out)
+}
+
+fn is_builtin_system_read_path(path: &Path) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/System",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/Cellar",
+        "/opt/homebrew/opt",
+    ];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
+}
+
+fn is_forbidden_broad_runtime_root(candidate: &Path, home_dir: &Path, project_dir: &Path) -> bool {
+    if candidate.parent().is_none() {
+        return true;
+    }
+    let canon_home = home_dir
+        .canonicalize()
+        .unwrap_or_else(|_| home_dir.to_path_buf());
+    let canon_project = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let canon_cand = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.to_path_buf());
+    if canon_cand == canon_home
+        || canon_home.starts_with(&canon_cand)
+        || canon_cand == canon_project
+        || canon_project.starts_with(&canon_cand)
+        || canon_cand.starts_with(&canon_project)
+    {
+        return true;
+    }
+    for broad_home_child in [
+        ".local",
+        ".config",
+        ".cache",
+        ".volta",
+        "Library",
+        "Desktop",
+        "Documents",
+        "Downloads",
+    ] {
+        if canon_cand == canon_home.join(broad_home_child) {
+            return true;
+        }
+    }
+    matches!(
+        canon_cand.to_str(),
+        Some(
+            "/" | "/tmp"
+                | "/private/tmp"
+                | "/var"
+                | "/private/var"
+                | "/opt"
+                | "/opt/homebrew"
+                | "/usr"
+                | "/usr/local"
+                | "/Users"
+                | "/home"
+                | "/root"
+        )
+    )
+}
+
+fn is_forbidden_prefix_climb(prefix: &Path, home_dir: &Path, project_dir: &Path) -> bool {
+    if is_forbidden_broad_runtime_root(prefix, home_dir, project_dir) {
+        return true;
+    }
+    let canon_home = home_dir
+        .canonicalize()
+        .unwrap_or_else(|_| home_dir.to_path_buf());
+    let canon_prefix = prefix
+        .canonicalize()
+        .unwrap_or_else(|_| prefix.to_path_buf());
+    // Never climb `*/bin` into any directory directly under `$HOME`.
+    canon_prefix.parent() == Some(canon_home.as_path())
+}
+
+fn looks_like_dedicated_node_prefix(prefix: &Path) -> bool {
+    prefix.join("lib").join("node_modules").is_dir() || prefix.join("include").join("node").is_dir()
+}
+
+fn safe_runtime_read_root(exe_path: &Path, home_dir: &Path, project_dir: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    if is_builtin_system_read_path(exe_dir) {
+        return None;
+    }
+    let canon_project = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let canon_exe_dir = exe_dir
+        .canonicalize()
+        .unwrap_or_else(|_| exe_dir.to_path_buf());
+    if canon_exe_dir == canon_project || canon_exe_dir.starts_with(&canon_project) {
+        return None;
+    }
+    if exe_dir.file_name() == Some(std::ffi::OsStr::new("bin"))
+        && let Some(prefix) = exe_dir.parent()
+        && !is_forbidden_prefix_climb(prefix, home_dir, project_dir)
+        && looks_like_dedicated_node_prefix(prefix)
+    {
+        return Some(prefix.to_path_buf());
+    }
+    if !is_forbidden_broad_runtime_root(exe_dir, home_dir, project_dir) {
+        return Some(exe_dir.to_path_buf());
+    }
+    Some(exe_path.to_path_buf())
+}
+
+fn looks_like_volta_home_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(std::ffi::OsStr::new(".volta"))
+        || dir.join("tools").join("image").is_dir()
+        || dir.join("tools").join("inventory").is_dir()
+        || dir.join("tools").join("user").is_dir()
+}
+
+fn is_valid_volta_home(vh: &Path, home_dir: &Path, project_dir: &Path) -> bool {
+    if vh.parent().is_none() {
+        return false;
+    }
+    let canon_home = home_dir
+        .canonicalize()
+        .unwrap_or_else(|_| home_dir.to_path_buf());
+    let canon_project = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let canon_vh = vh.canonicalize().unwrap_or_else(|_| vh.to_path_buf());
+    // Standard `$HOME/.volta` is explicitly allowed (only its narrow subdirs
+    // + `hooks.json` are ever granted, never `$HOME/.volta` wholesale).
+    if canon_vh == canon_home.join(".volta") {
+        return true;
+    }
+    if canon_vh == canon_home
+        || canon_home.starts_with(&canon_vh)
+        || canon_vh == canon_project
+        || canon_project.starts_with(&canon_vh)
+        || canon_vh.starts_with(&canon_project)
+    {
+        return false;
+    }
+    !is_forbidden_broad_runtime_root(vh, home_dir, project_dir)
+}
+
+fn detect_volta_home_for_shim(
+    candidate: &Path,
+    canonical: &Path,
+    home_dir: &Path,
+    project_dir: &Path,
+    volta_home_env: Option<&Path>,
+) -> Option<PathBuf> {
+    let exe_dir = candidate.parent()?;
+    let is_volta = canonical
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("volta-shim"))
+        || exe_dir.join("volta-shim").is_file()
+        || exe_dir.join("volta-shim.exe").is_file();
+    if !is_volta {
+        return None;
+    }
+    if let Some(vh) = volta_home_env.filter(|p| p.is_absolute()) {
+        let canon_vh = vh.canonicalize().unwrap_or_else(|_| vh.to_path_buf());
+        let canon_exe_dir = exe_dir
+            .canonicalize()
+            .unwrap_or_else(|_| exe_dir.to_path_buf());
+        if (canon_exe_dir == canon_vh.join("bin") || looks_like_volta_home_dir(vh))
+            && is_valid_volta_home(vh, home_dir, project_dir)
+        {
+            return Some(vh.to_path_buf());
+        }
+    }
+    if exe_dir.file_name() == Some(std::ffi::OsStr::new("bin"))
+        && let Some(parent) = exe_dir.parent()
+        && looks_like_volta_home_dir(parent)
+        && is_valid_volta_home(parent, home_dir, project_dir)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+fn sandbox_posture_label(
+    sandbox_mode: SandboxMode,
+    effective_posture: &lpm_sandbox::SandboxPosture,
+    sandbox_options: &lpm_sandbox::SandboxOptions,
+) -> &'static str {
+    match sandbox_mode {
+        SandboxMode::Disabled => "disabled",
+        SandboxMode::LogOnly => "log_only",
+        SandboxMode::Enforce => {
+            if matches!(
+                effective_posture,
+                lpm_sandbox::SandboxPosture::Degraded { .. }
+            ) {
+                "degraded"
+            } else if sandbox_options.deny_outbound_network {
+                "strict"
+            } else {
+                "default"
+            }
+        }
+    }
+}
+
+const PUPPETEER_CONFIG_FILENAMES: &[&str] = &[
+    ".puppeteerrc.cjs",
+    ".puppeteerrc.js",
+    ".puppeteerrc.json",
+    ".puppeteerrc.yaml",
+    ".puppeteerrc.yml",
+    ".puppeteerrc",
+    "puppeteer.config.cjs",
+    "puppeteer.config.js",
+    "puppeteer.config.mjs",
+];
+
+fn withheld_puppeteer_configs(
+    pkg_name: &str,
+    project_dir: &Path,
+    extra_secret_read_allow: &[PathBuf],
+) -> Vec<String> {
+    if !matches!(pkg_name, "puppeteer" | "puppeteer-core") {
+        return Vec::new();
+    }
+    let allowed: std::collections::HashSet<PathBuf> = extra_secret_read_allow
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut withheld = Vec::new();
+    for name in PUPPETEER_CONFIG_FILENAMES {
+        let candidate = project_dir.join(name);
+        if candidate.is_file() {
+            let canon = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.clone());
+            if !allowed.contains(&canon) && !allowed.contains(&candidate) {
+                withheld.push((*name).to_string());
+            }
+        }
+    }
+    withheld
+}
+
+fn project_git_dir(project_dir: &Path) -> Option<PathBuf> {
+    project_dir
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|git_path| git_path.symlink_metadata().is_ok())
+}
+
+fn path_covered_by_grants(target: &Path, project_dir: &Path, grants: &[PathBuf]) -> bool {
+    let canon_target = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    grants.iter().any(|grant| {
+        let resolved = if grant.is_absolute() {
+            grant.clone()
+        } else {
+            project_dir.join(grant)
+        };
+        let canon_grant = resolved.canonicalize().unwrap_or(resolved);
+        canon_target == canon_grant || canon_target.starts_with(&canon_grant)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_post_success_warnings(
+    pkg: &ScriptablePackage,
+    phase: &str,
+    project_dir: &Path,
+    sandbox_mode: SandboxMode,
+    effective_posture: &lpm_sandbox::SandboxPosture,
+    sandbox_options: &lpm_sandbox::SandboxOptions,
+    read_project_full: bool,
+    extra_secret_read_allow: &[PathBuf],
+    extra_write_dirs: &[PathBuf],
+    observation: &script_execution::PhaseObservation,
+) -> Vec<RebuildWarning> {
+    if !matches!(sandbox_mode, SandboxMode::Enforce) {
+        return Vec::new();
+    }
+    let posture = sandbox_posture_label(sandbox_mode, effective_posture, sandbox_options);
+    let mut out = Vec::new();
+
+    if pkg.name == "@prisma/client" {
+        let schema_path = [
+            project_dir.join("prisma/schema.prisma"),
+            project_dir.join("schema.prisma"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let schema_withheld = !read_project_full
+            && schema_path
+                .as_ref()
+                .is_some_and(|p| !path_covered_by_grants(p, project_dir, extra_secret_read_allow));
+        if observation.saw_prisma_schema_denied
+            || observation.saw_eacces_or_eperm
+            || schema_withheld
+        {
+            let confidence =
+                if observation.saw_prisma_schema_denied || observation.saw_eacces_or_eperm {
+                    "observed_output"
+                } else {
+                    "known_limitation"
+                };
+            out.push(RebuildWarning {
+                package: Some(pkg.name.clone()),
+                version: Some(pkg.version.clone()),
+                phase: Some(phase.to_string()),
+                code: "prisma_client_generation_restricted",
+                message: format!(
+                    "{}@{}: Prisma client generation could not read the project schema or write into sibling packages inside the sandbox",
+                    pkg.name, pkg.version
+                ),
+                posture: Some(posture),
+                confidence,
+                names: Vec::new(),
+                remediation: Some(
+                    "Run `lpm exec prisma generate` after installing (or add it to your project's own `postinstall` script)."
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    if matches!(pkg.name.as_str(), "lefthook" | "simple-git-hooks" | "husky") {
+        let git_withheld = project_git_dir(project_dir).is_some_and(|git_dir| {
+            !path_covered_by_grants(&git_dir, project_dir, extra_write_dirs)
+                && !path_covered_by_grants(&git_dir.join("hooks"), project_dir, extra_write_dirs)
+        });
+        if observation.saw_git_hook_unavailable || git_withheld {
+            let confidence = if observation.saw_git_hook_unavailable {
+                "observed_output"
+            } else {
+                "known_limitation"
+            };
+            let remediation = match pkg.name.as_str() {
+                "lefthook" => {
+                    "Run `lpm exec lefthook install` (or add it to your project's own `prepare` script)."
+                }
+                "simple-git-hooks" => {
+                    "Run `lpm exec simple-git-hooks` (or add it to your project's own `prepare` script)."
+                }
+                _ => {
+                    "Run `lpm exec husky install` (or upgrade to husky v9 and invoke it from your project's own `prepare` script)."
+                }
+            };
+            out.push(RebuildWarning {
+                package: Some(pkg.name.clone()),
+                version: Some(pkg.version.clone()),
+                phase: Some(phase.to_string()),
+                code: "git_hooks_not_installed",
+                message: format!(
+                    "{}@{}: repository git hooks were not installed because the sandbox blocks dependency scripts from accessing `.git`",
+                    pkg.name, pkg.version
+                ),
+                posture: Some(posture),
+                confidence,
+                names: Vec::new(),
+                remediation: Some(remediation.to_string()),
+            });
+        }
+    }
+
+    if matches!(
+        pkg.name.as_str(),
+        "mongodb-memory-server" | "mongodb-memory-server-core"
+    ) {
+        let strict_network_enforced = sandbox_options.deny_outbound_network
+            && matches!(effective_posture, lpm_sandbox::SandboxPosture::Strict);
+        let cache_write_blocked = observation.saw_node_modules_cache_denied;
+        if strict_network_enforced && observation.saw_network_error && !cache_write_blocked {
+            out.push(RebuildWarning {
+                package: Some(pkg.name.clone()),
+                version: Some(pkg.version.clone()),
+                phase: Some(phase.to_string()),
+                code: "dependency_binary_download_failed",
+                message: format!(
+                    "{}@{}: MongoDB binary was not prepared during `{phase}` because strict sandbox mode denied outbound network access",
+                    pkg.name, pkg.version
+                ),
+                posture: Some(posture),
+                confidence: "observed_output",
+                names: Vec::new(),
+                remediation: Some(format!(
+                    "Run `lpm rebuild {}` without `--strict-sandbox`, or pre-cache the MongoDB binary and pass `MONGOMS_DOWNLOAD_DIR` via `lpm.scripts.passEnv`.",
+                    pkg.name
+                )),
+            });
+        } else if cache_write_blocked
+            || observation.saw_mongodb_binary_failed
+            || (observation.saw_eacces_or_eperm && !observation.saw_network_error)
+        {
+            out.push(RebuildWarning {
+                package: Some(pkg.name.clone()),
+                version: Some(pkg.version.clone()),
+                phase: Some(phase.to_string()),
+                code: "dependency_binary_download_failed",
+                message: format!(
+                    "{}@{}: MongoDB binary was not prepared during `{phase}` because the sandbox restricts writes to `node_modules/.cache`",
+                    pkg.name, pkg.version
+                ),
+                posture: Some(posture),
+                confidence: "observed_output",
+                names: Vec::new(),
+                remediation: Some(
+                    "Configure a writable cache directory outside `node_modules/.cache` (for example `MONGOMS_DOWNLOAD_DIR` via `lpm.scripts.passEnv`) or allow the binary to download on first test run."
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_failure_hints_and_warnings(
+    pkg: &ScriptablePackage,
+    phase: &str,
+    project_dir: &Path,
+    sandbox_mode: SandboxMode,
+    effective_posture: &lpm_sandbox::SandboxPosture,
+    sandbox_options: &lpm_sandbox::SandboxOptions,
+    read_project_full: bool,
+    extra_secret_read_allow: &[PathBuf],
+    observation: &script_execution::PhaseObservation,
+) -> (Vec<String>, Vec<RebuildWarning>) {
+    let mut hints = Vec::new();
+    let mut warnings = Vec::new();
+    if !matches!(sandbox_mode, SandboxMode::Enforce) {
+        return (hints, warnings);
+    }
+    let posture = sandbox_posture_label(sandbox_mode, effective_posture, sandbox_options);
+    let mut added_specific_fs_hint = false;
+
+    if pkg.name == "@prisma/client" {
+        let schema_path = [
+            project_dir.join("prisma/schema.prisma"),
+            project_dir.join("schema.prisma"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let schema_withheld = !read_project_full
+            && schema_path
+                .as_ref()
+                .is_some_and(|p| !path_covered_by_grants(p, project_dir, extra_secret_read_allow));
+        if observation.saw_prisma_schema_denied
+            || observation.saw_eacces_or_eperm
+            || schema_withheld
+        {
+            hints.push(
+                "The sandbox withholds project Prisma schemas and isolates sibling packages. Run `lpm exec prisma generate` after installing (or add it to your project's own `postinstall` script)."
+                    .to_string(),
+            );
+            added_specific_fs_hint = true;
+        }
+    }
+
+    if observation.saw_bun_unsupported_pm || (pkg.name == "bun" && observation.saw_eacces_or_eperm)
+    {
+        let msg = "The sandbox confines dependency install scripts to writing only their own package directory, which prevents `bun`'s postinstall from moving binaries across sibling packages. Use `lpm use bun` for a managed Bun runtime.".to_string();
+        hints.push(msg.clone());
+        warnings.push(RebuildWarning {
+            package: Some(pkg.name.clone()),
+            version: Some(pkg.version.clone()),
+            phase: Some(phase.to_string()),
+            code: "sandbox_write_restricted",
+            message: msg,
+            posture: Some(posture),
+            confidence: "observed_output",
+            names: Vec::new(),
+            remediation: Some("Use `lpm use bun` to manage Bun runtimes.".to_string()),
+        });
+        added_specific_fs_hint = true;
+    }
+
+    if observation.saw_node_modules_bin_denied
+        || (pkg.name == "supabase" && observation.saw_eacces_or_eperm)
+    {
+        let msg = "The sandbox blocks dependency scripts from writing directly into `node_modules/.bin`; LPM manages command links after valid executables are created inside the package directory.".to_string();
+        hints.push(msg.clone());
+        warnings.push(RebuildWarning {
+            package: Some(pkg.name.clone()),
+            version: Some(pkg.version.clone()),
+            phase: Some(phase.to_string()),
+            code: "sandbox_write_restricted",
+            message: msg,
+            posture: Some(posture),
+            confidence: "observed_output",
+            names: Vec::new(),
+            remediation: Some(
+                "Upgrade to a package version that does not write directly into `node_modules/.bin`."
+                    .to_string(),
+            ),
+        });
+        added_specific_fs_hint = true;
+    }
+
+    if observation.saw_home_state_denied
+        || observation.saw_opencode_install_failed
+        || (pkg.name == "opencode-ai" && observation.saw_eacces_or_eperm)
+    {
+        let msg = "The sandbox restricts lifecycle scripts from writing to home-directory state such as `~/.local` or `~/.config`.".to_string();
+        hints.push(msg.clone());
+        warnings.push(RebuildWarning {
+            package: Some(pkg.name.clone()),
+            version: Some(pkg.version.clone()),
+            phase: Some(phase.to_string()),
+            code: "sandbox_write_restricted",
+            message: msg,
+            posture: Some(posture),
+            confidence: "observed_output",
+            names: Vec::new(),
+            remediation: None,
+        });
+        added_specific_fs_hint = true;
+    }
+
+    if observation.saw_node_modules_cache_denied
+        || matches!(
+            pkg.name.as_str(),
+            "mongodb-memory-server" | "mongodb-memory-server-core"
+        ) && observation.saw_mongodb_binary_failed
+    {
+        hints.push(
+            "The sandbox does not grant write access to `node_modules/.cache`. Configure a package-local or user cache directory instead."
+                .to_string(),
+        );
+        added_specific_fs_hint = true;
+    }
+
+    if !added_specific_fs_hint && observation.saw_eacces_or_eperm {
+        hints.push(
+            "The sandbox restricted filesystem access (writes are limited to the package's own directory and narrow caches; project reads are narrow by default). Inspect accesses with `--sandbox-log` or grant narrow paths via `lpm.scripts.sandboxReadAllow` / `sandboxWriteDirs` if required."
+                .to_string(),
+        );
+    }
+
+    let strict_network_enforced = sandbox_options.deny_outbound_network
+        && matches!(effective_posture, lpm_sandbox::SandboxPosture::Strict);
+    if strict_network_enforced {
+        if observation.saw_node_gyp_headers_error
+            || (is_cacheable_native_build(pkg) && observation.saw_network_error)
+        {
+            hints.push(
+                "Strict sandbox mode denies outbound network access, so `node-gyp` cannot download Node headers. Pre-populate cached headers (for example by running `lpm rebuild` once with default sandbox or `npx node-gyp install`) and retry."
+                    .to_string(),
+            );
+        }
+        if observation.saw_network_error {
+            hints.push(format!(
+                "Strict sandbox mode denied outbound network access for this lifecycle script. If {} legitimately downloads binaries at install time, run `lpm rebuild {}` without `--strict-sandbox` or pre-cache its assets offline.",
+                pkg.name, pkg.name
+            ));
+        }
+    }
+
+    (hints, warnings)
+}
+
 fn prepend_managed_runtime_bins_to_env(
     env: &mut sandbox_env::ChildEnvironment,
     managed_runtime_bins: &[PathBuf],
@@ -3337,6 +4761,78 @@ fn prepend_managed_runtime_bins_to_env(
             .unwrap_or_else(|| std::ffi::OsString::from("PATH"));
         env.insert(path_key, joined);
     }
+}
+
+/// Refreshes ONLY the `node_modules/.bin/` shims belonging to packages rebuilt
+/// (or cache-restored) during a standalone `lpm rebuild`, without re-planning
+/// or pruning `node_modules/.lpm/`, `workspace:*`, `file:`/`link:`, patched,
+/// unshared, or unrelated bin entries.
+fn reconcile_bins_for_rebuilt_packages(
+    project_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    rebuilt_instance_ids: &std::collections::HashSet<lpm_common::PackageInstanceId>,
+    rebuilt_store_paths: &std::collections::HashSet<PathBuf>,
+) -> Result<usize, LpmError> {
+    let project_node_modules = project_dir.join("node_modules");
+    if project_node_modules.symlink_metadata().is_err() {
+        return Ok(0);
+    }
+    lpm_linker::validate_project_node_modules(project_dir)?;
+
+    let pkg = lpm_workspace::read_package_json(&project_dir.join("package.json"))
+        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+
+    let mut direct_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in pkg
+        .dependencies
+        .keys()
+        .chain(pkg.dev_dependencies.keys())
+        .chain(pkg.optional_dependencies.keys())
+    {
+        if lpm_linker::is_safe_node_modules_entry_name(name) {
+            direct_names.insert(name.clone());
+        }
+    }
+
+    let mut matching_roots: Vec<(String, PathBuf)> = Vec::new();
+    for root_name in &direct_names {
+        let entry_path = project_node_modules.join(root_name);
+        let Ok(canon_pkg_dir) = entry_path.canonicalize() else {
+            continue;
+        };
+        if !canon_pkg_dir.is_dir() {
+            continue;
+        }
+        let matches_id = lockfile
+            .root_resolutions
+            .get(root_name)
+            .and_then(|res| res.instance_id)
+            .is_some_and(|id| rebuilt_instance_ids.contains(&id));
+        let matches_path = rebuilt_store_paths.contains(&canon_pkg_dir);
+        if matches_id || matches_path {
+            matching_roots.push((root_name.clone(), canon_pkg_dir));
+        }
+    }
+
+    let mut linked_count = 0usize;
+    if !matching_roots.is_empty() {
+        let (_store_root, is_shared_workspace_store) =
+            lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+        linked_count += lpm_linker::v2::reconcile_rebuilt_package_bins(
+            project_dir,
+            &matching_roots,
+            is_shared_workspace_store,
+        )?;
+    }
+
+    if lpm_linker::v2::workspace_member_bins_recorded(project_dir) {
+        let _ = lpm_linker::v2::relink_workspace_member_bins_from_record(
+            project_dir,
+            lpm_linker::v2::MissingBinTarget::Warn,
+        );
+    }
+
+    Ok(linked_count)
 }
 
 /// The warning a `--sandbox-log` run starts with.

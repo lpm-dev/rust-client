@@ -3565,7 +3565,13 @@ pub fn run_install_filtered_add<'fut>(
                                 crate::linker_config::resolve_effective_strict_hoist_for_project(
                                     &ws_root,
                                 );
+                            let coordinator = Arc::clone(&materialization);
                             let reconcile_res = tokio::task::spawn_blocking(move || {
+                                coordinator.apply_deferred_shared_optional_prunes(
+                                    &ws_root,
+                                    &importer_dirs,
+                                    None,
+                                )?;
                                 lpm_linker::v2::reconcile_shared_workspace_virtual_store(
                                     &ws_root,
                                     &importer_dirs,

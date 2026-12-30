@@ -39,6 +39,7 @@ pub use host::register_install_host;
 mod lifecycle;
 mod linking;
 pub(crate) use linking::package_name_glob_matches;
+pub(crate) use linking::read_optional_dep_slots_from_pkg_dir;
 pub use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
@@ -3263,7 +3264,8 @@ async fn run_with_options_under_store_lock_inner(
         let previous_snapshot = crate::trust_snapshot::read_snapshot(project_dir);
         let additions = current_snapshot.diff_additions(previous_snapshot.as_ref());
         if let Some(notice) = crate::trust_snapshot::format_new_bindings_notice(&additions) {
-            output::info(&notice);
+            let lines: Vec<&str> = notice.lines().collect();
+            install_ui::phase_untrusted_lines(&lines);
         }
     }
 
@@ -5208,7 +5210,7 @@ async fn run_with_options_under_store_lock_inner(
         fresh_urls,
         proven_pins,
         blocked_set_prefetch,
-        structured_warnings,
+        mut structured_warnings,
         needs_fresh_resolution_for_tarball_deps,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
@@ -5918,6 +5920,8 @@ async fn run_with_options_under_store_lock_inner(
     let OnlineAutoBuildPhaseResult {
         blocked_capture,
         bin_linked,
+        optional_failures,
+        omitted_optional_indices,
     } = run_online_auto_build_phase(OnlineAutoBuildPhaseInput {
         project_dir,
         policy_project_dir,
@@ -5948,6 +5952,26 @@ async fn run_with_options_under_store_lock_inner(
     .await?;
     drop(v2_plan);
     drop(link_targets);
+    let filtered_packages_after_optional: Option<Vec<InstallPackage>> =
+        if optional_failures.is_empty() && omitted_optional_indices.is_empty() {
+            None
+        } else {
+            for opt_fail in &optional_failures {
+                install_warnings.push(opt_fail.warning_message());
+                structured_warnings.push(opt_fail.structured_warning_json());
+            }
+            Some(
+                packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !omitted_optional_indices.contains(idx))
+                    .map(|(_, pkg)| pkg.clone())
+                    .collect(),
+            )
+        };
+    let effective_packages: &[InstallPackage] = filtered_packages_after_optional
+        .as_deref()
+        .unwrap_or(&packages);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;
         // The relink after the build reconciled node_modules, which drops
@@ -6065,7 +6089,7 @@ async fn run_with_options_under_store_lock_inner(
         emit_online_install_report(OnlineInstallReportInput {
             project_dir,
             lockfile_path: &lockfile_path,
-            packages: &packages,
+            packages: effective_packages,
             warnings: &install_warnings,
             structured_warnings: &structured_warnings,
             downloaded,

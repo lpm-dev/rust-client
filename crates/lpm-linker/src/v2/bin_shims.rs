@@ -1952,3 +1952,481 @@ fn shell_quote(value: &str) -> String {
     quoted.push('\'');
     quoted
 }
+
+/// Refreshes `.bin/` shims ONLY for the direct dependencies listed in
+/// `rebuilt_packages` (`(root_link_name, pkg_dir)`), reusing the linker's real
+/// bin-shim emitter (including `NODE_PATH` wrappers on shared workspace stores
+/// and Windows, `validate_bin_name`, `validate_bin_target_confined`, and
+/// `windows_cmd_shim` / `validate_cmd_path`).
+///
+/// Never prunes `node_modules/.lpm/` or unrelated `.bin/` shims, never removes
+/// a real directory at `.bin/<cmd>`, and never overwrites an existing shim
+/// whose target belongs to a different still-existing package.
+pub fn reconcile_rebuilt_package_bins(
+    project_dir: &Path,
+    rebuilt_packages: &[(String, PathBuf)],
+    is_shared_workspace_store: bool,
+) -> Result<usize, LpmError> {
+    if rebuilt_packages.is_empty() {
+        return Ok(0);
+    }
+    let project_node_modules = project_dir.join("node_modules");
+    if project_node_modules.symlink_metadata().is_err() {
+        return Ok(0);
+    }
+    crate::validate_project_node_modules(project_dir)?;
+
+    let bin_dir = project_node_modules.join(".bin");
+    let canon_project_nm = project_node_modules
+        .canonicalize()
+        .unwrap_or_else(|_| project_node_modules.clone());
+    let mut sorted_packages: Vec<(&str, &Path)> = rebuilt_packages
+        .iter()
+        .map(|(name, dir)| (name.as_str(), dir.as_path()))
+        .collect();
+    sorted_packages.sort_unstable();
+
+    let mut emitted_names: Vec<String> = Vec::new();
+    let mut linked_count = 0usize;
+    let mut canon_bin_dir: Option<PathBuf> = None;
+
+    for (root_name, pkg_dir) in sorted_packages {
+        let pkg_json_path = pkg_dir.join("package.json");
+        let Ok(content) =
+            lpm_common::read_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+            continue;
+        }
+        let Ok((pkg_name_opt, mut entries)) =
+            lpm_workspace::parse_bin_entries_for_dir(pkg_dir, &content, root_name)
+        else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        entries.sort_unstable();
+        let pkg_name = pkg_name_opt.as_deref().unwrap_or(root_name);
+        let canon_pkg_dir = pkg_dir
+            .canonicalize()
+            .unwrap_or_else(|_| pkg_dir.to_path_buf());
+        let outside_project_nm =
+            is_shared_workspace_store || !canon_pkg_dir.starts_with(&canon_project_nm);
+        #[cfg(windows)]
+        let needs_project_node_path =
+            outside_project_nm || manifest_declares_deps_or_peers(&content);
+        #[cfg(not(windows))]
+        let needs_project_node_path = outside_project_nm;
+
+        for (cmd_name, bin_rel_path) in entries {
+            if let Err(reason) = validate_bin_name(&cmd_name, pkg_name) {
+                tracing::warn!(
+                    "reconcile rebuilt bins: rejecting bin \"{cmd_name}\" from {pkg_name}: {reason}"
+                );
+                continue;
+            }
+            if let Err(reason) = validate_bin_target_confined(pkg_dir, &bin_rel_path) {
+                tracing::warn!(
+                    "reconcile rebuilt bins: rejecting bin {cmd_name} from {pkg_name}: {reason}"
+                );
+                continue;
+            }
+            let bin_target = pkg_dir.join(&bin_rel_path);
+            let Ok(canon_target) = bin_target.canonicalize() else {
+                continue;
+            };
+            if !std::fs::metadata(&canon_target).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let canon_bin_dir = match canon_bin_dir.as_ref() {
+                Some(dir) => dir,
+                None => {
+                    ensure_bin_dir(&bin_dir)?;
+                    let resolved = bin_dir.canonicalize().unwrap_or_else(|_| bin_dir.clone());
+                    canon_bin_dir.insert(resolved)
+                }
+            };
+            #[cfg(windows)]
+            let shim_name = format!("{cmd_name}.cmd");
+            #[cfg(not(windows))]
+            let shim_name = cmd_name.clone();
+            let shim_path = canon_bin_dir.join(&shim_name);
+
+            if let Ok(existing_meta) = shim_path.symlink_metadata() {
+                if existing_meta.is_dir() && !lpm_common::is_symlink_or_junction(&existing_meta) {
+                    tracing::warn!(
+                        "reconcile rebuilt bins: refusing to overwrite real directory at {}",
+                        shim_path.display()
+                    );
+                    continue;
+                }
+                if existing_bin_shim_owned_by_other_package(
+                    canon_bin_dir,
+                    &shim_path,
+                    &existing_meta,
+                    &canon_pkg_dir,
+                ) {
+                    continue;
+                }
+            }
+
+            #[cfg(unix)]
+            {
+                let unix_invocation = match unix_bin_invocation(&canon_target) {
+                    Ok(invocation) => invocation,
+                    Err(error) => {
+                        tracing::warn!(
+                            "reconcile rebuilt bins: skipping bin {cmd_name} from {pkg_name}: {error}"
+                        );
+                        continue;
+                    }
+                };
+                if needs_project_node_path || !matches!(unix_invocation, UnixBinInvocation::Direct)
+                {
+                    let project_nm = needs_project_node_path.then_some(canon_project_nm.as_path());
+                    write_unix_bin_wrapper(
+                        &shim_path,
+                        &canon_target,
+                        project_nm,
+                        &unix_invocation,
+                        false,
+                    )?;
+                } else {
+                    let relative = pathdiff::diff_paths(&canon_target, canon_bin_dir)
+                        .unwrap_or_else(|| canon_target.clone());
+                    if std::fs::read_link(&shim_path).is_ok_and(|existing| existing == relative) {
+                        emitted_names.push(shim_name);
+                        linked_count += 1;
+                        continue;
+                    }
+                    if shim_path.symlink_metadata().is_ok() {
+                        remove_node_modules_entry(&shim_path, "stale bin shim")?;
+                    }
+                    std::os::unix::fs::symlink(&relative, &shim_path).map_err(|e| {
+                        LpmError::Store(format!(
+                            "virtual-store linker: failed to create bin shim {} → {}: {e}",
+                            shim_path.display(),
+                            relative.display()
+                        ))
+                    })?;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let through_root_link = project_node_modules.join(root_name).join(&bin_rel_path);
+                let node_path = needs_project_node_path.then_some(project_node_modules.as_path());
+                let cmd_content = match crate::platform::windows_cmd_shim(
+                    &bin_dir,
+                    &through_root_link,
+                    node_path,
+                ) {
+                    Ok(content) => content,
+                    Err(reason) => {
+                        tracing::warn!(
+                            "reconcile rebuilt bins: skipping .cmd shim for {cmd_name}: {reason}"
+                        );
+                        continue;
+                    }
+                };
+                let existing_matches =
+                    lpm_common::read_file_capped(&shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+                        .is_ok_and(|existing| existing == cmd_content.as_bytes());
+                if !existing_matches {
+                    if shim_path.symlink_metadata().is_ok() {
+                        remove_node_modules_entry(&shim_path, "stale .cmd shim")?;
+                    }
+                    std::fs::write(&shim_path, cmd_content).map_err(|e| {
+                        LpmError::Store(format!(
+                            "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                            shim_path.display()
+                        ))
+                    })?;
+                }
+            }
+
+            emitted_names.push(shim_name);
+            linked_count += 1;
+        }
+    }
+
+    if !emitted_names.is_empty() {
+        if let Some(mut manifest) = super::ProjectOwnershipManifest::read_from(project_dir)
+            && let Some(bin_shims) = &mut manifest.bin_shims
+        {
+            let mut changed = false;
+            for name in &emitted_names {
+                if !bin_shims.contains(name) {
+                    bin_shims.push(name.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                bin_shims.sort_unstable();
+                bin_shims.dedup();
+                manifest.write_atomic(project_dir)?;
+            }
+        }
+        if let Some(mut manifest) = super::HoistedV2Manifest::read_from(project_dir)
+            && let Some(bin_shims) = &mut manifest.bin_shims
+        {
+            let mut changed = false;
+            for name in &emitted_names {
+                if !bin_shims.contains(name) {
+                    bin_shims.push(name.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                bin_shims.sort_unstable();
+                bin_shims.dedup();
+                manifest.write_atomic(project_dir)?;
+            }
+        }
+    }
+
+    Ok(linked_count)
+}
+
+#[cfg(windows)]
+fn manifest_declares_deps_or_peers(content: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(content) else {
+        return true;
+    };
+    ["dependencies", "optionalDependencies", "peerDependencies"]
+        .iter()
+        .any(|key| {
+            val.get(*key)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|obj| !obj.is_empty())
+        })
+}
+
+/// Returns `true` if the existing `.bin/<shim>` entry is a symlink or LPM
+/// wrapper whose target either resolves inside one of `omitted_canon_dirs` or
+/// is now dangling (`NotFound`). Returns `false` for real directories, unknown
+/// custom files, or shims pointing into surviving packages.
+pub fn bin_shim_points_into_any_dir(
+    bin_dir: &Path,
+    shim_path: &Path,
+    omitted_canon_dirs: &[PathBuf],
+) -> bool {
+    let Ok(meta) = shim_path.symlink_metadata() else {
+        return false;
+    };
+    if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let target = if meta.file_type().is_symlink() {
+            let Ok(raw) = std::fs::read_link(shim_path) else {
+                return false;
+            };
+            if raw.is_absolute() {
+                raw
+            } else {
+                bin_dir.join(raw)
+            }
+        } else if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = extract_unix_wrapper_target(bin_dir, text) else {
+                return false;
+            };
+            target
+        } else {
+            return false;
+        };
+        match target.canonicalize() {
+            Ok(canon) => omitted_canon_dirs.iter().any(|dir| canon.starts_with(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let target = if lpm_common::is_symlink_or_junction(&meta) {
+            shim_path.to_path_buf()
+        } else if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = extract_windows_cmd_shim_target(bin_dir, text) else {
+                return false;
+            };
+            target
+        } else {
+            return false;
+        };
+        match target.canonicalize() {
+            Ok(canon) => omitted_canon_dirs.iter().any(|dir| canon.starts_with(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn existing_bin_shim_owned_by_other_package(
+    bin_dir: &Path,
+    shim_path: &Path,
+    meta: &std::fs::Metadata,
+    canon_pkg_dir: &Path,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if meta.file_type().is_symlink() {
+            let Ok(raw) = std::fs::read_link(shim_path) else {
+                return false;
+            };
+            let resolved = if raw.is_absolute() {
+                raw
+            } else {
+                bin_dir.join(raw)
+            };
+            return resolved
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return true;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return true;
+            };
+            let Some(target) = extract_unix_wrapper_target(bin_dir, text) else {
+                // Unknown custom file in `.bin/` — preserve it rather than overwriting.
+                return true;
+            };
+            return target
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        if lpm_common::is_symlink_or_junction(meta) {
+            return shim_path
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return true;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return true;
+            };
+            let Some(target) = extract_windows_cmd_shim_target(bin_dir, text) else {
+                return true;
+            };
+            return target
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn extract_unix_wrapper_target(bin_dir: &Path, content: &str) -> Option<PathBuf> {
+    let exec_line = content
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("exec "))?;
+    let trimmed = exec_line.strip_suffix(" \"$@\"")?;
+    let quoted_end = trimmed.rfind('\'')?;
+    let prefix = &trimmed[..quoted_end];
+    // Walk backwards to find the opening single quote (skipping escaped `'\''`).
+    let bytes = prefix.as_bytes();
+    let mut idx = bytes.len();
+    let mut open_quote = None;
+    while idx > 0 {
+        idx -= 1;
+        if bytes[idx] == b'\'' {
+            if idx >= 3
+                && bytes[idx - 1] == b'\''
+                && bytes[idx - 2] == b'\\'
+                && bytes[idx - 3] == b'\''
+            {
+                idx -= 3;
+                continue;
+            }
+            open_quote = Some(idx);
+            break;
+        }
+    }
+    let start = open_quote?;
+    let raw_quoted = &prefix[start + 1..];
+    let unquoted = raw_quoted.replace("'\\''", "'");
+    if prefix[..start].ends_with("\"$basedir\"/") {
+        Some(bin_dir.join(unquoted))
+    } else {
+        Some(PathBuf::from(unquoted))
+    }
+}
+
+#[cfg(windows)]
+fn extract_windows_cmd_shim_target(bin_dir: &Path, content: &str) -> Option<PathBuf> {
+    for line in content.lines().rev() {
+        let trimmed = line.trim();
+        let Some(before_args) = trimmed.strip_suffix(" %*") else {
+            continue;
+        };
+        let Some(end_quote) = before_args.rfind('"') else {
+            continue;
+        };
+        let Some(start_quote) = before_args[..end_quote].rfind('"') else {
+            continue;
+        };
+        let target_expr = &before_args[start_quote + 1..end_quote];
+        if let Some(rel) = target_expr.strip_prefix("%dp0%") {
+            return Some(bin_dir.join(rel.trim_start_matches(['\\', '/'])));
+        }
+        return Some(PathBuf::from(target_expr));
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+mod wrapper_target_tests {
+    use super::*;
+
+    #[test]
+    fn extract_unix_wrapper_target_unescapes_single_quotes_in_target_path() {
+        let bin_dir = Path::new("/tmp/project/node_modules/.bin");
+        let rel = "../pkg/it's-a'tool/cli.js";
+        let quoted = shell_quote(rel);
+        let wrapper =
+            format!("#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec \"$basedir\"/{quoted} \"$@\"\n");
+        let extracted = extract_unix_wrapper_target(bin_dir, &wrapper)
+            .expect("wrapper target with single quotes should parse");
+        assert_eq!(extracted, bin_dir.join(rel));
+
+        let abs = "/tmp/it's-quoted/bin/cli'";
+        let abs_wrapper = format!("#!/bin/sh\nexec {} \"$@\"\n", shell_quote(abs));
+        let extracted_abs = extract_unix_wrapper_target(bin_dir, &abs_wrapper)
+            .expect("absolute wrapper target ending in single quote should parse");
+        assert_eq!(extracted_abs, PathBuf::from(abs));
+    }
+}

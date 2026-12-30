@@ -603,6 +603,7 @@ fn lifecycle_environment_disables_nested_install_scripts_over_inherited_values()
         true,
         None,
         None,
+        None,
     );
     let policy: Vec<(String, String)> = envs
         .iter()
@@ -638,6 +639,7 @@ fn lifecycle_environment_keeps_xcruns_cache_in_the_scripts_temporary_directory()
         Path::new("/scratch/tmp"),
         None,
         true,
+        None,
         None,
         None,
     );
@@ -894,6 +896,7 @@ fn toposort_respects_dependency_order() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
         ScriptablePackage {
             instance_id: None,
@@ -910,6 +913,7 @@ fn toposort_respects_dependency_order() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
     ];
     let refs: Vec<&ScriptablePackage> = packages.iter().collect();
@@ -990,6 +994,7 @@ fn toposort_preserves_distinct_same_coordinate_packages() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
         ScriptablePackage {
             instance_id: None,
@@ -1006,6 +1011,7 @@ fn toposort_preserves_distinct_same_coordinate_packages() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
     ];
 
@@ -1055,6 +1061,7 @@ fn package_build_layers_orders_only_the_exact_target_instance_before_its_consume
         build_marker_key: None,
         is_trusted: true,
         trust_reason: TrustReason::StrictBinding,
+        is_exclusively_optional: false,
     };
     let packages = [
         package(first_shared_id, "shared", "first"),
@@ -1513,6 +1520,7 @@ fn stale_detection_finds_packages_without_scripts() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
         ScriptablePackage {
             instance_id: None,
@@ -1529,6 +1537,7 @@ fn stale_detection_finds_packages_without_scripts() {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         },
     ];
 
@@ -1782,6 +1791,7 @@ fn synthetic_scriptable(name: &str, is_built: bool, is_trusted: bool) -> Scripta
         } else {
             TrustReason::Untrusted
         },
+        is_exclusively_optional: false,
     }
 }
 
@@ -1833,7 +1843,15 @@ fn the_summary_names_each_failure_with_its_script_reason_and_hints() {
         ),
     ];
 
-    let summary = rebuild_summary_envelope(3, &failures, false, &BuildCacheMetrics::default());
+    let summary = rebuild_summary_envelope(
+        3,
+        &failures,
+        &[],
+        &[],
+        &[],
+        false,
+        &BuildCacheMetrics::default(),
+    );
 
     assert_eq!(summary["success"], false);
     assert_eq!(summary["built"], 3);
@@ -1857,7 +1875,8 @@ fn the_summary_names_each_failure_with_its_script_reason_and_hints() {
             },
         ])
     );
-    let clean = rebuild_summary_envelope(1, &[], false, &BuildCacheMetrics::default());
+    let clean =
+        rebuild_summary_envelope(1, &[], &[], &[], &[], false, &BuildCacheMetrics::default());
     assert_eq!(clean["success"], true);
     assert_eq!(clean["failures"], serde_json::json!([]));
 }
@@ -3805,6 +3824,7 @@ fn cmd_exe_finds_a_lifecycle_tool_through_a_path_entry_node_can_run() {
             project_bins,
             None,
             None,
+            None,
         );
         let path = envs
             .iter()
@@ -4027,6 +4047,7 @@ fn legacy_build_order_traverses_unscripted_alias_and_peer_dependencies() {
         build_marker_key: None,
         is_trusted: true,
         trust_reason: TrustReason::StrictBinding,
+        is_exclusively_optional: false,
     });
     let mut lockfile = lpm_lockfile::Lockfile::new();
     lockfile.packages = vec![
@@ -4114,6 +4135,7 @@ fn a_green_run_keeps_only_the_machines_entries_of_an_inherited_path() {
         false,
         None,
         None,
+        None,
     );
     assert_eq!(
         path_of(&green),
@@ -4132,6 +4154,7 @@ fn a_green_run_keeps_only_the_machines_entries_of_an_inherited_path() {
         machine.path(),
         Some(&scratch_bin),
         true,
+        None,
         None,
         None,
     );
@@ -4164,6 +4187,7 @@ fn a_green_run_whose_inherited_path_names_no_machine_directory_searches_no_empty
             scratch.path(),
             Some(scratch.path()),
             false,
+            None,
             None,
             None,
         );
@@ -4323,6 +4347,7 @@ fn the_offered_node_gyp_follows_every_package_command_and_precedes_the_callers_p
             project_bins,
             tools.node_gyp.as_ref(),
             None,
+            None,
         )
     };
 
@@ -4353,20 +4378,148 @@ fn the_offered_node_gyp_follows_every_package_command_and_precedes_the_callers_p
 
 #[test]
 fn a_sandboxed_script_that_can_download_keeps_node_headers_where_it_may_write() {
-    let home = Path::new("/home/builder");
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_dir.path();
+    let empty_env = super::sandbox_env::ChildEnvironment::new();
     let online = lpm_sandbox::SandboxOptions::default();
     let offline = lpm_sandbox::SandboxOptions::with_deny_outbound_network(true);
-    let chosen =
-        |mode, options| super::script_execution::sandboxed_headers_dir(mode, options, home);
+    let chosen = |mode, options, version| {
+        super::script_execution::sandboxed_headers_dir(mode, options, home, &empty_env, version)
+    };
 
     let redirected = cfg!(any(target_os = "macos", windows)).then(|| home.join(".node-gyp"));
     assert_eq!(
-        chosen(lpm_sandbox::SandboxMode::Enforce, &online),
+        chosen(lpm_sandbox::SandboxMode::Enforce, &online, None),
         redirected
     );
-    assert_eq!(chosen(lpm_sandbox::SandboxMode::Enforce, &offline), None);
-    assert_eq!(chosen(lpm_sandbox::SandboxMode::Disabled, &online), None);
-    assert_eq!(chosen(lpm_sandbox::SandboxMode::LogOnly, &online), None);
+    assert_eq!(
+        chosen(lpm_sandbox::SandboxMode::Enforce, &offline, None),
+        None
+    );
+    assert_eq!(
+        chosen(lpm_sandbox::SandboxMode::Disabled, &online, None),
+        None
+    );
+    assert_eq!(
+        chosen(lpm_sandbox::SandboxMode::LogOnly, &online, None),
+        None
+    );
+
+    // Once cached headers exist in the platform cache directory, strict mode
+    // selects that directory deterministically without needing network access.
+    let candidate_roots =
+        super::script_execution::node_gyp_header_candidate_roots(home, &empty_env);
+    let primary_root = candidate_roots[0].clone();
+    std::fs::create_dir_all(primary_root.join("24.24.0")).unwrap();
+    std::fs::write(primary_root.join("24.24.0/installVersion"), "11\n").unwrap();
+    assert_eq!(
+        chosen(lpm_sandbox::SandboxMode::Enforce, &offline, None),
+        Some(primary_root.clone())
+    );
+
+    // When a second candidate root holds headers matching the active Node
+    // version while the primary root only has an older version, prefer the
+    // active Node version's root.
+    if let Some(secondary_root) = candidate_roots.get(1) {
+        std::fs::create_dir_all(secondary_root.join("22.14.0")).unwrap();
+        std::fs::write(secondary_root.join("22.14.0/installVersion"), "11\n").unwrap();
+        assert_eq!(
+            chosen(
+                lpm_sandbox::SandboxMode::Enforce,
+                &offline,
+                Some("v22.14.0"),
+            ),
+            Some(secondary_root.clone())
+        );
+        assert_eq!(
+            chosen(lpm_sandbox::SandboxMode::Enforce, &offline, Some("24.24.0"),),
+            Some(primary_root)
+        );
+    }
+
+    // Symlinked header roots must be rejected so strict sandbox never widens
+    // read access through an attacker-controlled symlink.
+    #[cfg(unix)]
+    {
+        let symlink_home = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(target_dir.path().join("24.24.0")).unwrap();
+        std::fs::write(target_dir.path().join("24.24.0/installVersion"), "11\n").unwrap();
+        let first_root = super::script_execution::node_gyp_header_candidate_roots(
+            symlink_home.path(),
+            &empty_env,
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        std::fs::create_dir_all(first_root.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target_dir.path(), &first_root).unwrap();
+        assert_eq!(
+            super::script_execution::sandboxed_headers_dir(
+                lpm_sandbox::SandboxMode::Enforce,
+                &offline,
+                symlink_home.path(),
+                &empty_env,
+                Some("24.24.0"),
+            ),
+            None,
+            "symlinked node-gyp header cache root must never be selected"
+        );
+    }
+}
+
+#[test]
+fn isolated_npm_configs_use_distinct_empty_files_in_lifecycle_tmpdir() {
+    let scratch = tempfile::tempdir().unwrap();
+    let configs = super::script_execution::prepare_isolated_npm_configs(scratch.path()).unwrap();
+    assert_ne!(configs.userconfig, configs.globalconfig);
+    assert!(configs.userconfig.is_file());
+    assert!(configs.globalconfig.is_file());
+    assert_eq!(std::fs::read(&configs.userconfig).unwrap(), b"");
+    assert_eq!(std::fs::read(&configs.globalconfig).unwrap(), b"");
+
+    let parent = HashMap::new();
+    let envs = super::script_execution::build_lifecycle_environment(
+        &parent,
+        scratch.path(),
+        scratch.path(),
+        None,
+        true,
+        None,
+        None,
+        Some(&configs),
+    );
+    assert_eq!(
+        values_of(&envs, "NPM_CONFIG_USERCONFIG"),
+        std::slice::from_ref(&configs.userconfig)
+    );
+    assert_eq!(
+        values_of(&envs, "NPM_CONFIG_GLOBALCONFIG"),
+        std::slice::from_ref(&configs.globalconfig)
+    );
+
+    // When sandboxing is disabled (`isolated_npm_configs = None`), host npmrc
+    // variables must pass through untouched instead of being replaced by scratch files.
+    let mut host_env = HashMap::new();
+    let host_npmrc = scratch.path().join("host-user.npmrc");
+    host_env.insert(
+        std::ffi::OsString::from("NPM_CONFIG_USERCONFIG"),
+        host_npmrc.clone().into_os_string(),
+    );
+    let no_sandbox_envs = super::script_execution::build_lifecycle_environment(
+        &host_env,
+        scratch.path(),
+        scratch.path(),
+        None,
+        true,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        values_of(&no_sandbox_envs, "NPM_CONFIG_USERCONFIG"),
+        std::slice::from_ref(&host_npmrc)
+    );
 }
 
 #[test]
@@ -4382,6 +4535,7 @@ fn the_headers_folder_is_set_whoever_supplies_node_gyp_unless_the_caller_chose_o
             true,
             None,
             headers,
+            None,
         )
     };
 
@@ -5741,6 +5895,7 @@ fn build_denied_package_is_excluded_even_under_allow_script_policy_and_all() {
         build_marker_key: None,
         is_trusted: false,
         trust_reason: reason,
+        is_exclusively_optional: false,
     };
     let untrusted = ScriptablePackage {
         instance_id: None,
@@ -5757,6 +5912,7 @@ fn build_denied_package_is_excluded_even_under_allow_script_policy_and_all() {
         build_marker_key: None,
         is_trusted: false,
         trust_reason: TrustReason::Untrusted,
+        is_exclusively_optional: false,
     };
     let scriptable = vec![denied, untrusted];
 
@@ -5962,5 +6118,1010 @@ fn patch_prevalidation_preserves_prior_build_outputs_when_patch_is_missing_corru
         std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
         b"compiled-binary",
         "mismatched patch checksum must not wipe prior build outputs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_rebuild_runs_the_selected_custom_node_when_system_node_is_also_available() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("app");
+    let custom_prefix = home.join(".local/share/fnm/node-versions/v24.24.0/installation");
+    let custom_bin = custom_prefix.join("bin");
+    let system_bin = temp.path().join("sysbin");
+    for dir in [
+        &custom_bin,
+        &custom_prefix.join("lib/node_modules"),
+        &system_bin,
+        &project,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&custom_bin, &system_bin] {
+        let exe = dir.join("node");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = std::env::join_paths([&custom_bin, &system_bin]).unwrap();
+
+    let resolved =
+        super::resolve_selected_lifecycle_runtime(&path_env, &[], &home, &project, None).unwrap();
+    let canon_prefix = custom_prefix.canonicalize().unwrap();
+    assert!(
+        resolved
+            .read_roots
+            .iter()
+            .any(|root| root == &custom_prefix || root == &canon_prefix),
+        "custom Node prefix must be granted read access: {:?}",
+        resolved.read_roots
+    );
+    assert!(
+        !resolved.read_roots.iter().any(|root| root == &home),
+        "must never widen runtime read roots to home directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_node_in_home_local_bin_does_not_climb_to_home_local_or_project() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("app");
+    let local_bin = home.join(".local/bin");
+    let local_share = home.join(".local/share");
+    let direct_home_dir = home.join("custom-node/bin");
+    let project_bin = project.join("tools/bin");
+    for dir in [&local_bin, &local_share, &direct_home_dir, &project_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::create_dir_all(home.join(".local/lib/node_modules")).unwrap();
+    std::fs::create_dir_all(home.join("custom-node/lib/node_modules")).unwrap();
+
+    for dir in [&local_bin, &direct_home_dir, &project_bin] {
+        let exe = dir.join("node");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let local_path = std::env::join_paths([&local_bin]).unwrap();
+    let local_res =
+        super::resolve_selected_lifecycle_runtime(&local_path, &[], &home, &project, None).unwrap();
+    assert!(
+        !local_res
+            .read_roots
+            .iter()
+            .any(|root| root == &home.join(".local")
+                || root == &home.join(".local").canonicalize().unwrap()),
+        "must never climb from ~/.local/bin into ~/.local: {:?}",
+        local_res.read_roots
+    );
+    assert!(
+        local_res
+            .read_roots
+            .iter()
+            .any(|root| root == &local_bin || root == &local_bin.canonicalize().unwrap()),
+        "must grant narrow ~/.local/bin directory: {:?}",
+        local_res.read_roots
+    );
+
+    let home_child_path = std::env::join_paths([&direct_home_dir]).unwrap();
+    let home_child_res =
+        super::resolve_selected_lifecycle_runtime(&home_child_path, &[], &home, &project, None)
+            .unwrap();
+    assert!(
+        !home_child_res
+            .read_roots
+            .iter()
+            .any(|root| root == &home.join("custom-node")
+                || root == &home.join("custom-node").canonicalize().unwrap()),
+        "must never climb from ~/custom-node/bin into direct child of $HOME: {:?}",
+        home_child_res.read_roots
+    );
+
+    let project_path = std::env::join_paths([&project_bin]).unwrap();
+    let project_res =
+        super::resolve_selected_lifecycle_runtime(&project_path, &[], &home, &project, None)
+            .unwrap();
+    assert!(
+        project_res.read_roots.is_empty(),
+        "must never grant extra runtime read roots inside project_dir: {:?}",
+        project_res.read_roots
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ambient_path_skips_directories_dangling_symlinks_and_non_executable_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("app");
+    let dir_entry = temp.path().join("dir-entry");
+    let dangling_entry = temp.path().join("dangling-entry");
+    let non_exec_entry = temp.path().join("non-exec-entry");
+    let real_prefix = temp.path().join("opt-node/v22");
+    let real_bin = real_prefix.join("bin");
+    for dir in [
+        &home,
+        &project,
+        &dir_entry.join("node"),
+        &dangling_entry,
+        &non_exec_entry,
+        &real_bin,
+        &real_prefix.join("lib/node_modules"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(
+        temp.path().join("does-not-exist"),
+        dangling_entry.join("node"),
+    )
+    .unwrap();
+    let non_exec = non_exec_entry.join("node");
+    std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let real_node = real_bin.join("node");
+    std::fs::write(&real_node, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&real_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env =
+        std::env::join_paths([&dir_entry, &dangling_entry, &non_exec_entry, &real_bin]).unwrap();
+    let resolved =
+        super::resolve_selected_lifecycle_runtime(&path_env, &[], &home, &project, None).unwrap();
+    assert_eq!(
+        resolved.selected_node,
+        Some(real_node.canonicalize().unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_selected_node_fails_without_falling_back_to_another_runtime() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("app");
+    let broken_bin = temp.path().join("broken/bin");
+    let fallback_bin = temp.path().join("fallback/bin");
+    for dir in [&home, &project, &broken_bin, &fallback_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let non_exec = broken_bin.join("node");
+    std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let fallback = fallback_bin.join("node");
+    std::fs::write(&fallback, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = std::env::join_paths([&fallback_bin]).unwrap();
+    let err = super::resolve_selected_lifecycle_runtime(
+        &path_env,
+        std::slice::from_ref(&broken_bin),
+        &home,
+        &project,
+        None,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("not executable") && msg.contains("refusing to fall back"),
+        "expected refusal without fallback, got: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn approved_dependency_uses_the_node_selected_by_volta() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("app");
+    let volta_home = home.join(".volta");
+    let volta_bin = volta_home.join("bin");
+    for dir in [&volta_bin, &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let shim_bin = volta_bin.join("volta-shim");
+    std::fs::write(&shim_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&shim_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&shim_bin, volta_bin.join("node")).unwrap();
+
+    let path_env = std::env::join_paths([&volta_bin]).unwrap();
+    let resolved =
+        super::resolve_selected_lifecycle_runtime(&path_env, &[], &home, &project, None).unwrap();
+    assert_eq!(resolved.volta_home.as_deref(), Some(volta_home.as_path()));
+    assert!(
+        !resolved.read_roots.contains(&volta_home)
+            && !resolved
+                .read_roots
+                .contains(&volta_home.canonicalize().unwrap()),
+        "must never grant ~/.volta itself as a read root: {:?}",
+        resolved.read_roots
+    );
+    for expected in [
+        volta_home.join("bin"),
+        volta_home.join("tools/user"),
+        volta_home.join("tools/image"),
+        volta_home.join("tools/inventory"),
+    ] {
+        assert!(
+            resolved.read_roots.contains(&expected),
+            "missing Volta read root {}: {:?}",
+            expected.display(),
+            resolved.read_roots
+        );
+    }
+
+    // A non-Volta prefix containing a `volta-shim` binary (such as Homebrew)
+    // must NOT be misidentified as `VOLTA_HOME=/opt/homebrew`.
+    let fake_brew = temp.path().join("homebrew");
+    let fake_brew_bin = fake_brew.join("bin");
+    std::fs::create_dir_all(&fake_brew_bin).unwrap();
+    let brew_shim = fake_brew_bin.join("volta-shim");
+    std::fs::write(&brew_shim, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&brew_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&brew_shim, fake_brew_bin.join("node")).unwrap();
+    let brew_path = std::env::join_paths([&fake_brew_bin]).unwrap();
+    let brew_res =
+        super::resolve_selected_lifecycle_runtime(&brew_path, &[], &home, &project, None).unwrap();
+    assert_eq!(
+        brew_res.volta_home, None,
+        "non-Volta bin directory must not be misidentified as VOLTA_HOME"
+    );
+}
+
+#[test]
+fn signal_death_is_not_treated_as_skippable_optional_exit() {
+    let obs = super::script_execution::PhaseObservation::default();
+    assert!(
+        !super::script_execution::PhaseFailure::exited(None, obs.clone()).is_child_exit(),
+        "signal termination (exit_code=None) must never be treated as a skippable optional exit"
+    );
+    assert!(
+        super::script_execution::PhaseFailure::exited(Some(1), obs).is_child_exit(),
+        "normal non-zero child exit must be recognized"
+    );
+}
+
+#[test]
+fn withheld_puppeteer_configuration_is_reported_before_browser_download() {
+    let project = tempfile::tempdir().unwrap();
+    let cfg = project.path().join(".puppeteerrc.cjs");
+    std::fs::write(&cfg, "module.exports = { skipDownload: true };\n").unwrap();
+
+    let withheld = super::withheld_puppeteer_configs("puppeteer", project.path(), &[]);
+    assert_eq!(withheld, vec![".puppeteerrc.cjs".to_string()]);
+
+    let allowed = super::withheld_puppeteer_configs("puppeteer", project.path(), &[cfg]);
+    assert!(allowed.is_empty());
+
+    assert!(
+        super::withheld_puppeteer_configs("other-pkg", project.path(), &[]).is_empty(),
+        "non-puppeteer packages must not emit puppeteer config warnings"
+    );
+}
+
+#[test]
+fn prisma_generation_failure_reports_the_unavailable_schema_and_recovery_command() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("prisma")).unwrap();
+    std::fs::write(
+        project.path().join("prisma/schema.prisma"),
+        "datasource db {}",
+    )
+    .unwrap();
+
+    let pkg = synthetic_scriptable("@prisma/client", false, true);
+    let mut obs = super::script_execution::PhaseObservation::default();
+    obs.observe_line("Error: EACCES: permission denied, open '/proj/prisma/schema.prisma'");
+
+    let warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::default(),
+        false,
+        &[],
+        &[],
+        &obs,
+    );
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "prisma_client_generation_restricted");
+    assert_eq!(warnings[0].confidence, "observed_output");
+    assert!(
+        warnings[0]
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("lpm exec prisma generate"))
+    );
+
+    // When `sandboxReadAllow` already covers `prisma/schema.prisma` and no
+    // denial was observed, do not emit a false-positive withheld warning.
+    let no_obs = super::script_execution::PhaseObservation::default();
+    let granted_warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::default(),
+        false,
+        &[project.path().join("prisma/schema.prisma")],
+        &[],
+        &no_obs,
+    );
+    assert!(
+        granted_warnings.is_empty(),
+        "explicit sandboxReadAllow grant must suppress known-limitation warning: {granted_warnings:?}"
+    );
+}
+
+#[test]
+fn hook_installers_report_when_repository_hooks_cannot_be_written() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".git")).unwrap();
+
+    for (name, expected_cmd) in [
+        ("lefthook", "lpm exec lefthook install"),
+        ("simple-git-hooks", "lpm exec simple-git-hooks"),
+        ("husky", "lpm exec husky install"),
+    ] {
+        let pkg = synthetic_scriptable(name, false, true);
+        let mut obs = super::script_execution::PhaseObservation::default();
+        obs.observe_line("fatal: not a git repository");
+        let warnings = super::collect_post_success_warnings(
+            &pkg,
+            "postinstall",
+            project.path(),
+            SandboxMode::Enforce,
+            &lpm_sandbox::SandboxPosture::Strict,
+            &lpm_sandbox::SandboxOptions::default(),
+            false,
+            &[],
+            &[],
+            &obs,
+        );
+        assert_eq!(warnings.len(), 1, "{name}");
+        assert_eq!(warnings[0].code, "git_hooks_not_installed");
+        assert!(
+            warnings[0]
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains(expected_cmd)),
+            "{name}: {:?}",
+            warnings[0].remediation
+        );
+    }
+
+    // Explicit `sandboxWriteDirs` covering `.git` suppresses the heuristic warning.
+    let pkg = synthetic_scriptable("lefthook", false, true);
+    let granted = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::default(),
+        false,
+        &[],
+        &[project.path().join(".git")],
+        &super::script_execution::PhaseObservation::default(),
+    );
+    assert!(granted.is_empty());
+}
+
+#[test]
+fn sandboxed_binary_installer_failure_reports_relevant_write_restrictions() {
+    let project = tempfile::tempdir().unwrap();
+
+    for (name, line, expected) in [
+        (
+            "bun",
+            "Your package manager doesn't seem to support bun",
+            "own package directory",
+        ),
+        (
+            "supabase",
+            "EACCES: permission denied, symlink '/proj/node_modules/.bin/supabase'",
+            "node_modules/.bin",
+        ),
+        (
+            "opencode-ai",
+            "EACCES: permission denied, mkdir '/home/dev/.local/share/opencode'",
+            "~/.local",
+        ),
+        (
+            "opencode-ai",
+            "Failed to install the right opencode binary for your platform",
+            "~/.local",
+        ),
+    ] {
+        let pkg = synthetic_scriptable(name, false, true);
+        let mut obs = super::script_execution::PhaseObservation::default();
+        obs.observe_line(line);
+        let (hints, warnings) = super::collect_failure_hints_and_warnings(
+            &pkg,
+            "postinstall",
+            project.path(),
+            SandboxMode::Enforce,
+            &lpm_sandbox::SandboxPosture::Strict,
+            &lpm_sandbox::SandboxOptions::default(),
+            false,
+            &[],
+            &obs,
+        );
+        assert!(
+            hints.iter().any(|h| h.contains(expected)),
+            "{name} hints: {hints:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.code == "sandbox_write_restricted"),
+            "{name} warnings: {warnings:?}"
+        );
+    }
+
+    // Unrelated failures without matching signals must not emit hardcoded blame.
+    let empty_obs = super::script_execution::PhaseObservation::default();
+    for name in ["bun", "supabase", "opencode-ai"] {
+        let pkg = synthetic_scriptable(name, false, true);
+        let (hints, warnings) = super::collect_failure_hints_and_warnings(
+            &pkg,
+            "postinstall",
+            project.path(),
+            SandboxMode::Enforce,
+            &lpm_sandbox::SandboxPosture::Strict,
+            &lpm_sandbox::SandboxOptions::default(),
+            false,
+            &[],
+            &empty_obs,
+        );
+        assert!(
+            hints.is_empty() && warnings.is_empty(),
+            "{name} unrelated failure should not emit hardcoded sandbox blame: {hints:?} {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn download_failure_with_zero_exit_reports_the_unprepared_binary() {
+    let project = tempfile::tempdir().unwrap();
+    let pkg = synthetic_scriptable("mongodb-memory-server", false, true);
+    let mut obs = super::script_execution::PhaseObservation::default();
+    obs.observe_line("Mongodb-Memory-Server* failed to find an binary:");
+    obs.observe_line(" EACCES: permission denied, mkdir '/proj/node_modules/.cache'");
+
+    let warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::default(),
+        false,
+        &[],
+        &[],
+        &obs,
+    );
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "dependency_binary_download_failed");
+    assert_eq!(warnings[0].confidence, "observed_output");
+    assert!(warnings[0].message.contains("node_modules/.cache"));
+
+    // Under strict sandbox with a pure network error, report strict network denial
+    // rather than misblaming `node_modules/.cache`; under Degraded posture, do not
+    // claim strict network denial.
+    let mut net_obs = super::script_execution::PhaseObservation::default();
+    net_obs.observe_line("Error: getaddrinfo EAI_AGAIN fastdl.mongodb.org");
+    let strict_warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+        false,
+        &[],
+        &[],
+        &net_obs,
+    );
+    assert_eq!(strict_warnings.len(), 1);
+    assert!(
+        strict_warnings[0]
+            .message
+            .contains("strict sandbox mode denied outbound network")
+    );
+
+    let degraded_warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Degraded {
+            kernel: "5.15.0".into(),
+            abi: "v1",
+            missing: "network-containment",
+        },
+        &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+        false,
+        &[],
+        &[],
+        &net_obs,
+    );
+    assert!(
+        degraded_warnings.is_empty(),
+        "degraded posture must never claim strict network denial: {degraded_warnings:?}"
+    );
+
+    // `connect EPERM` / `connect EACCES` under strict sandbox must hit the
+    // strict-network branch, not misblame `node_modules/.cache` writes.
+    let mut eperm_net = super::script_execution::PhaseObservation::default();
+    eperm_net.observe_line("Error: connect EPERM 198.51.100.10:443");
+    let eperm_warnings = super::collect_post_success_warnings(
+        &pkg,
+        "postinstall",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+        false,
+        &[],
+        &[],
+        &eperm_net,
+    );
+    assert_eq!(eperm_warnings.len(), 1);
+    assert!(
+        eperm_warnings[0]
+            .message
+            .contains("strict sandbox mode denied outbound network"),
+        "connect EPERM must blame strict outbound network denial, got: {:?}",
+        eperm_warnings[0]
+    );
+}
+
+#[test]
+fn strict_network_failure_includes_the_effective_sandbox_restriction() {
+    let project = tempfile::tempdir().unwrap();
+    let pkg = synthetic_scriptable("ffmpeg-static", false, true);
+    let mut obs = super::script_execution::PhaseObservation::default();
+    obs.observe_line("Error: getaddrinfo EAI_AGAIN github.com");
+
+    let (hints, _) = super::collect_failure_hints_and_warnings(
+        &pkg,
+        "install",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+        false,
+        &[],
+        &obs,
+    );
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.contains("Strict sandbox mode denied outbound network access")),
+        "expected strict network denial hint, got: {hints:?}"
+    );
+
+    // A plain script error with no network signal must NOT blame network denial.
+    let (plain_hints, _) = super::collect_failure_hints_and_warnings(
+        &pkg,
+        "install",
+        project.path(),
+        SandboxMode::Enforce,
+        &lpm_sandbox::SandboxPosture::Strict,
+        &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+        false,
+        &[],
+        &super::script_execution::PhaseObservation::default(),
+    );
+    assert!(
+        !plain_hints
+            .iter()
+            .any(|h| h.contains("denied outbound network")),
+        "plain exit without network error must not claim network denial: {plain_hints:?}"
+    );
+}
+
+#[test]
+fn degraded_network_containment_does_not_claim_network_denial() {
+    let project = tempfile::tempdir().unwrap();
+    let pkg = synthetic_scriptable("ffmpeg-static", false, true);
+    let mut obs = super::script_execution::PhaseObservation::default();
+    obs.observe_line("Error: getaddrinfo EAI_AGAIN github.com");
+
+    for (mode, posture) in [
+        (
+            SandboxMode::Enforce,
+            lpm_sandbox::SandboxPosture::Degraded {
+                kernel: "5.15.0".into(),
+                abi: "v1",
+                missing: "network-containment",
+            },
+        ),
+        (SandboxMode::LogOnly, lpm_sandbox::SandboxPosture::Strict),
+        (SandboxMode::Disabled, lpm_sandbox::SandboxPosture::Disabled),
+    ] {
+        let (hints, _) = super::collect_failure_hints_and_warnings(
+            &pkg,
+            "install",
+            project.path(),
+            mode,
+            &posture,
+            &lpm_sandbox::SandboxOptions::with_deny_outbound_network(true),
+            false,
+            &[],
+            &obs,
+        );
+        assert!(
+            !hints.iter().any(|h| h.contains("denied outbound network")),
+            "must never claim network denial in {mode:?}/{posture:?}: {hints:?}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_json_identifies_every_package_skipped_for_approval() {
+    let mut blocked = synthetic_scriptable("unapproved-tool", false, false);
+    blocked.store_path = PathBuf::from("/store/unapproved-tool");
+    let mut built = synthetic_scriptable("ready-tool", true, true);
+    built.store_path = PathBuf::from("/store/ready-tool");
+    let all = [blocked, built];
+
+    let skipped = super::collect_skipped_packages(
+        all.iter().map(|p| (p, ScriptPolicy::Deny)),
+        &[],
+        None,
+        false,
+        false,
+        true,
+    );
+    let json = rebuild_summary_envelope(
+        0,
+        &[],
+        &[],
+        &skipped,
+        &[],
+        false,
+        &BuildCacheMetrics::default(),
+    );
+    assert_eq!(json["skipped_count"], 2);
+    let rows = json["skipped"].as_array().unwrap();
+    assert!(rows.iter().any(|r| {
+        r["name"] == "unapproved-tool"
+            && r["version"] == "1.0.0"
+            && r["reason"] == "approval_required"
+    }));
+    assert!(rows.iter().any(|r| {
+        r["name"] == "ready-tool" && r["version"] == "1.0.0" && r["reason"] == "already_built"
+    }));
+}
+
+#[test]
+fn rebuild_dry_run_distinguishes_blocked_packages_from_already_built_packages() {
+    let mut pending = synthetic_scriptable("pending-trusted", false, true);
+    pending.store_path = PathBuf::from("/store/pending-trusted");
+    let mut blocked = synthetic_scriptable("blocked-dep", false, false);
+    blocked.store_path = PathBuf::from("/store/blocked-dep");
+    let mut built = synthetic_scriptable("already-built-dep", true, true);
+    built.store_path = PathBuf::from("/store/already-built-dep");
+
+    let all = [pending, blocked, built];
+    let to_build = vec![&all[0]];
+    let skipped = super::collect_skipped_packages(
+        all.iter().map(|p| (p, ScriptPolicy::Deny)),
+        &to_build,
+        None,
+        false,
+        false,
+        true,
+    );
+    let json = rebuild_dry_run_envelope(&to_build, &skipped, &[], &[], false);
+
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["count"], 1);
+    assert_eq!(json["skipped_count"], 2);
+    let skipped_rows = json["skipped"].as_array().unwrap();
+    assert!(
+        skipped_rows
+            .iter()
+            .any(|r| { r["name"] == "blocked-dep" && r["reason"] == "approval_required" })
+    );
+    assert!(
+        skipped_rows
+            .iter()
+            .any(|r| { r["name"] == "already-built-dep" && r["reason"] == "already_built" })
+    );
+
+    // When scoped to explicit targeted paths, unrelated packages are excluded from skipped[].
+    let targeted: std::collections::HashSet<&Path> =
+        std::collections::HashSet::from([all[2].store_path.as_path()]);
+    let scoped = super::collect_skipped_packages(
+        all.iter().map(|p| (p, ScriptPolicy::Deny)),
+        &to_build,
+        Some(&targeted),
+        false,
+        false,
+        false,
+    );
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].name, "already-built-dep");
+}
+
+#[cfg(unix)]
+#[test]
+fn volta_home_env_pointing_to_default_dot_volta_is_accepted_and_project_volta_is_rejected() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let default_volta = home.join(".volta");
+    let volta_bin = default_volta.join("bin");
+    std::fs::create_dir_all(&volta_bin).unwrap();
+    std::fs::create_dir_all(default_volta.join("tools/user")).unwrap();
+    std::fs::create_dir_all(default_volta.join("tools/image")).unwrap();
+    std::fs::create_dir_all(default_volta.join("tools/inventory")).unwrap();
+    std::fs::write(default_volta.join("hooks.json"), "{}").unwrap();
+    let shim = volta_bin.join("volta-shim");
+    std::fs::write(&shim, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let node_link = volta_bin.join("node");
+    std::os::unix::fs::symlink(&shim, &node_link).unwrap();
+
+    // Standard `VOLTA_HOME="$HOME/.volta"` must be accepted and grant only narrow subdirs.
+    let resolved = super::resolve_selected_lifecycle_runtime(
+        volta_bin.as_os_str(),
+        &[],
+        &home,
+        &project,
+        Some(&default_volta),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.volta_home.as_deref(),
+        Some(default_volta.as_path())
+    );
+    assert!(resolved.read_roots.contains(&default_volta.join("bin")));
+    assert!(
+        resolved
+            .read_roots
+            .contains(&default_volta.join("tools/user"))
+    );
+    assert!(
+        resolved
+            .read_roots
+            .contains(&default_volta.join("tools/image"))
+    );
+    assert!(
+        resolved
+            .read_roots
+            .contains(&default_volta.join("tools/inventory"))
+    );
+    assert!(
+        resolved
+            .read_roots
+            .contains(&default_volta.join("hooks.json"))
+    );
+    assert!(
+        !resolved.read_roots.contains(&default_volta),
+        "must never grant ~/.volta wholesale"
+    );
+
+    // Project-local `<project>/.volta` must be rejected even without `VOLTA_HOME` env.
+    let proj_volta = project.join(".volta");
+    let proj_volta_bin = proj_volta.join("bin");
+    std::fs::create_dir_all(&proj_volta_bin).unwrap();
+    std::fs::create_dir_all(proj_volta.join("tools/image")).unwrap();
+    let proj_shim = proj_volta_bin.join("volta-shim");
+    std::fs::write(&proj_shim, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    std::fs::set_permissions(&proj_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&proj_shim, proj_volta_bin.join("node")).unwrap();
+
+    let proj_resolved = super::resolve_selected_lifecycle_runtime(
+        proj_volta_bin.as_os_str(),
+        &[],
+        &home,
+        &project,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        proj_resolved.volta_home, None,
+        "<project>/.volta must never be accepted as VOLTA_HOME"
+    );
+    assert!(
+        !proj_resolved
+            .read_roots
+            .iter()
+            .any(|p| p.starts_with(&project)),
+        "must never grant read roots under project_dir: {:?}",
+        proj_resolved.read_roots
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ambient_path_skips_symlink_loop_node_entry_and_finds_later_runtime() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let bad_dir = temp.path().join("bad-bin");
+    let good_prefix = temp.path().join("good-node");
+    let good_bin = good_prefix.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::create_dir_all(&good_bin).unwrap();
+    std::fs::create_dir_all(good_prefix.join("lib/node_modules")).unwrap();
+
+    // Self-referential symlink (`ELOOP`) in early PATH dir must be skipped.
+    std::os::unix::fs::symlink(bad_dir.join("node"), bad_dir.join("node")).unwrap();
+    let good_node = good_bin.join("node");
+    std::fs::write(&good_node, "#!/bin/sh\necho v22.14.0\n").unwrap();
+    std::fs::set_permissions(&good_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let joined = std::env::join_paths([&bad_dir, &good_bin]).unwrap();
+    let resolved =
+        super::resolve_selected_lifecycle_runtime(&joined, &[], &home, &project, None).unwrap();
+    assert_eq!(
+        resolved.selected_node,
+        Some(good_node.canonicalize().unwrap())
+    );
+    assert_eq!(resolved.invocation_path, Some(good_node));
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_active_node_version_uses_invocation_path_for_shims_and_bounds_stalls() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shims");
+    std::fs::create_dir_all(&shim_bin).unwrap();
+    // Shim checks `basename "$0"` == `node` (as volta-shim / mise shims do).
+    let shim = shim_bin.join("volta-shim");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nif [ \"$(basename \"$0\")\" = \"node\" ]; then echo v22.15.1; else exit 1; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let node_link = shim_bin.join("node");
+    std::os::unix::fs::symlink(&shim, &node_link).unwrap();
+
+    let env = super::sandbox_env::build_sanitized_env();
+    let version = super::probe_active_node_version(Some(&node_link), &env);
+    assert_eq!(version.as_deref(), Some("22.15.1"));
+}
+
+#[test]
+fn optional_rebuild_cascade_matches_name_and_version_and_propagates_through_scriptless_intermediates()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let parent_dir = temp.path().join("opt-parent");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::write(
+        parent_dir.join("package.json"),
+        r#"{"name":"opt-parent","version":"1.0.0","optionalDependencies":{"bad-opt":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    // 1. Legacy v14 lockfile without optional-dependencies metadata must read
+    //    on-disk package.json and preserve opt-parent when bad-opt is optional.
+    let mut legacy_lock = lpm_lockfile::Lockfile::new();
+    legacy_lock.metadata.lockfile_version = 14;
+    legacy_lock.packages = vec![
+        lpm_lockfile::LockedPackage {
+            name: "opt-parent".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            dependencies: vec!["bad-opt@1.0.0".into()],
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            name: "bad-opt".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            ..Default::default()
+        },
+    ];
+    let failed_ids = HashSet::new();
+    let failed_coords = HashSet::from([("bad-opt".to_string(), "1.0.0".to_string())]);
+    assert!(
+        super::locked_pkg_failed_required_dep(
+            &legacy_lock.packages[0],
+            legacy_lock.metadata.lockfile_version,
+            Some(&parent_dir),
+            &failed_ids,
+            &failed_coords,
+        )
+        .is_none(),
+        "v14 lockfile must consult package.json optionalDependencies and preserve opt-parent"
+    );
+    assert!(
+        super::locked_pkg_failed_required_dep(
+            &legacy_lock.packages[0],
+            legacy_lock.metadata.lockfile_version,
+            None,
+            &failed_ids,
+            &failed_coords,
+        )
+        .is_none(),
+        "v14 lockfile with unavailable package.json must fall back conservatively to not cascading"
+    );
+
+    // 2. Legacy `dependencies` entries must parse `<local>@<version>`, apply aliases,
+    //    and require BOTH target name and version to match.
+    let mut v15_lock = lpm_lockfile::Lockfile::new();
+    v15_lock.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+    v15_lock.packages = vec![
+        lpm_lockfile::LockedPackage {
+            name: "opt-grandparent".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            dependencies: vec!["mid-alias@1.0.0".into()],
+            alias_dependencies: vec![["mid-alias".into(), "opt-mid".into()]],
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            name: "opt-mid".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            dependencies: vec!["@scope/opt-child@1.0.0".into()],
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            name: "@scope/opt-child".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            ..Default::default()
+        },
+        lpm_lockfile::LockedPackage {
+            name: "opt-other-version-consumer".into(),
+            version: "1.0.0".into(),
+            optional: true,
+            dependencies: vec!["@scope/opt-child@2.0.0".into()],
+            ..Default::default()
+        },
+    ];
+    let mut closure_ids = HashSet::new();
+    let mut closure_coords = HashSet::from([("@scope/opt-child".to_string(), "1.0.0".to_string())]);
+    super::expand_failed_optional_closure_in_lockfile(
+        &v15_lock,
+        |_| None,
+        &mut closure_ids,
+        &mut closure_coords,
+    );
+    assert!(
+        closure_coords.contains(&("opt-mid".to_string(), "1.0.0".to_string())),
+        "scriptless optional intermediate opt-mid must enter failed closure"
+    );
+    assert!(
+        closure_coords.contains(&("opt-grandparent".to_string(), "1.0.0".to_string())),
+        "aliased opt-grandparent must enter failed closure transitively"
+    );
+    assert!(
+        !closure_coords.contains(&(
+            "opt-other-version-consumer".to_string(),
+            "1.0.0".to_string()
+        )),
+        "consumer depending on a different version (@scope/opt-child@2.0.0) must not be cascaded"
     );
 }

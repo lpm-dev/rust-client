@@ -75,9 +75,10 @@ use crate::{
 mod bin_shims;
 pub use bin_shims::{
     LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
-    WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
-    link_workspace_member_bins_with, relink_workspace_member_bins_from_record,
-    workspace_member_bin_shims_intact, workspace_member_bins_ready, workspace_member_bins_recorded,
+    WorkspaceMemberBinSource, bin_shim_points_into_any_dir, create_lifecycle_bin_links,
+    link_workspace_member_bins, link_workspace_member_bins_with, reconcile_rebuilt_package_bins,
+    relink_workspace_member_bins_from_record, workspace_member_bin_shims_intact,
+    workspace_member_bins_ready, workspace_member_bins_recorded,
 };
 mod compat_island;
 pub mod flat_hoist;
@@ -109,7 +110,7 @@ pub use self::project_store::{
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
-    restore_pristine_project_package_dir,
+    restore_pristine_project_package_dir, scan_shared_workspace_ownership,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -762,6 +763,28 @@ pub fn finalize_existing_link_entries_with_authoritative_peer_context_and_compat
         compatibility_bin_names,
     )?;
     finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
+}
+
+/// Reconciles the standalone hidden fallback directory
+/// (`<project>/node_modules/.lpm/node_modules/`) over `kept_targets` using the
+/// existing `plan.key_map`, without changing any surviving target's `GraphKey`
+/// or touching shared workspace stores.
+pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
+    plan: &LinkPlanV2,
+    kept_targets: &[Arc<V2Target>],
+) -> Result<usize, LpmError> {
+    if plan.is_shared_workspace_store {
+        return Ok(0);
+    }
+    project_store::reconcile_hidden_fallback_node_modules(
+        &plan.virtual_store_root,
+        kept_targets,
+        &plan.key_map,
+        plan.linker_mode,
+        plan.strict_hoist,
+        true,
+        None,
+    )
 }
 
 pub fn finalize_existing_link_entries_with_plan(

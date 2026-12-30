@@ -43,6 +43,8 @@ mod ports;
 mod publish;
 #[path = "../rebuild.rs"]
 mod rebuild;
+#[path = "../rebuild_sandbox.rs"]
+mod rebuild_sandbox;
 #[path = "../sandbox_filesystem_denial.rs"]
 mod sandbox_filesystem_denial;
 #[path = "../sandbox_network_denial.rs"]

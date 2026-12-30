@@ -237,6 +237,7 @@ impl PreparedPackageScripts {
         extra_write_dirs: &[PathBuf],
         extra_secret_read_allow: &[PathBuf],
         managed_runtime_read_roots: &[PathBuf],
+        active_node_version: Option<&str>,
         store_root: &Path,
         home_dir: &Path,
         tmpdir: &Path,
@@ -246,6 +247,20 @@ impl PreparedPackageScripts {
 
         #[cfg(target_os = "macos")]
         lpm_common::platform::macos_seed_xcrun_cache(tmpdir);
+        // Only isolate npm configuration files when sandboxing is active;
+        // `--no-sandbox` intentionally preserves host `~/.npmrc` settings.
+        let isolated_npm_configs = if matches!(sandbox_mode, SandboxMode::Disabled) {
+            None
+        } else {
+            Some(prepare_isolated_npm_configs(tmpdir)?)
+        };
+        let selected_headers_dir = sandboxed_headers_dir(
+            sandbox_mode,
+            sandbox_options,
+            home_dir,
+            env,
+            active_node_version,
+        );
         let base_envs: HashMap<_, _> = build_lifecycle_environment(
             env,
             project_dir,
@@ -253,7 +268,8 @@ impl PreparedPackageScripts {
             Some(&tools.bin_dir),
             tools.project_bins,
             tools.node_gyp.as_ref(),
-            sandboxed_headers_dir(sandbox_mode, sandbox_options, home_dir).as_deref(),
+            selected_headers_dir.as_deref(),
+            isolated_npm_configs.as_ref(),
         )
         .into_iter()
         .collect();
@@ -354,6 +370,12 @@ impl PreparedPackageScripts {
             }
         }
         dependency_read_dirs.extend(managed_runtime_read_roots.iter().cloned());
+        if sandbox_options.deny_outbound_network
+            && let Some(headers_dir) = &selected_headers_dir
+            && headers_root_has_no_symlinks(headers_dir, home_dir, env)
+        {
+            dependency_read_dirs.push(headers_dir.clone());
+        }
 
         let spec = SandboxSpec {
             package_dir: package_dir.to_path_buf(),
@@ -405,7 +427,7 @@ impl PreparedPackageScripts {
         timeout: &Duration,
         cancelled: &AtomicBool,
         json_output: bool,
-    ) -> Result<(), PhaseFailure> {
+    ) -> Result<PhaseObservation, PhaseFailure> {
         if cancelled.load(Ordering::Acquire) {
             return Err(PhaseFailure::interrupted());
         }
@@ -430,7 +452,7 @@ impl PreparedPackageScripts {
         let output_readers = spawn_sanitized_output_readers(&mut child, json_output);
 
         let output = wait_with_timeout_or_cancel(child, timeout, cancelled, INTERRUPTED);
-        output_readers.finish_and_join();
+        let observation = output_readers.finish_and_join();
 
         match output {
             Ok(status) => {
@@ -440,35 +462,198 @@ impl PreparedPackageScripts {
                 if status.success() {
                     let elapsed = start.elapsed();
                     tracing::debug!("script completed in {:.1}s", elapsed.as_secs_f64());
-                    Ok(())
+                    Ok(observation)
                 } else {
-                    Err(PhaseFailure::exited(status.code()))
+                    Err(PhaseFailure::exited(status.code(), observation))
                 }
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(PhaseFailure::other(e, observation)),
         }
     }
 }
 
 const INTERRUPTED: &str = "Lifecycle script interrupted";
 
+/// Bounded diagnostic signals observed from sanitized child stdout/stderr.
+/// Never used to grant authorization or determine build-cache validity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PhaseObservation {
+    pub(super) saw_eacces_or_eperm: bool,
+    pub(super) saw_prisma_schema_denied: bool,
+    pub(super) saw_git_hook_unavailable: bool,
+    pub(super) saw_node_modules_bin_denied: bool,
+    pub(super) saw_node_modules_cache_denied: bool,
+    pub(super) saw_mongodb_binary_failed: bool,
+    pub(super) saw_bun_unsupported_pm: bool,
+    pub(super) saw_opencode_install_failed: bool,
+    pub(super) saw_home_state_denied: bool,
+    pub(super) saw_network_error: bool,
+    pub(super) saw_node_gyp_headers_error: bool,
+}
+
+impl PhaseObservation {
+    pub(super) fn observe_line(&mut self, line: &str) {
+        let lower = line.to_ascii_lowercase();
+        let is_perm_denied = lower.contains("eacces")
+            || lower.contains("eperm")
+            || lower.contains("permission denied")
+            || lower.contains("operation not permitted");
+        if is_perm_denied {
+            self.saw_eacces_or_eperm = true;
+        }
+        if is_perm_denied && lower.contains("schema.prisma") {
+            self.saw_prisma_schema_denied = true;
+        }
+        if lower.contains("not a git repository")
+            || lower.contains("can't find .git")
+            || lower.contains("cannot find .git")
+            || lower.contains("skipping git hooks")
+            || lower.contains("git directory not found")
+            || (is_perm_denied && lower.contains(".git"))
+        {
+            self.saw_git_hook_unavailable = true;
+        }
+        if is_perm_denied
+            && (lower.contains("node_modules/.bin") || lower.contains("node_modules\\.bin"))
+        {
+            self.saw_node_modules_bin_denied = true;
+        }
+        if is_perm_denied
+            && (lower.contains("node_modules/.cache") || lower.contains("node_modules\\.cache"))
+        {
+            self.saw_node_modules_cache_denied = true;
+        }
+        if lower.contains("mongodb-memory-server")
+            && (lower.contains("failed to find")
+                || lower.contains("failed to download")
+                || lower.contains("unable to download")
+                || is_perm_denied)
+        {
+            self.saw_mongodb_binary_failed = true;
+        }
+        if lower.contains("doesn't seem to support bun") {
+            self.saw_bun_unsupported_pm = true;
+        }
+        if lower.contains("failed to install the right opencode") {
+            self.saw_opencode_install_failed = true;
+        }
+        if is_perm_denied
+            && (lower.contains("/.local")
+                || lower.contains("/.config")
+                || lower.contains("\\.local")
+                || lower.contains("\\.config"))
+        {
+            self.saw_home_state_denied = true;
+        }
+        if lower.contains("eai_again")
+            || lower.contains("enotfound")
+            || lower.contains("econnrefused")
+            || lower.contains("enetunreach")
+            || lower.contains("ehostunreach")
+            || lower.contains("etimedout")
+            || lower.contains("fetch failed")
+            || lower.contains("getaddrinfo")
+            || lower.contains("unable to download")
+            || lower.contains("failed to download")
+            || lower.contains("download failed")
+            || lower.contains("connect eacces")
+            || lower.contains("connect eperm")
+            || lower.contains("socket hang up")
+        {
+            self.saw_network_error = true;
+        }
+        if (lower.contains("node-gyp") || lower.contains("gyp err!"))
+            && (lower.contains("installversion")
+                || lower.contains("node-gyp")
+                    && (is_perm_denied || lower.contains("headers") || lower.contains("download")))
+        {
+            self.saw_node_gyp_headers_error = true;
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.saw_eacces_or_eperm |= other.saw_eacces_or_eperm;
+        self.saw_prisma_schema_denied |= other.saw_prisma_schema_denied;
+        self.saw_git_hook_unavailable |= other.saw_git_hook_unavailable;
+        self.saw_node_modules_bin_denied |= other.saw_node_modules_bin_denied;
+        self.saw_node_modules_cache_denied |= other.saw_node_modules_cache_denied;
+        self.saw_mongodb_binary_failed |= other.saw_mongodb_binary_failed;
+        self.saw_bun_unsupported_pm |= other.saw_bun_unsupported_pm;
+        self.saw_opencode_install_failed |= other.saw_opencode_install_failed;
+        self.saw_home_state_denied |= other.saw_home_state_denied;
+        self.saw_network_error |= other.saw_network_error;
+        self.saw_node_gyp_headers_error |= other.saw_node_gyp_headers_error;
+    }
+}
+
+/// Bounded streaming line scanner that feeds [`PhaseObservation`] without
+/// retaining child output history.
+#[derive(Default)]
+struct BoundedLineScanner {
+    line: String,
+    observation: PhaseObservation,
+}
+
+impl BoundedLineScanner {
+    const MAX_LINE_BYTES: usize = 512;
+
+    fn push_str(&mut self, chunk: &str) {
+        for ch in chunk.chars() {
+            if ch == '\n' || ch == '\r' {
+                if !self.line.is_empty() {
+                    self.observation.observe_line(&self.line);
+                    self.line.clear();
+                }
+            } else if self.line.len() + ch.len_utf8() <= Self::MAX_LINE_BYTES {
+                self.line.push(ch);
+            }
+        }
+    }
+
+    fn finish(mut self) -> PhaseObservation {
+        if !self.line.is_empty() {
+            self.observation.observe_line(&self.line);
+            self.line.clear();
+        }
+        self.observation
+    }
+}
+
 /// Why a lifecycle script phase failed.
 #[derive(Debug)]
 pub(super) struct PhaseFailure {
     reason: String,
     exit_code: Option<i32>,
+    is_child_exit: bool,
+    observation: PhaseObservation,
 }
 
 impl PhaseFailure {
     pub(super) fn interrupted() -> Self {
-        INTERRUPTED.to_owned().into()
+        Self {
+            reason: INTERRUPTED.to_owned(),
+            exit_code: None,
+            is_child_exit: false,
+            observation: PhaseObservation::default(),
+        }
     }
 
     /// A script that ended with `code`, `None` when a signal stopped it.
-    fn exited(code: Option<i32>) -> Self {
+    pub(super) fn exited(code: Option<i32>, observation: PhaseObservation) -> Self {
         Self {
             reason: format!("exit code {}", code.unwrap_or(-1)),
             exit_code: code,
+            is_child_exit: true,
+            observation,
+        }
+    }
+
+    fn other(reason: String, observation: PhaseObservation) -> Self {
+        Self {
+            reason,
+            exit_code: None,
+            is_child_exit: false,
+            observation,
         }
     }
 
@@ -484,6 +669,17 @@ impl PhaseFailure {
     pub(super) fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
+
+    /// True only when the child process actually started and exited normally
+    /// with a non-zero exit code (not a signal death, sandbox init failure,
+    /// timeout, or Ctrl-C interrupt).
+    pub(super) fn is_child_exit(&self) -> bool {
+        self.is_child_exit && self.exit_code.is_some()
+    }
+
+    pub(super) fn observation(&self) -> &PhaseObservation {
+        &self.observation
+    }
 }
 
 impl From<String> for PhaseFailure {
@@ -491,6 +687,8 @@ impl From<String> for PhaseFailure {
         Self {
             reason,
             exit_code: None,
+            is_child_exit: false,
+            observation: PhaseObservation::default(),
         }
     }
 }
@@ -536,12 +734,15 @@ pub(super) fn execute_script(
         extra_write_dirs,
         extra_secret_read_allow,
         &[],
+        None,
         store_root,
         home_dir,
         tmpdir,
         policy_project_dir,
     )?;
-    prepared.execute_phase(cmd, phase, timeout, cancelled, json_output)
+    prepared
+        .execute_phase(cmd, phase, timeout, cancelled, json_output)
+        .map(|_| ())
 }
 
 /// Settings that keep a package manager started by a dependency's
@@ -568,21 +769,286 @@ pub const NPM_CONFIG_NODE_GYP: &str = "npm_config_node_gyp";
 /// first. A caller that set either keeps its choice.
 const NODE_GYP_HEADERS_DIR: [&str; 2] = ["npm_config_devdir", "npm_package_config_node_gyp_devdir"];
 
-/// Where a script that runs in the sandbox is told to keep the Node
-/// headers node-gyp downloads. node-gyp's own choice on macOS and Windows
-/// is a per-user cache folder the sandbox doesn't let a script write;
-/// `~/.node-gyp` is one it does. A script without the network downloads
-/// nothing and one outside the sandbox can write node-gyp's folder, so
-/// both keep it, with the headers it may already hold.
+/// Distinct empty npm userconfig and globalconfig files created inside the
+/// private per-package scratch directory so nested `npm`/`npx` calls neither
+/// read host configuration nor abort on double-loading `/dev/null`.
+#[derive(Debug, Clone)]
+pub(super) struct IsolatedNpmConfigs {
+    pub(super) userconfig: PathBuf,
+    pub(super) globalconfig: PathBuf,
+}
+
+pub(super) fn prepare_isolated_npm_configs(tmpdir: &Path) -> Result<IsolatedNpmConfigs, String> {
+    let userconfig = tmpdir.join(".lpm-npm-userconfig");
+    let globalconfig = tmpdir.join(".lpm-npm-globalconfig");
+    for path in [&userconfig, &globalconfig] {
+        create_empty_regular_config_file(path)?;
+    }
+    Ok(IsolatedNpmConfigs {
+        userconfig,
+        globalconfig,
+    })
+}
+
+fn create_empty_regular_config_file(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "refusing to use non-regular isolated npm config path {}",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|error| {
+        format!(
+            "failed to prepare isolated npm config {}: {error}",
+            path.display()
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "failed to verify isolated npm config {}: {error}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "isolated npm config {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Ordered candidate roots where `node-gyp` caches Node headers on this
+/// platform. Shared by strict sandbox header selection, sandbox read rules,
+/// and build-cache fingerprinting so all three stay in sync.
+pub(super) fn node_gyp_header_candidate_roots(
+    home_dir: &Path,
+    env: &super::sandbox_env::ChildEnvironment,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(3);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = find_env_case_insensitive(env, "XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            roots.push(xdg.join("node-gyp"));
+        }
+        roots.push(home_dir.join(".cache").join("node-gyp"));
+        roots.push(home_dir.join(".node-gyp"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        roots.push(home_dir.join("Library").join("Caches").join("node-gyp"));
+        roots.push(home_dir.join(".node-gyp"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = find_env_case_insensitive(env, "LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            roots.push(local.join("node-gyp").join("Cache"));
+        }
+        roots.push(
+            home_dir
+                .join("AppData")
+                .join("Local")
+                .join("node-gyp")
+                .join("Cache"),
+        );
+        roots.push(home_dir.join(".node-gyp"));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = env;
+        roots.push(home_dir.join(".node-gyp"));
+    }
+    let mut deduped = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !deduped.contains(&root) {
+            deduped.push(root);
+        }
+    }
+    deduped
+}
+
+fn headers_version_dir_is_usable(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+        return false;
+    }
+    let install_ver = dir.join("installVersion");
+    let header_file = dir.join("include").join("node").join("node_version.h");
+    let is_real_file = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.is_file() && !lpm_common::is_symlink_or_junction(&m))
+    };
+    is_real_file(&install_ver) || is_real_file(&header_file)
+}
+
+fn dir_has_cached_node_gyp_headers_for_version(root: &Path, node_version: &str) -> bool {
+    let clean = node_version.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() || clean.contains(['/', '\\']) || clean.contains("..") {
+        return false;
+    }
+    headers_version_dir_is_usable(&root.join(clean))
+}
+
+fn dir_has_cached_node_gyp_headers(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            && headers_version_dir_is_usable(&entry.path())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects any candidate `node-gyp` header root that is itself a symlink,
+/// contains parent traversal (`..`), traverses a symlink component under its
+/// home/cache base, has a symlinked cache base (`XDG_CACHE_HOME` /
+/// `LOCALAPPDATA`), or does not reside under any verified base directory.
+pub(super) fn headers_root_has_no_symlinks(
+    root: &Path,
+    home_dir: &Path,
+    env: &super::sandbox_env::ChildEnvironment,
+) -> bool {
+    if root
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if !root_meta.is_dir() || lpm_common::is_symlink_or_junction(&root_meta) {
+        return false;
+    }
+
+    let canon_home = home_dir.canonicalize().ok();
+    if let Some(canon_home) = canon_home.as_deref()
+        && let Ok(rel) = root
+            .strip_prefix(home_dir)
+            .or_else(|_| root.strip_prefix(canon_home))
+    {
+        let mut cursor = canon_home.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+                return false;
+            };
+            if lpm_common::is_symlink_or_junction(&meta) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for key in ["XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        let Some(val) = find_env_case_insensitive(env, key) else {
+            continue;
+        };
+        let base = PathBuf::from(val);
+        if !base.is_absolute()
+            || base
+                .components()
+                .any(|comp| matches!(comp, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(rel) = root.strip_prefix(&base) else {
+            continue;
+        };
+        let Ok(base_meta) = std::fs::symlink_metadata(&base) else {
+            return false;
+        };
+        if !base_meta.is_dir() || lpm_common::is_symlink_or_junction(&base_meta) {
+            return false;
+        }
+        if let Some(canon_home) = canon_home.as_deref()
+            && let Ok(base_rel) = base
+                .strip_prefix(home_dir)
+                .or_else(|_| base.strip_prefix(canon_home))
+        {
+            let mut cursor = canon_home.to_path_buf();
+            for comp in base_rel.components() {
+                cursor.push(comp);
+                let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+                    return false;
+                };
+                if lpm_common::is_symlink_or_junction(&meta) {
+                    return false;
+                }
+            }
+        }
+        let mut cursor = base;
+        for comp in rel.components() {
+            cursor.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+                return false;
+            };
+            if lpm_common::is_symlink_or_junction(&meta) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Where a script that runs in the sandbox is told to look for or store
+/// `node-gyp` Node headers. Under strict mode (`deny_outbound_network`),
+/// prefers the first symlink-free platform cache root holding headers for the
+/// active Node version, falling back to any usable cached version before
+/// returning `None`. Under default enforcing mode on macOS/Windows, redirects
+/// downloads to `~/.node-gyp`.
 pub(super) fn sandboxed_headers_dir(
     sandbox_mode: SandboxMode,
     sandbox_options: &lpm_sandbox::SandboxOptions,
     home_dir: &Path,
+    env: &super::sandbox_env::ChildEnvironment,
+    active_node_version: Option<&str>,
 ) -> Option<PathBuf> {
-    (matches!(sandbox_mode, SandboxMode::Enforce)
-        && !sandbox_options.deny_outbound_network
-        && cfg!(any(target_os = "macos", windows)))
-    .then(|| home_dir.join(".node-gyp"))
+    if !matches!(sandbox_mode, SandboxMode::Enforce) {
+        return None;
+    }
+    if sandbox_options.deny_outbound_network {
+        let candidates: Vec<PathBuf> = node_gyp_header_candidate_roots(home_dir, env)
+            .into_iter()
+            .filter(|root| headers_root_has_no_symlinks(root, home_dir, env))
+            .collect();
+        if let Some(version) = active_node_version
+            && let Some(matched) = candidates
+                .iter()
+                .find(|root| dir_has_cached_node_gyp_headers_for_version(root, version))
+        {
+            return Some(matched.clone());
+        }
+        return candidates
+            .into_iter()
+            .find(|root| dir_has_cached_node_gyp_headers(root));
+    }
+    cfg!(any(target_os = "macos", windows)).then(|| home_dir.join(".node-gyp"))
 }
 
 /// Makes cmd.exe leave the current directory, which is the package's, out of
@@ -597,6 +1063,7 @@ const NO_CURRENT_DIRECTORY_SEARCH: (&str, &str) = ("NoDefaultCurrentDirectoryInE
 ///
 /// npm's own `node-gyp`, when offered, follows every command a package
 /// supplies and precedes the caller's entries, as npm orders it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_lifecycle_environment(
     env: &super::sandbox_env::ChildEnvironment,
     project_dir: &Path,
@@ -605,6 +1072,7 @@ pub(super) fn build_lifecycle_environment(
     project_bins: bool,
     node_gyp: Option<&super::lifecycle_tools::OfferedNodeGyp>,
     headers_dir: Option<&Path>,
+    isolated_npm_configs: Option<&IsolatedNpmConfigs>,
 ) -> Vec<(OsString, OsString)> {
     let parent_path = inherited_path(find_env_case_insensitive(env, "PATH"));
     let separator = if cfg!(windows) { ";" } else { ":" };
@@ -643,6 +1111,9 @@ pub(super) fn build_lifecycle_environment(
                     && !k.eq_ignore_ascii_case("TMPDIR")
                     && !k.eq_ignore_ascii_case("TMP")
                     && !k.eq_ignore_ascii_case("TEMP")
+                    && (isolated_npm_configs.is_none()
+                        || (!k.eq_ignore_ascii_case("NPM_CONFIG_USERCONFIG")
+                            && !k.eq_ignore_ascii_case("NPM_CONFIG_GLOBALCONFIG")))
                     && !NESTED_INSTALL_SCRIPT_GUARD
                         .iter()
                         .any(|(name, _)| k.eq_ignore_ascii_case(name))
@@ -671,6 +1142,16 @@ pub(super) fn build_lifecycle_environment(
     envs.push(("TMPDIR".into(), tmp.to_owned()));
     envs.push(("TMP".into(), tmp.to_owned()));
     envs.push(("TEMP".into(), tmp.to_owned()));
+    if let Some(configs) = isolated_npm_configs {
+        envs.push((
+            "NPM_CONFIG_USERCONFIG".into(),
+            configs.userconfig.as_os_str().to_owned(),
+        ));
+        envs.push((
+            "NPM_CONFIG_GLOBALCONFIG".into(),
+            configs.globalconfig.as_os_str().to_owned(),
+        ));
+    }
     envs.extend(xcrun_cache_variable(tmpdir));
     envs.extend(
         NESTED_INSTALL_SCRIPT_GUARD
@@ -1012,20 +1493,26 @@ fn validate_retained_lifecycle_directory(
 }
 
 struct OutputReaders {
-    stdout: Option<JoinHandle<()>>,
-    stderr: Option<JoinHandle<()>>,
+    stdout: Option<JoinHandle<PhaseObservation>>,
+    stderr: Option<JoinHandle<PhaseObservation>>,
     process_finished: Arc<AtomicBool>,
 }
 
 impl OutputReaders {
-    fn finish_and_join(self) {
+    fn finish_and_join(self) -> PhaseObservation {
         self.process_finished.store(true, Ordering::Release);
-        if let Some(handle) = self.stdout {
-            let _ = handle.join();
+        let mut combined = PhaseObservation::default();
+        if let Some(handle) = self.stdout
+            && let Ok(obs) = handle.join()
+        {
+            combined.merge(&obs);
         }
-        if let Some(handle) = self.stderr {
-            let _ = handle.join();
+        if let Some(handle) = self.stderr
+            && let Ok(obs) = handle.join()
+        {
+            combined.merge(&obs);
         }
+        combined
     }
 }
 
@@ -1148,13 +1635,18 @@ fn publish_script_failure(
 }
 
 #[cfg(unix)]
-fn copy_sanitized_output<R, W>(mut reader: R, mut writer: W, process_finished: &AtomicBool)
+fn copy_sanitized_output<R, W>(
+    mut reader: R,
+    mut writer: W,
+    process_finished: &AtomicBool,
+) -> PhaseObservation
 where
     R: Read + std::os::fd::AsRawFd,
     W: Write,
 {
     let mut buf = [0_u8; 8192];
     let mut post_finish_bytes = 0_usize;
+    let mut scanner = BoundedLineScanner::default();
     loop {
         if !wait_for_unix_output(reader.as_raw_fd(), process_finished) {
             break;
@@ -1166,6 +1658,7 @@ where
         };
         let lossy = String::from_utf8_lossy(&buf[..read]);
         let safe = sanitize_terminal_multiline(&lossy);
+        scanner.push_str(&safe);
         if writer.write_all(safe.as_bytes()).is_err() {
             break;
         }
@@ -1179,6 +1672,7 @@ where
             }
         }
     }
+    scanner.finish()
 }
 
 #[cfg(unix)]
@@ -1219,13 +1713,18 @@ fn look_at_unix_output(fd: std::os::fd::RawFd, may_wait: bool) -> std::io::Resul
 }
 
 #[cfg(windows)]
-fn copy_sanitized_output<R, W>(mut reader: R, mut writer: W, process_finished: &AtomicBool)
+fn copy_sanitized_output<R, W>(
+    mut reader: R,
+    mut writer: W,
+    process_finished: &AtomicBool,
+) -> PhaseObservation
 where
     R: Read + std::os::windows::io::AsRawHandle,
     W: Write,
 {
     let mut buf = [0_u8; 8192];
     let mut post_finish_bytes = 0_usize;
+    let mut scanner = BoundedLineScanner::default();
     loop {
         if !wait_for_windows_output(reader.as_raw_handle(), process_finished) {
             break;
@@ -1237,6 +1736,7 @@ where
         };
         let lossy = String::from_utf8_lossy(&buf[..read]);
         let safe = sanitize_terminal_multiline(&lossy);
+        scanner.push_str(&safe);
         if writer.write_all(safe.as_bytes()).is_err() {
             break;
         }
@@ -1250,6 +1750,7 @@ where
             }
         }
     }
+    scanner.finish()
 }
 
 #[cfg(windows)]
@@ -1296,7 +1797,11 @@ fn look_at_windows_output(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn copy_sanitized_output<R, W>(reader: R, writer: W, process_finished: &AtomicBool)
+fn copy_sanitized_output<R, W>(
+    reader: R,
+    writer: W,
+    process_finished: &AtomicBool,
+) -> PhaseObservation
 where
     R: Read,
     W: Write,
@@ -1314,12 +1819,14 @@ fn copy_sanitized_output_by_reading<R, W>(
     mut reader: R,
     mut writer: W,
     process_finished: &AtomicBool,
-) where
+) -> PhaseObservation
+where
     R: Read,
     W: Write,
 {
     let mut buf = [0_u8; 8192];
     let mut post_finish_bytes = 0_usize;
+    let mut scanner = BoundedLineScanner::default();
     loop {
         let read = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -1328,6 +1835,7 @@ fn copy_sanitized_output_by_reading<R, W>(
         };
         let lossy = String::from_utf8_lossy(&buf[..read]);
         let safe = sanitize_terminal_multiline(&lossy);
+        scanner.push_str(&safe);
         if writer.write_all(safe.as_bytes()).is_err() {
             break;
         }
@@ -1341,6 +1849,7 @@ fn copy_sanitized_output_by_reading<R, W>(
             }
         }
     }
+    scanner.finish()
 }
 
 #[cfg(all(test, unix))]
@@ -2091,6 +2600,73 @@ mod lifecycle_developer_dir_tests {
         assert_eq!(
             lifecycle_sandbox_options(&options, std::iter::empty()).apple_developer_dir,
             Some(chosen)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headers_root_has_no_symlinks_rejects_symlinked_cache_base_parent_traversal_and_unmatched_root()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let real_cache = temp.path().join("real-cache");
+        let symlink_cache = temp.path().join("link-cache");
+        let real_headers = real_cache.join("node-gyp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&real_headers).unwrap();
+        std::os::unix::fs::symlink(&real_cache, &symlink_cache).unwrap();
+
+        let mut env = super::super::sandbox_env::ChildEnvironment::new();
+        env.insert("XDG_CACHE_HOME".into(), symlink_cache.as_os_str().into());
+        assert!(
+            !super::headers_root_has_no_symlinks(&symlink_cache.join("node-gyp"), &home, &env),
+            "symlinked XDG_CACHE_HOME base must be rejected"
+        );
+
+        let traversal = home.join(".cache/../.cache/node-gyp");
+        std::fs::create_dir_all(home.join(".cache/node-gyp")).unwrap();
+        assert!(
+            !super::headers_root_has_no_symlinks(&traversal, &home, &env),
+            "parent traversal components must be rejected"
+        );
+
+        let outside = temp.path().join("unrelated/node-gyp");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            !super::headers_root_has_no_symlinks(&outside, &home, &env),
+            "unmatched root outside verified home/cache bases must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headers_root_has_no_symlinks_allows_symlinked_home_while_rejecting_symlinks_under_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_home = temp.path().join("real-home");
+        let home_link = temp.path().join("home-link");
+        std::fs::create_dir_all(real_home.join(".cache/node-gyp")).unwrap();
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+
+        let env = super::super::sandbox_env::ChildEnvironment::new();
+        assert!(
+            super::headers_root_has_no_symlinks(
+                &home_link.join(".cache/node-gyp"),
+                &home_link,
+                &env
+            ),
+            "symlinked $HOME itself must be canonicalized before checking subdirs beneath it"
+        );
+
+        let escape_target = temp.path().join("outside-cache");
+        std::fs::create_dir_all(escape_target.join("node-gyp")).unwrap();
+        std::os::unix::fs::symlink(&escape_target, real_home.join(".symlink-cache")).unwrap();
+        assert!(
+            !super::headers_root_has_no_symlinks(
+                &home_link.join(".symlink-cache/node-gyp"),
+                &home_link,
+                &env
+            ),
+            "symlink component below canonicalized $HOME must still be rejected"
         );
     }
 }

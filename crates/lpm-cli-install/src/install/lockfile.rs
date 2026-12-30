@@ -7601,6 +7601,46 @@ fn rows_link_rows_reach(
     reached
 }
 
+fn source_is_non_loopback_http(source: &str) -> bool {
+    let url_str = if source.starts_with("http://") {
+        source
+    } else if let Some((_, rest)) = source.split_once("+http://") {
+        return reqwest::Url::parse(&format!("http://{rest}"))
+            .ok()
+            .is_none_or(|parsed| !is_loopback_url(&parsed));
+    } else {
+        return false;
+    };
+    reqwest::Url::parse(url_str)
+        .ok()
+        .is_none_or(|parsed| !is_loopback_url(&parsed))
+}
+
+fn is_loopback_url(parsed: &reqwest::Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn count_non_loopback_http_sources(packages: &[&lpm_lockfile::LockedPackage]) -> usize {
+    packages
+        .iter()
+        .filter(|package| {
+            package
+                .source
+                .as_deref()
+                .is_some_and(source_is_non_loopback_http)
+        })
+        .count()
+}
+
 /// Whether the lockfile's rows may replay: `None` when they may not, or
 /// the rows a `link:` row's edges reach that only that leaves unrefused,
 /// by instance. A linked folder installs its own dependencies, so the
@@ -7630,21 +7670,13 @@ fn lockfile_satisfies_fast_path_with_index(
         return None;
     }
     if policy.emit_warnings {
-        let insecure_count = packages
-            .iter()
-            .filter(|package| {
-                package.source.as_deref().is_some_and(|source| {
-                    source.contains("+http://") || source.starts_with("http://")
-                })
-            })
-            .count();
+        let insecure_count = count_non_loopback_http_sources(packages);
         if insecure_count > 0 {
             tracing::warn!(
                 insecure_count,
-                "lpm.lock contains {insecure_count} package(s) with insecure http:// sources \
-                 (recorded by an earlier `--insecure` install); re-installs honour these without \
-                 re-prompting. Re-resolve the affected entries against an https:// mirror to \
-                 remove the insecure source from the lockfile.",
+                "lpm.lock contains {insecure_count} package(s) with unencrypted http:// sources; \
+                 re-installs honour these without re-prompting. Re-resolve the affected entries \
+                 against an https:// mirror to remove the unencrypted source from the lockfile.",
             );
         }
     }
@@ -10075,5 +10107,31 @@ mod rewrite_notice_tests {
             root_rule.dependencies.get("b").map(String::as_str),
             Some("^1.0.0"),
         );
+    }
+
+    #[test]
+    fn loopback_registry_replay_does_not_claim_an_insecure_install() {
+        for loopback in [
+            "registry+http://127.0.0.1:4873",
+            "registry+http://localhost:4873",
+            "registry+http://[::1]:4873",
+            "http://127.0.0.1:8080/pkg.tgz",
+            "registry+https://registry.npmjs.org",
+        ] {
+            assert!(
+                !source_is_non_loopback_http(loopback),
+                "{loopback} must not be counted as an insecure remote HTTP source"
+            );
+        }
+        for remote in [
+            "registry+http://registry.internal.example:4873",
+            "registry+http://10.0.0.5:4873",
+            "http://downloads.example.com/pkg.tgz",
+        ] {
+            assert!(
+                source_is_non_loopback_http(remote),
+                "{remote} must be counted as an unencrypted remote HTTP source"
+            );
+        }
     }
 }

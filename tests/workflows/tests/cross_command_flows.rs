@@ -509,10 +509,9 @@ fn flow_install_rebuild_approve_scripts_rebuild_approval_lifecycle() {
     authenticate_project_build_state(&project);
 
     // Step 2: rebuild #1 under deny — scripted-pkg is NOT in
-    // trustedDependencies. The rebuild selector filters it out, so
-    // `packages[]` is empty and rebuild emits no JSON envelope
-    // (a verified shape on this build — see /tmp probe). We assert
-    // status success + empty stdout as the "before" snapshot.
+    // trustedDependencies. The dry-run JSON envelope reports zero runnable
+    // packages and surfaces scripted-pkg under `skipped` with
+    // `reason = "approval_required"`.
     let out_r1 = lpm(&project)
         .args(["--json", "rebuild", "--dry-run", "--policy=deny"])
         .output()
@@ -524,11 +523,17 @@ fn flow_install_rebuild_approve_scripts_rebuild_approval_lifecycle() {
         String::from_utf8_lossy(&out_r1.stdout),
         String::from_utf8_lossy(&out_r1.stderr)
     );
-    let r1_stdout = strip_ansi(&String::from_utf8_lossy(&out_r1.stdout));
-    assert!(
-        !r1_stdout.contains("scripted-pkg"),
-        "before approval, deny-policy rebuild must not surface scripted-pkg; got: {r1_stdout}"
+    let r1_json: serde_json::Value =
+        serde_json::from_slice(&out_r1.stdout).expect("rebuild --dry-run --json must emit JSON");
+    assert_eq!(r1_json["count"], 0, "got: {r1_json}");
+    assert_eq!(
+        r1_json["packages"].as_array().map(Vec::len),
+        Some(0),
+        "before approval, deny-policy rebuild must not queue scripted-pkg in packages[]; got: {r1_json}"
     );
+    assert_eq!(r1_json["skipped_count"], 1, "got: {r1_json}");
+    assert_eq!(r1_json["skipped"][0]["name"], "scripted-pkg");
+    assert_eq!(r1_json["skipped"][0]["reason"], "approval_required");
 
     // Step 3: approve-scripts --yes is a live trust mutation. Workflow
     // tests do not mint native approval, so the flow now stops at the

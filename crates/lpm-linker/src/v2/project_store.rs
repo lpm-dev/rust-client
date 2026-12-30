@@ -2971,6 +2971,24 @@ pub struct SharedWorkspaceScan {
     can_safely_prune: bool,
 }
 
+impl SharedWorkspaceScan {
+    /// Returns `true` when every importer with a `node_modules/` directory has
+    /// a readable ownership manifest and none of them still own `store_key`.
+    pub fn key_is_unreferenced(&self, store_key: &str) -> bool {
+        self.can_safely_prune && !self.active_keys.contains(store_key)
+    }
+}
+
+/// Scans all importers in a workspace sharing `<workspace_root>/node_modules/.lpm`
+/// to report which store keys are still owned by surviving importers.
+pub fn scan_shared_workspace_ownership(
+    workspace_root: &Path,
+    importer_dirs: &[PathBuf],
+) -> SharedWorkspaceScan {
+    let shared_root = project_virtual_store_root(workspace_root);
+    scan_shared_workspace_importers(workspace_root, importer_dirs, &shared_root)
+}
+
 fn scan_shared_workspace_importers(
     workspace_root: &Path,
     importer_dirs: &[PathBuf],

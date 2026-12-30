@@ -151,6 +151,13 @@ async fn native_lifecycle_output_is_restored_after_pristine_rematerialization() 
     ] {
         envelope["build_cache"]["timings_ms"][field] = serde_json::json!("<ms>");
     }
+    if let Some(built) = envelope["built_packages"].as_array_mut() {
+        for entry in built {
+            if entry.get("instance_id").is_some() {
+                entry["instance_id"] = serde_json::json!("<instance_id>");
+            }
+        }
+    }
     insta::assert_json_snapshot!("native_build_cache_hit_metrics", envelope);
     assert_eq!(
         std::fs::read_to_string(installed_package_dir(&project).join("native-output.txt"))

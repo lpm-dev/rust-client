@@ -520,6 +520,7 @@ impl FlatHoistedToolIndex {
 
 impl LifecycleTools {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare(
         package_dir: &Path,
         graph_digest: Option<&str>,
@@ -529,6 +530,31 @@ impl LifecycleTools {
         host_tools: Option<&OsStr>,
         workspace_folders: &WorkspaceFolders,
         flat_index: Option<&FlatHoistedToolIndex>,
+    ) -> Result<Self, String> {
+        Self::prepare_with_lockfile(
+            package_dir,
+            graph_digest,
+            links_root,
+            scratch,
+            scope,
+            host_tools,
+            workspace_folders,
+            flat_index,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_with_lockfile(
+        package_dir: &Path,
+        graph_digest: Option<&str>,
+        links_root: &Path,
+        scratch: &Path,
+        scope: ToolScope<'_>,
+        host_tools: Option<&OsStr>,
+        workspace_folders: &WorkspaceFolders,
+        flat_index: Option<&FlatHoistedToolIndex>,
+        lockfile: Option<&lpm_lockfile::Lockfile>,
     ) -> Result<Self, String> {
         let bin_dir = scratch
             .canonicalize()
@@ -656,12 +682,27 @@ impl LifecycleTools {
                     }
                     LinkedProvider::Stored { link, entry } => {
                         slot_is_link = link;
-                        let provider = slot.canonicalize().map_err(|error| {
-                            format!(
-                                "cannot resolve lifecycle dependency {}: {error}",
-                                edge.local
-                            )
-                        })?;
+                        let provider = match slot.canonicalize() {
+                            Ok(provider) => provider,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::NotFound
+                                    && is_optional_dependency_slot(
+                                        &directory,
+                                        &metadata.name,
+                                        &metadata.version,
+                                        &edge.local,
+                                        lockfile,
+                                    ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(format!(
+                                    "cannot resolve lifecycle dependency {}: {error}",
+                                    edge.local
+                                ));
+                            }
+                        };
                         let provider_meta = match entry {
                             Some((entry, meta)) if entry == provider => meta,
                             _ => read_graph(&provider, &entry_root)?,
@@ -1175,6 +1216,62 @@ fn tools_from_other_packages(
         }
     }
     findings
+}
+
+fn is_optional_dependency_slot(
+    pkg_dir: &Path,
+    pkg_name: &str,
+    pkg_version: &str,
+    local_name: &str,
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+) -> bool {
+    let mut lockfile_authoritative = false;
+    if let Some(lockfile) = lockfile {
+        let lockfile_version = lockfile.metadata.lockfile_version;
+        let matching_packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+            .packages
+            .iter()
+            .filter(|lp| lp.name == pkg_name && lp.version == pkg_version)
+            .collect();
+        if !matching_packages.is_empty() {
+            if matching_packages.iter().any(|lp| {
+                (lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+                    || (lockfile_version
+                        >= lpm_lockfile::LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+                        && !lp.optional_dependencies.is_empty()))
+                    && lp.optional_dependencies.iter().any(|s| s == local_name)
+            }) {
+                return true;
+            }
+            if lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES {
+                lockfile_authoritative = true;
+            }
+        }
+    }
+    let manifest_path = pkg_dir.join("package.json");
+    let Ok(bytes) =
+        lpm_common::read_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if !lockfile_authoritative
+        && val
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key(local_name))
+    {
+        return true;
+    }
+    val.get("peerDependenciesMeta")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|meta| meta.get(local_name))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|entry| entry.get("optional"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn read_link_meta(package_dir: &Path) -> Option<LinkMeta> {
@@ -1924,6 +2021,47 @@ mod tests {
         assert!(
             direct_bins.contains(&"node-gyp"),
             "flat GreenTools must expose direct green-tool deps even for `node install.js`: {direct_bins:?}"
+        );
+    }
+
+    #[test]
+    fn optional_dependency_slot_consults_lockfile_before_package_json_for_package_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        // Package manifest itself does NOT list `ext-opt` in optionalDependencies
+        // (it was added via packageExtensions and recorded in lpm.lock).
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"req-dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lockfile.packages.push(lpm_lockfile::LockedPackage {
+            name: "consumer".into(),
+            version: "1.0.0".into(),
+            optional_dependencies: vec!["ext-opt".into()],
+            ..Default::default()
+        });
+
+        assert!(
+            is_optional_dependency_slot(
+                dir.path(),
+                "consumer",
+                "1.0.0",
+                "ext-opt",
+                Some(&lockfile)
+            ),
+            "optional dep recorded in lockfile (e.g. via packageExtensions) must be recognized"
+        );
+        assert!(
+            !is_optional_dependency_slot(
+                dir.path(),
+                "consumer",
+                "1.0.0",
+                "req-dep",
+                Some(&lockfile)
+            ),
+            "required dep missing from lockfile optional_dependencies must still fail closed"
         );
     }
 }

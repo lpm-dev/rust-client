@@ -686,6 +686,30 @@ pub fn phase_untrusted(msg: &str) {
     emit_line(LineKind::Phase, &safe);
 }
 
+/// Emits a structured multiline notice whose individual lines are owned by LPM.
+/// Each line has active secrets masked and is sanitized inline so untrusted
+/// content embedded in a line cannot forge extra terminal lines or escape codes.
+pub fn phase_untrusted_lines(lines: &[&str]) {
+    let rendered = format_phase_untrusted_lines(lines);
+    if let Some((first, rest)) = rendered.split_first() {
+        emit_line(LineKind::Phase, first);
+        for line in rest {
+            settle_any_active_spinner();
+            crate::live_region::print_line(&format!("{}{}", reset_prefix(), line));
+        }
+    }
+}
+
+fn format_phase_untrusted_lines(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            mask_then_sanitize_inline(trimmed).into_owned()
+        })
+        .collect()
+}
+
 /// Emits a typed LPM-owned phase row.
 pub fn phase_line(msg: TerminalLine) {
     emit_line(LineKind::Phase, &msg.0);
@@ -1531,5 +1555,28 @@ mod tests {
             super::format_hyperlink("https://example.test/?k=alpha\tsecret_token_99", true);
         assert!(rendered_link.contains("[hidden:TAB_SECRET]"));
         assert!(!rendered_link.contains("secret_token_99"));
+    }
+
+    #[test]
+    fn trust_change_notice_preserves_line_breaks_and_sanitizes_package_names() {
+        let notice = "Manifest trust bindings changed since last install:\r\n    + okpost@1.0.0\r\n    + evil\x1b[2J@2.0.0\n  Run `lpm trust diff` to inspect before scripts run.";
+        let raw_lines: Vec<&str> = notice.lines().collect();
+        let lines = super::format_phase_untrusted_lines(&raw_lines);
+        assert_eq!(
+            lines,
+            vec![
+                "Manifest trust bindings changed since last install:",
+                "    + okpost@1.0.0",
+                "    + evil@2.0.0",
+                "  Run `lpm trust diff` to inspect before scripts run.",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains('?')));
+        assert!(lines.iter().all(|line| !line.contains("\x1b[2J")));
+
+        // Single-line helper must continue collapsing embedded newlines to prevent line spoofing.
+        let inline = super::mask_then_sanitize_inline("first\nforged second line");
+        assert!(!inline.contains('\n'));
+        assert!(!inline.contains('\r'));
     }
 }

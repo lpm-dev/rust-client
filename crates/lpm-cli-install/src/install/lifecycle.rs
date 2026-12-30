@@ -152,6 +152,22 @@ pub(super) fn maybe_emit_post_auto_build_triage_pointer(
     }
 }
 
+fn all_clear_lifecycle_banner(
+    effective_policy: crate::script_policy_config::ScriptPolicy,
+    state: &crate::build_state::BuildState,
+) -> Option<&'static str> {
+    if effective_policy == crate::script_policy_config::ScriptPolicy::Allow {
+        return None;
+    }
+    if state.pending_trusted_packages.is_empty() {
+        Some("All previously-blocked packages have been approved and built.")
+    } else {
+        Some(
+            "All previously-blocked packages have been approved. Run `lpm rebuild` to execute their scripts.",
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_emit_post_install_lifecycle_hint(
     lpm_root: &lpm_common::LpmRoot,
@@ -169,13 +185,6 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
         return Ok(());
     }
 
-    if blocked_capture.all_clear_banner {
-        output::success(
-            "All previously-blocked packages have been approved. Run `lpm rebuild` to execute their scripts.",
-        );
-        return Ok(());
-    }
-
     let script_policy_cfg =
         crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(project_dir)?;
     let effective_policy = crate::script_policy_config::resolve_script_policy_with_security(
@@ -184,6 +193,13 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
         &script_policy_cfg,
         json_output,
     )?;
+
+    if blocked_capture.all_clear_banner {
+        if let Some(banner) = all_clear_lifecycle_banner(effective_policy, &blocked_capture.state) {
+            output::success(banner);
+        }
+        return Ok(());
+    }
 
     match effective_policy {
         crate::script_policy_config::ScriptPolicy::Triage => {
@@ -649,6 +665,8 @@ pub(super) struct OnlineAutoBuildPhaseInput<'a> {
 pub(super) struct OnlineAutoBuildPhaseResult {
     pub(super) blocked_capture: crate::build_state::BlockedSetCapture,
     pub(super) bin_linked: Option<usize>,
+    pub(super) optional_failures: Vec<crate::commands::rebuild::OptionalBuildFailure>,
+    pub(super) omitted_optional_indices: HashSet<usize>,
 }
 
 pub(super) async fn run_online_auto_build_phase(
@@ -735,12 +753,31 @@ pub(super) async fn run_online_auto_build_phase(
         }
     }
 
-    if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages() {
-        let execution_exclusions = auto_build_report
+    if auto_build_report.covered_any_packages()
+        || auto_build_report.built_any_packages()
+        || auto_build_report.has_optional_failures()
+    {
+        let mut execution_exclusions = auto_build_report
             .covered_packages
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
+        for opt_fail in &auto_build_report.optional_failures {
+            for pkg in packages {
+                let matches_failure = match (opt_fail.instance_id, pkg.instance_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => pkg.name == opt_fail.name && pkg.version == opt_fail.version,
+                };
+                if matches_failure {
+                    execution_exclusions.insert((
+                        pkg.name.clone(),
+                        pkg.version.clone(),
+                        pkg.integrity.clone(),
+                        pkg.instance_id,
+                    ));
+                }
+            }
+        }
         blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
             project_dir,
             capture_packages,
@@ -762,24 +799,60 @@ pub(super) async fn run_online_auto_build_phase(
         )?;
     }
 
-    let bin_linked =
-        if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages() {
-            Some(relink_bins_after_lifecycle_build(
-                project_dir,
-                packages,
-                link_targets,
-                linker_mode,
-                lpm_root,
-                object_integrity_policy,
-                package_name,
-                compatibility_bin_names,
-                store_version,
-                authoritative_peer_context,
-                v2_plan,
-            )?)
+    let covered_or_built =
+        auto_build_report.covered_any_packages() || auto_build_report.built_any_packages();
+    let mut optional_failures = auto_build_report.optional_failures;
+    let (omitted_optional_indices, bin_linked) = if !optional_failures.is_empty() {
+        let closure = prune_failed_optional_entries_in_place(
+            project_dir,
+            packages,
+            link_targets,
+            &optional_failures,
+            linker_mode,
+            lpm_root,
+            object_integrity_policy,
+            compatibility_bin_names,
+            store_version,
+            authoritative_peer_context,
+            v2_plan,
+        )?;
+        let is_shared_store = if !store_version.uses_virtual_store()
+            || linker_mode == lpm_linker::LinkerMode::Hoisted
+        {
+            false
         } else {
-            None
+            v2_plan.map_or_else(
+                || lpm_linker::v2::resolve_installed_virtual_store_root(project_dir).1,
+                |plan| plan.is_shared_workspace_store,
+            )
         };
+        let relinked = super::linking::reconcile_kept_direct_package_bins(
+            project_dir,
+            packages,
+            link_targets,
+            &closure.omitted_indices,
+            is_shared_store,
+        )?;
+        optional_failures.extend(closure.cascaded_warnings);
+        (closure.omitted_indices, Some(relinked))
+    } else if covered_or_built {
+        let relinked = relink_bins_after_lifecycle_build(
+            project_dir,
+            packages,
+            link_targets,
+            linker_mode,
+            lpm_root,
+            object_integrity_policy,
+            package_name,
+            compatibility_bin_names,
+            store_version,
+            authoritative_peer_context,
+            v2_plan,
+        )?;
+        (HashSet::new(), Some(relinked))
+    } else {
+        (HashSet::new(), None)
+    };
 
     maybe_emit_post_auto_build_triage_pointer(
         auto_build_attempted,
@@ -791,6 +864,8 @@ pub(super) async fn run_online_auto_build_phase(
     Ok(OnlineAutoBuildPhaseResult {
         blocked_capture,
         bin_linked,
+        optional_failures,
+        omitted_optional_indices,
     })
 }
 
@@ -1892,5 +1967,54 @@ mod metadata_projection_tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("git-pkg@1.0.0"));
         assert!(warnings[0].contains("prepare"));
+    }
+
+    #[test]
+    fn allow_policy_does_not_claim_permanent_approval_or_request_a_second_build() {
+        let mut state = crate::build_state::BuildState {
+            state_version: crate::build_state::BUILD_STATE_VERSION,
+            blocked_set_fingerprint: String::new(),
+            captured_at: "2026-01-01T00:00:00Z".into(),
+            blocked_packages: Vec::new(),
+            authentication_tag: None,
+            drift_ignore_override: None,
+            pending_trusted_packages: Vec::new(),
+        };
+        assert_eq!(
+            super::all_clear_lifecycle_banner(
+                crate::script_policy_config::ScriptPolicy::Allow,
+                &state,
+            ),
+            None
+        );
+        let built_banner = super::all_clear_lifecycle_banner(
+            crate::script_policy_config::ScriptPolicy::Deny,
+            &state,
+        )
+        .expect("deny mode with empty pending list should report completion");
+        assert!(
+            !built_banner.contains("lpm rebuild"),
+            "already-built packages must not ask for a second rebuild: {built_banner}"
+        );
+
+        state
+            .pending_trusted_packages
+            .push(crate::build_state::PendingTrustedPackage {
+                name: "demo".into(),
+                version: "1.0.0".into(),
+            });
+        let pending_banner = super::all_clear_lifecycle_banner(
+            crate::script_policy_config::ScriptPolicy::Deny,
+            &state,
+        )
+        .expect("deny mode with pending approved packages should recommend rebuild");
+        assert!(pending_banner.contains("lpm rebuild"));
+        assert_eq!(
+            super::all_clear_lifecycle_banner(
+                crate::script_policy_config::ScriptPolicy::Allow,
+                &state,
+            ),
+            None
+        );
     }
 }

@@ -1,0 +1,30 @@
+---
+source: tests/workflows/tests/harnesses/../rebuild_sandbox.rs
+expression: dry_json
+---
+{
+  "success": true,
+  "dry_run": true,
+  "count": 1,
+  "packages": [
+    {
+      "name": "approved-script-pkg",
+      "version": "1.0.0",
+      "scripts": {
+        "postinstall": "node -e \"require('fs').writeFileSync('ok.txt', 'done')\""
+      },
+      "trusted": true
+    }
+  ],
+  "skipped_count": 1,
+  "skipped": [
+    {
+      "name": "blocked-script-pkg",
+      "version": "1.0.0",
+      "instance_id": "[instance_id]",
+      "reason": "approval_required"
+    }
+  ],
+  "warnings": [],
+  "approvals_required": []
+}

@@ -389,6 +389,9 @@ pub(super) struct ScriptablePackage {
     /// most call sites only care about the boolean and splitting the
     /// read avoids threading [`TrustReason`] through downstream code.
     pub(super) trust_reason: TrustReason,
+    /// True when every reachability path to this package instance in the
+    /// lockfile traverses `optionalDependencies`.
+    pub(super) is_exclusively_optional: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -456,10 +459,116 @@ pub type RebuildPackageIdentity = (
     Option<lpm_common::PackageInstanceId>,
 );
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OptionalBuildFailure {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<lpm_common::PackageInstanceId>,
+    pub script: String,
+    pub reason: String,
+}
+
+impl OptionalBuildFailure {
+    pub fn warning_message(&self) -> String {
+        format!(
+            "Optional dependency {}@{} failed during `{}` ({}) and was skipped",
+            self.name, self.version, self.script, self.reason
+        )
+    }
+
+    pub fn structured_warning_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": "optional_dependency_build_failed",
+            "package": self.name,
+            "version": self.version,
+            "phase": self.script,
+            "reason": self.reason,
+            "message": self.warning_message(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct BuiltPackageSummary {
+    pub(super) name: String,
+    pub(super) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) instance_id: Option<lpm_common::PackageInstanceId>,
+}
+
+impl BuiltPackageSummary {
+    pub(super) fn from_identity(identity: &RebuildPackageIdentity) -> Self {
+        Self {
+            name: identity.0.clone(),
+            version: identity.1.clone(),
+            instance_id: identity.3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct SkippedPackage {
+    pub(super) name: String,
+    pub(super) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) instance_id: Option<lpm_common::PackageInstanceId>,
+    pub(super) reason: &'static str,
+}
+
+impl SkippedPackage {
+    pub(super) fn for_untrusted(pkg: &ScriptablePackage) -> Self {
+        let reason = match pkg.trust_reason {
+            TrustReason::BindingDrift => "binding_drift",
+            TrustReason::BuildDenied => "build_denied",
+            TrustReason::CapabilityNotApproved => "capability_approval_required",
+            TrustReason::SuspendedByForceFloor => "suspended_by_security_floor",
+            _ => "approval_required",
+        };
+        Self {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            instance_id: pkg.instance_id,
+            reason,
+        }
+    }
+
+    pub(super) fn already_built(pkg: &ScriptablePackage) -> Self {
+        Self {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            instance_id: pkg.instance_id,
+            reason: "already_built",
+        }
+    }
+}
+
+/// Structured lifecycle diagnostic warning emitted in `lpm rebuild --json`
+/// (`warnings[]`) and rendered concisely in human mode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct RebuildWarning {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) phase: Option<String>,
+    pub(super) code: &'static str,
+    pub(super) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) posture: Option<&'static str>,
+    pub(super) confidence: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) names: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) remediation: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RebuildRunReport {
     pub covered_packages: Vec<RebuildPackageIdentity>,
     pub built_packages: Vec<RebuildPackageIdentity>,
+    pub optional_failures: Vec<OptionalBuildFailure>,
 }
 
 impl RebuildRunReport {
@@ -469,6 +578,10 @@ impl RebuildRunReport {
 
     pub fn built_any_packages(&self) -> bool {
         !self.built_packages.is_empty()
+    }
+
+    pub fn has_optional_failures(&self) -> bool {
+        !self.optional_failures.is_empty()
     }
 }
 
@@ -574,6 +687,8 @@ pub(super) fn print_approvals_a_dry_run_left(
 /// didn't ask for.
 pub(super) fn rebuild_dry_run_envelope(
     packages: &[&ScriptablePackage],
+    skipped: &[SkippedPackage],
+    warnings: &[RebuildWarning],
     approvals: &[lpm_common::SecurityApprovalRequiredErrorContext],
     force_security_floor: bool,
 ) -> serde_json::Value {
@@ -589,6 +704,9 @@ pub(super) fn rebuild_dry_run_envelope(
                 "trusted": p.is_trusted,
             })
         }).collect::<Vec<_>>(),
+        "skipped_count": skipped.len(),
+        "skipped": skipped,
+        "warnings": warnings,
         "approvals_required": approvals.iter().map(|approval| {
             serde_json::json!({
                 "message": approval.message,
@@ -605,6 +723,9 @@ pub(super) fn rebuild_dry_run_envelope(
 pub(super) fn rebuild_summary_envelope(
     successes: usize,
     failures: &[PackageFailure],
+    built_packages: &[BuiltPackageSummary],
+    skipped: &[SkippedPackage],
+    warnings: &[RebuildWarning],
     force_security_floor: bool,
     build_cache: &BuildCacheMetrics,
 ) -> serde_json::Value {
@@ -613,10 +734,67 @@ pub(super) fn rebuild_summary_envelope(
         "built": successes,
         "failed": failures.len(),
         "failures": failures,
+        "built_packages": built_packages,
+        "skipped_count": skipped.len(),
+        "skipped": skipped,
+        "warnings": warnings,
         "build_cache": build_cache.to_json(),
     });
     crate::security_floor::attach_security_posture(&mut json, force_security_floor);
     json
+}
+
+/// Computes the deterministic sorted list of skipped packages for a rebuild
+/// invocation (standalone or workspace), distinguishing approval-blocked
+/// packages from already-built packages. When `targeted_paths` is `Some`, only
+/// packages in that targeted set (from explicit package names or `--query`)
+/// are reported as skipped.
+pub(super) fn collect_skipped_packages<'a>(
+    candidates: impl IntoIterator<Item = (&'a ScriptablePackage, ScriptPolicy)>,
+    to_build: &[&ScriptablePackage],
+    targeted_paths: Option<&HashSet<&Path>>,
+    force: bool,
+    all: bool,
+    specific_packages_empty: bool,
+) -> Vec<SkippedPackage> {
+    let building_paths: HashSet<&Path> = to_build.iter().map(|p| p.store_path.as_path()).collect();
+    let mut seen_paths: HashSet<&Path> = HashSet::new();
+    let mut skipped = Vec::new();
+    for (pkg, effective_policy) in candidates {
+        if let Some(targets) = targeted_paths
+            && !targets.contains(pkg.store_path.as_path())
+        {
+            continue;
+        }
+        if building_paths.contains(pkg.store_path.as_path())
+            || !seen_paths.insert(pkg.store_path.as_path())
+        {
+            continue;
+        }
+        let trusted_or_allowed = pkg.is_trusted
+            || (effective_policy == ScriptPolicy::Allow
+                && pkg.trust_reason != TrustReason::BuildDenied);
+        if pkg.is_built && !force {
+            skipped.push(SkippedPackage::already_built(pkg));
+        } else if (!trusted_or_allowed && !all && specific_packages_empty)
+            || pkg.trust_reason == TrustReason::BuildDenied
+        {
+            skipped.push(SkippedPackage::for_untrusted(pkg));
+        }
+    }
+    sort_and_dedup_skipped(&mut skipped);
+    skipped
+}
+
+pub(super) fn sort_and_dedup_skipped(skipped: &mut Vec<SkippedPackage>) {
+    skipped.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+            .then_with(|| a.reason.cmp(b.reason))
+    });
+    skipped.dedup();
 }
 
 pub(super) fn rebuild_package_label(pkg: &ScriptablePackage) -> String {
@@ -1348,6 +1526,7 @@ mod tests {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         };
         let a = make_pkg("consumer-a", id_consumer_a);
         let b = make_pkg("consumer-b", id_consumer_b);
@@ -1417,6 +1596,7 @@ mod tests {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         };
 
         // Two physical copies of `shared` (same `PackageInstanceId`): one nested

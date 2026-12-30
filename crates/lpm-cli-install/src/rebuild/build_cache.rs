@@ -481,6 +481,10 @@ pub(super) struct BuildCacheInvocation {
 }
 
 impl BuildCacheInvocation {
+    pub(super) fn runtime_version(&self) -> &str {
+        &self.runtime.version
+    }
+
     pub(super) fn invalidate_directories(&self, directories: impl IntoIterator<Item = PathBuf>) {
         let mut cache = self
             .dependency_input_hashes
@@ -859,6 +863,21 @@ pub(super) fn build_key_for_package(
         ));
         return None;
     };
+    let selected_headers_dir = invocation
+        .environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("HOME"))
+        .map(|(_, value)| PathBuf::from(value))
+        .or_else(dirs::home_dir)
+        .and_then(|home| {
+            super::script_execution::sandboxed_headers_dir(
+                SandboxMode::Enforce,
+                &SandboxOptions::with_deny_outbound_network(true),
+                &home,
+                &invocation.environment,
+                Some(invocation.runtime_version()),
+            )
+        });
     let lifecycle_environment = build_lifecycle_environment(
         &invocation.environment,
         project_dir,
@@ -866,7 +885,8 @@ pub(super) fn build_key_for_package(
         Some(&tools.bin_dir),
         tools.project_bins,
         tools.node_gyp.as_ref(),
-        // A cached build runs without the network, which sets none.
+        selected_headers_dir.as_deref(),
+        // Keep per-invocation temporary npmrc paths out of deterministic cache keys.
         None,
     );
     let mut build_environment: HashMap<_, _> = lifecycle_environment.iter().cloned().collect();
@@ -1504,10 +1524,45 @@ fn terminate_toolchain_probe(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+pub(super) fn probe_node_version_bounded(
+    executable: &Path,
+    environment: &super::sandbox_env::ChildEnvironment,
+) -> Option<String> {
+    let output = run_bounded_toolchain_probe(executable, &["--version"], environment)?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout.retained).ok()?;
+    let trimmed = text.trim().trim_start_matches(['v', 'V']);
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn run_bounded_toolchain_probe(
     executable: &Path,
     args: &[&str],
     environment: &super::sandbox_env::ChildEnvironment,
+) -> Option<ToolchainProbeOutput> {
+    run_bounded_toolchain_probe_with_timeout(executable, args, environment, TOOLCHAIN_PROBE_TIMEOUT)
+}
+
+fn drain_probe_channels_bounded<T>(
+    stdout_rx: std::sync::mpsc::Receiver<T>,
+    stderr_rx: std::sync::mpsc::Receiver<T>,
+) {
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
+    if let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) {
+        let _ = stdout_rx.recv_timeout(remaining);
+    }
+    if let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) {
+        let _ = stderr_rx.recv_timeout(remaining);
+    }
+}
+
+fn run_bounded_toolchain_probe_with_timeout(
+    executable: &Path,
+    args: &[&str],
+    environment: &super::sandbox_env::ChildEnvironment,
+    timeout: Duration,
 ) -> Option<ToolchainProbeOutput> {
     let mut command = Command::new(executable);
     command
@@ -1530,31 +1585,33 @@ fn run_bounded_toolchain_probe(
         return None;
     };
     let pipe_state = Arc::new((Mutex::new(0_u8), Condvar::new()));
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
     let stdout_pipe_state = Arc::clone(&pipe_state);
-    let stdout_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let stream = read_bounded_probe_stream(stdout);
+        let _ = stdout_tx.send(stream);
         let (lock, cvar) = &*stdout_pipe_state;
         let mut done = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *done += 1;
         cvar.notify_all();
-        stream
     });
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
     let stderr_pipe_state = Arc::clone(&pipe_state);
-    let stderr_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let stream = read_bounded_probe_stream(stderr);
+        let _ = stderr_tx.send(stream);
         let (lock, cvar) = &*stderr_pipe_state;
         let mut done = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *done += 1;
         cvar.notify_all();
-        stream
     });
 
     let started = Instant::now();
-    let deadline = started + TOOLCHAIN_PROBE_TIMEOUT;
+    let deadline = started + timeout;
     let (lock, cvar) = &*pipe_state;
     let mut done_guard = lock
         .lock()
@@ -1564,8 +1621,7 @@ fn run_bounded_toolchain_probe(
             drop(done_guard);
             terminate_toolchain_probe(&mut child);
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            drain_probe_channels_bounded(stdout_rx, stderr_rx);
             return None;
         };
         let (guard, timeout_result) = cvar
@@ -1576,8 +1632,7 @@ fn run_bounded_toolchain_probe(
             drop(done_guard);
             terminate_toolchain_probe(&mut child);
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            drain_probe_channels_bounded(stdout_rx, stderr_rx);
             return None;
         }
     }
@@ -1591,23 +1646,21 @@ fn run_bounded_toolchain_probe(
             Err(_) => {
                 terminate_toolchain_probe(&mut child);
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drain_probe_channels_bounded(stdout_rx, stderr_rx);
                 return None;
             }
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             terminate_toolchain_probe(&mut child);
             let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            drain_probe_channels_bounded(stdout_rx, stderr_rx);
             return None;
         };
         std::thread::sleep(backoff.min(remaining));
         backoff = (backoff * 2).min(Duration::from_millis(5));
     };
-    let stdout = stdout_reader.join().ok()?;
-    let stderr = stderr_reader.join().ok()?;
+    let stdout = stdout_rx.recv_timeout(Duration::from_millis(200)).ok()?;
+    let stderr = stderr_rx.recv_timeout(Duration::from_millis(200)).ok()?;
     Some(ToolchainProbeOutput {
         status,
         stdout,
@@ -1879,7 +1932,9 @@ fn compute_toolchain_fingerprint(
         .map(|(_, value)| PathBuf::from(value))
         .or_else(dirs::home_dir)
     {
-        hash_node_gyp_state(&home.join(".node-gyp"), &mut hasher)?;
+        let header_roots =
+            super::script_execution::node_gyp_header_candidate_roots(&home, trusted_environment);
+        hash_selected_node_gyp_headers(&header_roots, &mut hasher)?;
     }
     Ok(ComputedToolchainFingerprint {
         fingerprint: format!("sha256-{}", hex::encode(hasher.finalize())),
@@ -1949,6 +2004,18 @@ fn pkg_config_search_paths(
 fn hash_pkg_config_directories(paths: &[PathBuf], hasher: &mut Sha256) -> std::io::Result<()> {
     for path in paths {
         hash_directory_tree(path, hasher)?;
+    }
+    Ok(())
+}
+
+pub(super) fn hash_selected_node_gyp_headers(
+    roots: &[PathBuf],
+    hasher: &mut Sha256,
+) -> std::io::Result<()> {
+    hasher.update(b"node-gyp-state-v3\0");
+    for root in roots {
+        hash_os_path(hasher, root);
+        hash_node_gyp_state(root, hasher)?;
     }
     Ok(())
 }
@@ -2399,6 +2466,7 @@ mod tests {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: super::super::trust::TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         }
     }
 
@@ -3436,5 +3504,88 @@ mod tests {
         assert_eq!(probed.platform.os, "darwin");
         assert_eq!(probed.platform.architecture, opposite_arch);
         assert_eq!(probed.runtime.version, "22.9.0");
+    }
+
+    #[test]
+    fn changing_selected_node_headers_invalidates_the_native_build_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let headers_root = temp.path().join(".cache/node-gyp");
+        let version_dir = headers_root.join("24.24.0");
+        std::fs::create_dir_all(version_dir.join("include/node")).unwrap();
+        std::fs::write(version_dir.join("installVersion"), "11\n").unwrap();
+        std::fs::write(
+            version_dir.join("include/node/node_version.h"),
+            "#define NODE_MODULE_VERSION 137\n",
+        )
+        .unwrap();
+
+        let hash_for = |roots: &[PathBuf]| {
+            let mut hasher = Sha256::new();
+            hash_selected_node_gyp_headers(roots, &mut hasher).unwrap();
+            hex::encode(hasher.finalize())
+        };
+
+        let roots = vec![headers_root, temp.path().join(".node-gyp")];
+        let before = hash_for(&roots);
+        assert_eq!(before, hash_for(&roots));
+
+        std::fs::write(
+            version_dir.join("include/node/node_version.h"),
+            "#define NODE_MODULE_VERSION 138\n",
+        )
+        .unwrap();
+        let after = hash_for(&roots);
+        assert_ne!(
+            before, after,
+            "modifying cached node-gyp headers must invalidate the native build cache fingerprint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_toolchain_probe_does_not_hang_when_detached_descendant_inherits_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached.pid");
+        let probe_script = dir.path().join("slow-probe");
+        // Use `setsid` when available (headless Linux dash disables `set -m`),
+        // falling back to monitor mode on macOS, and `exec sleep 30` so the
+        // foreground wait stays in the probe's own process group.
+        let body = format!(
+            "#!/bin/sh\nif command -v setsid >/dev/null 2>&1; then\n  setsid sleep 30 <&- &\nelse\n  set -m 2>/dev/null || true\n  sleep 30 <&- &\nfi\necho $! > {:?}\nprintf 'ready\\n'\nexec sleep 30\n",
+            pid_file.display().to_string()
+        );
+        std::fs::write(&probe_script, body).unwrap();
+        std::fs::set_permissions(&probe_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env: super::super::sandbox_env::ChildEnvironment = HashMap::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+
+        let started = Instant::now();
+        let result = run_bounded_toolchain_probe_with_timeout(
+            &probe_script,
+            &[],
+            &env,
+            Duration::from_millis(300),
+        );
+        let elapsed = started.elapsed();
+
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<i32>()
+        {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+
+        assert!(
+            result.is_none(),
+            "timed-out probe must return None rather than partial output"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timed-out probe must not block waiting on inherited pipe readers (took {elapsed:?})"
+        );
     }
 }

@@ -217,6 +217,10 @@ impl NpmrcConfig {
             .is_some_and(|setting| setting.value);
         for unknown in std::mem::take(&mut self.unknown_configs) {
             let describe = || match &unknown.key {
+                Some(key) if is_known_third_party_lifecycle_npmrc_key(key) => format!(
+                    "{}:{}: unsupported tool-specific npm config '{key}' — LPM does not forward .npmrc tool settings to lifecycle scripts; set the corresponding environment variable and approve it via `lpm.scripts.passEnv` if needed",
+                    unknown.source, unknown.line
+                ),
                 Some(key) => format!(
                     "{}:{}: unknown npm config '{key}' — check the key spelling",
                     unknown.source, unknown.line
@@ -467,5 +471,93 @@ impl NpmrcConfig {
     /// and doesn't need a URL parse round-trip.
     pub fn tls_for_origin(&self, origin: &OriginKey) -> Option<&OriginTlsOverrides> {
         self.tls.per_origin.get(origin)
+    }
+}
+
+/// Returns true for recognized third-party tool-specific `.npmrc` settings
+/// (such as binary download mirrors or browser install toggles) that npm
+/// historically exposed to lifecycle scripts as `npm_config_*` env vars.
+fn is_known_third_party_lifecycle_npmrc_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const KNOWN_EXACT: &[&str] = &[
+        "electron_mirror",
+        "electron_custom_dir",
+        "electron_custom_filename",
+        "puppeteer_download_host",
+        "puppeteer_download_base_url",
+        "puppeteer_skip_download",
+        "puppeteer_skip_chromium_download",
+        "puppeteer_executable_path",
+        "puppeteer_cache_dir",
+        "cypress_install_binary",
+        "cypress_download_mirror",
+        "prisma_engines_mirror",
+        "sharp_binary_host",
+        "sharp_libvips_binary_host",
+        "sass_binary_site",
+        "sentrycli_cdnurl",
+        "chromedriver_cdnurl",
+        "geckodriver_cdnurl",
+        "operadriver_cdnurl",
+        "canvas_binary_host_mirror",
+        "sqlite3_binary_host_mirror",
+        "better_sqlite3_binary_host_mirror",
+        "node_sqlite3_binary_host_mirror",
+        "swc_binary_site",
+        "python_mirror",
+        "disturl",
+        "nodedir",
+        "devdir",
+    ];
+    if KNOWN_EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    const KNOWN_SUFFIXES: &[&str] = &[
+        "_mirror",
+        "_binary_host",
+        "_binary_host_mirror",
+        "_binary_site",
+        "_cdnurl",
+        "_download_host",
+        "_download_base_url",
+    ];
+    KNOWN_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(test)]
+mod lifecycle_key_tests {
+    use super::*;
+
+    #[test]
+    fn recognized_third_party_npmrc_keys_explain_non_forwarding_instead_of_spelling_error() {
+        let mut config = NpmrcConfig::default();
+        config.unknown_configs.push(UnknownConfig {
+            source: ".npmrc".into(),
+            line: 1,
+            key: Some("electron_mirror".into()),
+        });
+        config.unknown_configs.push(UnknownConfig {
+            source: ".npmrc".into(),
+            line: 2,
+            key: Some("regsitry".into()),
+        });
+        config.finalize();
+
+        assert!(
+            config.warnings.iter().any(|w| w.contains("electron_mirror")
+                && w.contains("unsupported tool-specific npm config")
+                && w.contains("passEnv")
+                && !w.contains("check the key spelling")),
+            "warnings: {:?}",
+            config.warnings
+        );
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("regsitry") && w.contains("check the key spelling")),
+            "warnings: {:?}",
+            config.warnings
+        );
     }
 }
