@@ -301,6 +301,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
         blocked_packages: effective,
         authentication_tag: state.authentication_tag.clone(),
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
 
     // Resolve the operator's provenance policy before branching. The

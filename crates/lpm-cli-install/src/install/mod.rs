@@ -2914,6 +2914,10 @@ async fn run_with_options_under_store_lock_inner(
         store_version,
         compatibility_bin_names,
         requested_add_count,
+        script_policy_override,
+        auto_build,
+        audit_after_install,
+        global_config: &global_config,
         json_output,
         emit_timing,
         timing_detail_mode,
@@ -3188,11 +3192,15 @@ async fn run_with_options_under_store_lock_inner(
         json_output,
     })?;
 
-    if !omit_policy.is_default() && !skip_node_modules_mutation {
-        match std::fs::remove_file(project_dir.join(".lpm/install-hash")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(LpmError::Io(error)),
+    if (force || !omit_policy.is_default()) && !skip_node_modules_mutation {
+        lpm_common::try_remove_project_state_file_nofollow(project_dir, "install-hash")
+            .map_err(LpmError::Io)?;
+        if let Some(ws) = workspace.as_deref() {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws.root)?;
+        } else if let Ok(Some(ws_root)) =
+            crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws_root)?;
         }
     }
 

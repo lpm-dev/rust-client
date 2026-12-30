@@ -310,6 +310,7 @@ mod tests {
             blocked_packages: blocked,
             authentication_tag: None,
             drift_ignore_override: None,
+            pending_trusted_packages: Vec::new(),
         };
         crate::build_state::write_build_state(&install_root, &state).unwrap();
         rel_root

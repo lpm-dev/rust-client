@@ -590,6 +590,7 @@ async fn run_selected_workspace_install(
                     &workspace.root,
                     &[],
                     &super::host::InstallDependencySkillsReport::default(),
+                    None,
                     options.json_output,
                     options.timing,
                     timing_detail_mode,
@@ -875,6 +876,13 @@ async fn run_selected_workspace_install(
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.output_mode != super::InstallOutputMode::Full);
+        if options.force && !dedupe_skip_workspace_mutation && !workspace_frozen {
+            sync_noop::remove_workspace_sync_noop_state_checked(&workspace.root)?;
+            for target in &targets {
+                lpm_common::try_remove_project_state_file_nofollow(&target.path, "install-hash")
+                    .map_err(LpmError::Io)?;
+            }
+        }
         let lockfile_replay_ready = if dedupe_bypasses_lockfile || dedupe_skip_workspace_mutation {
             false
         } else {
@@ -1875,12 +1883,40 @@ async fn run_selected_workspace_install(
                 options.offline,
             )
         };
+        let workspace_audit_summary: Option<super::host::InstallAuditSummary> =
+            if options.audit_after_install && options.emit_summary && completion.is_confirmed() {
+                if super::maybe_test_audit_after_install_should_fail() {
+                    tracing::warn!(
+                        "audit-after-install failed: test-injected failure \
+                         (LPM_TEST_AUDIT_AFTER_INSTALL_FAIL=1)"
+                    );
+                    None
+                } else {
+                    match super::host::install_host()
+                        .run_audit_install_summary(
+                            client,
+                            &workspace_root,
+                            lpm_store::StoreVersion::from_env(),
+                        )
+                        .await
+                    {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            tracing::warn!("audit-after-install failed: {e}");
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
         if completion.is_confirmed() {
             if options.emit_summary {
                 emit_workspace_install_report(
                     &workspace_root,
                     &outcomes,
                     &dependency_skills,
+                    workspace_audit_summary.as_ref(),
                     options.json_output,
                     options.timing,
                     timing_detail_mode,
@@ -2082,6 +2118,7 @@ fn spawn_workspace_target_install(
         .linker_override
         .or_else(crate::linker_config::current_linker_override);
     let ci_subcommand_scope = super::is_ci_subcommand();
+    let active_install_lock_root = workspace_lockfile::capture_active_install_lock_root();
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -2162,8 +2199,10 @@ fn spawn_workspace_target_install(
             };
             let install = super::workspace::as_recursive_target(recursive_target, install);
             let install = workspace_materialization::scope(materialization_coordinator, install);
-            let install =
-                workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install);
+            let install = workspace_lockfile::scope_active_install_lock_root(
+                active_install_lock_root,
+                workspace_lockfile::scope(workspace_lockfile_coordinator, importer, install),
+            );
             let install = workspace_project_state::scope(
                 workspace_project_state_coordinator,
                 index,
@@ -2306,7 +2345,7 @@ async fn run_workspace_target_install(
                 options.strict_sandbox,
                 options.no_sandbox,
                 options.verbose,
-                options.audit_after_install,
+                false,
                 options.timing,
                 &[],
                 options.json_output,
@@ -4189,6 +4228,7 @@ fn emit_workspace_install_report(
     workspace_root: &Path,
     outcomes: &[WorkspaceInstallOutcome],
     dependency_skills: &super::host::InstallDependencySkillsReport,
+    audit_summary: Option<&super::host::InstallAuditSummary>,
     json_output: bool,
     emit_timing: bool,
     timing_detail_mode: TimingDetailMode,
@@ -4243,6 +4283,9 @@ fn emit_workspace_install_report(
         if let Some(focus) = active_focus {
             report["focus"] = serde_json::to_value(focus).unwrap_or(serde_json::Value::Null);
         }
+        if let Some(summary) = audit_summary {
+            report["audit_summary"] = summary.to_json();
+        }
         dependency_skills.attach_to_json(&mut report);
         super::lockfile_libc::attach_to_report(&mut report);
         lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut report);
@@ -4274,6 +4317,9 @@ fn emit_workspace_install_report(
                 outcomes.len(),
                 if outcomes.len() == 1 { "" } else { "s" },
             ));
+        }
+        if let Some(summary) = audit_summary {
+            summary.print(true);
         }
         dependency_skills.print();
     }
@@ -6221,6 +6267,7 @@ mod tests {
                 virtual_store_rel: Some(".".to_string()),
                 root_entries: std::collections::BTreeSet::new(),
                 store_keys: std::collections::BTreeSet::from([dep_key.dir_name().to_string()]),
+                bin_shims: Some(Vec::new()),
             }
             .write_atomic(&ws)
             .unwrap();
@@ -6295,6 +6342,7 @@ mod tests {
             schema_version: lpm_linker::v2::flat_hoist::HOISTED_V2_SCHEMA_VERSION,
             generation_id: "gen-1".to_string(),
             entries: Vec::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_dir)
         .unwrap();

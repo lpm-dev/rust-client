@@ -423,14 +423,65 @@ fn check_omit_install_state(
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
     lpm_common::platform::with_sync_target_platform(target, || {
+        let nm = project_dir.join("node_modules");
         let env_ok = resolution_mode_ok
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());
         if !env_ok
-            || (state.has_node_modules && !project_dir.join("node_modules").is_dir())
+            || (state.has_node_modules && !nm.is_dir())
             || crate::install_recovery::pending(project_dir)
+            || lpm_linker::v2::detect_foreign_package_manager(project_dir).is_some()
         {
+            return Some((false, omit_policy));
+        }
+        if state.has_node_modules {
+            if store_version.uses_virtual_store()
+                && crate::install_state::owned_package_symlinks_broken(&nm)
+            {
+                return Some((false, omit_policy));
+            }
+            let current_has_manifest =
+                crate::install_state::project_has_ownership_manifest(project_dir);
+            let expects_manifest = state.has_ownership_manifest.unwrap_or(true);
+            if expects_manifest && !current_has_manifest {
+                return Some((false, omit_policy));
+            }
+            let has_owned_layout = state.has_ownership_manifest == Some(true)
+                || current_has_manifest
+                || nm.join(".lpm").symlink_metadata().is_ok()
+                || lpm_linker::v2::hoisted_v2_id_path(project_dir)
+                    .symlink_metadata()
+                    .is_ok()
+                || lpm_linker::v2::hoisted_v2_nm_id_path(project_dir)
+                    .symlink_metadata()
+                    .is_ok();
+            if has_owned_layout
+                && !crate::install_state::node_modules_entries_intact_after_cache_write(
+                    project_dir,
+                    &nm,
+                    None,
+                )
+            {
+                return Some((false, omit_policy));
+            }
+        }
+        let declared_patches = pkg
+            .lpm
+            .as_ref()
+            .map(|lpm| &lpm.patched_dependencies)
+            .filter(|patches| !patches.is_empty());
+        let patches_ok = match declared_patches {
+            Some(patches) => {
+                let current_fp = crate::install_state::patched_dependencies_fingerprint_for_map(
+                    project_dir,
+                    patches,
+                );
+                state.patch_fingerprint.is_some() && state.patch_fingerprint == current_fp
+            }
+            None => state.patch_fingerprint.is_none(),
+        };
+        if !patches_ok {
             return Some((false, omit_policy));
         }
         let lock_owned;
@@ -2902,6 +2953,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(
             !crate::commands::install::sync_noop::is_up_to_date(

@@ -873,6 +873,18 @@ pub struct ProjectOwnershipManifest {
     pub virtual_store_rel: Option<String>,
     pub root_entries: BTreeSet<String>,
     pub store_keys: BTreeSet<String>,
+    /// Exact filenames emitted into `<project>/node_modules/.bin/` by the linker.
+    /// `None` indicates a pre-upgrade manifest written before bin shims were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_shims: Option<Vec<String>>,
+}
+
+pub(super) fn is_safe_bin_shim_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
 }
 
 fn is_safe_store_key_dir_name(key: &str) -> bool {
@@ -926,7 +938,11 @@ impl ProjectOwnershipManifest {
             && parsed
                 .store_keys
                 .iter()
-                .all(|key| is_safe_store_key_dir_name(key));
+                .all(|key| is_safe_store_key_dir_name(key))
+            && parsed
+                .bin_shims
+                .as_ref()
+                .is_none_or(|shims| shims.iter().all(|shim| is_safe_bin_shim_filename(shim)));
         valid.then_some(parsed)
     }
 
@@ -2843,10 +2859,26 @@ pub fn prune_shared_workspace_virtual_store_with_scan(
         return Ok(());
     }
     if !scan.can_safely_prune {
+        sweep_stale_project_store_temp_entries(&shared_root);
         return Ok(());
     }
     let active_key_refs: HashSet<&str> = scan.active_keys.iter().map(String::as_str).collect();
     prune_stale_project_store_entries(&shared_root, &active_key_refs)
+}
+
+/// Best-effort sweep of abandoned `.tmp-*` staging and backup directories left
+/// behind by interrupted swaps or `--force` runs inside `virtual_store_root`.
+pub(super) fn sweep_stale_project_store_temp_entries(virtual_store_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(virtual_store_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            let _ = remove_node_modules_entry(&entry.path(), "stale interrupted temp dir");
+        }
+    }
 }
 
 /// Reconcile a shared workspace virtual store once after a standalone member
@@ -3552,6 +3584,7 @@ pub(super) fn write_project_ownership_manifest(
     key_map: &KeyMap,
     linker_mode: LinkerMode,
     strict_hoist: bool,
+    bin_shims: &[String],
 ) -> Result<(), LpmError> {
     let mut root_entries = BTreeSet::new();
     let mut store_keys = BTreeSet::new();
@@ -3576,6 +3609,7 @@ pub(super) fn write_project_ownership_manifest(
         virtual_store_rel,
         root_entries,
         store_keys,
+        bin_shims: Some(bin_shims.to_vec()),
     };
     manifest.write_atomic(project_dir)
 }
@@ -4157,6 +4191,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::from(["lodash".to_string(), "@scope/pkg".to_string()]),
             store_keys: BTreeSet::from(["lodash@4.17.21+0123456789abcdef".to_string()]),
+            bin_shims: Some(Vec::new()),
         };
         manifest.write_atomic(project).unwrap();
 
@@ -4218,6 +4253,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::from(["old".to_string()]),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&project)
         .unwrap();
@@ -4336,6 +4372,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&ws)
         .unwrap();
@@ -4347,6 +4384,7 @@ mod tests {
             virtual_store_rel: Some("../../../node_modules/.lpm".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -4430,6 +4468,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::from(["dep".to_string()]),
             store_keys: BTreeSet::from([k1.clone()]),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&ws)
         .unwrap();
@@ -4441,6 +4480,7 @@ mod tests {
             virtual_store_rel: Some("../../../node_modules/.lpm".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([k2]),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -4490,6 +4530,7 @@ mod tests {
             virtual_store_rel: Some("../../../../other-ws/node_modules/.lpm".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         };
         assert_eq!(manifest.resolve_virtual_store_root(&member), None);
 
@@ -4712,6 +4753,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&project)
         .unwrap();
@@ -4790,6 +4832,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([new_key.dir_name().to_string()]),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&project)
         .unwrap();
@@ -4887,6 +4930,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&ws)
         .unwrap();
@@ -4899,6 +4943,7 @@ mod tests {
             virtual_store_rel: None,
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_missing_rel)
         .unwrap();
@@ -4911,6 +4956,7 @@ mod tests {
             virtual_store_rel: Some("../../../../nonexistent/node_modules/.lpm".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_invalid_rel)
         .unwrap();
@@ -5000,6 +5046,7 @@ mod tests {
             virtual_store_rel: Some(".".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&ws)
         .unwrap();
@@ -5011,6 +5058,7 @@ mod tests {
             virtual_store_rel: Some("../../../../node_modules/.lpm".to_string()),
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([dep_v2.dir_name().to_string()]),
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -5280,5 +5328,34 @@ mod tests {
             "ancestor-normalized epoch key must match once store_root is created"
         );
         drop(guard);
+    }
+
+    #[test]
+    fn prune_shared_workspace_virtual_store_sweeps_tmp_entries_even_when_pruning_is_deferred() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("packages/a");
+        let shared_root = ws.join("node_modules/.lpm");
+        std::fs::create_dir_all(shared_root.join("ms@2.1.3+aaa/node_modules/ms")).unwrap();
+        std::fs::create_dir_all(shared_root.join(".tmp-old-99999-1/node_modules/ms")).unwrap();
+        std::fs::create_dir_all(shared_root.join(".tmp-stage-99999-2/node_modules/ms")).unwrap();
+        // Give member a `node_modules/` without a `.manifest.json` so
+        // `can_safely_prune` is false; all `.tmp-*` dirs must still be swept
+        // while live `<key>/` entries remain untouched.
+        std::fs::create_dir_all(member.join("node_modules")).unwrap();
+
+        prune_shared_workspace_virtual_store(&ws, &[member]).unwrap();
+        assert!(
+            !shared_root.join(".tmp-old-99999-1").exists(),
+            "abandoned .tmp-old-* backup dirs must be swept even when key pruning is skipped"
+        );
+        assert!(
+            !shared_root.join(".tmp-stage-99999-2").exists(),
+            "abandoned .tmp-* staging dirs must be swept even when key pruning is skipped"
+        );
+        assert!(
+            shared_root.join("ms@2.1.3+aaa").exists(),
+            "live virtual-store keys must be preserved when pruning is deferred"
+        );
     }
 }

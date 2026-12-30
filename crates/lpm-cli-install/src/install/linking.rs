@@ -1815,6 +1815,7 @@ pub(super) async fn run_link_and_finish(
             registry_packages: Some(&registry_packages),
             scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
             scriptless_store: None,
+            record_unbuilt_trusted: true,
         },
     )?;
 
@@ -1882,6 +1883,7 @@ pub(super) async fn run_link_and_finish(
                 registry_packages: Some(&registry_packages),
                 scriptless_pkg_dirs: None,
                 scriptless_store: None,
+                record_unbuilt_trusted: false,
             },
         )?;
 

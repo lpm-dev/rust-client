@@ -154,7 +154,7 @@ pub(super) fn create_bin_links_v2(
     store: &Store,
     key_map: &KeyMap,
     compatibility_links: &CompatibilityLinks,
-) -> Result<usize, LpmError> {
+) -> Result<Vec<String>, LpmError> {
     let bin_dir = project_dir.join("node_modules").join(".bin");
     let project_node_modules = project_dir.join("node_modules");
 
@@ -292,6 +292,15 @@ pub(super) fn create_bin_links_v2(
                     }
                 };
                 #[cfg(windows)]
+                if !std::fs::metadata(&bin_target).is_ok_and(|meta| meta.is_file()) {
+                    tracing::warn!(
+                        "virtual-store linker: skipping bin {cmd_name} from {}: bin target {} is not a regular file",
+                        v2t.target.name,
+                        bin_target.display()
+                    );
+                    continue;
+                }
+                #[cfg(windows)]
                 let target = match root_link_names(&v2t.target).first() {
                     Some(root_name) => project_node_modules.join(root_name).join(&bin_rel_path),
                     None => bin_target.clone(),
@@ -314,7 +323,7 @@ pub(super) fn create_bin_links_v2(
 
     if specs.is_empty() {
         clear_bin_dir(project_dir)?;
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     emit_bin_specs(&bin_dir, &project_node_modules, specs)
@@ -330,7 +339,7 @@ pub(super) fn create_bin_links_v2(
 pub(super) fn create_bin_links_flat_hoisted(
     project_dir: &Path,
     top_level_slots: &[(&str, &V2Target)],
-) -> Result<usize, LpmError> {
+) -> Result<Vec<String>, LpmError> {
     let project_node_modules = project_dir.join("node_modules");
     let bin_dir = project_node_modules.join(".bin");
 
@@ -415,6 +424,15 @@ pub(super) fn create_bin_links_flat_hoisted(
                     continue;
                 }
             };
+            #[cfg(windows)]
+            if !std::fs::metadata(&bin_target).is_ok_and(|meta| meta.is_file()) {
+                tracing::warn!(
+                    "flat hoisted linker: skipping bin {cmd_name} from {}: bin target {} is not a regular file",
+                    v2t.target.name,
+                    bin_target.display()
+                );
+                continue;
+            }
             claimed_cmds.insert(claim_key);
             specs.push(BinLinkSpec {
                 cmd_name,
@@ -428,7 +446,7 @@ pub(super) fn create_bin_links_flat_hoisted(
 
     if specs.is_empty() {
         clear_bin_dir(project_dir)?;
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     emit_bin_specs(&bin_dir, &project_node_modules, specs)
@@ -438,7 +456,7 @@ fn emit_bin_specs(
     bin_dir: &Path,
     project_node_modules: &Path,
     specs: Vec<BinLinkSpec>,
-) -> Result<usize, LpmError> {
+) -> Result<Vec<String>, LpmError> {
     let bin_dir_fresh = ensure_bin_dir(bin_dir)?;
     if !bin_dir_fresh {
         let desired: HashSet<String> = specs
@@ -458,14 +476,14 @@ fn emit_bin_specs(
     }
 
     let mut link_path = PathBuf::with_capacity(bin_dir.as_os_str().len() + 64);
-    let mut count = 0usize;
+    let mut emitted = Vec::with_capacity(specs.len());
     for spec in specs {
         link_path.clear();
         link_path.push(bin_dir);
         link_path.push(&spec.cmd_name);
 
         #[cfg(unix)]
-        {
+        let emitted_name = {
             if spec.needs_project_node_path
                 || !matches!(spec.unix_invocation, UnixBinInvocation::Direct)
             {
@@ -486,7 +504,7 @@ fn emit_bin_specs(
                 } else {
                     match std::fs::read_link(&link_path) {
                         Ok(existing) if existing == relative => {
-                            count += 1;
+                            emitted.push(spec.cmd_name);
                             continue;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -496,14 +514,14 @@ fn emit_bin_specs(
                 if create_direct {
                     match std::os::unix::fs::symlink(&relative, &link_path) {
                         Ok(()) => {
-                            count += 1;
+                            emitted.push(spec.cmd_name);
                             continue;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                             if std::fs::read_link(&link_path)
                                 .is_ok_and(|existing| existing == relative)
                             {
-                                count += 1;
+                                emitted.push(spec.cmd_name);
                                 continue;
                             }
                         }
@@ -527,10 +545,11 @@ fn emit_bin_specs(
                     ))
                 })?;
             }
-        }
+            spec.cmd_name
+        };
 
         #[cfg(windows)]
-        {
+        let emitted_name = {
             // Windows: emit a `.cmd` shim that invokes node.exe
             // on the script. Mirrors v1's hoisted/.bin emission.
             // (Junction-style symlinks to script files don't run
@@ -549,14 +568,15 @@ fn emit_bin_specs(
                         continue;
                     }
                 };
-            let cmd_path = bin_dir.join(format!("{}.cmd", spec.cmd_name));
+            let shim_name = format!("{}.cmd", spec.cmd_name);
+            let cmd_path = bin_dir.join(&shim_name);
             let cold_write = if bin_dir_fresh {
                 true
             } else {
                 match lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
                 {
                     Ok(existing) if existing == cmd_content.as_bytes() => {
-                        count += 1;
+                        emitted.push(shim_name);
                         continue;
                     }
                     Err(lpm_common::BoundedReadError::NotFound { .. }) => true,
@@ -580,7 +600,7 @@ fn emit_bin_specs(
                                 cmd_path.display()
                             ))
                         })?;
-                        count += 1;
+                        emitted.push(shim_name);
                         continue;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -590,7 +610,7 @@ fn emit_bin_specs(
                         )
                         .is_ok_and(|existing| existing == cmd_content.as_bytes())
                         {
-                            count += 1;
+                            emitted.push(shim_name);
                             continue;
                         }
                         if cmd_path.symlink_metadata().is_ok() {
@@ -613,10 +633,13 @@ fn emit_bin_specs(
                     cmd_path.display()
                 ))
             })?;
-        }
-        count += 1;
+            shim_name
+        };
+        emitted.push(emitted_name);
     }
-    Ok(count)
+    emitted.sort_unstable();
+    emitted.dedup();
+    Ok(emitted)
 }
 
 /// A workspace member a project links, by the name it links it under and
@@ -669,6 +692,65 @@ pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
 /// [`workspace_member_bins_ready`] only for those. One `lstat`.
 pub fn workspace_member_bins_recorded(project_dir: &Path) -> bool {
     std::fs::symlink_metadata(unbuilt_member_bins_record_path(project_dir)).is_ok()
+}
+
+/// Verify that every workspace-member `.bin` shim recorded in
+/// `node_modules/.lpm/.workspace-member-bins` still exists inside a real
+/// `node_modules/.bin` directory and matches its recorded fingerprint
+/// without following symlink targets (so a temporarily cleaned `dist/` in a
+/// linked workspace member keeps its shim intact).
+///
+/// Returns `true` when no `.workspace-member-bins` record exists (single
+/// `lstat`). Fails closed if the record is a symlink/non-regular file, is
+/// unreadable/malformed, `node_modules/.bin` is not a real directory, or any
+/// recorded shim is missing, replaced with a directory, or modified.
+pub fn workspace_member_bin_shims_intact(project_dir: &Path) -> bool {
+    let nm = project_dir.join("node_modules");
+    let state_dir = nm.join(".lpm");
+    let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
+    let meta = match std::fs::symlink_metadata(&record_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !meta.is_file() || lpm_common::is_symlink_or_junction(&meta) {
+        return false;
+    }
+    if !is_real_dir(&state_dir).unwrap_or(false) {
+        return false;
+    }
+    let Ok(content) = lpm_common::read_text_file_capped_nofollow(
+        &record_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((slot, fingerprint)) = line.split_once('\t') else {
+            return false;
+        };
+        if !(fingerprint.starts_with("link:") || fingerprint.starts_with("file:"))
+            || !super::project_store::is_safe_bin_shim_filename(slot)
+            || crate::validate_bin_name(slot.trim_end_matches(".cmd"), slot).is_err()
+        {
+            return false;
+        }
+        entries.push((slot, fingerprint));
+    }
+    if entries.is_empty() {
+        return true;
+    }
+    let bin_dir = nm.join(".bin");
+    if !is_real_dir(&bin_dir).unwrap_or(false) {
+        return false;
+    }
+    entries
+        .into_iter()
+        .all(|(slot, recorded)| shim_fingerprint(&bin_dir.join(slot)).as_deref() == Some(recorded))
 }
 
 /// Links a project's member bins again from its record of those left out,
@@ -1470,6 +1552,14 @@ pub fn create_lifecycle_bin_links(
                 }
             };
             #[cfg(windows)]
+            if !std::fs::metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                tracing::warn!(
+                    "rejecting lifecycle bin {name}: bin target {} is not a regular file",
+                    target.display()
+                );
+                continue;
+            }
+            #[cfg(windows)]
             if let Err(error) = crate::platform::windows_cmd_shim(bin_dir, &target, None) {
                 tracing::warn!("rejecting lifecycle bin {name}: {error}");
                 continue;
@@ -1507,6 +1597,12 @@ fn unix_bin_invocation(target: &Path) -> Result<UnixBinInvocation, LpmError> {
             target.display()
         ))
     })?;
+    if !metadata.is_file() {
+        return Err(LpmError::Store(format!(
+            "bin target {} is not a regular file",
+            target.display()
+        )));
+    }
     if metadata.permissions().mode() & 0o111 != 0 {
         return Ok(UnixBinInvocation::Direct);
     }

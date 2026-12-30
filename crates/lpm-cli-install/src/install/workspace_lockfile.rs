@@ -2365,6 +2365,7 @@ tokio::task_local! {
     static ACTIVE_TRANSACTION: WorkspaceLockfileTransaction;
     static ACTIVE_STANDALONE_TRANSACTIONS: StagedManifestTransactions;
     static ACTIVE_PROJECT_INSTALL_ROOT: PathBuf;
+    static ACTIVE_INSTALL_LOCK_ROOT: PathBuf;
     static NEVER_WAIT_FOR_INSTALL_LOCK: Arc<std::sync::atomic::AtomicBool>;
     static STANDALONE_REPAIRED: Mutex<Option<StandaloneRepairedLockfile>>;
 }
@@ -2507,6 +2508,60 @@ where
         .await
 }
 
+/// Resolve the directory whose `.lpm/.install.lock` protects `project_dir`,
+/// matching [`scope_member_install`]'s declared-member rule: the owning
+/// workspace root if `project_dir` is the workspace root or a declared member,
+/// otherwise `project_dir` itself. Returns `None` if workspace discovery or
+/// member lookup fails so callers skip opportunistic mutations rather than
+/// falling back to an unprotected member lock.
+pub(crate) fn resolve_install_lock_root(project_dir: &Path) -> Option<PathBuf> {
+    match find_workspace_root(project_dir) {
+        Ok(Some(root)) => {
+            if lpm_workspace::is_same_directory(&root, project_dir) {
+                return Some(root);
+            }
+            match lpm_workspace::workspace_declares_member(&root, project_dir) {
+                Ok(true) => Some(root),
+                Ok(false) => Some(project_dir.to_path_buf()),
+                Err(_) => None,
+            }
+        }
+        Ok(None) => Some(project_dir.to_path_buf()),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn current_task_holds_exact_install_lock(lock_root: &Path) -> bool {
+    let Ok(active_lock_root) = ACTIVE_INSTALL_LOCK_ROOT.try_with(Clone::clone) else {
+        return false;
+    };
+    let Ok(canon_lock_root) = lock_root.canonicalize() else {
+        return false;
+    };
+    canon_lock_root == active_lock_root
+}
+
+pub(crate) fn current_task_holds_install_lock_for(project_dir: &Path) -> bool {
+    let Some(lock_root) = resolve_install_lock_root(project_dir) else {
+        return false;
+    };
+    current_task_holds_exact_install_lock(&lock_root)
+}
+
+pub(crate) fn capture_active_install_lock_root() -> Option<PathBuf> {
+    ACTIVE_INSTALL_LOCK_ROOT.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn scope_active_install_lock_root<F, T>(root: Option<PathBuf>, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    match root {
+        Some(lock_root) => ACTIVE_INSTALL_LOCK_ROOT.scope(lock_root, future).await,
+        None => future.await,
+    }
+}
+
 pub async fn with_project_install_lock<F, T>(project_root: &Path, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -2549,10 +2604,10 @@ where
     // the locked transaction holds, such as a workspace's lockfile, commits.
     let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
         canonical_root.clone(),
-        async {
+        ACTIVE_INSTALL_LOCK_ROOT.scope(canonical_root.clone(), async {
             super::host::install_host().ensure_no_pending_release_transaction(&canonical_root)?;
             crate::install_recovery::scope(&canonical_root, project_directory, future).await
-        },
+        }),
     ));
     if let Ok(held) = NEVER_WAIT_FOR_INSTALL_LOCK.try_with(Arc::clone) {
         return lpm_common::try_with_project_exclusive_lock_async(
@@ -2603,6 +2658,7 @@ where
 pub(super) struct SpawnedMemberScope {
     target: Option<(Arc<WorkspaceLockfileCoordinator>, Arc<str>)>,
     project_install_root: Option<PathBuf>,
+    install_lock_root: Option<PathBuf>,
 }
 
 pub(super) fn capture_spawned_member_scope(
@@ -2627,9 +2683,11 @@ pub(super) fn capture_spawned_member_scope(
         None
     };
     let project_install_root = ACTIVE_PROJECT_INSTALL_ROOT.try_with(Clone::clone).ok();
+    let install_lock_root = ACTIVE_INSTALL_LOCK_ROOT.try_with(Clone::clone).ok();
     Ok(SpawnedMemberScope {
         target,
         project_install_root,
+        install_lock_root,
     })
 }
 
@@ -2643,6 +2701,7 @@ where
             None => future.await,
         }
     };
+    let inner = scope_active_install_lock_root(scope_ctx.install_lock_root, inner);
     match scope_ctx.project_install_root {
         Some(root) => ACTIVE_PROJECT_INSTALL_ROOT.scope(root, inner).await,
         None => inner.await,

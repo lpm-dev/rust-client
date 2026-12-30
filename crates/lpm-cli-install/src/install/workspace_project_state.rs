@@ -950,6 +950,7 @@ mod tests {
             store_keys: std::collections::BTreeSet::from([
                 "old-pkg@1.0.0+1111111111111111".to_string()
             ]),
+            bin_shims: Some(Vec::new()),
         };
         original_manifest.write_atomic(project).unwrap();
 

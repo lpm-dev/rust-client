@@ -612,6 +612,10 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) requested_add_count: Option<usize>,
+    pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    pub(super) auto_build: bool,
+    pub(super) audit_after_install: bool,
+    pub(super) global_config: &'a lpm_cli_config::GlobalConfig,
     pub(super) json_output: bool,
     pub(super) emit_timing: bool,
     pub(super) timing_detail_mode: TimingDetailMode,
@@ -669,6 +673,24 @@ pub(super) async fn run_install_freshness_phase(
         || !input.project_dir.join(".lpm/install-hash").exists()
     {
         // This caller only needs freshness; the general checker also computes a hash for dev.
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+            direct_versions: HashMap::new(),
+        });
+    }
+    let script_policy_cfg = crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(
+        input.package.lpm.as_ref(),
+    )?;
+    if crate::install_state::has_actionable_pending_blocked_scripts(
+        input.project_dir,
+        Some(input.package),
+        input.script_policy_override,
+        &script_policy_cfg,
+        input.auto_build,
+        input.global_config,
+    ) {
         return Ok(InstallFreshnessResult {
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
@@ -767,15 +789,8 @@ pub(super) async fn run_install_freshness_phase(
                 crate::install_state::parse_libc_answers_line(&state) == Some(expected.as_str())
             })
         });
-    let has_patched_dependencies = input
-        .package
-        .lpm
-        .as_ref()
-        .is_some_and(|lpm| !lpm.patched_dependencies.is_empty());
-    let fast_path_base_eligible = install_state.up_to_date
-        && !has_patched_dependencies
-        && compatibility_bins_ready
-        && libc_answers_current;
+    let fast_path_base_eligible =
+        install_state.up_to_date && compatibility_bins_ready && libc_answers_current;
     let route_table = fast_path_base_eligible
         .then(|| {
             RouteTable::from_env_and_filesystem_with_lpm_registry(
@@ -1123,6 +1138,31 @@ pub(super) async fn run_install_freshness_phase(
                 None,
             );
         }
+        let audit_summary_for_envelope: Option<host::InstallAuditSummary> = if input
+            .audit_after_install
+            && input.emit_install_report
+        {
+            if maybe_test_audit_after_install_should_fail() {
+                tracing::warn!(
+                    "audit-after-install failed: test-injected failure \
+                         (LPM_TEST_AUDIT_AFTER_INSTALL_FAIL=1)"
+                );
+                None
+            } else {
+                match host::install_host()
+                    .run_audit_install_summary(input.client, input.project_dir, input.store_version)
+                    .await
+                {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        tracing::warn!("audit-after-install failed: {e}");
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let attribution = report_pool_install_attribution(
             &request_client,
             fast_path_packages,
@@ -1202,6 +1242,9 @@ pub(super) async fn run_install_freshness_phase(
                         targets.iter().map(|s| serde_json::json!(s)).collect(),
                     );
                 }
+                if let Some(summary) = &audit_summary_for_envelope {
+                    json["audit_summary"] = summary.to_json();
+                }
                 crate::security_floor::attach_security_posture(
                     &mut json,
                     input.force_security_floor,
@@ -1209,6 +1252,9 @@ pub(super) async fn run_install_freshness_phase(
                 report_capture::emit_install_json(&json);
             } else {
                 install_ui::done_untrusted(&format!("Up to date · {total_ms}ms"));
+                if let Some(summary) = &audit_summary_for_envelope {
+                    summary.print(true);
+                }
             }
         }
         return Ok(InstallFreshnessResult {

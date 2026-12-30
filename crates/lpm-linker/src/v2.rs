@@ -77,7 +77,7 @@ pub use bin_shims::{
     LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
     WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
     link_workspace_member_bins_with, relink_workspace_member_bins_from_record,
-    workspace_member_bins_ready, workspace_member_bins_recorded,
+    workspace_member_bin_shims_intact, workspace_member_bins_ready, workspace_member_bins_recorded,
 };
 mod compat_island;
 pub mod flat_hoist;
@@ -89,10 +89,11 @@ use self::bin_shims::create_bin_links_v2;
 use self::compat_island::CompatibilityLinks;
 pub use self::compat_island::project_compatibility_bins_ready;
 pub use self::flat_hoist::{
-    HOISTED_V2_ID_FILENAME, HOISTED_V2_MANIFEST_FILENAME, HOISTED_V2_NM_ID_FILENAME,
-    HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path, hoisted_v2_manifest_path,
-    hoisted_v2_nm_id_path, link_packages_flat_hoisted, read_hoisted_v2_generation_id,
-    refresh_flat_hoisted_bins, remove_hoisted_v2_state, workspace_members_reference_shared_store,
+    HOISTED_MANIFEST_MAX_BYTES, HOISTED_V2_ID_FILENAME, HOISTED_V2_MANIFEST_FILENAME,
+    HOISTED_V2_NM_ID_FILENAME, HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path,
+    hoisted_v2_manifest_path, hoisted_v2_nm_id_path, link_packages_flat_hoisted,
+    read_hoisted_v2_generation_id, refresh_flat_hoisted_bins, remove_hoisted_v2_state,
+    workspace_members_reference_shared_store,
 };
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
@@ -1258,14 +1259,21 @@ pub fn refresh_links_after_package_mutation(
             None,
         )?;
     }
-    create_bin_links_v2(
+    let emitted_bins = create_bin_links_v2(
         project_dir,
         &plan.virtual_store_root,
         &plan.augmented_targets,
         store,
         &plan.key_map,
         &empty_compat,
-    )
+    )?;
+    if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
+        && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
+    {
+        manifest.bin_shims = Some(emitted_bins.clone());
+        manifest.write_atomic(project_dir)?;
+    }
+    Ok(emitted_bins.len())
 }
 
 /// Refresh only the root symlinks and `.bin` shims affected by mutated link
@@ -1330,7 +1338,7 @@ pub fn refresh_links_after_mutated_packages(
 
     if any_direct_mutated {
         let empty_compat = CompatibilityLinks::default();
-        let bin_count = create_bin_links_v2(
+        let emitted_bins = create_bin_links_v2(
             project_dir,
             links_root,
             &plan.augmented_targets,
@@ -1338,7 +1346,13 @@ pub fn refresh_links_after_mutated_packages(
             &plan.key_map,
             &empty_compat,
         )?;
-        Ok(Some(bin_count))
+        if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
+            && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
+        {
+            manifest.bin_shims = Some(emitted_bins.clone());
+            manifest.write_atomic(project_dir)?;
+        }
+        Ok(Some(emitted_bins.len()))
     } else {
         Ok(None)
     }
@@ -1395,6 +1409,8 @@ fn link_v2_finalize_inner(
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
             .collect();
         project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
+    } else if !plan.is_shared_workspace_store && !ready_state.created_fresh {
+        project_store::sweep_stale_project_store_temp_entries(&plan.virtual_store_root);
     }
     // Flush consolidated `.store-index` for standalone/isolated stores (and
     // eagerly for shared workspace stores when scripts may run before the
@@ -1480,7 +1496,7 @@ fn link_v2_finalize_inner(
     let root_symlinks_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
-    let bin_count = {
+    let emitted_bins = {
         let _s = tracing::info_span!("linker.finalize.bin_shims").entered();
         create_bin_links_v2(
             project_dir,
@@ -1491,6 +1507,7 @@ fn link_v2_finalize_inner(
             &empty_compat,
         )?
     };
+    let bin_count = emitted_bins.len();
     let bin_shims_ms = stage_timer.elapsed().as_millis();
 
     if flush_warm_index {
@@ -1517,6 +1534,7 @@ fn link_v2_finalize_inner(
         &plan.key_map,
         plan.linker_mode,
         plan.strict_hoist,
+        &emitted_bins,
     )?;
 
     // Remove flat hoisted metadata when converging back to a virtual-store layout.

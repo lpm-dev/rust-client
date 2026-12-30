@@ -592,6 +592,7 @@ fn write_state(project_dir: &Path, blocked: Vec<BlockedPackage>) {
         blocked_packages: blocked,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     lpm_cli_install::enable_test_overrides_for_cli_tests();
     crate::build_state::write_build_state(project_dir, &state).unwrap();
@@ -1968,6 +1969,7 @@ async fn e2e_yes_refuses_when_static_tier_is_none() {
         blocked_packages: blocked,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     build_state::write_build_state(project.path(), &state).unwrap();
 
@@ -2042,6 +2044,7 @@ fn compute_effective_blocked_set_removes_strict_matches() {
         ],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     // esbuild approved strictly, sharp not.
     let mut map = std::collections::HashMap::new();
@@ -2077,6 +2080,7 @@ fn compute_effective_blocked_set_removes_legacy_name_only_matches() {
         blocked_packages: vec![make_blocked("esbuild", "0.25.1")],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     let trusted = TrustedDependencies::Legacy(vec!["esbuild".into()]);
 
@@ -2107,6 +2111,7 @@ fn compute_effective_blocked_set_keeps_drifted_entries() {
         blocked_packages: vec![blocked],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     let mut map = std::collections::HashMap::new();
     map.insert(
@@ -2143,6 +2148,7 @@ fn compute_effective_blocked_set_keeps_not_trusted_entries() {
         blocked_packages: vec![make_blocked("esbuild", "0.25.1")],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     let trusted = TrustedDependencies::default();
     let effective = compute_effective_blocked_set(
@@ -2170,6 +2176,7 @@ fn compute_effective_blocked_set_keeps_package_blocked_under_at_star_sentinel() 
         blocked_packages: vec![make_blocked("esbuild", "0.25.1")],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     // Simulate post-upgrade state: legacy esbuild → esbuild@* sentinel
     let mut td = TrustedDependencies::Legacy(vec!["esbuild".into()]);
@@ -2514,6 +2521,7 @@ fn seed_global_manifest_with_blocked(
         blocked_packages,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     lpm_cli_install::enable_test_overrides_for_cli_tests();
     crate::build_state::write_build_state(&install_root, &state).unwrap();
@@ -3699,6 +3707,7 @@ fn capability_widening_row_stays_in_effective_blocked_set() {
         }],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     // Strict match: script-hash approved with no capability_hash.
     let mut map = std::collections::HashMap::new();
@@ -3757,6 +3766,7 @@ fn baseline_request_drops_strict_matched_row() {
         }],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     let mut map = std::collections::HashMap::new();
     map.insert(

@@ -2190,6 +2190,12 @@ pub(super) async fn run_empty_dependency_install_phase(
     // An install that left something out never records the project as up to
     // date, so the next default install links what it omitted.
     if omit_policy.is_default() {
+        if let Err(error) = crate::build_state::write_empty_build_state(project_dir) {
+            tracing::warn!(
+                path = %project_dir.display(),
+                "failed to write empty build-state.json on zero-dependency install: {error}"
+            );
+        }
         write_post_install_hash_with_proof(
             project_dir,
             linker_mode,

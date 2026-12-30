@@ -128,6 +128,10 @@ pub struct HoistedV2Manifest {
     pub schema_version: u32,
     pub generation_id: String,
     pub entries: Vec<HoistedV2Entry>,
+    /// Exact filenames emitted into `<project>/node_modules/.bin/` by the linker.
+    /// `None` indicates a pre-upgrade manifest written before bin shims were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_shims: Option<Vec<String>>,
 }
 
 /// One materialized slot in a flat `hoisted` `node_modules` tree.
@@ -155,6 +159,9 @@ pub struct HoistedV2Entry {
     pub instance_id: Option<String>,
 }
 
+/// Maximum byte size accepted when reading `<project>/.lpm/hoisted-v2.json`.
+pub const HOISTED_MANIFEST_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 impl HoistedV2Manifest {
     /// Read `<project>/.lpm/hoisted-v2.json` without following symlinks.
     ///
@@ -162,7 +169,8 @@ impl HoistedV2Manifest {
     /// or ANY entry has a malformed/unsafe `rel_path`.
     pub fn read_from(project_dir: &Path) -> Option<Self> {
         let path = hoisted_v2_manifest_path(project_dir);
-        let raw = lpm_common::read_text_file_capped_nofollow(&path, 32 * 1024 * 1024).ok()?;
+        let raw =
+            lpm_common::read_text_file_capped_nofollow(&path, HOISTED_MANIFEST_MAX_BYTES).ok()?;
         let parsed: Self = serde_json::from_str(&raw).ok()?;
         if parsed.schema_version != HOISTED_V2_SCHEMA_VERSION {
             return None;
@@ -172,6 +180,13 @@ impl HoistedV2Manifest {
             .iter()
             .any(|entry| !is_valid_hoisted_rel_path(&entry.rel_path))
         {
+            return None;
+        }
+        if parsed.bin_shims.as_ref().is_some_and(|shims| {
+            shims
+                .iter()
+                .any(|shim| !super::project_store::is_safe_bin_shim_filename(shim))
+        }) {
             return None;
         }
         Some(parsed)
@@ -1465,6 +1480,7 @@ pub fn link_packages_flat_hoisted(
             schema_version: HOISTED_V2_SCHEMA_VERSION,
             generation_id: next_generation_id(),
             entries: Vec::new(),
+            bin_shims: Some(Vec::new()),
         };
         manifest.write_atomic(project_dir)?;
         return Ok(LinkResult {
@@ -1991,7 +2007,8 @@ pub fn link_packages_flat_hoisted(
         .filter(|item| item.placement.depth == 1)
         .map(|item| (item.entry.rel_path.as_str(), item.placement.target.as_ref()))
         .collect();
-    let bin_linked = create_bin_links_flat_hoisted(project_dir, &top_level_bin_sources)?;
+    let emitted_bins = create_bin_links_flat_hoisted(project_dir, &top_level_bin_sources)?;
+    let bin_linked = emitted_bins.len();
 
     // Step 7: Clean up any legacy project self-link (skipped on fresh `node_modules/`)
     // and atomically write `.lpm/hoisted-v2.json` + `.lpm/hoisted-v2.id`.
@@ -2024,6 +2041,7 @@ pub fn link_packages_flat_hoisted(
         schema_version: HOISTED_V2_SCHEMA_VERSION,
         generation_id: next_generation_id(),
         entries,
+        bin_shims: Some(emitted_bins),
     };
     manifest.write_atomic(project_dir)?;
 
@@ -2117,7 +2135,14 @@ pub fn refresh_flat_hoisted_bins(
         .iter()
         .map(|(slot, target)| (slot.as_str(), *target))
         .collect();
-    let bin_linked = create_bin_links_flat_hoisted(project_dir, &borrowed_bins)?;
+    let emitted_bins = create_bin_links_flat_hoisted(project_dir, &borrowed_bins)?;
+    let bin_linked = emitted_bins.len();
+    if let Some(mut manifest) = HoistedV2Manifest::read_from(project_dir)
+        && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
+    {
+        manifest.bin_shims = Some(emitted_bins);
+        manifest.write_atomic(project_dir)?;
+    }
 
     let self_is_declared = self_package_name.is_some_and(|self_name| {
         plan.augmented_targets.iter().any(|v2t| {

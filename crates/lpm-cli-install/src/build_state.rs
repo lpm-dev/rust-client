@@ -45,25 +45,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Schema version for [`BuildState`].
 ///
-/// **Bump policy:** only on **breaking** changes (field type change,
-/// field removal, semantic change of an existing field). Adding new
-/// `Option<T>` fields with `#[serde(default)]` is NON-breaking and does
-/// NOT warrant a bump — serde silently drops unknown fields on read
-/// (the struct is not `deny_unknown_fields`) and missing fields default
-/// to `None`. This gives mutual compatibility between readers of
-/// different ages without invalidating every existing
-/// `.lpm/build-state.json` in the wild.
-///
-/// adds several `Option<T>` fields to [`BlockedPackage`]
-/// (static tier, provenance snapshot, publish timestamp, behavioral-tags
-/// hash) without bumping this constant. See the plan for the
-/// rationale.
-///
-/// Reader policy (see [`read_build_state`]): accept anything
-/// `<= BUILD_STATE_VERSION`; refuse newer versions (forward-incompatible
-/// bumps signal a meaningful schema change that older readers can't
-/// interpret safely).
-pub const BUILD_STATE_VERSION: u32 = 1;
+/// **Bump policy:** bump on breaking changes or whenever an authenticated
+/// top-level field is added that older readers would drop before verifying the
+/// HMAC (which would otherwise surface as a false tampering error on older
+/// binaries). Version 2 adds `pending_trusted_packages` alongside v1 fields;
+/// readers accept `<= BUILD_STATE_VERSION` (backward-compatible with v1 state)
+/// and refuse newer versions with an explicit "written by a newer lpm" error.
+pub const BUILD_STATE_VERSION: u32 = 2;
 
 /// Filename inside `<project_dir>/.lpm/`.
 pub const BUILD_STATE_FILENAME: &str = "build-state.json";
@@ -127,6 +115,20 @@ pub struct BuildState {
     /// shape clean and forward-compatible with pre-fix readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_ignore_override: Option<DriftIgnoreAuditRecord>,
+
+    /// Scripted packages that already match the project's trust policy but
+    /// whose lifecycle scripts were skipped by the install that wrote this
+    /// state file (for example, a default-deny install without `--auto-build`).
+    /// Cleared once an auto-build pass executes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_trusted_packages: Vec<PendingTrustedPackage>,
+}
+
+/// One trusted scripted package whose lifecycle scripts have not yet executed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingTrustedPackage {
+    pub name: String,
+    pub version: String,
 }
 
 /// Persistent record of a `--ignore-provenance-drift[-all]` override
@@ -151,10 +153,7 @@ pub struct DriftIgnoreAuditRecord {
 /// `published_at`, and `behavioral_tags_hash` fields as
 /// `Option<T>` with `skip_serializing_if = "Option::is_none"`. This
 /// extension is backward-compatible with v1-written state (defaults to
-/// `None`) and forward-compatible with pre-46 readers (serde drops
-/// unknown fields; no `deny_unknown_fields` on this struct). See the
-/// `BUILD_STATE_VERSION` policy comment for the no-version-bump
-/// rationale.
+/// `None`). See [`BUILD_STATE_VERSION`] for reader version handling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockedPackage {
     pub name: String,
@@ -255,13 +254,11 @@ pub struct BlockedSetCapture {
 /// - The file fails to parse as JSON
 /// - The file's `state_version` is **newer** than this binary supports
 ///
-/// Older `state_version` values are accepted: the struct's new optional
-/// fields default to `None` via their `#[serde(default)]` attribute,
-/// producing a valid [`BuildState`] with degraded but usable content.
-/// This is the forward-compat side of the no-version-bump policy
-/// documented on [`BUILD_STATE_VERSION`]; the backward-compat side is
-/// that absence of `deny_unknown_fields` lets older readers silently
-/// drop fields written by newer writers.
+/// Older `state_version` values (such as v1) are accepted: newly added
+/// optional/defaulted fields deserialize to their defaults, producing a valid
+/// [`BuildState`] that callers can upgrade on the next install. Newer versions
+/// (`> BUILD_STATE_VERSION`) are rejected cleanly instead of failing HMAC
+/// verification after dropping unknown fields.
 ///
 /// All three failure modes are treated identically by callers: "no
 /// previous state". The caller will write a fresh state on the next
@@ -365,6 +362,23 @@ pub fn write_build_state(project_dir: &Path, state: &BuildState) -> Result<(), L
     })?;
     record_write_timing(write_start.elapsed());
     Ok(())
+}
+
+/// Write an empty authenticated v2 [`BuildState`] (zero blocked and zero
+/// pending trusted packages) for zero-dependency installs so commands like
+/// `lpm approve-scripts --list` see a clean empty state rather than `not_found`
+/// and stale v1 state files converge cleanly to v2.
+pub fn write_empty_build_state(project_dir: &Path) -> Result<(), LpmError> {
+    let state = BuildState {
+        state_version: BUILD_STATE_VERSION,
+        blocked_set_fingerprint: compute_blocked_set_fingerprint(&[]),
+        captured_at: current_rfc3339(),
+        blocked_packages: Vec::new(),
+        authentication_tag: None,
+        drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
+    };
+    write_build_state(project_dir, &state)
 }
 
 type BuildStateHmac = Hmac<Sha256>;
@@ -810,6 +824,7 @@ pub fn compute_blocked_packages_with_metadata(
             registry_packages: None,
             scriptless_pkg_dirs: None,
             scriptless_store: None,
+            record_unbuilt_trusted: false,
         },
     )
     .expect("valid test package manifests")
@@ -855,184 +870,218 @@ pub struct BlockedSetCaptureOptions<'a> {
     /// Borrowed v2 store handle queried directly for verified scriptless
     /// package dirs without cloning the store-wide `HashSet<PathBuf>`.
     pub scriptless_store: Option<&'a lpm_store::v2::Store>,
+    /// When true, trusted scripted packages that were not excluded by
+    /// `execution_exclusions` are recorded in `pending_trusted_packages` so a
+    /// subsequent `--auto-build` run knows there are unbuilt trusted scripts.
+    pub record_unbuilt_trusted: bool,
 }
 
-fn compute_blocked_packages_with_metadata_and_baseline(
+enum ScriptCaptureOutcome {
+    Blocked(Box<BlockedPackage>),
+    TrustedUnbuilt(PendingTrustedPackage),
+}
+
+fn compute_blocked_and_pending_trusted(
     installed: &[BlockedCapturePackage],
     policy: &SecurityPolicy,
     metadata: &BlockedSetMetadata,
     requested_capabilities: &crate::capability::CapabilitySet,
     user_bound: &crate::capability::UserBound,
     extras: BlockedSetCaptureOptions<'_>,
-) -> Result<Vec<BlockedPackage>, LpmError> {
+) -> Result<(Vec<BlockedPackage>, Vec<PendingTrustedPackage>), LpmError> {
     use rayon::prelude::*;
 
     // Capture the active workspace materialization coordinator before crossing
     // into rayon worker threads where Tokio task-locals are unavailable.
     let workspace_materialization = crate::commands::install::workspace_materialization::current();
+    let record_unbuilt_trusted = extras.record_unbuilt_trusted;
 
-    let per_pkg = |package: &BlockedCapturePackage| -> Result<Option<BlockedPackage>, LpmError> {
-        let BlockedCapturePackage {
-            name,
-            version,
-            integrity,
-            package_dir: pkg_dir,
-            ..
-        } = package;
-        if policy.is_build_denied(name, version) {
-            return Ok(None);
-        }
-        if let Some(set) = extras.execution_exclusions
-            && set.contains(&(
-                name.clone(),
-                version.clone(),
-                integrity.clone(),
-                package.instance_id,
-            ))
-        {
-            return Ok(None);
-        }
-        if extras
-            .scriptless_pkg_dirs
-            .is_some_and(|set| set.contains(pkg_dir))
-            || extras
-                .scriptless_store
-                .is_some_and(|store| store.is_verified_scriptless_pkg_dir(pkg_dir))
-        {
-            return Ok(None);
-        }
-        let Some(script_data) = (match workspace_materialization.as_deref() {
-            Some(coordinator) => coordinator.cached_script_hash_with_phase_bodies(pkg_dir)?,
-            None => lpm_security::script_hash::try_compute_script_hash_with_phase_bodies(pkg_dir)?,
-        }) else {
-            return Ok(None);
-        };
-        let script_hash = script_data.hash;
-        let phase_bodies = script_data.phase_bodies;
-        if let Some(set) = extras.advisor_approvals
-            && set.contains(&(
-                name.clone(),
-                version.clone(),
-                integrity.clone(),
-                script_hash.clone(),
-            ))
-        {
-            return Ok(None);
-        }
-        let phases_present: Vec<String> = phase_bodies.iter().map(|(n, _)| n.clone()).collect();
+    let per_pkg =
+        |package: &BlockedCapturePackage| -> Result<Option<ScriptCaptureOutcome>, LpmError> {
+            let BlockedCapturePackage {
+                name,
+                version,
+                integrity,
+                package_dir: pkg_dir,
+                ..
+            } = package;
+            if policy.is_build_denied(name, version) {
+                return Ok(None);
+            }
+            if let Some(set) = extras.execution_exclusions
+                && set.contains(&(
+                    name.clone(),
+                    version.clone(),
+                    integrity.clone(),
+                    package.instance_id,
+                ))
+            {
+                return Ok(None);
+            }
+            if extras
+                .scriptless_pkg_dirs
+                .is_some_and(|set| set.contains(pkg_dir))
+                || extras
+                    .scriptless_store
+                    .is_some_and(|store| store.is_verified_scriptless_pkg_dir(pkg_dir))
+            {
+                return Ok(None);
+            }
+            let Some(script_data) = (match workspace_materialization.as_deref() {
+                Some(coordinator) => coordinator.cached_script_hash_with_phase_bodies(pkg_dir)?,
+                None => {
+                    lpm_security::script_hash::try_compute_script_hash_with_phase_bodies(pkg_dir)?
+                }
+            }) else {
+                return Ok(None);
+            };
+            let script_hash = script_data.hash;
+            let phase_bodies = script_data.phase_bodies;
+            if let Some(set) = extras.advisor_approvals
+                && set.contains(&(
+                    name.clone(),
+                    version.clone(),
+                    integrity.clone(),
+                    script_hash.clone(),
+                ))
+            {
+                return Ok(None);
+            }
+            let phases_present: Vec<String> = phase_bodies.iter().map(|(n, _)| n.clone()).collect();
 
-        // Identity context affects the displayed tier only. Execution and advisor
-        // collection still require review of recognized delegated files.
-        let repository = read_manifest_repository(pkg_dir);
-        let ctx = lpm_security::static_gate::ManifestContext {
-            package_name: name.as_str(),
-            repository: repository.as_deref(),
-            bin_names: &[],
-            publish_age_secs: None,
-            min_release_age_secs: 0,
-        };
-        let static_tier: Option<lpm_security::triage::StaticTier> = phase_bodies
-            .iter()
-            .map(|(_, body)| lpm_security::static_gate::classify_with_context(body, Some(&ctx)))
-            .reduce(lpm_security::triage::StaticTier::worse_of);
+            // Identity context affects the displayed tier only. Execution and advisor
+            // collection still require review of recognized delegated files.
+            let repository = read_manifest_repository(pkg_dir);
+            let ctx = lpm_security::static_gate::ManifestContext {
+                package_name: name.as_str(),
+                repository: repository.as_deref(),
+                bin_names: &[],
+                publish_age_secs: None,
+                min_release_age_secs: 0,
+            };
+            let static_tier: Option<lpm_security::triage::StaticTier> = phase_bodies
+                .iter()
+                .map(|(_, body)| lpm_security::static_gate::classify_with_context(body, Some(&ctx)))
+                .reduce(lpm_security::triage::StaticTier::worse_of);
 
-        // Strict gate query. binds approvals to
-        // (name, version, integrity, script_hash).
-        let trust =
-            policy.can_run_scripts_strict(name, version, integrity.as_deref(), Some(&script_hash));
+            // Strict gate query. binds approvals to
+            // (name, version, integrity, script_hash).
+            let trust = policy.can_run_scripts_strict(
+                name,
+                version,
+                integrity.as_deref(),
+                Some(&script_hash),
+            );
 
-        let (is_blocked, binding_drift) = match trust {
-            // Strict approval covers this exact tuple — NOT blocked
-            // by the script-hash gate — but also consult the capability gate.
-            // A Strict-matched package with a widened capability
-            // request that the stored binding doesn't cover must
-            // still be blocked so approve-scripts can surface it.
-            // Without this, install-time capture would silently
-            // omit such packages, and `lpm rebuild` would skip them
-            // with CapabilityNotApproved downstream — no remediation
-            // path for the user.
-            TrustMatch::Strict => {
-                let binding = policy.trusted_dependencies.binding_for_artifact(
-                    name,
-                    version,
-                    integrity.as_deref(),
-                    Some(&script_hash),
-                );
-                if requested_capabilities.requires_review_despite_strict_match(user_bound, binding)
+            let (is_blocked, binding_drift) = match trust {
+                // Strict approval covers this exact tuple — NOT blocked
+                // by the script-hash gate — but also consult the capability gate.
+                // A Strict-matched package with a widened capability
+                // request that the stored binding doesn't cover must
+                // still be blocked so approve-scripts can surface it.
+                // Without this, install-time capture would silently
+                // omit such packages, and `lpm rebuild` would skip them
+                // with CapabilityNotApproved downstream — no remediation
+                // path for the user.
+                TrustMatch::Strict => {
+                    let binding = policy.trusted_dependencies.binding_for_artifact(
+                        name,
+                        version,
+                        integrity.as_deref(),
+                        Some(&script_hash),
+                    );
+                    if requested_capabilities
+                        .requires_review_despite_strict_match(user_bound, binding)
+                    {
+                        // `binding_drift = true` so approve-scripts's
+                        // existing "previously approved, please re-review"
+                        // wording fires. This is the user-accurate
+                        // framing for a capability-mismatch: the
+                        // previous approval exists but doesn't cover
+                        // the current request.
+                        (true, true)
+                    } else {
+                        (false, false)
+                    }
+                }
+                // Legacy bare-name entry covers it leniently — NOT blocked
+                // (the existing build pipeline will run the script with a
+                // deprecation warning). Legacy entries have no binding to check the capability
+                // hash against; the helper returns true for any widening
+                // request against a Legacy match. That's correct — a
+                // bare-name approval cannot cover a widening capability
+                // request, and surfacing such packages in the blocked set
+                // lets the user upgrade to a rich capability-hash-bearing
+                // approval via `lpm approve-scripts`.
+                TrustMatch::LegacyNameOnly => {
+                    if requested_capabilities.requires_review_despite_strict_match(user_bound, None)
+                    {
+                        (true, false)
+                    } else {
+                        (false, false)
+                    }
+                }
+                // Rich entry exists but the binding doesn't match — BLOCKED
+                // and flagged as drift so approve-scripts can show a special
+                // "previously approved, please re-review" message.
+                TrustMatch::BindingDrift { .. } => (true, true),
+                // No matching entry at all — BLOCKED, first-time review.
+                TrustMatch::NotTrusted => (true, false),
+            };
+
+            if !is_blocked {
+                if record_unbuilt_trusted
+                    && !crate::commands::rebuild::package_has_valid_build_marker(
+                        pkg_dir,
+                        &script_hash,
+                    )
                 {
-                    // `binding_drift = true` so approve-scripts's
-                    // existing "previously approved, please re-review"
-                    // wording fires. This is the user-accurate
-                    // framing for a capability-mismatch: the
-                    // previous approval exists but doesn't cover
-                    // the current request.
-                    (true, true)
-                } else {
-                    (false, false)
+                    return Ok(Some(ScriptCaptureOutcome::TrustedUnbuilt(
+                        PendingTrustedPackage {
+                            name: name.clone(),
+                            version: version.clone(),
+                        },
+                    )));
                 }
+                return Ok(None);
             }
-            // Legacy bare-name entry covers it leniently — NOT blocked
-            // (the existing build pipeline will run the script with a
-            // deprecation warning). Legacy entries have no binding to check the capability
-            // hash against; the helper returns true for any widening
-            // request against a Legacy match. That's correct — a
-            // bare-name approval cannot cover a widening capability
-            // request, and surfacing such packages in the blocked set
-            // lets the user upgrade to a rich capability-hash-bearing
-            // approval via `lpm approve-scripts`.
-            TrustMatch::LegacyNameOnly => {
-                if requested_capabilities.requires_review_despite_strict_match(user_bound, None) {
-                    (true, false)
-                } else {
-                    (false, false)
-                }
-            }
-            // Rich entry exists but the binding doesn't match — BLOCKED
-            // and flagged as drift so approve-scripts can show a special
-            // "previously approved, please re-review" message.
-            TrustMatch::BindingDrift { .. } => (true, true),
-            // No matching entry at all — BLOCKED, first-time review.
-            TrustMatch::NotTrusted => (true, false),
+
+            // metadata forwarding. The caller (install.rs)
+            // populates `metadata` from the same registry responses
+            // the cooldown check already fetched, so this is a
+            // memory-only hash-map lookup per package.
+            let entry = metadata.get(name, version, integrity.as_deref());
+            Ok(Some(ScriptCaptureOutcome::Blocked(Box::new(
+                BlockedPackage {
+                    name: name.clone(),
+                    version: version.clone(),
+                    integrity: integrity.clone(),
+                    script_hash: Some(script_hash),
+                    phases_present,
+                    binding_drift,
+                    // populates `static_tier` from the
+                    // worst-wins reduction above.
+                    static_tier,
+                    reach: Some(crate::commands::rebuild::script_reach(
+                        pkg_dir,
+                        &phase_bodies,
+                        extras.registry_packages,
+                    )),
+                    // forwarded from the install
+                    // pipeline's per-package provenance fetch. Populated
+                    // for EVERY blocked package that went through the
+                    // drift gate, not just those whose drift fired —
+                    // prevents the previous "hardcoded None" underfill
+                    // and closes the approve-scripts
+                    // write-path (binding.provenance_at_approval is
+                    // written from this value on approval).
+                    provenance_at_capture: entry.and_then(|e| e.provenance_at_capture.clone()),
+                    published_at: entry.and_then(|e| e.published_at.clone()),
+                    behavioral_tags_hash: entry.and_then(|e| e.behavioral_tags_hash.clone()),
+                    behavioral_tags: entry.and_then(|e| e.behavioral_tags.clone()),
+                },
+            ))))
         };
-
-        if !is_blocked {
-            return Ok(None);
-        }
-
-        // metadata forwarding. The caller (install.rs)
-        // populates `metadata` from the same registry responses
-        // the cooldown check already fetched, so this is a
-        // memory-only hash-map lookup per package.
-        let entry = metadata.get(name, version, integrity.as_deref());
-        Ok(Some(BlockedPackage {
-            name: name.clone(),
-            version: version.clone(),
-            integrity: integrity.clone(),
-            script_hash: Some(script_hash),
-            phases_present,
-            binding_drift,
-            // populates `static_tier` from the
-            // worst-wins reduction above.
-            static_tier,
-            reach: Some(crate::commands::rebuild::script_reach(
-                pkg_dir,
-                &phase_bodies,
-                extras.registry_packages,
-            )),
-            // forwarded from the install
-            // pipeline's per-package provenance fetch. Populated
-            // for EVERY blocked package that went through the
-            // drift gate, not just those whose drift fired —
-            // prevents the previous "hardcoded None" underfill
-            // and closes the approve-scripts
-            // write-path (binding.provenance_at_approval is
-            // written from this value on approval).
-            provenance_at_capture: entry.and_then(|e| e.provenance_at_capture.clone()),
-            published_at: entry.and_then(|e| e.published_at.clone()),
-            behavioral_tags_hash: entry.and_then(|e| e.behavioral_tags_hash.clone()),
-            behavioral_tags: entry.and_then(|e| e.behavioral_tags.clone()),
-        }))
-    };
 
     let walk_start = std::time::Instant::now();
     // Skip parallel Rayon dispatch when few unverified manifests remain to read.
@@ -1060,7 +1109,14 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     } else {
         installed.iter().map(per_pkg).collect()
     };
-    let mut blocked: Vec<BlockedPackage> = rows?.into_iter().flatten().collect();
+    let mut blocked: Vec<BlockedPackage> = Vec::new();
+    let mut pending_trusted: Vec<PendingTrustedPackage> = Vec::new();
+    for outcome in rows?.into_iter().flatten() {
+        match outcome {
+            ScriptCaptureOutcome::Blocked(pkg) => blocked.push(*pkg),
+            ScriptCaptureOutcome::TrustedUnbuilt(pkg) => pending_trusted.push(pkg),
+        }
+    }
     tracing::debug!(
         "perf.post_install_walk pkgs={} ms={}",
         installed.len(),
@@ -1068,7 +1124,29 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     );
 
     normalize_blocked_packages(&mut blocked);
-    Ok(blocked)
+    pending_trusted.sort();
+    pending_trusted.dedup();
+    Ok((blocked, pending_trusted))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn compute_blocked_packages_with_metadata_and_baseline(
+    installed: &[BlockedCapturePackage],
+    policy: &SecurityPolicy,
+    metadata: &BlockedSetMetadata,
+    requested_capabilities: &crate::capability::CapabilitySet,
+    user_bound: &crate::capability::UserBound,
+    extras: BlockedSetCaptureOptions<'_>,
+) -> Result<Vec<BlockedPackage>, LpmError> {
+    compute_blocked_and_pending_trusted(
+        installed,
+        policy,
+        metadata,
+        requested_capabilities,
+        user_bound,
+        extras,
+    )
+    .map(|(blocked, _)| blocked)
 }
 
 /// Combine equivalent approvals without weakening their review requirements.
@@ -1273,6 +1351,7 @@ pub fn capture_blocked_set_after_install_with_metadata_and_exclusions(
             registry_packages: None,
             scriptless_pkg_dirs: None,
             scriptless_store: None,
+            record_unbuilt_trusted: false,
         },
     )
 }
@@ -1287,7 +1366,7 @@ pub fn capture_blocked_set_after_install_with_options(
     user_bound: &crate::capability::UserBound,
     options: BlockedSetCaptureOptions<'_>,
 ) -> Result<BlockedSetCapture, LpmError> {
-    let blocked = compute_blocked_packages_with_metadata_and_baseline(
+    let (blocked, pending_trusted_packages) = compute_blocked_and_pending_trusted(
         installed,
         policy,
         metadata,
@@ -1334,6 +1413,7 @@ pub fn capture_blocked_set_after_install_with_options(
         blocked_packages: blocked,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages,
     };
 
     write_build_state(project_dir, &state)?;
@@ -1826,6 +1906,7 @@ mod tests {
             blocked_packages: packages,
             authentication_tag: None,
             drift_ignore_override: None,
+            pending_trusted_packages: Vec::new(),
         }
     }
 
@@ -2327,6 +2408,7 @@ mod tests {
                     registry_packages: None,
                     scriptless_pkg_dirs: None,
                     scriptless_store: None,
+                    record_unbuilt_trusted: false,
                 },
             )
             .unwrap()
@@ -2735,16 +2817,10 @@ mod tests {
 
     // ─── schema compatibility ─────────────────────────────
     //
-    // The no-version-bump strategy (see `BUILD_STATE_VERSION` doc)
-    // requires BOTH directions of compat to hold:
-    //
-    //   1. A reader on a v1-written file defaults the new
-    //      fields to None via #[serde(default)] (backward compat).
-    //   2. A v1 reader on a file silently drops the
-    //      new fields because the struct lacks deny_unknown_fields
-    //      (forward compat).
-    //
-    // Both are here so a regression in either direction fails CI.
+    // Backward compatibility with v1-written state: a v2 reader on a v1 file
+    // defaults newly added fields (`static_tier`, `pending_trusted_packages`,
+    // etc.) via `#[serde(default)]`. Forward-incompatible files with
+    // `state_version > BUILD_STATE_VERSION` are refused explicitly.
 
     #[test]
     fn reader_defaults_missing_added_fields_from_v1_json() {
@@ -2864,10 +2940,9 @@ mod tests {
 
     #[test]
     fn read_build_state_rejects_newer_version() {
-        // Simulate a future LPM binary writing state_version = 2.
-        // This binary's reader must refuse and return None (the
-        // caller will write a fresh v1 state, not mis-interpret v2
-        // semantics with v1 types).
+        // Simulate a future LPM binary writing state_version = BUILD_STATE_VERSION + 1.
+        // This binary's reader must refuse and return None so callers write a
+        // fresh state instead of mis-interpreting newer semantics.
         let project = tempdir().unwrap();
         std::fs::create_dir_all(project.path().join(".lpm")).unwrap();
         let future_json = format!(

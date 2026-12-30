@@ -38,6 +38,11 @@ pub fn is_up_to_date(
     let ancestors = scan_ancestors(project_dir)?;
     if crate::install_recovery::pending(project_dir)
         || project_dir.join("Package.swift").exists()
+        || !crate::install_state::patched_dependencies_current_for_map(
+            &cached_state,
+            project_dir,
+            package.lpm.as_ref().map(|lpm| &lpm.patched_dependencies),
+        )
         || crate::commands::root_lifecycle::RootProjectLifecycle::from_package(
             project_dir,
             &package,
@@ -48,6 +53,21 @@ pub fn is_up_to_date(
         return Ok(false);
     }
     let global = lpm_cli_config::GlobalConfig::load_checked()?;
+    if crate::install_state::effective_audit_after_install(mode.no_audit_after_install, &global) {
+        return Ok(false);
+    }
+    let script_policy_cfg =
+        crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(package.lpm.as_ref())?;
+    if crate::install_state::has_actionable_pending_blocked_scripts(
+        project_dir,
+        Some(&package),
+        None,
+        &script_policy_cfg,
+        false,
+        &global,
+    ) {
+        return Ok(false);
+    }
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
@@ -865,6 +885,226 @@ fn metadata_timestamps(meta: &std::fs::Metadata) -> Option<(i64, u32, i64, u32)>
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct NodeModulesDirStamp {
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    #[serde(default)]
+    nlink: u64,
+}
+
+impl NodeModulesDirStamp {
+    fn from_dir(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+            return None;
+        }
+        let (mtime_sec, mtime_nsec, _, _) = metadata_timestamps(&meta)?;
+        #[cfg(unix)]
+        let nlink = {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.nlink()
+        };
+        #[cfg(not(unix))]
+        let nlink = 0u64;
+        Some(Self {
+            mtime_sec,
+            mtime_nsec,
+            nlink,
+        })
+    }
+
+    fn is_strictly_older_than(self, file_stamp: FileStamp) -> bool {
+        (self.mtime_sec, self.mtime_nsec) < (file_stamp.mtime_sec, file_stamp.mtime_nsec)
+    }
+
+    fn is_at_or_before_wall_clock(self, now_sec: i64, now_nsec: u32) -> bool {
+        (self.mtime_sec, self.mtime_nsec) <= (now_sec, now_nsec)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct ManifestFileStamp {
+    size: u64,
+    mtime_ns: u64,
+    digest: String,
+}
+
+impl ManifestFileStamp {
+    fn from_ownership_stamp(stamp: crate::install_state::OwnershipManifestStamp) -> Self {
+        Self {
+            size: stamp.size,
+            mtime_ns: stamp.mtime_ns,
+            digest: stamp.digest,
+        }
+    }
+
+    fn to_ownership_stamp(&self) -> crate::install_state::OwnershipManifestStamp {
+        crate::install_state::OwnershipManifestStamp {
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            digest: self.digest.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct RecordedTargetScriptPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<crate::script_policy_config::ScriptPolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deny_all: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_build: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_scopes: Vec<String>,
+}
+
+impl RecordedTargetScriptPolicy {
+    fn from_config(cfg: &crate::script_policy_config::ScriptPolicyConfig) -> Option<Self> {
+        if cfg.policy.is_none() && !cfg.deny_all && !cfg.auto_build && cfg.trusted_scopes.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            policy: cfg.policy,
+            deny_all: cfg.deny_all,
+            auto_build: cfg.auto_build,
+            trusted_scopes: cfg.trusted_scopes.clone(),
+        })
+    }
+
+    fn to_config(&self) -> crate::script_policy_config::ScriptPolicyConfig {
+        crate::script_policy_config::ScriptPolicyConfig {
+            policy: self.policy,
+            deny_all: self.deny_all,
+            auto_build: self.auto_build,
+            trusted_scopes: self.trusted_scopes.clone(),
+            triage_advisor: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct WatchedSubdirStamp {
+    rel_path: String,
+    stamp: NodeModulesDirStamp,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WatchedSubdirsCheck {
+    changed: bool,
+    same_tick: bool,
+    all_at_or_before_now: bool,
+}
+
+fn capture_target_watched_subdirs(
+    target_dir: &Path,
+    target_nm: &Path,
+    pkg_content: Option<&str>,
+) -> Vec<WatchedSubdirStamp> {
+    let rels = crate::install_state::collect_watched_nm_subdirs(target_dir, target_nm, pkg_content);
+    let mut out = Vec::with_capacity(rels.len());
+    for rel in rels {
+        let mut path = target_nm.to_path_buf();
+        for seg in rel.split('/') {
+            path.push(seg);
+        }
+        if let Some(stamp) = NodeModulesDirStamp::from_dir(&path) {
+            out.push(WatchedSubdirStamp {
+                rel_path: rel,
+                stamp,
+            });
+        }
+    }
+    out
+}
+
+fn capture_target_manifest_stamp(
+    target_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
+) -> Option<ManifestFileStamp> {
+    crate::install_state::capture_ownership_manifest_stamp(target_dir, linker_mode)
+        .map(ManifestFileStamp::from_ownership_stamp)
+}
+
+fn check_watched_subdirs(
+    target_nm: &Path,
+    recorded: &[WatchedSubdirStamp],
+    state_stamp: Option<FileStamp>,
+    now_wall: Option<(i64, u32)>,
+) -> WatchedSubdirsCheck {
+    let mut changed = false;
+    let mut same_tick = false;
+    let mut all_at_or_before_now = now_wall.is_some();
+    for entry in recorded {
+        if !crate::install_state::is_safe_watched_nm_subdir(&entry.rel_path) {
+            return WatchedSubdirsCheck {
+                changed: true,
+                same_tick: false,
+                all_at_or_before_now: false,
+            };
+        }
+        let mut path = target_nm.to_path_buf();
+        for seg in entry.rel_path.split('/') {
+            path.push(seg);
+        }
+        let Some(cur) = NodeModulesDirStamp::from_dir(&path) else {
+            changed = true;
+            continue;
+        };
+        if cur != entry.stamp {
+            changed = true;
+        }
+        if state_stamp.is_none_or(|ss| !cur.is_strictly_older_than(ss)) {
+            same_tick = true;
+        }
+        if let Some((now_sec, now_nsec)) = now_wall
+            && !cur.is_at_or_before_wall_clock(now_sec, now_nsec)
+        {
+            all_at_or_before_now = false;
+        }
+    }
+    WatchedSubdirsCheck {
+        changed,
+        same_tick,
+        all_at_or_before_now,
+    }
+}
+
+fn verify_workspace_shared_store_intact(
+    workspace_root: &Path,
+    targets: &[WorkspaceSyncNoopTarget],
+) -> bool {
+    let shared_store_canon = lpm_linker::v2::project_virtual_store_root(workspace_root)
+        .canonicalize()
+        .ok();
+    let mut verified_shared_keys = std::collections::HashSet::new();
+    for target in targets {
+        if !target.has_node_modules {
+            continue;
+        }
+        let target_dir = if target.rel_path == "." {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&target.rel_path)
+        };
+        let target_nm = target_dir.join("node_modules");
+        let cache_arg = shared_store_canon
+            .as_deref()
+            .map(|canon| (canon, &mut verified_shared_keys));
+        if !crate::install_state::node_modules_entries_intact_with_shared_store_cache(
+            &target_dir,
+            &target_nm,
+            None,
+            cache_arg,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct WorkspaceSyncNoopTarget {
     pub name: String,
@@ -895,6 +1135,16 @@ pub struct WorkspaceSyncNoopTarget {
     declared_linker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nm_dir_stamp: Option<NodeModulesDirStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_store_dir_stamp: Option<NodeModulesDirStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_stamp: Option<ManifestFileStamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    watched_subdirs: Vec<WatchedSubdirStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_policy: Option<RecordedTargetScriptPolicy>,
 }
 
 /// Layout-aware O(1) store/layout identity reader for a project or workspace
@@ -1269,6 +1519,9 @@ fn check_workspace_fresh_fast_inner(
     let Ok(state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
         return WorkspaceFastFreshness::Stale;
     };
+    if state.root != canonical_root(workspace_root) {
+        return WorkspaceFastFreshness::Unavailable;
+    }
     let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     if state.schema != WORKSPACE_SYNC_NOOP_SCHEMA
@@ -1280,7 +1533,6 @@ fn check_workspace_fresh_fast_inner(
         || state.store_version != store_version.to_string()
         || state.platform != platform
         || state.targets.is_empty()
-        || state.root != canonical_root(workspace_root)
         || !state
             .unshared_packages
             .is_current(&state.root, root_package)
@@ -1465,9 +1717,10 @@ fn check_workspace_fresh_fast_inner(
     };
     let lock_changed = lock_stamp != state.lockfile_stamp;
 
-    type TargetCheckResult = Option<Vec<(std::path::PathBuf, String, FileStamp)>>;
+    type TargetCheckResult = Option<(Vec<(std::path::PathBuf, String, FileStamp)>, bool)>;
     let check_chunk = |chunk: &[WorkspaceSyncNoopTarget]| -> TargetCheckResult {
         let mut changed = Vec::new();
+        let mut root_store_changed = false;
         let mut dir_buf = std::path::PathBuf::with_capacity(workspace_root.as_os_str().len() + 64);
         for target in chunk {
             dir_buf.clear();
@@ -1489,10 +1742,69 @@ fn check_workspace_fresh_fast_inner(
             }
 
             if target.has_node_modules {
-                dir_buf.push("node_modules");
-                let has_nm = dir_buf.is_dir();
-                dir_buf.pop();
-                if !has_nm {
+                let target_nm = dir_buf.join("node_modules");
+                let cur_nm_stamp = NodeModulesDirStamp::from_dir(&target_nm)?;
+                let nm_changed = target.nm_dir_stamp != Some(cur_nm_stamp);
+                let nm_same_tick = !cur_nm_stamp.is_strictly_older_than(state_stamp);
+                if (nm_changed || nm_same_tick)
+                    && lpm_linker::v2::detect_foreign_package_manager(&dir_buf).is_some()
+                {
+                    return None;
+                }
+                let mut manifest_metadata_drifted = false;
+                if let Some(ref rec_manifest) = target.manifest_stamp {
+                    let target_linker = lpm_linker::LinkerMode::parse_str(&target.linker)
+                        .unwrap_or(lpm_linker::LinkerMode::Linked);
+                    match crate::install_state::check_ownership_manifest_stamp(
+                        &dir_buf,
+                        target_linker,
+                        &rec_manifest.to_ownership_stamp(),
+                    ) {
+                        crate::install_state::ManifestStampCheck::Unchanged => {}
+                        crate::install_state::ManifestStampCheck::MetadataOnlyDrift(_) => {
+                            manifest_metadata_drifted = true;
+                        }
+                        crate::install_state::ManifestStampCheck::TamperedOrMissing => {
+                            return None;
+                        }
+                    }
+                }
+                let (store_changed, store_same_tick) =
+                    if let Some(rec_store) = target.local_store_dir_stamp {
+                        let cur_store = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                        (
+                            cur_store != Some(rec_store),
+                            cur_store.is_some_and(|cur| !cur.is_strictly_older_than(state_stamp)),
+                        )
+                    } else {
+                        (false, false)
+                    };
+                let subdirs_check = check_watched_subdirs(
+                    &target_nm,
+                    &target.watched_subdirs,
+                    Some(state_stamp),
+                    None,
+                );
+                if (nm_changed
+                    || nm_same_tick
+                    || manifest_metadata_drifted
+                    || subdirs_check.changed
+                    || subdirs_check.same_tick
+                    || ((store_changed || store_same_tick) && target.rel_path != "."))
+                    && !crate::install_state::node_modules_entries_intact_after_cache_write(
+                        &dir_buf, &target_nm, None,
+                    )
+                {
+                    return None;
+                }
+                if (store_changed || store_same_tick) && target.rel_path == "." {
+                    root_store_changed = true;
+                }
+            } else {
+                let target_nm = dir_buf.join("node_modules");
+                if target_nm.symlink_metadata().is_ok()
+                    && lpm_linker::v2::detect_foreign_package_manager(&dir_buf).is_some()
+                {
                     return None;
                 }
             }
@@ -1531,7 +1843,7 @@ fn check_workspace_fresh_fast_inner(
                 changed.push((dir_buf.clone(), target.rel_path.clone(), pkg_stamp));
             }
         }
-        Some(changed)
+        Some((changed, root_store_changed))
     };
 
     let worker_count = if state.targets.len() >= 64 {
@@ -1560,14 +1872,19 @@ fn check_workspace_fresh_fast_inner(
 
     let mut changed_targets = Vec::new();
     let mut changed_target_stamps = Vec::new();
+    let mut root_store_changed = false;
     for result in chunk_results {
-        let Some(entries) = result else {
+        let Some((entries, chunk_root_store_changed)) = result else {
             return WorkspaceFastFreshness::Stale;
         };
+        root_store_changed |= chunk_root_store_changed;
         for (dir, rel_path, pkg_stamp) in entries {
             changed_targets.push(dir);
             changed_target_stamps.push((rel_path, pkg_stamp));
         }
+    }
+    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+        return WorkspaceFastFreshness::Stale;
     }
 
     let Ok(env_resolution_mode) = crate::resolution_mode_config::read_resolution_mode_env() else {
@@ -1725,6 +2042,17 @@ pub fn workspace_sync_noop_security_verification_matches_with_state(
 /// fresh. Never restamps `pnpm-workspace.yaml` or unverified targets, and skips
 /// writing if the state file or any verified input changed concurrently.
 pub fn restamp_workspace_sync_noop(workspace_root: &Path, verified: &VerifiedWorkspaceStamps) {
+    let _guard = if crate::install::workspace_lockfile::current_task_holds_install_lock_for(
+        workspace_root,
+    ) {
+        None
+    } else {
+        let lock_path = lpm_common::project_install_lock(workspace_root);
+        let Ok(Some(guard)) = lpm_common::try_acquire_exclusive_lock(lock_path) else {
+            return;
+        };
+        Some(guard)
+    };
     let state_path = workspace_sync_noop_state_path(workspace_root);
     if FileStamp::from_path(&state_path) != Some(verified.state_stamp) {
         return;
@@ -1820,10 +2148,14 @@ pub fn restamp_workspace_sync_noop(workspace_root: &Path, verified: &VerifiedWor
 }
 
 pub(crate) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
-    let path = workspace_sync_noop_state_path(workspace_root);
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    lpm_common::remove_project_state_file_nofollow(workspace_root, WORKSPACE_SYNC_NOOP_FILENAME);
+}
+
+pub(super) fn remove_workspace_sync_noop_state_checked(
+    workspace_root: &Path,
+) -> Result<(), LpmError> {
+    lpm_common::try_remove_project_state_file_nofollow(workspace_root, WORKSPACE_SYNC_NOOP_FILENAME)
+        .map_err(LpmError::Io)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1880,12 +2212,15 @@ fn member_has_custom_lpm_install_policy(package: &lpm_workspace::PackageJson) ->
     let Some(lpm) = package.lpm.as_ref() else {
         return false;
     };
+    let has_invalid_script_policy =
+        crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(Some(lpm)).is_err();
     lpm.auto_install_peers.is_some()
         || lpm.dedupe_peer_dependents.is_some()
         || lpm.strict_peer_dependencies.is_some()
         || !lpm.patched_dependencies.is_empty()
         || lpm.minimum_release_age.is_some()
         || !lpm.minimum_release_age_exclude.is_empty()
+        || has_invalid_script_policy
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1990,6 +2325,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         && options.omit_policy.is_default()
         && !options.offline
         && !options.auto_build
+        && !matches!(
+            options.script_policy_override,
+            Some(
+                crate::script_policy_config::ScriptPolicy::Allow
+                    | crate::script_policy_config::ScriptPolicy::Triage
+            )
+        )
         && options.strict_peer_dependencies_override != Some(true)
         && !target_inputs.is_empty()
         && target_inputs.iter().all(|target| {
@@ -2522,12 +2864,34 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     &global,
                     input.path,
                 );
+            let target_nm = input.path.join("node_modules");
+            let has_node_modules = target_nm.is_dir();
+            let nm_dir_stamp = has_node_modules
+                .then(|| NodeModulesDirStamp::from_dir(&target_nm))
+                .flatten();
+            let local_store_dir_stamp = has_node_modules
+                .then(|| NodeModulesDirStamp::from_dir(&target_nm.join(".lpm")))
+                .flatten();
+            let manifest_stamp = has_node_modules
+                .then(|| capture_target_manifest_stamp(input.path, target_linker))
+                .flatten();
+            let watched_subdirs = if has_node_modules {
+                capture_target_watched_subdirs(input.path, &target_nm, Some(&pkg_content))
+            } else {
+                Vec::new()
+            };
+            let target_script_policy =
+                crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(
+                    current_pkg.lpm.as_ref(),
+                )
+                .map_err(|e| format!("target script policy {}: {e}", input.path.display()))?;
+            let script_policy = RecordedTargetScriptPolicy::from_config(&target_script_policy);
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
                 kind: input.kind.to_string(),
                 pkg_stamp,
-                has_node_modules: input.path.join("node_modules").is_dir(),
+                has_node_modules,
                 no_dependencies: input.no_dependencies,
                 unbuilt_member_bins: lpm_linker::v2::workspace_member_bins_recorded(input.path),
                 resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(
@@ -2542,6 +2906,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 strict_hoist: target_strict_hoist,
                 declared_linker,
                 declared_strict_hoist,
+                nm_dir_stamp,
+                local_store_dir_stamp,
+                manifest_stamp,
+                watched_subdirs,
+                script_policy,
             });
         }
 
@@ -2735,8 +3104,34 @@ pub fn try_workspace_up_to_date(
     {
         return Ok(None);
     }
+    struct TargetStampRefresh {
+        idx: usize,
+        nm_dir_stamp: Option<NodeModulesDirStamp>,
+        local_store_dir_stamp: Option<NodeModulesDirStamp>,
+        manifest_stamp: Option<ManifestFileStamp>,
+        watched_subdirs: Vec<WatchedSubdirStamp>,
+    }
+
+    let now_duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok();
+    let now_wall = now_duration.and_then(|dur| {
+        i64::try_from(dur.as_secs())
+            .ok()
+            .map(|s| (s, dur.subsec_nanos()))
+    });
+    let now_ns = now_duration.and_then(|dur| u64::try_from(dur.as_nanos()).ok());
+    let wall_past_state = match (now_wall, pre_state_stamp) {
+        (Some((now_sec, now_nsec)), Some(ss)) => {
+            (now_sec, now_nsec) > (ss.mtime_sec, ss.mtime_nsec)
+        }
+        _ => false,
+    };
+
     let store_version = lpm_store::StoreVersion::from_env();
-    for target in &state.targets {
+    let mut root_store_changed = false;
+    let mut target_stamps_to_refresh: Vec<TargetStampRefresh> = Vec::new();
+    for (idx, target) in state.targets.iter().enumerate() {
         let target_dir = if target.rel_path == "." {
             workspace_root.to_path_buf()
         } else {
@@ -2745,12 +3140,6 @@ pub fn try_workspace_up_to_date(
         if FileStamp::from_path(&target_dir.join("package.json")) != Some(target.pkg_stamp)
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
-            || (target.has_node_modules
-                && (!target_dir.join("node_modules").is_dir()
-                    || (store_version.uses_virtual_store()
-                        && crate::install_state::owned_package_symlinks_broken(
-                            &target_dir.join("node_modules"),
-                        ))))
             || (target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
                 && read_project_layout_store_id(&target_dir) != target.local_virtual_store_id)
@@ -2758,6 +3147,153 @@ pub fn try_workspace_up_to_date(
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {
             return Ok(None);
+        }
+        if target.has_node_modules {
+            let target_nm = target_dir.join("node_modules");
+            let Some(cur_nm_stamp) = NodeModulesDirStamp::from_dir(&target_nm) else {
+                return Ok(None);
+            };
+            if store_version.uses_virtual_store()
+                && crate::install_state::owned_package_symlinks_broken(&target_nm)
+            {
+                return Ok(None);
+            }
+            let nm_changed = target.nm_dir_stamp != Some(cur_nm_stamp);
+            let nm_same_tick = pre_state_stamp
+                .is_none_or(|state_stamp| !cur_nm_stamp.is_strictly_older_than(state_stamp));
+            if (nm_changed || nm_same_tick)
+                && lpm_linker::v2::detect_foreign_package_manager(&target_dir).is_some()
+            {
+                return Ok(None);
+            }
+            let mut manifest_metadata_drifted = false;
+            let mut refreshed_manifest_stamp: Option<ManifestFileStamp> = None;
+            if let Some(ref rec_manifest) = target.manifest_stamp {
+                let target_linker = lpm_linker::LinkerMode::parse_str(&target.linker)
+                    .unwrap_or(lpm_linker::LinkerMode::Linked);
+                match crate::install_state::check_ownership_manifest_stamp(
+                    &target_dir,
+                    target_linker,
+                    &rec_manifest.to_ownership_stamp(),
+                ) {
+                    crate::install_state::ManifestStampCheck::Unchanged => {}
+                    crate::install_state::ManifestStampCheck::MetadataOnlyDrift(refreshed) => {
+                        manifest_metadata_drifted = true;
+                        refreshed_manifest_stamp =
+                            Some(ManifestFileStamp::from_ownership_stamp(refreshed));
+                    }
+                    crate::install_state::ManifestStampCheck::TamperedOrMissing => {
+                        return Ok(None);
+                    }
+                }
+            }
+            let (cur_store_stamp, store_changed, store_same_tick) =
+                if let Some(rec_store) = target.local_store_dir_stamp {
+                    let cur = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                    (
+                        cur,
+                        cur != Some(rec_store),
+                        cur.is_some_and(|st| {
+                            pre_state_stamp
+                                .is_none_or(|state_stamp| !st.is_strictly_older_than(state_stamp))
+                        }),
+                    )
+                } else {
+                    (None, false, false)
+                };
+            let subdirs_check = check_watched_subdirs(
+                &target_nm,
+                &target.watched_subdirs,
+                pre_state_stamp,
+                now_wall,
+            );
+            let manifest_not_future = refreshed_manifest_stamp
+                .as_ref()
+                .is_none_or(|ms| now_ns.is_some_and(|n| ms.mtime_ns <= n));
+            let stamps_not_future = now_wall.is_some_and(|(now_sec, now_nsec)| {
+                cur_nm_stamp.is_at_or_before_wall_clock(now_sec, now_nsec)
+                    && cur_store_stamp
+                        .is_none_or(|st| st.is_at_or_before_wall_clock(now_sec, now_nsec))
+                    && subdirs_check.all_at_or_before_now
+                    && manifest_not_future
+            });
+            let needs_target_check = nm_changed
+                || nm_same_tick
+                || manifest_metadata_drifted
+                || subdirs_check.changed
+                || subdirs_check.same_tick
+                || ((store_changed || store_same_tick) && target.rel_path != ".");
+            let needs_target_refresh = stamps_not_future
+                && (nm_changed
+                    || manifest_metadata_drifted
+                    || (store_changed && target.rel_path != ".")
+                    || subdirs_check.changed
+                    || ((nm_same_tick
+                        || subdirs_check.same_tick
+                        || (store_same_tick && target.rel_path != "."))
+                        && wall_past_state));
+            let pre_check_subdirs = (needs_target_refresh
+                || ((store_changed || store_same_tick)
+                    && target.rel_path == "."
+                    && stamps_not_future))
+                .then(|| {
+                    capture_target_watched_subdirs(
+                        &target_dir,
+                        &target_nm,
+                        (target.rel_path == ".").then_some(package_json),
+                    )
+                })
+                .filter(|subdirs| {
+                    now_wall.is_some_and(|(now_sec, now_nsec)| {
+                        subdirs
+                            .iter()
+                            .all(|s| s.stamp.is_at_or_before_wall_clock(now_sec, now_nsec))
+                    })
+                });
+            if needs_target_check {
+                if !crate::install_state::node_modules_entries_intact_after_cache_write(
+                    &target_dir,
+                    &target_nm,
+                    None,
+                ) {
+                    return Ok(None);
+                }
+                if needs_target_refresh && let Some(fresh_subdirs) = pre_check_subdirs.clone() {
+                    target_stamps_to_refresh.push(TargetStampRefresh {
+                        idx,
+                        nm_dir_stamp: Some(cur_nm_stamp),
+                        local_store_dir_stamp: cur_store_stamp,
+                        manifest_stamp: refreshed_manifest_stamp.clone(),
+                        watched_subdirs: fresh_subdirs,
+                    });
+                }
+            }
+            if (store_changed || store_same_tick) && target.rel_path == "." {
+                root_store_changed = true;
+                let should_refresh_root =
+                    stamps_not_future && (store_changed || (store_same_tick && wall_past_state));
+                if should_refresh_root
+                    && !target_stamps_to_refresh
+                        .iter()
+                        .any(|entry| entry.idx == idx)
+                    && let Some(fresh_subdirs) = pre_check_subdirs
+                {
+                    target_stamps_to_refresh.push(TargetStampRefresh {
+                        idx,
+                        nm_dir_stamp: Some(cur_nm_stamp),
+                        local_store_dir_stamp: cur_store_stamp,
+                        manifest_stamp: refreshed_manifest_stamp,
+                        watched_subdirs: fresh_subdirs,
+                    });
+                }
+            }
+        } else {
+            let target_nm = target_dir.join("node_modules");
+            if target_nm.symlink_metadata().is_ok()
+                && lpm_linker::v2::detect_foreign_package_manager(&target_dir).is_some()
+            {
+                return Ok(None);
+            }
         }
         if target.rel_path != "." {
             let Some(lpm_toml_stamp) = FileStamp::from_optional_path(&target_dir.join("lpm.toml"))
@@ -2775,10 +3311,46 @@ pub fn try_workspace_up_to_date(
             }
         }
     }
+    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+        return Ok(None);
+    }
 
     let json_output = mode.json;
     let suppression_warnings = crate::security_floor::defer_suppression_warnings();
     let global = lpm_cli_config::GlobalConfig::load_checked()?;
+    if crate::install_state::effective_audit_after_install(mode.no_audit_after_install, &global) {
+        return Ok(None);
+    }
+    let root_script_policy_cfg =
+        crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(package.lpm.as_ref())?;
+    if state.targets.iter().any(|target| {
+        if target.rel_path == "." {
+            crate::install_state::has_actionable_pending_blocked_scripts(
+                workspace_root,
+                Some(&package),
+                None,
+                &root_script_policy_cfg,
+                false,
+                &global,
+            )
+        } else {
+            let member_policy_cfg = target
+                .script_policy
+                .as_ref()
+                .map(RecordedTargetScriptPolicy::to_config)
+                .unwrap_or_default();
+            crate::install_state::has_actionable_pending_blocked_scripts(
+                &workspace_root.join(&target.rel_path),
+                None,
+                None,
+                &member_policy_cfg,
+                false,
+                &global,
+            )
+        }
+    }) {
+        return Ok(None);
+    }
     crate::npm_firewall_config::config_policy_profile(&global)?;
     crate::lpm_insights_config::read_fetch_lpm_security_insights(&global)?;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
@@ -3090,29 +3662,61 @@ pub fn try_workspace_up_to_date(
     } else {
         suppression_warnings.flush(json_output);
     }
-    if !crate::install_state::security_verification_env_override_active()
-        && !state.env_override_recorded
-        && !state.unlock_backed
-        && !security_verification_freshness.unlock_backed
-        && mode.min_release_age.is_none()
-        && mode.min_release_age_exclude.is_empty()
-        && let Some(pre_stamps) = pre_security_stamps
-        && capture_security_policy_file_stamps() == Some(pre_stamps)
+    let should_refresh_security_stamps =
+        !crate::install_state::security_verification_env_override_active()
+            && !state.env_override_recorded
+            && !state.unlock_backed
+            && !security_verification_freshness.unlock_backed
+            && mode.min_release_age.is_none()
+            && mode.min_release_age_exclude.is_empty()
+            && pre_security_stamps.is_some_and(|pre_stamps| {
+                capture_security_policy_file_stamps() == Some(pre_stamps)
+                    && (state.global_config_stamp != pre_stamps.0
+                        || state.approved_posture_stamp != pre_stamps.1
+                        || state.managed_policy_stamp != pre_stamps.2)
+            });
+    if (should_refresh_security_stamps || !target_stamps_to_refresh.is_empty())
         && pre_state_stamp.is_some()
-        && FileStamp::from_path(&state_path) == pre_state_stamp
-        && (state.global_config_stamp != pre_stamps.0
-            || state.approved_posture_stamp != pre_stamps.1
-            || state.managed_policy_stamp != pre_stamps.2)
     {
-        state.global_config_stamp = pre_stamps.0;
-        state.approved_posture_stamp = pre_stamps.1;
-        state.managed_policy_stamp = pre_stamps.2;
-        if let Ok(bytes) = serde_json::to_vec(&state) {
-            let _ = lpm_common::write_file_atomic_with_options(
-                &state_path,
-                &bytes,
-                lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
-            );
+        let already_holds_lock =
+            crate::install::workspace_lockfile::current_task_holds_install_lock_for(workspace_root);
+        let _guard = if already_holds_lock {
+            None
+        } else {
+            match lpm_common::try_acquire_exclusive_lock(lpm_common::project_install_lock(
+                workspace_root,
+            )) {
+                Ok(Some(guard)) => Some(guard),
+                _ => {
+                    target_stamps_to_refresh.clear();
+                    None
+                }
+            }
+        };
+        let lock_ok = already_holds_lock || _guard.is_some();
+        if lock_ok && FileStamp::from_path(&state_path) == pre_state_stamp {
+            if should_refresh_security_stamps && let Some(pre_stamps) = pre_security_stamps {
+                state.global_config_stamp = pre_stamps.0;
+                state.approved_posture_stamp = pre_stamps.1;
+                state.managed_policy_stamp = pre_stamps.2;
+            }
+            for refresh in target_stamps_to_refresh {
+                if let Some(target) = state.targets.get_mut(refresh.idx) {
+                    target.nm_dir_stamp = refresh.nm_dir_stamp;
+                    target.local_store_dir_stamp = refresh.local_store_dir_stamp;
+                    if let Some(manifest_stamp) = refresh.manifest_stamp {
+                        target.manifest_stamp = Some(manifest_stamp);
+                    }
+                    target.watched_subdirs = refresh.watched_subdirs;
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec(&state) {
+                let _ = lpm_common::write_file_atomic_with_options(
+                    &state_path,
+                    &bytes,
+                    lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+                );
+            }
         }
     }
     // Auto-clean stale legacy project self-links on workspace up-to-date hits.
@@ -3479,6 +4083,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(super::is_up_to_date(project, pkg_json, &mode).unwrap());
 
@@ -3670,6 +4275,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(super::is_up_to_date(project, pkg_json, &mode).unwrap());
 
@@ -3800,6 +4406,7 @@ mod tests {
             before: None,
             linker: Some(lpm_linker::LinkerMode::Hoisted),
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(super::is_up_to_date(project, pkg_json, &matching).unwrap());
 
@@ -3881,6 +4488,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: true,
+            no_audit_after_install: false,
         };
         let hit = super::try_workspace_up_to_date(root, Some(root_pkg), &mode)
             .unwrap()
@@ -4076,6 +4684,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: true,
+            no_audit_after_install: false,
         };
         let hit = super::try_workspace_up_to_date(root, Some(root_pkg), &mode)
             .unwrap()
@@ -4248,6 +4857,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(super::is_up_to_date(project, pkg_json, &mode).unwrap());
 
@@ -4404,6 +5014,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(
             !super::is_up_to_date(project, pkg_json, &mode).unwrap(),
@@ -4560,7 +5171,7 @@ mod tests {
         std::fs::create_dir_all(root.join("node_modules")).unwrap();
 
         let root_pkg_raw = r#"{"name":"root","private":true,"workspaces":["packages/*"],"lpm":{"resolutionMode":"highest"}}"#;
-        let pkg_b_raw = r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"}}"#;
+        let pkg_b_raw = r#"{"name":"@acme/b","version":"1.0.0","lpm":{}}"#;
         std::fs::write(root.join("package.json"), root_pkg_raw).unwrap();
         std::fs::write(
             pkg_a.join("package.json"),
@@ -4606,15 +5217,15 @@ mod tests {
         for (label, mutated) in [
             (
                 "dependencies",
-                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"},"dependencies":{"left-pad":"^1.3.0"}}"#,
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{},"dependencies":{"left-pad":"^1.3.0"}}"#,
             ),
             (
                 "gypfile",
-                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny"},"gypfile":false}"#,
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{},"gypfile":false}"#,
             ),
             (
                 "lpm.overrides",
-                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"scriptPolicy":"deny","overrides":{"is-odd":"3.0.1"}}}"#,
+                r#"{"name":"@acme/b","version":"1.0.0","lpm":{"overrides":{"is-odd":"3.0.1"}}}"#,
             ),
             (
                 "lpm.scriptPolicy",
@@ -4978,6 +5589,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         let ci_mode = crate::install_state::FastLaneMode {
             frozen_lockfile: crate::commands::install::FrozenLockfileMode::Always,
@@ -5110,6 +5722,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         let ci_mode = crate::install_state::FastLaneMode {
             frozen_lockfile: crate::commands::install::FrozenLockfileMode::Always,
@@ -5302,6 +5915,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
 
         {
@@ -5459,6 +6073,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(
             super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
@@ -5724,6 +6339,7 @@ mod tests {
             before: None,
             linker: None,
             no_engine_strict: false,
+            no_audit_after_install: false,
         };
         assert!(super::is_up_to_date(project, pkg_json, &mode).unwrap());
         assert!(
@@ -5814,6 +6430,11 @@ mod tests {
                         strict_hoist: false,
                         declared_linker: None,
                         declared_strict_hoist: None,
+                        nm_dir_stamp: None,
+                        local_store_dir_stamp: None,
+                        manifest_stamp: None,
+                        watched_subdirs: Vec::new(),
+                        script_policy: None,
                     },
                     super::WorkspaceSyncNoopTarget {
                         name: "app".to_string(),
@@ -5832,6 +6453,11 @@ mod tests {
                         strict_hoist: member_strict,
                         declared_linker: declared_linker.map(str::to_string),
                         declared_strict_hoist: declared_strict,
+                        nm_dir_stamp: None,
+                        local_store_dir_stamp: None,
+                        manifest_stamp: None,
+                        watched_subdirs: Vec::new(),
+                        script_policy: None,
                     },
                 ],
             }
@@ -5874,5 +6500,157 @@ mod tests {
             None,
             &contradictory_declared,
         ));
+    }
+
+    #[test]
+    fn workspace_fast_freshness_returns_unavailable_instead_of_stale_when_workspace_root_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_root = dir.path().join("ws-orig");
+        let moved_root = dir.path().join("ws-moved");
+        std::fs::create_dir_all(orig_root.join(".lpm")).unwrap();
+        std::fs::create_dir_all(orig_root.join("node_modules")).unwrap();
+        let root_pkg_json = r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#;
+        std::fs::write(orig_root.join("package.json"), root_pkg_json).unwrap();
+        std::fs::write(orig_root.join("lpm.lock"), "lockfile_version = 4\n").unwrap();
+
+        let stamp = super::FileStamp::from_path(&orig_root.join("package.json")).unwrap();
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(root_pkg_json).unwrap();
+        let unshared_record: crate::unshared_packages::WorkspaceRecord =
+            serde_json::from_str(r#"{"fingerprint":"","patch_dirs":[],"patch_stamps":""}"#)
+                .unwrap();
+        let state = super::WorkspaceSyncNoopState {
+            schema: super::WORKSPACE_SYNC_NOOP_SCHEMA,
+            root: super::canonical_root(&orig_root),
+            lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
+            bin_shim_format: lpm_linker::BIN_SHIM_FORMAT.to_string(),
+            graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
+            install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
+            workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+            linker: "linked".to_string(),
+            strict_hoist: false,
+            virtual_store_id: None,
+            integrity: "source".to_string(),
+            store_version: lpm_store::StoreVersion::from_env().to_string(),
+            platform: crate::install_state::current_platform_key(),
+            auto_install_peers: false,
+            dedupe_peer_dependents: false,
+            block_exotic_subdeps: false,
+            frozen_ok: true,
+            routes_fingerprint: String::new(),
+            release_age_policy_key: None,
+            security_verification_key: None,
+            env_override_recorded: false,
+            unlock_backed: false,
+            global_config_stamp: None,
+            approved_posture_stamp: None,
+            managed_policy_stamp: None,
+            resolution_mode_override_active: false,
+            linker_override_active: false,
+            global_resolution_mode: None,
+            no_engine_strict: false,
+            has_node_engines: false,
+            dependency_engine_key: "none".to_string(),
+            lockfile_stamp: stamp,
+            pnpm_workspace_yaml: None,
+            yarnrc_yml: None,
+            root_lpm_toml: None,
+            unshared_packages: unshared_record,
+            glob_parent_dirs: Vec::new(),
+            absent_scan_roots: Vec::new(),
+            targets: vec![super::WorkspaceSyncNoopTarget {
+                name: "ws-root".to_string(),
+                rel_path: ".".to_string(),
+                kind: "root".to_string(),
+                pkg_stamp: stamp,
+                has_node_modules: true,
+                no_dependencies: false,
+                unbuilt_member_bins: false,
+                resolution_mode: None,
+                lpm_toml_stamp: None,
+                pnpm_yaml_stamp: None,
+                manifest_name_absent: false,
+                local_virtual_store_id: None,
+                linker: "linked".to_string(),
+                strict_hoist: false,
+                declared_linker: None,
+                declared_strict_hoist: None,
+                nm_dir_stamp: None,
+                local_store_dir_stamp: None,
+                manifest_stamp: None,
+                watched_subdirs: Vec::new(),
+                script_policy: None,
+            }],
+        };
+        std::fs::write(
+            orig_root.join(".lpm/workspace-sync-noop.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::rename(&orig_root, &moved_root).unwrap();
+        let global = lpm_cli_config::GlobalConfig::empty();
+        let freshness =
+            super::check_workspace_fresh_fast_read_only(&moved_root, &root_pkg, &global);
+        assert!(
+            matches!(freshness, super::WorkspaceFastFreshness::Unavailable),
+            "moved workspace must fall back via Unavailable instead of declaring Stale; got {freshness:?}"
+        );
+    }
+
+    #[test]
+    fn member_valid_script_policy_stays_fast_lane_eligible_while_invalid_policy_opts_out() {
+        let plain: lpm_workspace::PackageJson =
+            serde_json::from_str(r#"{"name":"@ws/plain","version":"1.0.0"}"#).unwrap();
+        assert!(!super::member_has_custom_lpm_install_policy(&plain));
+
+        let explicit_deny: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{"name":"@ws/deny","version":"1.0.0","lpm":{"scriptPolicy":"deny"}}"#,
+        )
+        .unwrap();
+        assert!(!super::member_has_custom_lpm_install_policy(&explicit_deny));
+
+        let deny_all: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{"name":"@ws/deny-all","version":"1.0.0","lpm":{"scripts":{"denyAll":true}}}"#,
+        )
+        .unwrap();
+        assert!(!super::member_has_custom_lpm_install_policy(&deny_all));
+
+        let with_policy: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{"name":"@ws/allow","version":"1.0.0","lpm":{"scriptPolicy":"allow"}}"#,
+        )
+        .unwrap();
+        assert!(!super::member_has_custom_lpm_install_policy(&with_policy));
+
+        let with_auto_build: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{"name":"@ws/auto","version":"1.0.0","lpm":{"scripts":{"autoBuild":true}}}"#,
+        )
+        .unwrap();
+        assert!(!super::member_has_custom_lpm_install_policy(
+            &with_auto_build
+        ));
+
+        let with_invalid: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{"name":"@ws/bad","version":"1.0.0","lpm":{"scriptPolicy":"bogus"}}"#,
+        )
+        .unwrap();
+        assert!(super::member_has_custom_lpm_install_policy(&with_invalid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_modules_dir_stamp_ignores_harmless_chmod_ctime_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        let before = super::NodeModulesDirStamp::from_dir(&nm).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::set_permissions(&nm, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let after = super::NodeModulesDirStamp::from_dir(&nm).unwrap();
+        assert_eq!(
+            before, after,
+            "chmod updates ctime only and must not bust NodeModulesDirStamp"
+        );
     }
 }

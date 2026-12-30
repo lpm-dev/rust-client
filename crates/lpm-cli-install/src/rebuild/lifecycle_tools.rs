@@ -1838,6 +1838,7 @@ mod tests {
                     instance_id: None,
                 },
             ],
+            bin_shims: Some(Vec::new()),
         }
         .write_atomic(&project)
         .unwrap();

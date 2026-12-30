@@ -5436,6 +5436,7 @@ fn restore_pristine_project_package_dir_preserves_declared_nested_and_drops_tamp
                 instance_id: None,
             },
         ],
+        bin_shims: Some(Vec::new()),
     }
     .write_atomic(&project)
     .unwrap();
@@ -5586,6 +5587,7 @@ fn flat_hoist_never_prunes_or_creates_through_symlinked_parent() {
                 instance_id: None,
             },
         ],
+        bin_shims: Some(Vec::new()),
     }
     .write_atomic(&project)
     .unwrap();
@@ -6090,6 +6092,7 @@ fn restore_pristine_prefers_manifest_nested_slot_and_validates_linked_targets() 
                 instance_id: None,
             },
         ],
+        bin_shims: Some(Vec::new()),
     }
     .write_atomic(&project)
     .unwrap();

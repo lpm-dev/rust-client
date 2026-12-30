@@ -583,6 +583,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
             registry_packages: Some(&registry_packages),
             scriptless_pkg_dirs: None,
             scriptless_store,
+            record_unbuilt_trusted: true,
         },
     )?;
     tracing::debug!(
@@ -734,7 +735,7 @@ pub(super) async fn run_online_auto_build_phase(
         }
     }
 
-    if auto_build_report.covered_any_packages() {
+    if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages() {
         let execution_exclusions = auto_build_report
             .covered_packages
             .iter()
@@ -756,6 +757,7 @@ pub(super) async fn run_online_auto_build_phase(
                 registry_packages: Some(&registry_packages(packages)),
                 scriptless_pkg_dirs: None,
                 scriptless_store: None,
+                record_unbuilt_trusted: false,
             },
         )?;
     }

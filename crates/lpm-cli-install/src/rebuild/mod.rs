@@ -105,6 +105,19 @@ use std::time::Duration;
 const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 300;
 const MAX_CONCURRENT_LIFECYCLE_BUILDS: usize = 4;
 
+/// Returns `true` only when `.lpm-built` carries a script-hash marker
+/// (`sha256-...`) matching `script_hash`. Native build cache keys (64-char hex)
+/// depend on runtime/toolchain inputs validated by the rebuild pipeline, so
+/// native-build packages stay pending rather than being suppressed by a stale
+/// marker.
+pub(crate) fn package_has_valid_build_marker(pkg_dir: &Path, script_hash: &str) -> bool {
+    matches!(
+        read_build_marker(&pkg_dir.join(BUILD_MARKER)),
+        Ok(BuildMarkerState::Present { key: Some(key) })
+            if key.starts_with("sha256-") && key == script_hash
+    )
+}
+
 #[derive(Default)]
 struct PackageExecutionResult {
     successes: usize,

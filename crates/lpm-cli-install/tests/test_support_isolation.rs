@@ -51,6 +51,7 @@ fn test_support_overrides_stay_inactive_until_explicit_opt_in() {
         blocked_packages: Vec::new(),
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     write_build_state(project_before.path(), &state)
         .expect("production build_state write should create a per-home signing secret");
