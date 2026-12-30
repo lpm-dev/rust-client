@@ -1142,6 +1142,8 @@ pub struct WorkspaceSyncNoopTarget {
     declared_linker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    react_native_auto_hoisted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nm_dir_stamp: Option<NodeModulesDirStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1177,6 +1179,7 @@ fn resolve_target_linker_from_declared(
     declared_linker: Option<&str>,
     workspace_root_linker: Option<&str>,
     global: &lpm_cli_config::GlobalConfig,
+    react_native_auto_hoisted: bool,
 ) -> Option<lpm_linker::LinkerMode> {
     if let Some(mode) = cli_linker {
         return Some(mode);
@@ -1193,6 +1196,9 @@ fn resolve_target_linker_from_declared(
     if let Some(value) = global.get_value("linker") {
         let raw = value.as_str()?;
         return lpm_linker::LinkerMode::parse_str(raw).ok();
+    }
+    if react_native_auto_hoisted {
+        return Some(lpm_linker::LinkerMode::Hoisted);
     }
     Some(lpm_linker::LinkerMode::Linked)
 }
@@ -1230,6 +1236,7 @@ fn workspace_targets_linker_matches(
             target.declared_linker.as_deref(),
             (!is_root).then_some(root_declared_linker).flatten(),
             global,
+            target.react_native_auto_hoisted,
         ) else {
             return false;
         };
@@ -3022,6 +3029,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 strict_hoist: target_strict_hoist,
                 declared_linker,
                 declared_strict_hoist,
+                react_native_auto_hoisted:
+                    crate::linker_config::package_depends_on_react_native_or_expo(current_pkg)
+                        .is_some(),
                 nm_dir_stamp,
                 local_store_dir_stamp,
                 manifest_stamp,
@@ -6622,6 +6632,7 @@ mod tests {
                         strict_hoist: false,
                         declared_linker: None,
                         declared_strict_hoist: None,
+                        react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
                         manifest_stamp: None,
@@ -6646,6 +6657,7 @@ mod tests {
                         strict_hoist: member_strict,
                         declared_linker: declared_linker.map(str::to_string),
                         declared_strict_hoist: declared_strict,
+                        react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
                         manifest_stamp: None,
@@ -6770,6 +6782,7 @@ mod tests {
                 strict_hoist: false,
                 declared_linker: None,
                 declared_strict_hoist: None,
+                react_native_auto_hoisted: false,
                 nm_dir_stamp: None,
                 local_store_dir_stamp: None,
                 manifest_stamp: None,

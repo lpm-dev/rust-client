@@ -4,8 +4,11 @@
 //! rest (certificates, tunnel captures, recovery journals, sync checkpoints)
 //! belongs to one machine. The directory ignores itself through its own
 //! `.gitignore`, as tool caches such as `.pytest_cache` do, so it stays out
-//! of git wherever the project sits in a repository and the project's own
-//! `.gitignore` is never edited. Files a team commits live outside it.
+//! of git wherever the project sits in a repository; `lpm install` never
+//! edits the project's own `.gitignore` (it only notifies when missing),
+//! while `lpm init` and `lpm migrate` add `.lpm/` to the repository's root
+//! `.gitignore` so tools like Prettier skip LPM state files. Files a team
+//! commits live outside it.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

@@ -955,9 +955,6 @@ pub async fn run_workspace(
         })?;
 
     let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
-    let levels = ws_graph
-        .topological_levels()
-        .map_err(|e| LpmError::Workspace(e.to_string()))?;
     let cli_workspace_concurrency = workspace_concurrency;
     let (resolved_concurrency, concurrency_explicit) =
         crate::workspace_concurrency_config::resolve_workspace_concurrency_with_explicit(
@@ -1105,6 +1102,16 @@ pub async fn run_workspace(
         }
     }
     let runnable_members: Vec<bool> = member_task_plans.iter().map(Option::is_some).collect();
+    let mut selected_seeds = target_set.clone();
+    for (idx, is_runnable) in runnable_members.iter().enumerate() {
+        if *is_runnable {
+            selected_seeds.insert(idx);
+        }
+    }
+    let selected_members = ws_graph.bridge_closure(&selected_seeds);
+    let levels = ws_graph
+        .topological_levels_for_subset(&selected_members)
+        .map_err(|e| LpmError::Workspace(e.to_string()))?;
     let mut member_runtime_hints = vec![Arc::clone(&root_hint); ws_graph.members.len()];
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
@@ -1239,7 +1246,13 @@ pub async fn run_workspace(
 
     if total > 0 {
         let runnable_dag = (workspace_concurrency > 1).then(|| {
-            workspace_member_dag(&ws_graph, &member_task_plans, &runnable_members, parallel)
+            workspace_member_dag_for_subset(
+                &ws_graph,
+                &member_task_plans,
+                &runnable_members,
+                &selected_members,
+                parallel,
+            )
         });
         if runnable_dag
             .as_ref()
@@ -1916,14 +1929,41 @@ fn run_workspace_package(
 /// through non-runnable intermediate members so a runnable member starts as
 /// soon as its own runnable ancestors finish without expanding transitive
 /// bridges into quadratic edge lists.
+#[cfg(test)]
 fn workspace_member_dag(
     ws_graph: &lpm_task::graph::WorkspaceGraph,
     member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
     runnable: &[bool],
     parallel: bool,
 ) -> RunnableWorkspaceDag {
+    let all: HashSet<usize> = (0..ws_graph.members.len()).collect();
+    workspace_member_dag_for_subset(ws_graph, member_task_plans, runnable, &all, parallel)
+}
+
+fn workspace_member_dag_for_subset(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable: &[bool],
+    selected: &HashSet<usize>,
+    parallel: bool,
+) -> RunnableWorkspaceDag {
     if !parallel {
-        return RunnableWorkspaceDag::from_graph(ws_graph, runnable);
+        let subset_edges: Vec<Vec<usize>> = ws_graph
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(idx, deps)| {
+                if selected.contains(&idx) {
+                    deps.iter()
+                        .copied()
+                        .filter(|dep| selected.contains(dep))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        return RunnableWorkspaceDag::from_edges(&subset_edges, runnable);
     }
     let edges: Vec<Vec<usize>> = member_task_plans
         .iter()
@@ -1936,6 +1976,7 @@ fn workspace_member_dag(
                 .values()
                 .flatten()
                 .map(|dep| dep.member_idx)
+                .filter(|dep| selected.contains(dep))
                 .collect();
             deps.sort_unstable();
             deps.dedup();
@@ -1952,10 +1993,6 @@ struct RunnableWorkspaceDag {
 }
 
 impl RunnableWorkspaceDag {
-    fn from_graph(ws_graph: &lpm_task::graph::WorkspaceGraph, runnable: &[bool]) -> Self {
-        Self::from_edges(&ws_graph.edges, runnable)
-    }
-
     fn from_edges(edges: &[Vec<usize>], runnable: &[bool]) -> Self {
         let count = edges.len();
         let mut remaining_deps = vec![0usize; count];

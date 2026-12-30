@@ -515,6 +515,23 @@ pub fn build_dlx_command(
         .current_dir(project_dir)
         .env("PATH", &path);
 
+    let mut hidden_dirs = Vec::new();
+    let cache_hidden = cache_dir
+        .join("node_modules")
+        .join(".lpm")
+        .join("node_modules");
+    if cache_hidden.is_dir() {
+        hidden_dirs.push(cache_hidden);
+    }
+    let inherited_node_path = std::env::var_os("NODE_PATH");
+    let outer_injected_node_path = std::env::var_os(bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
+    let resolved_node_path = bin_path::resolve_node_path_for_hidden_dirs(
+        &hidden_dirs,
+        inherited_node_path.as_deref(),
+        outer_injected_node_path.as_deref(),
+    );
+    resolved_node_path.apply_to_command(&mut command);
+
     Ok(command)
 }
 

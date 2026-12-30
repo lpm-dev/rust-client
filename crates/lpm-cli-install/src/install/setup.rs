@@ -14,6 +14,7 @@ pub(super) struct InstallSetupInput<'a> {
     pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     pub(super) timing: bool,
     pub(super) extra_declared_deps: &'a [String],
+    pub(super) emit_notices: bool,
 }
 
 pub(super) struct InstallSetupContext {
@@ -83,6 +84,7 @@ pub fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<(), Lpm
         resolution_mode_override: None,
         timing: false,
         extra_declared_deps: &[],
+        emit_notices: false,
     })?;
     crate::source_analysis_config::resolve_install_time_source_analysis(
         &setup.global_config,
@@ -324,6 +326,15 @@ pub(super) fn prepare_install_setup_context(
     } else {
         configured_linker_mode
     };
+    if input.emit_notices {
+        crate::linker_config::emit_react_native_linker_notice(
+            input.project_dir,
+            &pkg,
+            linker_mode,
+            linker_source,
+            input.json_output,
+        );
+    }
     let mut manifest_deps = manifest_install_deps(&pkg);
     normalize_jsr_manifest_deps(&mut manifest_deps)?;
     let root_optional_dependency_names: HashSet<String> =
@@ -771,6 +782,7 @@ mod tests {
             resolution_mode_override: None,
             timing: false,
             extra_declared_deps: &[],
+            emit_notices: false,
         }
     }
 

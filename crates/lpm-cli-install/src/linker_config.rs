@@ -43,6 +43,10 @@ pub enum LinkerModeSource {
     WorkspacePackageJson,
     /// Set by `~/.lpm/config.toml > linker`.
     GlobalConfig,
+    /// No explicit override; auto-resolved to `Hoisted` because the importer
+    /// directly depends on `react-native` or `expo`, whose Jest presets do not
+    /// recognize `.lpm/` virtual-store paths.
+    ReactNativeAutoDetected,
     /// No explicit override; auto-resolved to `Isolated` because
     /// [`lpm_workspace::discover_workspace`] found a workspace root
     /// (npm/yarn `workspaces` field or `pnpm-workspace.yaml`) at the
@@ -64,8 +68,117 @@ impl LinkerModeSource {
             Self::PackageJson => "package.json > lpm > linker",
             Self::WorkspacePackageJson => "workspace package.json > lpm > linker",
             Self::GlobalConfig => "~/.lpm/config.toml",
+            Self::ReactNativeAutoDetected => "react-native/expo auto-detected",
             Self::WorkspaceAutoDetected => "workspace auto-detected",
             Self::Default => "default",
+        }
+    }
+}
+
+/// Jest `transformIgnorePatterns` line required when using a `.lpm/` virtual
+/// store (`linked` or `isolated`) with `@react-native/jest-preset`.
+pub const REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS: &str = r#"transformIgnorePatterns: ["node_modules/(?!(\\.lpm/([^/]+/)?node_modules/)?((jest-)?react-native|@react-native(-community)?)/)"]"#;
+
+/// Jest `transformIgnorePatterns` line required when using a `.lpm/` virtual
+/// store (`linked` or `isolated`) with `jest-expo`, preserving Expo's default
+/// untransformed package allowlist alongside `.lpm/`.
+pub const EXPO_JEST_TRANSFORM_IGNORE_PATTERNS: &str = r#"transformIgnorePatterns: ["node_modules/(?!(\\.lpm/([^/]+/)?node_modules/)?((jest-)?react-native|@react-native(-community)?|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg))"]"#;
+
+/// Return the framework-appropriate Jest `transformIgnorePatterns` guidance line.
+pub fn jest_transform_ignore_patterns_for_framework(framework: &str) -> &'static str {
+    if framework == "expo" {
+        EXPO_JEST_TRANSFORM_IGNORE_PATTERNS
+    } else {
+        REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS
+    }
+}
+
+/// Returns `"expo"` or `"react-native"` when `pkg` directly depends on either
+/// package in `dependencies`, `devDependencies`, or `optionalDependencies`.
+/// Checks `"expo"` first because Expo projects typically depend on both.
+pub fn package_depends_on_react_native_or_expo(pkg: &PackageJson) -> Option<&'static str> {
+    ["expo", "react-native"].into_iter().find(|&name| {
+        pkg.dependencies.contains_key(name)
+            || pkg.dev_dependencies.contains_key(name)
+            || pkg.optional_dependencies.contains_key(name)
+    })
+}
+
+fn project_already_installed_hoisted(project_dir: &Path) -> bool {
+    if !project_dir.join("node_modules").is_dir() {
+        return false;
+    }
+    if lpm_linker::v2::hoisted_v2_manifest_path(project_dir).is_file() {
+        return true;
+    }
+    lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .is_ok_and(|content| content.lines().any(|line| line == "l:hoisted"))
+}
+
+/// Emit the install-time notice or structured JSON warning for React Native
+/// and Expo projects:
+/// - When auto-defaulted to `hoisted` on a fresh or non-hoisted install,
+///   announce the choice and emit a structured warning in `--json` mode.
+/// - When explicitly configured with `linked` or `isolated`, surface the exact
+///   `transformIgnorePatterns` guidance line for Jest.
+pub fn emit_react_native_linker_notice(
+    project_dir: &Path,
+    pkg: &PackageJson,
+    linker_mode: LinkerMode,
+    linker_source: LinkerModeSource,
+    json_output: bool,
+) {
+    if linker_source == LinkerModeSource::ReactNativeAutoDetected {
+        if project_already_installed_hoisted(project_dir) {
+            return;
+        }
+        let framework = package_depends_on_react_native_or_expo(pkg).unwrap_or("react-native");
+        let message = format!(
+            "Using hoisted linker mode because this project depends on {framework} \
+             (React Native and Expo Jest presets do not recognize .lpm/ paths). \
+             Set `lpm.linker` in package.json or pass `--linker` to override."
+        );
+        if json_output {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "react_native_hoisted_default",
+                "framework": framework,
+                "linker": "hoisted",
+                "message": message,
+            }));
+        } else {
+            crate::output::info_line(crate::install_ui::terminal_line!("{}", message));
+        }
+        return;
+    }
+
+    if linker_mode != LinkerMode::Hoisted
+        && let Some(framework) = package_depends_on_react_native_or_expo(pkg)
+    {
+        let pattern = jest_transform_ignore_patterns_for_framework(framework);
+        let message = format!(
+            "This {framework} project uses `{}` linker mode. React Native and Expo Jest \
+             presets do not recognize `.lpm/` paths by default; add to jest.config.js:\n  {}",
+            linker_mode.as_str(),
+            pattern,
+        );
+        if json_output {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "react_native_jest_transform_ignore_patterns",
+                "framework": framework,
+                "linker": linker_mode.as_str(),
+                "transform_ignore_patterns": pattern,
+                "message": message,
+            }));
+        } else {
+            crate::output::warn(&format!(
+                "This {framework} project uses `{}` linker mode. React Native and Expo Jest \
+                 presets do not recognize `.lpm/` paths by default; add to jest.config.js:",
+                linker_mode.as_str(),
+            ));
+            crate::output::info_line(crate::install_ui::terminal_line!("  {}", pattern));
         }
     }
 }
@@ -211,6 +324,12 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
         let mode = LinkerMode::parse_str(s)
             .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
         return Ok((mode, LinkerModeSource::GlobalConfig));
+    }
+    if package_depends_on_react_native_or_expo(pkg).is_some() {
+        return Ok((
+            LinkerMode::Hoisted,
+            LinkerModeSource::ReactNativeAutoDetected,
+        ));
     }
     if workspace_detected {
         return Ok((LinkerMode::Linked, LinkerModeSource::WorkspaceAutoDetected));
@@ -1634,5 +1753,79 @@ mod tests {
             assert_ne!(live_meta.ino(), store_index_ino);
             assert_ne!(live_meta.permissions().mode() & 0o200, 0);
         }
+    }
+
+    #[test]
+    fn react_native_and_expo_projects_default_to_hoisted_unless_explicitly_configured() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        for dep in ["react-native", "expo"] {
+            let mut pkg = PackageJson::default();
+            pkg.dependencies
+                .insert(dep.to_string(), "1.0.0".to_string());
+            let (mode, source) =
+                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), false)
+                    .unwrap();
+            assert_eq!(mode, LinkerMode::Hoisted);
+            assert_eq!(source, LinkerModeSource::ReactNativeAutoDetected);
+
+            // Even inside a workspace, an importer directly depending on
+            // react-native or expo defaults to hoisted when unconfigured.
+            let (ws_mode, ws_source) =
+                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), true)
+                    .unwrap();
+            assert_eq!(ws_mode, LinkerMode::Hoisted);
+            assert_eq!(ws_source, LinkerModeSource::ReactNativeAutoDetected);
+
+            // Explicit CLI or package.json configuration overrides the default.
+            let (cli_mode, cli_source) = resolve_effective_linker_with_source_and_workspace(
+                Some(LinkerMode::Linked),
+                &pkg,
+                &empty_cfg(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cli_mode, LinkerMode::Linked);
+            assert_eq!(cli_source, LinkerModeSource::CliFlag);
+
+            let explicit_pkg: PackageJson = serde_json::from_str(&format!(
+                r#"{{"dependencies":{{"{dep}":"1.0.0"}},"lpm":{{"linker":"isolated"}}}}"#
+            ))
+            .unwrap();
+            let (pkg_mode, pkg_source) = resolve_effective_linker_with_source_and_workspace(
+                None,
+                &explicit_pkg,
+                &empty_cfg(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(pkg_mode, LinkerMode::Isolated);
+            assert_eq!(pkg_source, LinkerModeSource::PackageJson);
+        }
+
+        // When both expo and react-native are present, expo takes precedence
+        // and selects the Expo Jest transformIgnorePatterns allowlist.
+        let mut expo_rn_pkg = PackageJson::default();
+        expo_rn_pkg
+            .dependencies
+            .insert("react-native".to_string(), "0.79.0".to_string());
+        expo_rn_pkg
+            .dependencies
+            .insert("expo".to_string(), "53.0.0".to_string());
+        assert_eq!(
+            package_depends_on_react_native_or_expo(&expo_rn_pkg),
+            Some("expo")
+        );
+        assert_eq!(
+            jest_transform_ignore_patterns_for_framework("expo"),
+            EXPO_JEST_TRANSFORM_IGNORE_PATTERNS
+        );
+        assert_eq!(
+            jest_transform_ignore_patterns_for_framework("react-native"),
+            REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS
+        );
     }
 }

@@ -122,6 +122,12 @@ pub use firewall::{
 pub use github_source::download_github_archive_to_file;
 pub use github_source::github_archive_url;
 use gitignore::*;
+pub use gitignore::{
+    GitignoreUpdateStatus, RootGitignoreCoverage, ensure_gitignore_ignores_lpm, find_git_repo_root,
+    gitignore_covers_lpm_dir, gitignore_covers_lpm_dir_bytes,
+    gitignore_covers_lpm_dir_bytes_scoped, inspect_project_gitignore_coverage,
+    inspect_root_gitignore_coverage, project_lpm_covered_by_gitignore, root_gitignore_covers_lpm,
+};
 use lifecycle::*;
 use linking::*;
 use lockfile::*;
@@ -3029,6 +3035,7 @@ async fn run_with_options_under_store_lock_inner(
             resolution_mode_override,
             timing,
             extra_declared_deps: &expectations.extra_declared_deps,
+            emit_notices: true,
         })
     })?;
     if let Some(finalizer) = manifest_finalizer.as_ref()

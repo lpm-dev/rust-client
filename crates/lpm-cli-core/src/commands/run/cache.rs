@@ -1181,20 +1181,23 @@ fn evaluate_non_fs_cache_contract(
         .collect();
 
     let mut cache_inputs = effective_cache_inputs(&task_config, config_ref);
-    let hook = |prefix: &str| {
-        let package = package.as_ref()?;
-        Some(
-            package
-                .scripts
-                .get(&format!("{prefix}{script_name}"))?
-                .as_str(),
-        )
+    let (has_any_hook, pre_hook, post_hook) = match package.as_ref() {
+        Some(pkg) if lpm_runner::hooks::has_any_hook(&pkg.scripts, script_name) => {
+            let policy =
+                lpm_runner::hooks::HookPolicy::resolve_with_package(project_dir, Some(pkg));
+            (
+                true,
+                policy.find_pre_hook(&pkg.scripts, script_name),
+                policy.find_post_hook(&pkg.scripts, script_name),
+            )
+        }
+        _ => (false, None, None),
     };
-    let commands: Vec<(&str, &[String])> = hook("pre")
+    let commands: Vec<(&str, &[String])> = pre_hook
         .map(|script| (script, &[][..]))
         .into_iter()
         .chain([(command.as_str(), extra_args)])
-        .chain(hook("post").map(|script| (script, &[][..])))
+        .chain(post_hook.map(|script| (script, &[][..])))
         .collect();
     cache_inputs.env_files = lpm_runner::env_file_tools::variable_sources(
         &commands,
@@ -1276,6 +1279,14 @@ fn evaluate_non_fs_cache_contract(
         "lpm-effective-task-config:v1".into(),
         task_config.canonical_cache_identity_json(),
     ));
+    if has_any_hook {
+        let hooks_identity = serde_json::json!({
+            "pre": pre_hook,
+            "post": post_hook,
+        })
+        .to_string();
+        dependency_pairs.push(("lpm-effective-hooks:v1".into(), hooks_identity));
+    }
     if lpm_runner::shell::active_child_env_policy()
         == lpm_common::child_env::ChildEnvPolicy::ProjectCommand
     {
@@ -1584,6 +1595,7 @@ fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
         lpm_runner::script::LPM_DEPS_VERIFIED_ENV,
         lpm_runner::script::LPM_PM_POLICY_WARNED_ENV,
         lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
+        lpm_runner::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV,
         lpm_runner::dotenv::LPM_INJECTED_ENV_MANIFEST,
         lpm_runner::override_marker::ACTIVE_TASK_RUN_IDS_ENV,
     ]
@@ -3137,5 +3149,112 @@ mod tests {
             OsStr::new("NODE_ENV"),
             OsStr::new("false"),
         ));
+    }
+
+    #[test]
+    fn internal_injected_node_path_marker_and_outer_node_path_do_not_split_task_cache_keys() {
+        use std::ffi::OsStr;
+
+        assert!(is_internal_lpm_marker_env(OsStr::new(
+            lpm_runner::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV
+        )));
+        assert!(
+            !lpm_common::child_env::inherited_env_is_stripped(
+                lpm_runner::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV
+            ),
+            "marker must stay paired with NODE_PATH across intermediate spawns that do not rewrite NODE_PATH"
+        );
+
+        // Verify via isolated child subprocesses that setting
+        // `LPM_INTERNAL_INJECTED_NODE_PATH` + outer-injected `NODE_PATH`
+        // (including wrapper `..` segments) yields the exact same task cache key
+        // as a clean top-level run.
+        const CHILD_MODE_ENV: &str = "LPM_TEST_CACHE_NODE_PATH_KEY_CHILD";
+        const CHILD_PROJECT_ENV: &str = "LPM_TEST_CACHE_NODE_PATH_PROJECT";
+        if std::env::var_os(CHILD_MODE_ENV).is_some() {
+            let project_dir =
+                std::path::PathBuf::from(std::env::var_os(CHILD_PROJECT_ENV).unwrap());
+            lpm_runner::shell::set_strict_scrub_env(false);
+            let hint = lpm_runner::bin_path::ManagedRuntimeHint::Absent;
+            let ctx = prepare_package_script_cache_context(
+                &project_dir,
+                None,
+                "build",
+                None,
+                &[],
+                &hint,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+            .expect("cache context");
+            println!("CACHE_KEY={}", ctx.cache_key);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        let outer_hidden = dir.path().join("outer/node_modules/.lpm/node_modules");
+        let user_lib = dir.path().join("user-lib");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outer_hidden).unwrap();
+        std::fs::create_dir_all(&user_lib).unwrap();
+        std::fs::write(
+            project.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let run_child = |node_path: Option<&OsStr>, marker: Option<&OsStr>| -> String {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "commands::run::cache::tests::internal_injected_node_path_marker_and_outer_node_path_do_not_split_task_cache_keys",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE_ENV, "1")
+            .env(CHILD_PROJECT_ENV, &project)
+            .env_remove("NODE_PATH")
+            .env_remove(lpm_runner::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
+            if let Some(np) = node_path {
+                cmd.env("NODE_PATH", np);
+            }
+            if let Some(m) = marker {
+                cmd.env(lpm_runner::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV, m);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("CACHE_KEY="))
+                .expect("CACHE_KEY line")
+                .to_string()
+        };
+
+        let user_only_np = std::env::join_paths([&user_lib]).unwrap();
+        let wrapper_outer = dir.path().join(
+            "outer/packages/member/node_modules/.bin/../../../../node_modules/.lpm/node_modules",
+        );
+        let nested_np = std::env::join_paths([&user_lib, &outer_hidden, &wrapper_outer]).unwrap();
+        let marker = std::env::join_paths([&outer_hidden]).unwrap();
+
+        let top_level_key = run_child(Some(&user_only_np), None);
+        let nested_key = run_child(Some(&nested_np), Some(&marker));
+        assert_eq!(
+            top_level_key, nested_key,
+            "outer LPM-injected NODE_PATH and marker must not change nested task cache keys"
+        );
     }
 }

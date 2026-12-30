@@ -1870,6 +1870,9 @@ fn add_install_entries(
                 WORKSPACE_PACKAGE_JSON_SOURCE
             }
             crate::linker_config::LinkerModeSource::GlobalConfig => user_source,
+            crate::linker_config::LinkerModeSource::ReactNativeAutoDetected => {
+                "react-native/expo auto-detection"
+            }
             crate::linker_config::LinkerModeSource::WorkspaceAutoDetected => {
                 "workspace auto-detection"
             }

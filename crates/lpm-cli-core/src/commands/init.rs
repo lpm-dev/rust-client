@@ -152,6 +152,16 @@ pub(crate) async fn run(
         FileWriteStatus::Skipped
     };
     transaction.commit();
+    // Only update `<project_dir>/.gitignore` (never mutate a parent repository's
+    // `.gitignore` outside `project_dir`), and skip if an unanchored ancestor
+    // rule already covers `project_dir/.lpm/`.
+    let gitignore_path = project_dir.join(".gitignore");
+    let gitignore_result =
+        if lpm_cli_install::install::project_lpm_covered_by_gitignore(project_dir) {
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged)
+        } else {
+            lpm_cli_install::install::ensure_gitignore_ignores_lpm(project_dir)
+        };
 
     if options.json_output {
         let json = serde_json::json!({
@@ -169,6 +179,30 @@ pub(crate) async fn run(
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
         install_ui::done("Wrote package.json");
+        match gitignore_result {
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Created) => {
+                install_ui::done("Wrote .gitignore");
+            }
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Updated) => {
+                install_ui::done("Updated .gitignore");
+            }
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged) => {}
+            Ok(
+                lpm_cli_install::install::GitignoreUpdateStatus::SkippedSymlink
+                | lpm_cli_install::install::GitignoreUpdateStatus::SkippedUnsafe,
+            ) => {
+                install_ui::warn_untrusted(&format!(
+                    "skipped updating {} because it is a symlink, hardlink, or not a regular file; add `.lpm/` manually",
+                    gitignore_path.display()
+                ));
+            }
+            Err(err) => {
+                install_ui::warn_untrusted(&format!(
+                    "could not update {} ({err}); add `.lpm/` manually",
+                    gitignore_path.display()
+                ));
+            }
+        }
         if lpm_json_status != FileWriteStatus::Skipped {
             install_ui::done_untrusted(&format!("{} lpm.json", lpm_json_status.human_verb()));
         }

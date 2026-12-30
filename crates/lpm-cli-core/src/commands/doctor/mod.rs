@@ -620,8 +620,8 @@ async fn run_inner(
         .unwrap_or_else(|_| DiagnosticLockfile::load(project_dir));
     checks.extend(check_lockfile_state(&diagnostic_lockfile));
 
-    // 6b. Tracked `.lpm/` state (Extended) — git hygiene, not a
-    // runtime-install gate.
+    // 6b. Root `.gitignore` coverage for `.lpm/` (Fast) and tracked `.lpm/` state (Extended).
+    checks.extend(project_state::check_root_gitignore_covers_lpm(project_dir));
     if all {
         checks.extend(project_state::check_project_state_tracked(project_dir));
         checks.extend(project_state::check_deploy_output_dependencies_committable(

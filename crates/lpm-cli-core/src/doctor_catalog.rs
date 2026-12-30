@@ -804,6 +804,30 @@ pub static PROJECT_STATE_TRACKED: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static ROOT_GITIGNORE_IGNORES_LPM: CheckEntry = CheckEntry {
+    code: "root_gitignore_ignores_lpm",
+    name: "Project .gitignore",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A regular `.gitignore` covering the project (local or unanchored ancestor up to the Git repository root) ignores `.lpm/`, keeping tools such as Prettier from formatting or linting LPM's local state files.",
+    when_fires: "The project is in a Git repository and its `.gitignore` hierarchy includes an effective rule ignoring `.lpm/`.",
+    remediation: "No action — informational pass.",
+    possible_severities: &[Severity::Pass],
+    auto_fix: None,
+};
+
+pub static ROOT_GITIGNORE_MISSING_LPM: CheckEntry = CheckEntry {
+    code: "root_gitignore_missing_lpm",
+    name: "Project .gitignore",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "No effective regular `.gitignore` rule covers this project's `.lpm/` directory (or `.gitignore` is a symlink, which Git ignores). Although `.lpm/.gitignore` keeps LPM state out of Git, tools such as Prettier may still inspect `.lpm/*.json`.",
+    when_fires: "The project is in a Git repository (not a deploy output) and its `.gitignore` hierarchy does not cover `.lpm/`, or relies on a symlinked `.gitignore`.",
+    remediation: "Add `.lpm/` to a regular `.gitignore` covering the project.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static DEPLOY_OUTPUT_DEPENDENCIES_COMMITTABLE: CheckEntry = CheckEntry {
     code: "deploy_output_dependencies_committable",
     name: "Deploy output",
@@ -2310,6 +2334,8 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &LOCKFILE_BINARY_OBSOLETE,
     &PROJECT_STATE_UNTRACKED,
     &PROJECT_STATE_TRACKED,
+    &ROOT_GITIGNORE_IGNORES_LPM,
+    &ROOT_GITIGNORE_MISSING_LPM,
     &DEPLOY_OUTPUT_DEPENDENCIES_COMMITTABLE,
     &DEPLOY_OUTPUT_DEPENDENCIES_IGNORED,
     &DEPS_SYNC_CLEAN,

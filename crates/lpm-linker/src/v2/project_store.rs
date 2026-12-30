@@ -2638,6 +2638,26 @@ fn publish_project_link_dir(
     }
 }
 
+/// Normalize a hidden-fallback package name for winner/slot map keys:
+/// case-folded on macOS and Windows so case-only collisions (such as
+/// `JSONStream` vs `jsonstream`) pick one deterministic winner instead of
+/// failing with `EEXIST` on case-insensitive filesystems.
+#[inline]
+fn hidden_fallback_slot_key(name: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// Create or remove `<virtual_store_root>/node_modules/<pkg>` hidden private
 /// fallback symlinks for transitive dependencies.
 ///
@@ -2652,7 +2672,8 @@ pub(super) fn collect_hidden_fallback_entries(
     observed_no_optional_peers: Option<&HashSet<String>>,
 ) -> Vec<(String, PathBuf, PathBuf)> {
     let mut excluded_optional_peers: HashSet<String> = HashSet::new();
-    let mut winners: BTreeMap<&str, (&V2Target, Arc<GraphKey>)> = BTreeMap::new();
+    let mut winners: BTreeMap<std::borrow::Cow<'_, str>, (&str, &V2Target, Arc<GraphKey>)> =
+        BTreeMap::new();
     for v2t in targets {
         let Some(key) = key_map.get_for(v2t) else {
             continue;
@@ -2689,21 +2710,24 @@ pub(super) fn collect_hidden_fallback_entries(
         if !is_safe_root_link_name(name) {
             continue;
         }
-        let replace = match winners.get(name) {
+        let slot = hidden_fallback_slot_key(name);
+        let replace = match winners.get(&slot) {
             None => true,
-            Some((current, current_key)) => {
+            Some((_, current, current_key)) => {
                 hidden_fallback_ranks_higher(v2t, key, current, current_key)
             }
         };
         if replace {
-            winners.insert(name, (v2t.as_ref(), Arc::clone(key)));
+            winners.insert(slot, (name, v2t.as_ref(), Arc::clone(key)));
         }
     }
 
     winners
-        .into_iter()
-        .filter(|(pkg_name, _)| !excluded_optional_peers.contains(*pkg_name))
-        .map(|(pkg_name, (_, key))| {
+        .into_values()
+        .filter(|(pkg_name, _, _)| {
+            !excluded_optional_peers.contains(hidden_fallback_slot_key(pkg_name).as_ref())
+        })
+        .map(|(pkg_name, _, key)| {
             let rel_target = relative_hidden_fallback_target(pkg_name, &key);
             let abs_target = virtual_store_root
                 .join(key.dir_name())
@@ -2790,8 +2814,10 @@ fn write_hidden_fallback_entries(
     ensure_real_dir(hidden_nm, "hidden fallback node_modules")?;
 
     if !fresh_hidden_nm && prune_unlisted {
-        let desired_names: HashSet<&str> =
-            entries.iter().map(|(name, _, _)| name.as_str()).collect();
+        let desired_names: HashSet<std::borrow::Cow<'_, str>> = entries
+            .iter()
+            .map(|(name, _, _)| hidden_fallback_slot_key(name))
+            .collect();
         prune_hidden_fallback_dir(hidden_nm, &desired_names)?;
     }
 
@@ -2810,12 +2836,16 @@ fn write_hidden_fallback_entries(
                 remove_node_modules_entry(&scope_dir, "unsafe hidden fallback scope")?;
             }
             if scope_dir.symlink_metadata().is_err() {
-                std::fs::create_dir(&scope_dir).map_err(|e| {
-                    LpmError::Store(format!(
-                        "project-local virtual store: failed to create hidden fallback scope {}: {e}",
-                        scope_dir.display()
-                    ))
-                })?;
+                match std::fs::create_dir(&scope_dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(LpmError::Store(format!(
+                            "project-local virtual store: failed to create hidden fallback scope {}: {e}",
+                            scope_dir.display()
+                        )));
+                    }
+                }
             }
             ensure_real_dir(&scope_dir, "hidden fallback scope")?;
         }
@@ -2839,37 +2869,23 @@ fn write_hidden_fallback_entries(
     let emit_one =
         |(pkg_name, rel_target, abs_target): &(String, PathBuf, PathBuf)| -> Result<(), LpmError> {
             #[cfg(unix)]
-            if let Some(dir_fd) = hidden_fd.as_ref() {
-                if fresh_hidden_nm {
-                    return rustix::fs::symlinkat(rel_target, dir_fd, pkg_name.as_str()).map_err(
-                        |e| {
-                            LpmError::Store(format!(
-                                "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
-                                hidden_nm.display(),
-                                pkg_name,
-                                rel_target.display()
-                            ))
-                        },
-                    );
-                }
-                if !retarget_listed {
-                    return match rustix::fs::symlinkat(rel_target, dir_fd, pkg_name.as_str()) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
-                        Err(e) => Err(LpmError::Store(format!(
-                            "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
-                            hidden_nm.display(),
-                            pkg_name,
-                            rel_target.display()
-                        ))),
-                    };
-                }
+            if let Some(dir_fd) = hidden_fd.as_ref()
+                && (fresh_hidden_nm || !retarget_listed)
+            {
+                return match rustix::fs::symlinkat(rel_target, dir_fd, pkg_name.as_str()) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+                    Err(e) => Err(LpmError::Store(format!(
+                        "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
+                        hidden_nm.display(),
+                        pkg_name,
+                        rel_target.display()
+                    ))),
+                };
             }
             let link_path = hidden_nm.join(pkg_name);
             if fresh_hidden_nm {
-                create_relative_dir_symlink(rel_target, abs_target, &link_path)
+                create_relative_dir_symlink_ignoring_exists(rel_target, abs_target, &link_path)
             } else if !retarget_listed {
-                // Additive pre-commit pass: only populate missing fallback links
-                // so pre-existing committed winners are never overwritten before commit.
                 create_relative_dir_symlink_if_missing(rel_target, abs_target, &link_path)
             } else {
                 reconcile_relative_symlink(&link_path, rel_target, abs_target)
@@ -3250,7 +3266,8 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
     let mut winners: BTreeMap<String, SharedFallbackCandidate> = BTreeMap::new();
     for (candidate, excluded) in scanned_entries {
         excluded_optional_peers.extend(excluded);
-        let replace = match winners.get(&candidate.pkg_name) {
+        let slot = hidden_fallback_slot_key(&candidate.pkg_name).into_owned();
+        let replace = match winners.get(&slot) {
             None => true,
             Some(current) => {
                 if candidate.tier != current.tier {
@@ -3272,13 +3289,15 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
             }
         };
         if replace {
-            winners.insert(candidate.pkg_name.clone(), candidate);
+            winners.insert(slot, candidate);
         }
     }
 
     let entries: Vec<(String, PathBuf, PathBuf)> = winners
         .into_values()
-        .filter(|winner| !excluded_optional_peers.contains(&winner.pkg_name))
+        .filter(|winner| {
+            !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
+        })
         .map(|winner| {
             let mut rel_target = PathBuf::new();
             rel_target.push("..");
@@ -3495,7 +3514,8 @@ pub fn finalize_deferred_isolated_store(
                 &mut excluded_optional_peers,
             );
             let is_direct = direct_keys.contains(key_dir);
-            let replace = match winners.get(&meta.name) {
+            let slot = hidden_fallback_slot_key(&meta.name).into_owned();
+            let replace = match winners.get(&slot) {
                 None => true,
                 Some(current) => {
                     if is_direct != current.is_direct {
@@ -3518,7 +3538,7 @@ pub fn finalize_deferred_isolated_store(
             };
             if replace {
                 winners.insert(
-                    meta.name.clone(),
+                    slot,
                     IsolatedFallbackCandidate {
                         is_direct,
                         version: meta.version,
@@ -3530,7 +3550,10 @@ pub fn finalize_deferred_isolated_store(
         }
         let entries: Vec<(String, PathBuf, PathBuf)> = winners
             .into_values()
-            .filter(|winner| !excluded_optional_peers.contains(&winner.pkg_name))
+            .filter(|winner| {
+                !excluded_optional_peers
+                    .contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
+            })
             .map(|winner| {
                 let mut rel_target = PathBuf::new();
                 rel_target.push("..");
@@ -3592,7 +3615,7 @@ fn collect_unresolved_optional_peers_for_entry(
             .is_some_and(|meta| meta.optional)
             && !present_deps.contains(peer_name.as_str())
         {
-            out.insert(peer_name.clone());
+            out.insert(hidden_fallback_slot_key(peer_name).into_owned());
         }
     }
 }
@@ -3619,7 +3642,10 @@ fn hidden_fallback_ranks_higher(
     candidate_key.dir_name() < current_key.dir_name()
 }
 
-fn prune_hidden_fallback_dir(hidden_nm: &Path, desired: &HashSet<&str>) -> Result<(), LpmError> {
+fn prune_hidden_fallback_dir(
+    hidden_nm: &Path,
+    desired: &HashSet<std::borrow::Cow<'_, str>>,
+) -> Result<(), LpmError> {
     let Ok(entries) = std::fs::read_dir(hidden_nm) else {
         return Ok(());
     };
@@ -3637,7 +3663,7 @@ fn prune_hidden_fallback_dir(hidden_nm: &Path, desired: &HashSet<&str>) -> Resul
                 for child in children.flatten() {
                     let child_name = child.file_name();
                     let full = format!("{name_str}/{}", child_name.to_string_lossy());
-                    if !desired.contains(full.as_str()) {
+                    if !desired.contains(&hidden_fallback_slot_key(&full)) {
                         remove_node_modules_entry(&child.path(), "stale hidden fallback entry")?;
                     } else {
                         remaining += 1;
@@ -3647,21 +3673,18 @@ fn prune_hidden_fallback_dir(hidden_nm: &Path, desired: &HashSet<&str>) -> Resul
             if remaining == 0 {
                 let _ = std::fs::remove_dir(&path);
             }
-        } else if !desired.contains(name_str.as_ref()) {
+        } else if !desired.contains(&hidden_fallback_slot_key(name_str.as_ref())) {
             remove_node_modules_entry(&path, "stale hidden fallback entry")?;
         }
     }
     Ok(())
 }
 
-fn create_relative_dir_symlink_if_missing(
+fn create_relative_dir_symlink_ignoring_exists(
     rel_target: &Path,
     abs_target: &Path,
     link_path: &Path,
 ) -> Result<(), LpmError> {
-    if link_path.symlink_metadata().is_ok() {
-        return Ok(());
-    }
     #[cfg(unix)]
     {
         let _ = abs_target;
@@ -3681,6 +3704,7 @@ fn create_relative_dir_symlink_if_missing(
             rel_target, abs_target, link_path,
         ) {
             Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) if link_path.symlink_metadata().is_ok() => Ok(()),
             Err(e) => Err(LpmError::Store(format!(
                 "project-local virtual store: failed to link {} -> {}: {e}",
@@ -3689,6 +3713,17 @@ fn create_relative_dir_symlink_if_missing(
             ))),
         }
     }
+}
+
+fn create_relative_dir_symlink_if_missing(
+    rel_target: &Path,
+    abs_target: &Path,
+    link_path: &Path,
+) -> Result<(), LpmError> {
+    if link_path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    create_relative_dir_symlink_ignoring_exists(rel_target, abs_target, link_path)
 }
 
 pub(super) fn reconcile_relative_symlink(
@@ -6354,5 +6389,106 @@ mod tests {
             std::fs::symlink_metadata(&lib2_link).is_ok(),
             "user-created symlink with changed target must be preserved"
         );
+    }
+
+    #[test]
+    fn hidden_fallback_keeps_one_entry_for_names_differing_only_in_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vstore = tmp.path().join("node_modules/.lpm");
+        std::fs::create_dir_all(&vstore).unwrap();
+
+        let make_target = |name: &str, version: &str, direct: bool| -> Arc<V2Target> {
+            Arc::new(V2Target {
+                instance_id: lpm_common::PackageInstanceId::derive(
+                    name,
+                    version,
+                    "registry",
+                    &format!("{name}@{version}"),
+                ),
+                target: Arc::new(LinkTarget {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    store_path: tmp.path().join("store").join(name),
+                    dependencies: Vec::new(),
+                    aliases: HashMap::new(),
+                    is_direct: direct,
+                    root_link_names: None,
+                    wrapper_id: None,
+                    materialization: Materialization::CasBacked,
+                    peers: Vec::new(),
+                    patch_fingerprint: None,
+                }),
+                dependency_targets: HashMap::new(),
+                peer_targets: HashMap::new(),
+                source_sri: format!("sha512-{name}-{version}"),
+                project_scope: None,
+                project_scope_writes_beside_only: false,
+                verified_object_integrity: None,
+                fresh_object: None,
+                warm_object_hints: None,
+            })
+        };
+
+        let upper = make_target("JSONStream", "1.3.5", false);
+        let lower = make_target("jsonstream", "1.0.0", false);
+        let targets = vec![Arc::clone(&upper), Arc::clone(&lower)];
+        let key_map = crate::v2::keymap::derive_graph_keys(
+            &targets,
+            &lpm_store::v2::PlatformTuple::current(),
+            lpm_store::v2::LinkerModeTag::Hoisted,
+            None,
+        )
+        .unwrap();
+
+        for t in &targets {
+            let key = key_map.get_for(t).unwrap();
+            let pkg_dir = vstore
+                .join(key.dir_name())
+                .join("node_modules")
+                .join(&t.target.name);
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                format!(
+                    r#"{{"name":"{}","version":"{}"}}"#,
+                    t.target.name, t.target.version
+                ),
+            )
+            .unwrap();
+        }
+
+        let entries = collect_hidden_fallback_entries(&vstore, &targets, &key_map, None);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            assert_eq!(
+                entries.len(),
+                1,
+                "case-insensitive platforms must pick one deterministic hidden fallback winner: {entries:?}"
+            );
+            assert_eq!(
+                entries[0].0, "JSONStream",
+                "higher semver version (1.3.5 vs 1.0.0) must win"
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(
+                entries.len(),
+                2,
+                "case-sensitive platforms keep both distinct-case hidden fallback entries: {entries:?}"
+            );
+        }
+
+        let written = reconcile_hidden_fallback_node_modules(
+            &vstore,
+            &targets,
+            &key_map,
+            LinkerMode::Linked,
+            false,
+            true,
+            None,
+        )
+        .expect("writing hidden fallback entries must succeed on first install");
+        assert!(written >= 1);
     }
 }

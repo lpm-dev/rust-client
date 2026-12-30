@@ -1334,6 +1334,7 @@ pub fn refresh_links_after_package_mutation(
         store,
         &plan.key_map,
         &empty_compat,
+        plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
     )?;
     if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
         && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
@@ -1413,6 +1414,7 @@ pub fn refresh_links_after_mutated_packages(
             store,
             &plan.key_map,
             &empty_compat,
+            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
         )?;
         if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
             && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
@@ -1573,6 +1575,7 @@ fn link_v2_finalize_inner(
             store,
             &plan.key_map,
             &empty_compat,
+            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
         )?
     };
     let bin_count = emitted_bins.len();

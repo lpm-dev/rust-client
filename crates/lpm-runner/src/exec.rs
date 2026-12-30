@@ -372,6 +372,18 @@ pub fn execute_exec_plan_with_config_and_signals(
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }
+    let preserve_inherited_node_path =
+        !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+            "NODE_PATH",
+            shell::active_child_env_policy(),
+        );
+    let resolved_node_path = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        None,
+        &removed_keys,
+        preserve_inherited_node_path,
+    );
+    resolved_node_path.apply_to_command(&mut command);
     command.env("PATH", &plan.command.path);
 
     let status = signals.run(&mut command)?;

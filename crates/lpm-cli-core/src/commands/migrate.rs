@@ -1142,6 +1142,65 @@ async fn migrate_and_install(
             }
         }
 
+        // Ensure `.gitignore` ignores `.lpm/` so formatters like Prettier skip
+        // LPM's machine-local state files. Always target `<cwd>/.gitignore`
+        // (never mutating an unbacked-up parent repo `.gitignore` outside `cwd`)
+        // and back it up first so `lpm migrate --rollback` restores its prior
+        // state cleanly. Skip if an unanchored ancestor rule already covers
+        // `<cwd>/.lpm/`. Failures here are non-fatal warnings.
+        let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let gitignore_path = cwd.join(".gitignore");
+        if !lpm_cli_install::install::project_lpm_covered_by_gitignore(&abs_cwd) {
+            match migration_backup.backup_files(cwd, &[gitignore_path.as_path()]) {
+                Ok(()) => match lpm_cli_install::install::ensure_gitignore_ignores_lpm(cwd) {
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Created) => {
+                        if !json {
+                            install_ui::done_untrusted(&format!(
+                                "Created {} to ignore .lpm/",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Updated) => {
+                        if !json {
+                            install_ui::done_untrusted(&format!(
+                                "Updated {} to ignore .lpm/",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged) => {}
+                    Ok(
+                        lpm_cli_install::install::GitignoreUpdateStatus::SkippedSymlink
+                        | lpm_cli_install::install::GitignoreUpdateStatus::SkippedUnsafe,
+                    ) => {
+                        if !json {
+                            install_ui::warn_untrusted(&format!(
+                                "skipped updating {} because it is a symlink, hardlink, or not a regular file; add `.lpm/` manually",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if !json {
+                            install_ui::warn_untrusted(&format!(
+                                "could not update {} ({err}); add `.lpm/` manually",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                },
+                Err(err) => {
+                    if !json {
+                        install_ui::warn_untrusted(&format!(
+                            "could not back up {} ({err}); add `.lpm/` to .gitignore manually",
+                            gitignore_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
         // Remove backed-up Yarn PnP files and Nx-blocking `pnpm-lock.yaml`
         // before running `lpm install` and verification so bundlers and Nx
         // immediately resolve from LPM's `node_modules`. Record and print

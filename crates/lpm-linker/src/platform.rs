@@ -27,14 +27,33 @@ pub(crate) fn windows_cmd_shim(
     target: &Path,
     node_path: Option<&Path>,
 ) -> Result<String, String> {
+    windows_cmd_shim_with_hidden(bin_dir, target, node_path, None)
+}
+
+/// Like [`windows_cmd_shim`], also appending `hidden_node_path` after any
+/// existing `NODE_PATH` when provided (used for `linked` virtual-store shims).
+#[cfg(windows)]
+pub(crate) fn windows_cmd_shim_with_hidden(
+    bin_dir: &Path,
+    target: &Path,
+    node_path: Option<&Path>,
+    hidden_node_path: Option<&Path>,
+) -> Result<String, String> {
     let target = windows_cmd_shim_path(bin_dir, target)?;
     let node_path = node_path
+        .map(|path| windows_cmd_shim_path(bin_dir, path))
+        .transpose()?;
+    let hidden_node_path = hidden_node_path
         .map(|path| windows_cmd_shim_path(bin_dir, path))
         .transpose()?;
     Ok(format!(
         "{}{}",
         lpm_common::symlink::WINDOWS_CMD_SHIM_PREAMBLE,
-        lpm_common::symlink::windows_node_cmd_shim_body(&target, node_path.as_deref())
+        lpm_common::symlink::windows_node_cmd_shim_body_with_node_paths(
+            &target,
+            node_path.as_deref(),
+            hidden_node_path.as_deref(),
+        )
     ))
 }
 

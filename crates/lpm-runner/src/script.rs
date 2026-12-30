@@ -191,6 +191,30 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
     mark_verified_deps_env(env_vars);
 }
 
+/// Resolve hidden-fallback `NODE_PATH` once per script run (bounded to
+/// `boundary` or the owning workspace/project root) and scope it on the
+/// current thread so `pre<script>`, `<script>`, and `post<script>` reuse it
+/// losslessly (preserving non-UTF-8 `OsString` entries) without re-walking the
+/// filesystem or leaking outer LPM-injected hidden fallback entries.
+fn scope_hidden_node_path_for_child_env(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+    env_vars: &dotenv::ChildEnv,
+) -> shell::ScopedResolvedNodePath {
+    let preserve_inherited = !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+        "NODE_PATH",
+        shell::active_child_env_policy(),
+    );
+    let remove_envs = env_vars.removed_env_keys();
+    let resolved = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        boundary,
+        &remove_envs,
+        preserve_inherited,
+    );
+    shell::scope_resolved_node_path(resolved)
+}
+
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
 fn push_posix_quoted_arg(command: &mut String, arg: &str) {
     command.push('\'');
@@ -1163,6 +1187,7 @@ pub fn run_script_with_envs_config_and_package(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
@@ -1179,7 +1204,15 @@ pub fn run_script_with_envs_config_and_package(
         Some(&script_cmd),
         env_vars.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, script_name);
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, script_name) {
+        let hook_policy = hooks::HookPolicy::resolve_with_package(project_dir, package);
+        (
+            hook_policy.find_pre_hook(&scripts, script_name),
+            hook_policy.find_post_hook(&scripts, script_name),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1263,7 +1296,7 @@ pub fn run_script_with_envs_config_and_package(
     }
 
     // Run post-hook if it exists
-    if let Some(post_cmd) = hooks::find_post_hook(&scripts, script_name) {
+    if let Some(post_cmd) = post_command {
         let post_name = hooks::post_hook_name(script_name);
         env_vars.apply_npm_context_with_path(&context, &post_name, post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
@@ -1419,6 +1452,7 @@ pub fn run_dev_script_with_envs_and_config(
         env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
@@ -1434,7 +1468,15 @@ pub fn run_dev_script_with_envs_and_config(
         Some(&script_cmd),
         env_vars.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, "dev");
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, "dev") {
+        let hook_policy = hooks::HookPolicy::resolve(project_dir);
+        (
+            hook_policy.find_pre_hook(&scripts, "dev"),
+            hook_policy.find_post_hook(&scripts, "dev"),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1523,7 +1565,7 @@ pub fn run_dev_script_with_envs_and_config(
         return Err(LpmError::ExitCode(shell::exit_code(&status)));
     }
 
-    if let Some(post_cmd) = hooks::find_post_hook(&scripts, "dev") {
+    if let Some(post_cmd) = post_command {
         env_vars.apply_npm_context_with_path(&context, "postdev", post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1743,8 +1785,9 @@ pub fn run_package_script_bounded(
 ) -> Result<ScriptOutput, LpmError> {
     let mut capture_session = lpm_common::process_output::CaptureSession::default();
     let path = bin_path::build_path_with_bins_bounded(project_dir, boundary, bin_hint)?;
-    run_script_with_output_at_path(
+    run_script_with_output_at_path_bounded(
         project_dir,
+        Some(boundary),
         script_name,
         extra_args,
         None,
@@ -1780,10 +1823,40 @@ fn run_script_with_output_at_path(
         Option<crate::passive_session::PassiveSessionConfig>,
     ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
+    run_script_with_output_at_path_bounded(
+        project_dir,
+        None,
+        script_name,
+        extra_args,
+        env_mode,
+        path,
+        observe_passive,
+        spawn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards bounded directory along with script execution inputs"
+)]
+fn run_script_with_output_at_path_bounded(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+    script_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    path: &str,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
+) -> Result<ScriptOutput, LpmError> {
     let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
         .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
-    run_script_with_output_at_path_and_config(
+    run_script_with_output_at_path_and_config_bounded(
         project_dir,
+        boundary,
         script_name,
         extra_args,
         env_mode,
@@ -1800,6 +1873,37 @@ fn run_script_with_output_at_path(
 )]
 fn run_script_with_output_at_path_and_config(
     project_dir: &Path,
+    script_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    path: &str,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
+) -> Result<ScriptOutput, LpmError> {
+    run_script_with_output_at_path_and_config_bounded(
+        project_dir,
+        None,
+        script_name,
+        extra_args,
+        env_mode,
+        path,
+        config,
+        observe_passive,
+        spawn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries script arguments, optional boundary, resolved config, and passive observation flag"
+)]
+fn run_script_with_output_at_path_and_config_bounded(
+    project_dir: &Path,
+    boundary: Option<&Path>,
     script_name: &str,
     extra_args: &[String],
     env_mode: Option<&str>,
@@ -1847,6 +1951,8 @@ fn run_script_with_output_at_path_and_config(
         loaded.env_name.as_deref().unwrap_or("default"),
     );
     mark_script_child_env(&mut environment);
+    let _node_path_guard =
+        scope_hidden_node_path_for_child_env(project_dir, boundary, &environment);
     environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
     dotenv::prevalidate_non_brokered_env(
         &environment,
@@ -1863,7 +1969,15 @@ fn run_script_with_output_at_path_and_config(
         Some(&command),
         environment.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, script_name);
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, script_name) {
+        let hook_policy = hooks::HookPolicy::resolve(project_dir);
+        (
+            hook_policy.find_pre_hook(&scripts, script_name),
+            hook_policy.find_post_hook(&scripts, script_name),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
         dotenv::validate_child_env_with_trusted(
@@ -1880,10 +1994,7 @@ fn run_script_with_output_at_path_and_config(
     let phases = [
         (pre_name.as_str(), pre_command),
         (script_name, Some(command.as_str())),
-        (
-            post_name.as_str(),
-            hooks::find_post_hook(&scripts, script_name),
-        ),
+        (post_name.as_str(), post_command),
     ];
     let mut output = ScriptOutput {
         stdout: String::new(),
@@ -2095,6 +2206,7 @@ fn run_command_buffered_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2306,6 +2418,7 @@ fn run_command_prefixed_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2509,6 +2622,7 @@ fn run_command_named_with_envs_and_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2620,6 +2734,7 @@ pub fn build_local_bin_command(
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
     build_configured_local_bin_command(
         project_dir,
+        None,
         bin_path,
         extra_args,
         env_mode,
@@ -2703,6 +2818,7 @@ pub fn build_runtime_bin_command_bounded_for_script(
         })?;
     build_configured_local_bin_command(
         project_dir,
+        Some(boundary),
         bin_path,
         extra_args,
         env_mode,
@@ -2789,6 +2905,7 @@ pub fn build_local_bin_command_bounded_for_script(
     let path = bin_path::build_path_from_bin_dirs(project_dir, &bin_dirs, bin_hint)?;
     build_configured_local_bin_command(
         project_dir,
+        Some(boundary),
         bin_path,
         extra_args,
         env_mode,
@@ -2802,6 +2919,7 @@ pub fn build_local_bin_command_bounded_for_script(
 #[expect(clippy::too_many_arguments)]
 fn build_configured_local_bin_command(
     project_dir: &Path,
+    boundary: Option<&Path>,
     bin_path: PathBuf,
     extra_args: &[String],
     env_mode: Option<&str>,
@@ -2926,6 +3044,18 @@ fn build_configured_local_bin_command(
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }
+    let preserve_inherited_node_path =
+        !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+            "NODE_PATH",
+            shell::active_child_env_policy(),
+        );
+    let resolved_node_path = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        boundary,
+        &stripped_vault_keys,
+        preserve_inherited_node_path,
+    );
+    resolved_node_path.apply_to_command(&mut command);
 
     Ok(BuiltLocalBinCommand {
         command,
@@ -3214,6 +3344,7 @@ fn run_command_captured_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),

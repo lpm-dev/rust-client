@@ -31,6 +31,38 @@ static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(true);
 static EXPLICIT_SCRUB_ENV_FLAG: AtomicBool = AtomicBool::new(false);
 static PROJECT_COMMAND_ENV_CONFIGURED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static SCOPED_RESOLVED_NODE_PATH: std::cell::RefCell<Option<crate::bin_path::ResolvedChildNodePath>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard scoping a pre-resolved `NODE_PATH` (with lossless `OsString`
+/// support and outer-injection tracking) onto `configure_command_env` for the
+/// current thread's script phases (`pre<script>`, `<script>`, `post<script>`).
+pub(crate) struct ScopedResolvedNodePath {
+    previous: Option<crate::bin_path::ResolvedChildNodePath>,
+}
+
+impl Drop for ScopedResolvedNodePath {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        SCOPED_RESOLVED_NODE_PATH.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn scope_resolved_node_path(
+    resolved: crate::bin_path::ResolvedChildNodePath,
+) -> ScopedResolvedNodePath {
+    let previous = SCOPED_RESOLVED_NODE_PATH.with(|cell| cell.borrow_mut().replace(resolved));
+    ScopedResolvedNodePath { previous }
+}
+
+fn current_resolved_node_path() -> Option<crate::bin_path::ResolvedChildNodePath> {
+    SCOPED_RESOLVED_NODE_PATH.with(|cell| cell.borrow().clone())
+}
+
 /// Returns the active inherited-env policy for child spawns.
 pub fn active_child_env_policy() -> ChildEnvPolicy {
     if STRICT_SCRUB_ENV.load(Ordering::Relaxed) {
@@ -72,10 +104,22 @@ pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
 pub fn inherited_child_env_with_policy(
     policy: ChildEnvPolicy,
 ) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
+    let outer_injected_node_path =
+        std::env::var_os(crate::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
     std::env::vars_os()
         .filter_map(|(key, value)| {
             if lpm_common::child_env::inherited_env_key_is_stripped_with_policy(&key, policy) {
                 return None;
+            }
+            if outer_injected_node_path.is_some()
+                && ((cfg!(windows) && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_PATH"))
+                    || (!cfg!(windows) && key.as_encoded_bytes() == b"NODE_PATH"))
+            {
+                let (stripped, _) = crate::bin_path::strip_outer_injected_node_path(
+                    Some(&value),
+                    outer_injected_node_path.as_deref(),
+                );
+                return stripped.map(|cleaned| (key, cleaned));
             }
             if policy == ChildEnvPolicy::ProjectCommand
                 && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
@@ -2273,6 +2317,9 @@ fn configure_command_env(
     let _ = set_unix_pwd;
     if !envs.is_empty() {
         command.envs(envs);
+    }
+    if let Some(resolved) = current_resolved_node_path() {
+        resolved.apply_to_command(command);
     }
     command.env("PATH", path);
 }

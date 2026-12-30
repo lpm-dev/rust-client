@@ -24,6 +24,7 @@ lpm-runtime = { path = "../lpm-runtime" }
 lpm-vault = { path = "../lpm-vault" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 flate2 = { workspace = true }
 serde_path_to_error = "0.1"
 schemars = { workspace = true }

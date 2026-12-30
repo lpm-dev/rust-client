@@ -402,14 +402,33 @@ fn parse_generated_unix_bin_wrapper(content: &str, bin_dir: &Path) -> Option<Par
             (true, false, 2usize)
         } else if lines.get(1..1 + SYMLINK_BASEDIR_LINES.len()) == Some(SYMLINK_BASEDIR_LINES) {
             let mut idx = 1 + SYMLINK_BASEDIR_LINES.len();
-            let has_node_path = if lines.get(idx).copied()
-                == Some("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"")
-            {
-                if lines.get(idx + 1).copied() != Some("export NODE_PATH") {
-                    return None;
+            let has_node_path = if let Some(node_path_line) = lines.get(idx).copied() {
+                let valid_relative_node_path =
+                    if node_path_line == "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"" {
+                        true
+                    } else if let Some(after) = node_path_line.strip_prefix(
+                        "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:$basedir/\"",
+                    ) {
+                        parse_posix_single_quoted_token(after).is_some_and(|(rel, rest)| {
+                            rest.is_empty() && !rel.is_empty() && !rel.starts_with('/')
+                        })
+                    } else if let Some(after) = node_path_line
+                        .strip_prefix("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:\"")
+                    {
+                        parse_posix_single_quoted_token(after)
+                            .is_some_and(|(abs, rest)| rest.is_empty() && abs.starts_with('/'))
+                    } else {
+                        false
+                    };
+                if valid_relative_node_path {
+                    if lines.get(idx + 1).copied() != Some("export NODE_PATH") {
+                        return None;
+                    }
+                    idx += 2;
+                    true
+                } else {
+                    false
                 }
-                idx += 2;
-                true
             } else {
                 false
             };
@@ -422,8 +441,16 @@ fn parse_generated_unix_bin_wrapper(content: &str, bin_dir: &Path) -> Option<Par
                 .and_then(|line| line.strip_prefix("NODE_PATH="))
             {
                 let (node_path, tail) = parse_posix_single_quoted_token(after_prefix)?;
+                let valid_tail = if tail == "${NODE_PATH:+:$NODE_PATH}" {
+                    true
+                } else if let Some(after_hidden) = tail.strip_prefix("${NODE_PATH:+:$NODE_PATH}:") {
+                    parse_posix_single_quoted_token(after_hidden)
+                        .is_some_and(|(abs, rest)| rest.is_empty() && abs.starts_with('/'))
+                } else {
+                    false
+                };
                 if !node_path.starts_with('/')
-                    || tail != "${NODE_PATH:+:$NODE_PATH}"
+                    || !valid_tail
                     || lines.get(idx + 1).copied() != Some("export NODE_PATH")
                 {
                     return None;
@@ -3822,9 +3849,31 @@ mod tests {
             })
         );
 
+        let store_rel_with_hidden_direct = format!(
+            "#!/bin/sh\n{symlink_basedir}NODE_PATH=\"$basedir/..${{NODE_PATH:+:$NODE_PATH}}:$basedir/\"'../../../node_modules/.lpm/node_modules'\nexport NODE_PATH\nexec \"$basedir\"/'../../../node_modules/.lpm/my-tool@1.0.0/node_modules/my-tool/bin/cli.js' \"$@\"\n"
+        );
+        assert_eq!(
+            parse_generated_unix_bin_wrapper(&store_rel_with_hidden_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: bin_dir.join(
+                    "../../../node_modules/.lpm/my-tool@1.0.0/node_modules/my-tool/bin/cli.js"
+                ),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
+        );
+
         let store_abs_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
         assert_eq!(
             parse_generated_unix_bin_wrapper(store_abs_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: PathBuf::from("/store/pkg/cli.js"),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
+        );
+
+        let store_abs_with_hidden_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}:'/ws/node_modules/.lpm/node_modules'\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
+        assert_eq!(
+            parse_generated_unix_bin_wrapper(store_abs_with_hidden_direct, &bin_dir),
             Some(ParsedUnixBinWrapper {
                 target: PathBuf::from("/store/pkg/cli.js"),
                 invocation: ParsedUnixWrapperInvocation::Direct,

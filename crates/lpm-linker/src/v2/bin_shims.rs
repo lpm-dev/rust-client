@@ -154,6 +154,7 @@ pub(super) fn create_bin_links_v2(
     store: &Store,
     key_map: &KeyMap,
     compatibility_links: &CompatibilityLinks,
+    include_hidden_node_path: bool,
 ) -> Result<Vec<String>, LpmError> {
     let bin_dir = project_dir.join("node_modules").join(".bin");
     let project_node_modules = project_dir.join("node_modules");
@@ -326,7 +327,14 @@ pub(super) fn create_bin_links_v2(
         return Ok(Vec::new());
     }
 
-    emit_bin_specs(&bin_dir, &project_node_modules, specs)
+    let hidden_node_path = include_hidden_node_path
+        .then(|| virtual_store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES));
+    emit_bin_specs(
+        &bin_dir,
+        &project_node_modules,
+        hidden_node_path.as_deref(),
+        specs,
+    )
 }
 
 /// `.bin/` shim creation for the flat `hoisted` layout.
@@ -449,12 +457,13 @@ pub(super) fn create_bin_links_flat_hoisted(
         return Ok(Vec::new());
     }
 
-    emit_bin_specs(&bin_dir, &project_node_modules, specs)
+    emit_bin_specs(&bin_dir, &project_node_modules, None, specs)
 }
 
 fn emit_bin_specs(
     bin_dir: &Path,
     project_node_modules: &Path,
+    hidden_node_path: Option<&Path>,
     specs: Vec<BinLinkSpec>,
 ) -> Result<Vec<String>, LpmError> {
     let bin_dir_fresh = ensure_bin_dir(bin_dir)?;
@@ -489,10 +498,15 @@ fn emit_bin_specs(
             {
                 let project_node_modules =
                     spec.needs_project_node_path.then_some(project_node_modules);
+                let wrapper_hidden_node_path = spec
+                    .needs_project_node_path
+                    .then_some(hidden_node_path)
+                    .flatten();
                 write_unix_bin_wrapper(
                     &link_path,
                     &spec.target,
                     project_node_modules,
+                    wrapper_hidden_node_path,
                     &spec.unix_invocation,
                     bin_dir_fresh,
                 )?;
@@ -557,17 +571,25 @@ fn emit_bin_specs(
             // path that works on every Windows lpm has shipped
             // on.)
             let node_path = spec.needs_project_node_path.then_some(project_node_modules);
-            let cmd_content =
-                match crate::platform::windows_cmd_shim(bin_dir, &spec.target, node_path) {
-                    Ok(content) => content,
-                    Err(reason) => {
-                        tracing::warn!(
-                            "virtual-store linker: skipping .cmd shim for {}: {reason}",
-                            spec.cmd_name
-                        );
-                        continue;
-                    }
-                };
+            let shim_hidden_node_path = spec
+                .needs_project_node_path
+                .then_some(hidden_node_path)
+                .flatten();
+            let cmd_content = match crate::platform::windows_cmd_shim_with_hidden(
+                bin_dir,
+                &spec.target,
+                node_path,
+                shim_hidden_node_path,
+            ) {
+                Ok(content) => content,
+                Err(reason) => {
+                    tracing::warn!(
+                        "virtual-store linker: skipping .cmd shim for {}: {reason}",
+                        spec.cmd_name
+                    );
+                    continue;
+                }
+            };
             let shim_name = format!("{}.cmd", spec.cmd_name);
             let cmd_path = bin_dir.join(&shim_name);
             let cold_write = if bin_dir_fresh {
@@ -1671,7 +1693,7 @@ pub fn create_lifecycle_bin_links(
             });
         }
     }
-    emit_bin_specs(bin_dir, bin_dir, specs)?;
+    emit_bin_specs(bin_dir, bin_dir, None, specs)?;
     Ok(bins)
 }
 
@@ -1752,11 +1774,18 @@ fn write_unix_bin_wrapper(
     link_path: &Path,
     target: &Path,
     project_node_modules: Option<&Path>,
+    hidden_node_path: Option<&Path>,
     invocation: &UnixBinInvocation,
     fresh_bin_dir: bool,
 ) -> Result<(), LpmError> {
     let bin_dir = link_path.parent();
-    let content = unix_bin_wrapper_content(bin_dir, target, project_node_modules, invocation);
+    let content = unix_bin_wrapper_content(
+        bin_dir,
+        target,
+        project_node_modules,
+        hidden_node_path,
+        invocation,
+    );
     if fresh_bin_dir {
         match create_unix_bin_wrapper_exclusive(link_path, content.as_bytes()) {
             Ok(()) => return Ok(()),
@@ -1884,6 +1913,7 @@ fn unix_bin_wrapper_content(
     bin_dir: Option<&Path>,
     target: &Path,
     project_node_modules: Option<&Path>,
+    hidden_node_path: Option<&Path>,
     invocation: &UnixBinInvocation,
 ) -> String {
     let relative_target = bin_dir
@@ -1895,7 +1925,16 @@ fn unix_bin_wrapper_content(
             (text.starts_with("../") && !text.starts_with("../../"))
                 || text.contains("/node_modules/.lpm/")
         });
-    let mut content = String::with_capacity(target.as_os_str().len() + 128);
+    let relative_hidden = hidden_node_path.and_then(|hidden| {
+        bin_dir
+            .and_then(|dir| pathdiff::diff_paths(hidden, dir))
+            .filter(|rel| {
+                let text = rel.to_string_lossy();
+                (text.starts_with("../") && !text.starts_with("../../"))
+                    || text.contains("/node_modules/.lpm/")
+            })
+    });
+    let mut content = String::with_capacity(target.as_os_str().len() + 192);
     content.push_str("#!/bin/sh\n");
     if relative_target.is_some() {
         content.push_str(
@@ -1904,12 +1943,33 @@ fn unix_bin_wrapper_content(
     }
     if let Some(project_node_modules) = project_node_modules {
         if relative_target.is_some() {
-            content
-                .push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\n");
+            match (hidden_node_path, relative_hidden.as_deref()) {
+                (Some(_), Some(rel_hidden)) => {
+                    content
+                        .push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:$basedir/\"");
+                    content.push_str(&shell_quote_path(rel_hidden));
+                    content.push_str("\nexport NODE_PATH\n");
+                }
+                (Some(abs_hidden), None) => {
+                    content.push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:\"");
+                    content.push_str(&shell_quote_path(abs_hidden));
+                    content.push_str("\nexport NODE_PATH\n");
+                }
+                (None, _) => {
+                    content.push_str(
+                        "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\n",
+                    );
+                }
+            }
         } else {
             content.push_str("NODE_PATH=");
             content.push_str(&shell_quote_path(project_node_modules));
-            content.push_str("${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\n");
+            content.push_str("${NODE_PATH:+:$NODE_PATH}");
+            if let Some(abs_hidden) = hidden_node_path {
+                content.push(':');
+                content.push_str(&shell_quote_path(abs_hidden));
+            }
+            content.push_str("\nexport NODE_PATH\n");
         }
     }
     let target_expr = match relative_target {
@@ -2073,6 +2133,29 @@ pub fn reconcile_rebuilt_package_bins(
                 }
             }
 
+            let hidden_node_path = if needs_project_node_path {
+                canon_pkg_dir
+                    .ancestors()
+                    .find(|ancestor| {
+                        ancestor
+                            .file_name()
+                            .is_some_and(|name| name == std::ffi::OsStr::new(".lpm"))
+                    })
+                    .map(|store_root| {
+                        store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES)
+                    })
+                    .or_else(|| {
+                        Some(
+                            canon_project_nm
+                                .join(".lpm")
+                                .join(super::project_store::PROJECT_HIDDEN_NODE_MODULES),
+                        )
+                    })
+                    .filter(|hidden| hidden.is_dir())
+            } else {
+                None
+            };
+
             #[cfg(unix)]
             {
                 let unix_invocation = match unix_bin_invocation(&canon_target) {
@@ -2091,6 +2174,7 @@ pub fn reconcile_rebuilt_package_bins(
                         &shim_path,
                         &canon_target,
                         project_nm,
+                        hidden_node_path.as_deref(),
                         &unix_invocation,
                         false,
                     )?;
@@ -2119,10 +2203,11 @@ pub fn reconcile_rebuilt_package_bins(
             {
                 let through_root_link = project_node_modules.join(root_name).join(&bin_rel_path);
                 let node_path = needs_project_node_path.then_some(project_node_modules.as_path());
-                let cmd_content = match crate::platform::windows_cmd_shim(
+                let cmd_content = match crate::platform::windows_cmd_shim_with_hidden(
                     &bin_dir,
                     &through_root_link,
                     node_path,
+                    hidden_node_path.as_deref(),
                 ) {
                     Ok(content) => content,
                     Err(reason) => {

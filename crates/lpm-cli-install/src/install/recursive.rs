@@ -4139,6 +4139,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         resolution_mode_override: options.resolution_mode_override,
         timing: options.timing,
         extra_declared_deps: &[],
+        emit_notices: false,
     })
     .ok()?;
     if !setup.store_version.uses_virtual_store()
