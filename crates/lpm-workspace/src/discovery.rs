@@ -2895,6 +2895,18 @@ struct PnpmWorkspaceManifest {
     allow_unused_patches: Option<bool>,
     #[serde(default, rename = "patchedDependencies")]
     patched_dependencies: HashMap<String, String>,
+    #[serde(
+        default,
+        rename = "peerDependencyRules",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    peer_dependency_rules: Option<serde_yaml::Value>,
+    #[serde(
+        default,
+        rename = "auditConfig",
+        deserialize_with = "deserialize_present_yaml_value"
+    )]
+    audit_config: Option<serde_yaml::Value>,
     #[serde(default, rename = "allowBuilds")]
     allow_builds: HashMap<String, serde_yaml::Value>,
     #[serde(default, rename = "ignoredBuiltDependencies")]
@@ -2948,6 +2960,8 @@ struct PnpmWorkspaceConfig {
     package_extensions: Option<serde_yaml::Value>,
     allow_unused_patches: Option<bool>,
     patched_dependencies: HashMap<String, String>,
+    peer_dependency_rules: Option<serde_json::Value>,
+    audit_config: Option<serde_json::Value>,
     denied_build_packages: HashSet<String>,
     public_hoist_pattern: Vec<String>,
     release_age: Option<PnpmReleaseAge>,
@@ -3068,6 +3082,14 @@ impl PnpmWorkspaceManifest {
             package_extensions,
             allow_unused_patches: self.allow_unused_patches,
             patched_dependencies: self.patched_dependencies,
+            peer_dependency_rules: self
+                .peer_dependency_rules
+                .map(yaml_value_to_json)
+                .filter(|v| !v.is_null()),
+            audit_config: self
+                .audit_config
+                .map(yaml_value_to_json)
+                .filter(|v| !v.is_null()),
             denied_build_packages,
             public_hoist_pattern,
             release_age,
@@ -3363,6 +3385,12 @@ fn merge_pnpm_workspace_config(
     if !config.patched_dependencies.is_empty() {
         merge_pnpm_workspace_patched_dependencies(root_package, &config.patched_dependencies);
     }
+    if let Some(peer_rules) = &config.peer_dependency_rules {
+        root_package.workspace_yaml_peer_dependency_rules = Some(peer_rules.clone());
+    }
+    if let Some(audit_config) = &config.audit_config {
+        root_package.workspace_yaml_audit_config = Some(audit_config.clone());
+    }
     Ok(())
 }
 
@@ -3601,6 +3629,12 @@ pub fn merge_standalone_pnpm_workspace_package_extensions(
             lpm.allow_unused_patches = Some(allow_unused_patches);
         }
     }
+    if let Some(peer_rules) = &config.peer_dependency_rules {
+        package.workspace_yaml_peer_dependency_rules = Some(peer_rules.clone());
+    }
+    if let Some(audit_config) = &config.audit_config {
+        package.workspace_yaml_audit_config = Some(audit_config.clone());
+    }
     Ok(())
 }
 
@@ -3719,6 +3753,48 @@ fn find_first_symlink_ancestor(root: &Path, target: &Path) -> Option<(PathBuf, S
         }
     }
     None
+}
+
+/// Collect negative exclusion globs (starting with `!`) from the workspace root's
+/// `package.json` `workspaces` and `pnpm-workspace.yaml` `packages` lists.
+pub fn workspace_root_exclusion_globs(root: &Path, root_package: &PackageJson) -> Vec<String> {
+    let pnpm_workspace = read_pnpm_workspace(&root.join("pnpm-workspace.yaml"))
+        .ok()
+        .flatten();
+    let mut exclusions = Vec::new();
+    let mut seen = HashSet::new();
+    for glob in workspace_member_globs(root_package, pnpm_workspace.as_ref()) {
+        let trimmed = glob.trim();
+        if trimmed.starts_with('!') && seen.insert(trimmed.to_string()) {
+            exclusions.push(trimmed.to_string());
+        }
+    }
+    exclusions
+}
+
+/// Discover member directory paths matching `globs` without opening or parsing
+/// any candidate `package.json` file.
+pub fn discover_member_dirs_for_globs(
+    root: &Path,
+    globs: &[String],
+) -> Result<Vec<PathBuf>, WorkspaceError> {
+    let (inclusions, exclusions) = compile_workspace_globs(root, globs)?;
+    let (mut matched, _) =
+        collect_member_manifest_paths_with_stat_and_skipped(root, &inclusions, &exclusions, false)?;
+    matched.sort_by(|left, right| left.0.cmp(&right.0));
+    matched.dedup_by(|right, left| left.0 == right.0);
+    Ok(matched
+        .into_iter()
+        .filter_map(|(pkg_json, _)| pkg_json.parent().map(Path::to_path_buf))
+        .collect())
+}
+
+/// Discover workspace members matching an explicit list of glob patterns under `root`.
+pub fn discover_members_for_globs(
+    root: &Path,
+    globs: &[String],
+) -> Result<Vec<WorkspaceMember>, WorkspaceError> {
+    discover_members_with_skipped(root, globs).map(|(members, _)| members)
 }
 
 /// Discover workspace member packages matching the given glob patterns.

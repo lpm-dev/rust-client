@@ -151,6 +151,20 @@ pub struct PackageJson {
     /// ```
     pub catalogs: HashMap<String, HashMap<String, String>>,
 
+    /// Top-level `patchedDependencies` (Bun / npm 12 format), captured raw so
+    /// migration can translate it into `lpm.patchedDependencies`.
+    pub patched_dependencies: serde_json::Value,
+
+    /// Top-level `packageExtensions` (npm 12 / Bun 1.5 format), honored as the
+    /// lowest-precedence source during install and translated by `lpm migrate`.
+    pub package_extensions: Option<serde_json::Value>,
+
+    /// Raw `peerDependencyRules` loaded from `pnpm-workspace.yaml`.
+    pub workspace_yaml_peer_dependency_rules: Option<serde_json::Value>,
+
+    /// Raw `auditConfig` loaded from `pnpm-workspace.yaml`.
+    pub workspace_yaml_audit_config: Option<serde_json::Value>,
+
     /// Captures the `pnpm` namespace from `package.json` as raw JSON.
     ///
     /// Stays untyped so unsupported shapes (e.g. an object-valued
@@ -858,6 +872,13 @@ impl<'de> Deserialize<'de> for PackageJson {
                         "pnpm" => {
                             pnpm_val = Some(map.next_value::<serde_json::Value>()?);
                         }
+                        "patchedDependencies" => {
+                            pkg.patched_dependencies = map.next_value::<serde_json::Value>()?;
+                        }
+                        "packageExtensions" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            pkg.package_extensions = (!val.is_null()).then_some(val);
+                        }
                         _ => {
                             let _ = map.next_value::<ValidatedIgnoredJson>()?;
                         }
@@ -947,6 +968,123 @@ impl PackageJson {
             .map(|pnpm| &pnpm.package_extensions)
             .filter(|val| !val.is_null())
     }
+
+    /// Return top-level `package.json > patchedDependencies` when present and non-null.
+    pub fn top_level_patched_dependencies_value(&self) -> Option<&serde_json::Value> {
+        (!self.patched_dependencies.is_null()).then_some(&self.patched_dependencies)
+    }
+
+    /// Return top-level `package.json > packageExtensions` when present and non-null.
+    pub fn top_level_package_extensions_value(&self) -> Option<&serde_json::Value> {
+        self.package_extensions
+            .as_ref()
+            .filter(|val| !val.is_null())
+    }
+
+    /// Combined `peerDependencyRules` from `pnpm-workspace.yaml` (lower precedence)
+    /// and `package.json > pnpm.peerDependencyRules` (higher precedence).
+    pub fn effective_pnpm_peer_dependency_rules_value(&self) -> Option<serde_json::Value> {
+        let yaml = self
+            .workspace_yaml_peer_dependency_rules
+            .as_ref()
+            .filter(|v| !v.is_null());
+        let json = self
+            .pnpm
+            .as_ref()
+            .map(|p| &p.peer_dependency_rules)
+            .filter(|v| !v.is_null());
+        match (yaml, json) {
+            (None, None) => None,
+            (Some(y), None) => Some(y.clone()),
+            (None, Some(j)) => Some(j.clone()),
+            (Some(y), Some(j)) => Some(merge_pnpm_peer_rules_json(y, j)),
+        }
+    }
+
+    /// Combined `auditConfig` from `pnpm-workspace.yaml` and `package.json > pnpm.auditConfig`.
+    pub fn effective_pnpm_audit_config_value(&self) -> Option<serde_json::Value> {
+        let yaml = self
+            .workspace_yaml_audit_config
+            .as_ref()
+            .filter(|v| !v.is_null());
+        let json = self
+            .pnpm
+            .as_ref()
+            .map(|p| &p.audit_config)
+            .filter(|v| !v.is_null());
+        match (yaml, json) {
+            (None, None) => None,
+            (Some(y), None) => Some(y.clone()),
+            (None, Some(j)) => Some(j.clone()),
+            (Some(y), Some(j)) => Some(merge_pnpm_audit_config_json(y, j)),
+        }
+    }
+}
+
+fn merge_pnpm_peer_rules_json(
+    yaml: &serde_json::Value,
+    json: &serde_json::Value,
+) -> serde_json::Value {
+    let (Some(yaml_obj), Some(json_obj)) = (yaml.as_object(), json.as_object()) else {
+        return json.clone();
+    };
+    let mut merged = yaml_obj.clone();
+    for list_key in ["ignoreMissing", "allowAny"] {
+        if let Some(json_val) = json_obj.get(list_key) {
+            match (merged.get_mut(list_key), json_val.as_array()) {
+                (Some(serde_json::Value::Array(dst)), Some(src)) => {
+                    for item in src {
+                        if !dst.contains(item) {
+                            dst.push(item.clone());
+                        }
+                    }
+                }
+                _ => {
+                    merged.insert(list_key.to_string(), json_val.clone());
+                }
+            }
+        }
+    }
+    if let Some(json_allowed) = json_obj.get("allowedVersions") {
+        match (merged.get_mut("allowedVersions"), json_allowed.as_object()) {
+            (Some(serde_json::Value::Object(dst)), Some(src)) => {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                merged.insert("allowedVersions".to_string(), json_allowed.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
+fn merge_pnpm_audit_config_json(
+    yaml: &serde_json::Value,
+    json: &serde_json::Value,
+) -> serde_json::Value {
+    let (Some(yaml_obj), Some(json_obj)) = (yaml.as_object(), json.as_object()) else {
+        return json.clone();
+    };
+    let mut merged = yaml_obj.clone();
+    for list_key in ["ignoreGhsas", "ignoreCves"] {
+        if let Some(json_val) = json_obj.get(list_key) {
+            match (merged.get_mut(list_key), json_val.as_array()) {
+                (Some(serde_json::Value::Array(dst)), Some(src)) => {
+                    for item in src {
+                        if !dst.contains(item) {
+                            dst.push(item.clone());
+                        }
+                    }
+                }
+                _ => {
+                    merged.insert(list_key.to_string(), json_val.clone());
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(merged)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1586,6 +1724,15 @@ pub enum WorkspacesConfig {
         #[serde(default)]
         packages: Vec<String>,
     },
+}
+
+impl WorkspacesConfig {
+    pub fn patterns(&self) -> &[String] {
+        match self {
+            Self::Globs(globs) => globs,
+            Self::Object { packages } => packages,
+        }
+    }
 }
 
 /// LPM-specific config in package.json `"lpm"` key.

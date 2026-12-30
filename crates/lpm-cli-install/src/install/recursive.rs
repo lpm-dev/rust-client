@@ -509,6 +509,13 @@ async fn run_selected_workspace_install(
         let initial_security_snapshot =
             sync_noop::capture_pre_install_security_snapshot(&workspace_root, &options);
         let workspace = Arc::new(discover_recursive_workspace(cwd)?);
+        if !options.json_output {
+            for rel_str in uncovered_nested_workspace_members(&workspace) {
+                output::warn(&format!(
+                    "workspace member `{rel_str}` declares nested `workspaces` which LPM does not discover automatically; flatten its globs into the root package.json `workspaces` array (or run `lpm migrate`)"
+                ));
+            }
+        }
         let post_discovery_root_stamp = capture_root_manifest_stamp(&workspace.root);
         let post_discovery_root_config_stamps =
             sync_noop::capture_workspace_root_config_stamps(&workspace.root);
@@ -1754,6 +1761,40 @@ async fn run_selected_workspace_install(
             .iter()
             .map(|outcome| outcome.importer.clone())
             .collect::<Vec<_>>();
+        let full_workspace_install = required_importers.len() == workspace.members.len() + 1;
+        if full_workspace_install
+            && let Some(root_lpm) = workspace.root_package.lpm.as_ref()
+            && !root_lpm.patched_dependencies.is_empty()
+        {
+            let allow_unused = validation::resolve_allow_unused_patches(
+                &workspace.root_package,
+                Some(&workspace.root_package),
+            );
+            let mut root_keys: Vec<&String> = root_lpm.patched_dependencies.keys().collect();
+            root_keys.sort();
+            for key in root_keys {
+                if workspace_lockfile_coordinator.has_matched_root_patch(key) {
+                    continue;
+                }
+                if allow_unused {
+                    if !options.json_output {
+                        output::warn(&format!(
+                            "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package in the workspace (allowed by allowUnusedPatches)"
+                        ));
+                    }
+                } else {
+                    let error = LpmError::NotFound(format!(
+                        "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
+                    ));
+                    let rolled_back = rollback_workspace_project_state(
+                        &workspace_project_state_coordinator,
+                        error,
+                    );
+                    restore_shared_store_on_rollback(true);
+                    return Err(rolled_back);
+                }
+            }
+        }
         let commit_mode = if dedupe_capture_only {
             workspace_lockfile::WorkspaceCommitMode::CaptureOnly
         } else if options
@@ -2012,6 +2053,129 @@ fn find_recursive_workspace_root(cwd: &Path) -> Result<PathBuf, LpmError> {
                     .into(),
             )
         })
+}
+
+fn uncovered_nested_workspace_members(workspace: &lpm_workspace::Workspace) -> Vec<String> {
+    if !workspace.members.iter().any(|m| {
+        m.package
+            .workspaces
+            .as_ref()
+            .is_some_and(|w| !w.patterns().is_empty())
+    }) {
+        return Vec::new();
+    }
+    let member_paths: HashSet<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|m| m.path.canonicalize().unwrap_or_else(|_| m.path.clone()))
+        .collect();
+    let root_globs: HashSet<String> = workspace
+        .root_package
+        .workspaces
+        .as_ref()
+        .map(|w| {
+            w.patterns()
+                .iter()
+                .map(|p| {
+                    let trimmed = p.trim();
+                    if let Some(rest) = trimmed.strip_prefix('!') {
+                        format!("!{}", rest.trim_start_matches("./").replace('\\', "/"))
+                    } else {
+                        trimmed.trim_start_matches("./").replace('\\', "/")
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let root_matcher = lpm_workspace::WorkspaceMemberMatcher::from_root(&workspace.root)
+        .ok()
+        .flatten();
+    let root_exclusions =
+        lpm_workspace::workspace_root_exclusion_globs(&workspace.root, &workspace.root_package);
+
+    let mut uncovered = Vec::new();
+    for member in &workspace.members {
+        let Some(nested) = member.package.workspaces.as_ref() else {
+            continue;
+        };
+        if nested.patterns().is_empty() {
+            continue;
+        }
+        let rel_str = member
+            .path
+            .strip_prefix(&workspace.root)
+            .unwrap_or(&member.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let flattened_safe_patterns: Vec<String> = nested
+            .patterns()
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| {
+                let body = p.strip_prefix('!').unwrap_or(p).trim();
+                !body.is_empty()
+                    && !body.starts_with('/')
+                    && !body.starts_with('\\')
+                    && !body.split(['/', '\\']).any(|seg| seg == "..")
+            })
+            .map(|pat| {
+                if let Some(negated) = pat.strip_prefix('!') {
+                    let clean = negated.trim_start_matches("./").replace('\\', "/");
+                    format!("!{rel_str}/{clean}")
+                } else {
+                    let clean = pat.trim_start_matches("./").replace('\\', "/");
+                    format!("{rel_str}/{clean}")
+                }
+            })
+            .collect();
+        let mut discovery_globs = flattened_safe_patterns.clone();
+        discovery_globs.extend(root_exclusions.iter().cloned());
+        let discovered = if flattened_safe_patterns.is_empty() {
+            Vec::new()
+        } else {
+            lpm_workspace::discover_members_for_globs(&workspace.root, &discovery_globs)
+                .unwrap_or_default()
+        };
+        let all_candidates_excluded = discovered.is_empty()
+            && !root_exclusions.is_empty()
+            && !flattened_safe_patterns.is_empty()
+            && lpm_workspace::discover_member_dirs_for_globs(
+                &workspace.root,
+                &flattened_safe_patterns,
+            )
+            .is_ok_and(|dirs| !dirs.is_empty());
+        let has_uncovered = if !discovered.is_empty() {
+            discovered.iter().any(|sub| {
+                let canon = sub.path.canonicalize().unwrap_or_else(|_| sub.path.clone());
+                !member_paths.contains(&canon)
+            })
+        } else if all_candidates_excluded {
+            false
+        } else {
+            nested.patterns().iter().any(|pat| {
+                let trimmed = pat.trim();
+                if trimmed.is_empty() || trimmed.starts_with('!') {
+                    return false;
+                }
+                let clean = trimmed.trim_start_matches("./").replace('\\', "/");
+                let flattened = format!("{rel_str}/{clean}");
+                if root_globs.contains(&flattened) {
+                    return false;
+                }
+                if let Some(matcher) = root_matcher.as_ref() {
+                    let sample = flattened.replace("**", "a/b").replace('*', "pkg");
+                    if matcher.matches_relative_dir(&sample) {
+                        return false;
+                    }
+                }
+                true
+            })
+        };
+        if has_uncovered {
+            uncovered.push(rel_str);
+        }
+    }
+    uncovered
 }
 
 fn discover_recursive_workspace(cwd: &Path) -> Result<lpm_workspace::Workspace, LpmError> {
@@ -3168,7 +3332,7 @@ async fn try_run_consolidated_workspace_warm_replay(
         }
         if deps.values().any(|spec| {
             let s = spec.trim();
-            s.starts_with("file:")
+            lpm_resolver::specifier::local_file_specifier_path(s).is_some()
                 || s.starts_with("link:")
                 || s.starts_with("git+")
                 || s.starts_with("github:")
@@ -5087,6 +5251,11 @@ fn target_lockfile_is_replay_ready(
         .lpm
         .as_ref()
         .is_some_and(|lpm| !lpm.patched_dependencies.is_empty())
+        || workspace
+            .root_package
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| !lpm.patched_dependencies.is_empty())
     {
         return false;
     }
@@ -5110,7 +5279,7 @@ fn target_lockfile_is_replay_ready(
     let mut deps = manifest_install_deps(package);
     if normalize_jsr_manifest_deps(&mut deps).is_err()
         || deps.values().any(|specifier| {
-            specifier.starts_with("file:")
+            lpm_resolver::specifier::local_file_specifier_path(specifier).is_some()
                 || specifier.starts_with("link:")
                 || lpm_workspace::workspace_relative_path(specifier).is_some()
         })
@@ -8661,5 +8830,93 @@ mod tests {
                 "every workspace project must persist an authenticated v2 build-state.json"
             );
         }
+    }
+
+    #[test]
+    fn nested_workspace_warning_is_suppressed_when_covered_by_recursive_root_glob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let suite = root.join("packages/suite");
+        let leaf = suite.join("sub/leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(
+            suite.join("package.json"),
+            r#"{"name":"suite","workspaces":["sub/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            leaf.join("package.json"),
+            r#"{"name":"leaf","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Root `packages/**` already discovers `packages/suite/sub/leaf` -> no warning.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/**"]}"#,
+        )
+        .unwrap();
+        let covered_ws = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        assert!(
+            uncovered_nested_workspace_members(&covered_ws).is_empty(),
+            "recursive root glob packages/** must suppress nested workspace warning"
+        );
+
+        // Narrow root `packages/*` does NOT discover `packages/suite/sub/leaf` -> warns.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let uncovered_ws = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        assert_eq!(
+            uncovered_nested_workspace_members(&uncovered_ws),
+            vec!["packages/suite".to_string()]
+        );
+    }
+
+    #[test]
+    fn uncovered_nested_workspace_members_honors_root_exclusions_without_false_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let suite = root.join("packages/suite");
+        let kept = suite.join("sub/kept");
+        let ignored = suite.join("sub/ignored");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(
+            suite.join("package.json"),
+            r#"{"name":"suite","workspaces":["sub/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            kept.join("package.json"),
+            r#"{"name":"kept","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","packages/suite/sub/*","!packages/suite/sub/ignored"]}"#,
+        )
+        .unwrap();
+        // Valid manifest inside a root-excluded directory must not trigger a false warning.
+        std::fs::write(
+            ignored.join("package.json"),
+            r#"{"name":"ignored","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let ws = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        assert!(
+            uncovered_nested_workspace_members(&ws).is_empty(),
+            "flattened nested workspace with root exclusion must not emit a permanent warning"
+        );
+
+        // Malformed manifest inside a root-excluded directory must also be skipped before parsing.
+        std::fs::write(ignored.join("package.json"), "{ invalid json").unwrap();
+        let ws_malformed = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        assert!(
+            uncovered_nested_workspace_members(&ws_malformed).is_empty(),
+            "malformed manifest inside root-excluded directory must not trigger a warning"
+        );
     }
 }

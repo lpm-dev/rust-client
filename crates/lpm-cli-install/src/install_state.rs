@@ -546,6 +546,7 @@ fn may_contain_local_source_specifier(pkg_content: &str) -> bool {
         || pkg_content.contains("link:")
         || pkg_content.contains("workspace:.")
         || pkg_content.contains("\\u")
+        || package_json_has_bare_local_dep(pkg_content)
 }
 
 pub fn collect_file_link_manifest_bytes_shared(
@@ -911,7 +912,7 @@ fn local_folder_dependencies(
         for spec in dependencies.values().filter_map(|spec| spec.as_str()) {
             // A `link:` folder is linked itself: its files never make an
             // install stale, and nothing in it is copied.
-            let Some(path) = spec.strip_prefix("file:") else {
+            let Some(path) = lpm_resolver::specifier::local_file_specifier_path(spec) else {
                 continue;
             };
             let folder = base_dir.join(path);
@@ -1231,15 +1232,16 @@ fn walk_file_link_deps(
             let Some(raw_str) = raw.as_str() else {
                 continue;
             };
-            let path_str = if let Some(p) = raw_str.strip_prefix("file:") {
-                p
-            } else if let Some(p) = raw_str.strip_prefix("link:") {
-                p
-            } else if let Some(p) = lpm_workspace::workspace_relative_path(raw_str) {
-                p
-            } else {
-                continue;
-            };
+            let path_str =
+                if let Some(p) = lpm_resolver::specifier::local_file_specifier_path(raw_str) {
+                    p
+                } else if let Some(p) = raw_str.strip_prefix("link:") {
+                    p
+                } else if let Some(p) = lpm_workspace::workspace_relative_path(raw_str) {
+                    p
+                } else {
+                    continue;
+                };
             let abs = base_dir.join(path_str);
             // Only directory sources participate in F7a. file: tarballs
             // are content-integrity-locked elsewhere; their bytes don't
@@ -3622,16 +3624,127 @@ pub fn patched_dependencies_fingerprint_for_map(
     Some(hex::encode(hasher.finalize()))
 }
 
-fn patched_dependencies_fingerprint(project_dir: &Path, pkg_content: &str) -> Option<String> {
-    if !pkg_content.contains("\"patchedDependencies\"") {
+fn hash_patched_dependencies_with_base(
+    entries: &[(
+        String,
+        std::path::PathBuf,
+        lpm_workspace::PatchedDependencyEntry,
+    )],
+) -> Option<String> {
+    if entries.is_empty() {
         return None;
     }
-    let pkg = serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(
-        pkg_content,
-    ))
-    .ok()?;
-    let patches = &pkg.lpm.as_ref()?.patched_dependencies;
-    patched_dependencies_fingerprint_for_map(project_dir, patches)
+    let mut sorted: Vec<&(
+        String,
+        std::path::PathBuf,
+        lpm_workspace::PatchedDependencyEntry,
+    )> = entries.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-patched-dependencies-v1\0");
+    for (key, base_dir, entry) in sorted {
+        let sha256 = crate::patch_fs::patch_artifact_sha256(base_dir, &entry.path).ok()?;
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.path.as_bytes());
+        hasher.update(b"\0");
+        if let Some(orig) = entry.original_integrity.as_deref() {
+            hasher.update(orig.as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(sha256.as_bytes());
+        hasher.update(b"\x01");
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+enum EffectivePatchedDeps {
+    None,
+    InvalidManifest,
+    Entries(
+        Vec<(
+            String,
+            std::path::PathBuf,
+            lpm_workspace::PatchedDependencyEntry,
+        )>,
+    ),
+}
+
+fn effective_patched_dependencies_with_base(
+    project_dir: &Path,
+    pkg_content: &str,
+) -> EffectivePatchedDeps {
+    let root_patches_source =
+        crate::workspace_discovery_cache::find_declared_member_workspace_with_root_patches(
+            project_dir,
+        );
+
+    let has_own_hint = pkg_content.contains("\"patchedDependencies\"");
+    if root_patches_source.is_none() && !has_own_hint {
+        return EffectivePatchedDeps::None;
+    }
+
+    let own_patches = if has_own_hint {
+        let Ok(pkg) = serde_json::from_str::<lpm_workspace::PackageJson>(
+            lpm_common::strip_utf8_bom_str(pkg_content),
+        ) else {
+            return EffectivePatchedDeps::InvalidManifest;
+        };
+        pkg.lpm
+            .map(|lpm| lpm.patched_dependencies)
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut merged: std::collections::HashMap<
+        String,
+        (std::path::PathBuf, lpm_workspace::PatchedDependencyEntry),
+    > = std::collections::HashMap::new();
+    if let Some(root_source) = root_patches_source.as_ref() {
+        let root_dir = root_source.root_dir();
+        for (key, entry) in root_source.root_patches() {
+            merged.insert(key.clone(), (root_dir.to_path_buf(), entry.clone()));
+        }
+    }
+    for (key, entry) in own_patches {
+        merged.insert(key, (project_dir.to_path_buf(), entry));
+    }
+    if merged.is_empty() {
+        return EffectivePatchedDeps::None;
+    }
+    EffectivePatchedDeps::Entries(
+        merged
+            .into_iter()
+            .map(|(k, (dir, entry))| (k, dir, entry))
+            .collect(),
+    )
+}
+
+fn patched_dependencies_fingerprint(project_dir: &Path, pkg_content: &str) -> Option<String> {
+    match effective_patched_dependencies_with_base(project_dir, pkg_content) {
+        EffectivePatchedDeps::Entries(entries) => hash_patched_dependencies_with_base(&entries),
+        EffectivePatchedDeps::None | EffectivePatchedDeps::InvalidManifest => None,
+    }
+}
+
+/// Check whether `recorded_patch_fingerprint` matches the effective (member +
+/// inherited workspace root) patch files for `project_dir`.
+pub fn effective_patched_dependencies_match(
+    project_dir: &Path,
+    pkg_content: &str,
+    recorded_patch_fingerprint: Option<&str>,
+) -> bool {
+    match effective_patched_dependencies_with_base(project_dir, pkg_content) {
+        EffectivePatchedDeps::None => recorded_patch_fingerprint.is_none(),
+        EffectivePatchedDeps::InvalidManifest => false,
+        EffectivePatchedDeps::Entries(entries) => {
+            let Some(expected) = recorded_patch_fingerprint else {
+                return false;
+            };
+            hash_patched_dependencies_with_base(&entries).as_deref() == Some(expected)
+        }
+    }
 }
 
 pub(crate) fn patched_dependencies_current_for_map(
@@ -3655,19 +3768,16 @@ fn patched_dependencies_current(install_hash: &str, project_dir: &Path, pkg_cont
     let recorded = install_hash
         .lines()
         .find_map(|line| line.strip_prefix("pf:"));
-    if !pkg_content.contains("\"patchedDependencies\"") {
-        return recorded.is_none();
+    match effective_patched_dependencies_with_base(project_dir, pkg_content) {
+        EffectivePatchedDeps::None => recorded.is_none(),
+        EffectivePatchedDeps::InvalidManifest => false,
+        EffectivePatchedDeps::Entries(entries) => {
+            let Some(expected) = recorded else {
+                return false;
+            };
+            hash_patched_dependencies_with_base(&entries).as_deref() == Some(expected)
+        }
     }
-    let Ok(pkg) = serde_json::from_str::<lpm_workspace::PackageJson>(
-        lpm_common::strip_utf8_bom_str(pkg_content),
-    ) else {
-        return false;
-    };
-    patched_dependencies_current_for_map(
-        install_hash,
-        project_dir,
-        pkg.lpm.as_ref().map(|lpm| &lpm.patched_dependencies),
-    )
 }
 
 fn blocked_package_matches_trusted_scope(package_name: &str, scopes: &[String]) -> bool {
@@ -4893,7 +5003,17 @@ fn try_mtime_fast_path_with_options(
             &owned_content
         }
     };
-    if !layout_epoch_current(content)
+    let is_workspace_member = lock_path.parent() != Some(project_dir)
+        || content.lines().any(|line| line.starts_with("u:workspace:"))
+        || crate::workspace_discovery_cache::active_workspace_for_declared_member(project_dir)
+            .is_some();
+    if content.lines().any(|line| line.starts_with("pf:"))
+        || (is_workspace_member
+            && crate::workspace_discovery_cache::find_declared_member_workspace_with_root_patches(
+                project_dir,
+            )
+            .is_some())
+        || !layout_epoch_current(content)
         || !bin_shims_current(content)
         || !store_keys_current(content)
         || !install_script_rules_current(content)
@@ -5160,6 +5280,187 @@ pub fn package_json_needs_slow_freshness(pkg_content: &str) -> bool {
         || pkg_content.contains("\"catalog:")
         || pkg_content.contains("\"injected\"")
         || pkg_content.contains("\"patchedDependencies\"")
+        || package_json_has_bare_local_dep(pkg_content)
+}
+
+fn package_json_has_bare_local_dep(pkg_content: &str) -> bool {
+    let has_backslash = pkg_content.contains('\\');
+    let has_dep_section = has_backslash
+        || pkg_content.contains("\"dependencies\"")
+        || pkg_content.contains("\"devDependencies\"")
+        || pkg_content.contains("\"optionalDependencies\"")
+        || pkg_content.contains("\"peerDependencies\"");
+    if !has_dep_section {
+        return false;
+    }
+    let may_have_bare_path = has_backslash
+        || pkg_content.contains("./")
+        || pkg_content.contains("../")
+        || pkg_content.contains("\"/")
+        || pkg_content.contains(" /")
+        || pkg_content.contains("\t/");
+    if !may_have_bare_path {
+        return false;
+    }
+
+    struct DepValIsBareLocal(bool);
+    impl<'de> serde::Deserialize<'de> for DepValIsBareLocal {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ValVisitor;
+            impl<'de> serde::de::Visitor<'de> for ValVisitor {
+                type Value = DepValIsBareLocal;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a dependency specifier")
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(
+                        lpm_resolver::specifier::is_bare_local_path(v.trim()),
+                    ))
+                }
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(
+                        lpm_resolver::specifier::is_bare_local_path(v.trim()),
+                    ))
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(DepValIsBareLocal(false))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(DepValIsBareLocal(false))
+                }
+            }
+            deserializer.deserialize_any(ValVisitor)
+        }
+    }
+
+    struct DepMapHasBarePath(bool);
+    impl<'de> serde::Deserialize<'de> for DepMapHasBarePath {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MapVisitor;
+            impl<'de> serde::de::Visitor<'de> for MapVisitor {
+                type Value = DepMapHasBarePath;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a dependency map")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut found = false;
+                    while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                        if found {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        } else if map.next_value::<DepValIsBareLocal>()?.0 {
+                            found = true;
+                        }
+                    }
+                    Ok(DepMapHasBarePath(found))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(DepMapHasBarePath(false))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(DepMapHasBarePath(false))
+                }
+            }
+            deserializer.deserialize_any(MapVisitor)
+        }
+    }
+
+    struct ManifestHasBareLocalDep(bool);
+    impl<'de> serde::Deserialize<'de> for ManifestHasBareLocalDep {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct RootVisitor;
+            impl<'de> serde::de::Visitor<'de> for RootVisitor {
+                type Value = ManifestHasBareLocalDep;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a package.json object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut found = false;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if !found
+                            && matches!(
+                                key.as_ref(),
+                                "dependencies"
+                                    | "devDependencies"
+                                    | "optionalDependencies"
+                                    | "peerDependencies"
+                            )
+                        {
+                            found |= map.next_value::<DepMapHasBarePath>()?.0;
+                        } else {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(ManifestHasBareLocalDep(found))
+                }
+            }
+            deserializer.deserialize_map(RootVisitor)
+        }
+    }
+
+    serde_json::from_str::<ManifestHasBareLocalDep>(lpm_common::strip_utf8_bom_str(pkg_content))
+        .is_ok_and(|parsed| parsed.0)
 }
 
 fn mtime_ns_from_metadata(metadata: &std::fs::Metadata) -> Option<u64> {
@@ -6043,9 +6344,10 @@ fn write_install_hash_with_metadata(
         &manifest,
     ));
     content.push('\n');
-    if let Some(patch_fp) = patched_dependencies_fingerprint(project_dir, &manifest) {
+    let patch_fp = patched_dependencies_fingerprint(project_dir, &manifest);
+    if let Some(patch_fp) = patch_fp.as_deref() {
         content.push_str("pf:");
-        content.push_str(&patch_fp);
+        content.push_str(patch_fp);
         content.push('\n');
     }
     let store_version_for_stamp = lpm_store::StoreVersion::from_env();
@@ -6129,6 +6431,7 @@ fn write_install_hash_with_metadata(
     // such spec is `"<key>": "file:..."` / `"<key>": "link:..."`.
     let sentinel = hash_dir.join("has-local-sources");
     let needs_slow_path = package_json_needs_slow_freshness(&manifest)
+        || patch_fp.is_some()
         || has_ancestor_workspace_yaml_or_yarnrc(project_dir)
         || !crate::commands::install::member_copy_folders(project_dir).is_empty();
     if needs_slow_path {
@@ -10659,6 +10962,289 @@ mod tests {
         assert!(
             !check_install_state(p).up_to_date,
             "deleting the patches directory must invalidate up-to-date freshness"
+        );
+    }
+
+    #[test]
+    fn workspace_member_freshness_invalidates_when_root_patch_file_changes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let member = root.join("packages/app");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(&member).unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        let member_pkg = r#"{"name":"app","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        fs::write(member.join("package.json"), member_pkg).unwrap();
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+ONE\n",
+        )
+        .unwrap();
+
+        let fp_one = patched_dependencies_fingerprint(&member, member_pkg)
+            .expect("member must include inherited workspace root patch fingerprint");
+        let hash_file = format!("dummyhash\npf:{fp_one}\n");
+        assert!(
+            patched_dependencies_current(&hash_file, &member, member_pkg),
+            "unmodified root patch file must match cached member fingerprint"
+        );
+
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+TWO\n",
+        )
+        .unwrap();
+        assert!(
+            !patched_dependencies_current(&hash_file, &member, member_pkg),
+            "editing root patch file must invalidate member patched_dependencies_current"
+        );
+    }
+
+    #[test]
+    fn write_install_hash_then_edit_root_patch_invalidates_check_install_state() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let _home = scoped_home_for(root);
+        let member = root.join("packages/app");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(member.join("node_modules/.lpm")).unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        let member_pkg = r#"{"name":"app","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        fs::write(member.join("package.json"), member_pkg).unwrap();
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+ONE\n",
+        )
+        .unwrap();
+        let _ = write_test_lockfile(root);
+        let _ = write_test_lockfile(&member);
+        let initial_hash = check_install_state(&member)
+            .hash
+            .expect("member must compute initial install hash");
+        write_install_hash(&member, &initial_hash, lpm_linker::LinkerMode::default()).unwrap();
+
+        assert!(
+            check_install_state(&member).up_to_date,
+            "freshly written install-hash with unchanged root patch must be up to date"
+        );
+
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+TWO\n",
+        )
+        .unwrap();
+        assert!(
+            !check_install_state(&member).up_to_date,
+            "editing root patch file must invalidate check_install_state via slow path"
+        );
+    }
+
+    #[test]
+    fn adding_first_root_patch_invalidates_previously_unpatched_member_fast_path() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let _home = scoped_home_for(root);
+        let member = root.join("packages/app");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(member.join("node_modules/.lpm")).unwrap();
+        let root_pkg_unpatched = r#"{"name":"root","workspaces":["packages/*"]}"#;
+        let member_pkg = r#"{"name":"app","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}"#;
+        fs::write(root.join("package.json"), root_pkg_unpatched).unwrap();
+        fs::write(member.join("package.json"), member_pkg).unwrap();
+        let _ = write_test_lockfile(root);
+        let _ = write_test_lockfile(&member);
+
+        let initial_hash = check_install_state(&member)
+            .hash
+            .expect("unpatched member must compute initial install hash");
+        write_install_hash(&member, &initial_hash, lpm_linker::LinkerMode::default()).unwrap();
+        assert!(
+            check_install_state(&member).up_to_date,
+            "unpatched member must be up to date on mtime fast path"
+        );
+
+        // Transition workspace root from 0 -> 1 patches without touching member package.json or lpm.lock.
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+NEW\n",
+        )
+        .unwrap();
+        let root_pkg_patched = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        fs::write(root.join("package.json"), root_pkg_patched).unwrap();
+
+        assert!(
+            !check_install_state(&member).up_to_date,
+            "adding the first root patch must invalidate previously unpatched member on mtime fast path"
+        );
+    }
+
+    #[test]
+    fn nested_workspace_member_still_inherits_root_patches_in_active_scope() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let suite = root.join("packages/suite");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(&suite).unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        let suite_pkg = r#"{"name":"suite","version":"1.0.0","workspaces":["sub/*"]}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        fs::write(suite.join("package.json"), suite_pkg).unwrap();
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n",
+        )
+        .unwrap();
+
+        let ws = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(root)
+                .unwrap()
+                .expect("workspace"),
+        );
+        let cache = std::sync::Arc::new(
+            crate::workspace_discovery_cache::WorkspaceFreshnessCache::default(),
+        );
+        let fp = crate::workspace_discovery_cache::with_discovery(ws, cache, || {
+            patched_dependencies_fingerprint(&suite, suite_pkg)
+        });
+        assert!(
+            fp.is_some(),
+            "nested workspace member declaring its own workspaces must still inherit root patches"
+        );
+    }
+
+    #[test]
+    fn undeclared_subdirectory_does_not_inherit_workspace_root_patches() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let undeclared = root.join("tools/extra");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(&undeclared).unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        let extra_pkg = r#"{"name":"extra","version":"1.0.0"}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        fs::write(undeclared.join("package.json"), extra_pkg).unwrap();
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            patched_dependencies_fingerprint(&undeclared, extra_pkg),
+            None,
+            "undeclared subdirectory must not inherit workspace root patches"
+        );
+        // Even inside an active discovery scope for the workspace, an undeclared
+        // subdirectory must never inherit root patches.
+        let ws = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(root)
+                .unwrap()
+                .expect("workspace root"),
+        );
+        let cache = std::sync::Arc::new(
+            crate::workspace_discovery_cache::WorkspaceFreshnessCache::default(),
+        );
+        let in_scope = crate::workspace_discovery_cache::with_discovery(ws, cache, || {
+            patched_dependencies_fingerprint(&undeclared, extra_pkg)
+        });
+        assert_eq!(
+            in_scope, None,
+            "undeclared subdirectory must not inherit root patches inside active discovery scope"
+        );
+    }
+
+    #[test]
+    fn effective_patched_dependencies_match_tracks_inherited_root_patches() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let member = root.join("packages/app");
+        fs::create_dir_all(root.join("patches")).unwrap();
+        fs::create_dir_all(&member).unwrap();
+        let root_pkg = r#"{"name":"root","workspaces":["packages/*"],"lpm":{"patchedDependencies":{"is-odd@3.0.1":{"path":"patches/is-odd@3.0.1.patch","originalIntegrity":"sha512-test"}}}}"#;
+        let member_pkg = r#"{"name":"app","version":"1.0.0"}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        fs::write(member.join("package.json"), member_pkg).unwrap();
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n-a\n+b\n",
+        )
+        .unwrap();
+
+        let fp = patched_dependencies_fingerprint(&member, member_pkg)
+            .expect("member must compute inherited root patch fingerprint");
+        assert!(effective_patched_dependencies_match(
+            &member,
+            member_pkg,
+            Some(&fp)
+        ));
+        assert!(!effective_patched_dependencies_match(
+            &member, member_pkg, None
+        ));
+
+        fs::write(
+            root.join("patches/is-odd@3.0.1.patch"),
+            "--- a/index.js\n+++ b/index.js\n-a\n+c\n",
+        )
+        .unwrap();
+        assert!(!effective_patched_dependencies_match(
+            &member,
+            member_pkg,
+            Some(&fp)
+        ));
+    }
+
+    #[test]
+    fn bare_local_path_dependency_tracks_freshness_identically_to_file_prefix() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let local = make_dir_dep(p, "local", "1.0.0");
+        let pkg = r#"{"name":"bare-app","dependencies":{"local":"./local"}}"#;
+        assert!(package_json_needs_slow_freshness(pkg));
+        assert!(
+            !package_json_needs_slow_freshness(
+                r#"{"name":"normal","main":"./index.js","dependencies":{"ms":"^2.1.3"}}"#
+            ),
+            "non-dependency relative paths like `main` must not disable fast freshness"
+        );
+        assert!(
+            package_json_needs_slow_freshness(
+                r#"{"name":"ws-bare","dependencies":{"local":" ./local"}}"#
+            ),
+            "leading whitespace before bare local path must still trigger slow freshness"
+        );
+        assert!(
+            package_json_needs_slow_freshness(
+                r#"{"name":"unicode-bare","dependencies":{"local":"\u002e/local"}}"#
+            ),
+            "JSON unicode-escaped bare local path must still trigger slow freshness"
+        );
+        assert!(
+            package_json_needs_slow_freshness(
+                r#"{"name":"escaped-slash","dependencies":{"local":".\/local"}}"#
+            ),
+            "JSON-escaped slash bare local path must still trigger slow freshness"
+        );
+        fs::write(p.join("package.json"), pkg).unwrap();
+        let lock = write_test_lockfile(p);
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+
+        let bytes = collect_file_link_manifest_bytes(p, pkg, lpm_store::StoreVersion::from_env());
+        let initial_hash = compute_install_hash_v3(pkg, &lock, &bytes);
+        write_install_hash(p, &initial_hash, lpm_linker::LinkerMode::default()).unwrap();
+        let _home = scoped_home_for(p);
+        assert!(check_install_state(p).up_to_date);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            local.join("package.json"),
+            r#"{"name":"local","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        assert!(
+            !check_install_state(p).up_to_date,
+            "editing a bare `./local` dep's package.json must invalidate freshness"
         );
     }
 

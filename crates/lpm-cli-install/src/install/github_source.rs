@@ -99,7 +99,8 @@ pub(super) fn normalize_github_request(
     reference: Option<&str>,
 ) -> Result<(GitHubRepository, Option<String>), LpmError> {
     let repository = canonicalize_github_repository(url)?;
-    let original_ref = validate_git_reference(reference)?;
+    let parsed_ref = parse_yarn_git_reference(&repository, reference)?;
+    let original_ref = validate_git_reference(parsed_ref.as_deref())?;
     let normalized_ref = original_ref.map(|reference| {
         if is_full_commit(&reference) {
             reference.to_ascii_lowercase()
@@ -108,6 +109,29 @@ pub(super) fn normalize_github_request(
         }
     });
     Ok((repository, normalized_ref))
+}
+
+fn parse_yarn_git_reference(
+    repository: &GitHubRepository,
+    reference: Option<&str>,
+) -> Result<Option<String>, LpmError> {
+    let Some(raw) = reference else {
+        return Ok(None);
+    };
+    for part in raw.split('&') {
+        if let Some(workspace) = part.strip_prefix("workspace=") {
+            return Err(LpmError::DependencySource(format!(
+                "GitHub dependency `{}/{}` uses unsupported Yarn `#workspace={workspace}` fragment; LPM does not support installing a workspace subdirectory from a Git URL",
+                repository.owner, repository.repository
+            )));
+        }
+    }
+    lpm_resolver::specifier::normalize_yarn_git_fragment(raw).map_err(|reason| {
+        LpmError::DependencySource(format!(
+            "GitHub dependency `{}/{}` has invalid Yarn Git fragment `#{raw}`: {reason}",
+            repository.owner, repository.repository
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1145,6 +1169,57 @@ mod security_and_resolution_tests {
             .expect_err("control characters must be rejected");
 
         assert!(error.to_string().contains("control"));
+    }
+
+    #[test]
+    fn normalize_github_request_parses_yarn_fragments_and_rejects_workspace_fragment() {
+        let (_, commit_ref) = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("commit=0123456789abcdef0123456789abcdef01234567&prepare=true"),
+        )
+        .unwrap();
+        assert_eq!(
+            commit_ref.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let (_, head_ref) =
+            normalize_github_request("git+https://github.com/org/repo.git", Some("head=main"))
+                .unwrap();
+        assert_eq!(head_ref.as_deref(), Some("refs/heads/main"));
+
+        let (_, tag_ref) =
+            normalize_github_request("git+https://github.com/org/repo.git", Some("tag=v1.2.3"))
+                .unwrap();
+        assert_eq!(tag_ref.as_deref(), Some("refs/tags/v1.2.3"));
+
+        let (_, commit_over_head) = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("head=main&commit=0123456789abcdef0123456789abcdef01234567"),
+        )
+        .unwrap();
+        assert_eq!(
+            commit_over_head.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        for empty_frag in ["commit=", "head=", "tag="] {
+            let empty_err =
+                normalize_github_request("git+https://github.com/org/repo.git", Some(empty_frag))
+                    .unwrap_err()
+                    .to_string();
+            assert!(empty_err.contains("org/repo"), "{empty_err}");
+            assert!(empty_err.contains("empty"), "{empty_err}");
+        }
+
+        let err = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("head=main&workspace=packages/a"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("org/repo"), "{err}");
+        assert!(err.contains("workspace=packages/a"), "{err}");
     }
 
     #[test]

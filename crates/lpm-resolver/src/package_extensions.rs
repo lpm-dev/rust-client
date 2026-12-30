@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap;
@@ -21,6 +21,8 @@ pub struct PackageExtensionInput {
     pub peer_dependencies: BTreeMap<String, String>,
     pub peer_dependencies_meta_optional: BTreeMap<String, bool>,
     pub keep_existing_on_conflict: bool,
+    pub lenient_dependencies: BTreeSet<String>,
+    pub lenient_peer_dependencies: BTreeSet<String>,
 }
 
 impl PackageExtensionInput {
@@ -90,6 +92,7 @@ pub(crate) struct CompiledPackageExtensionDep {
     pub(crate) range: String,
     pub(crate) alias: Option<String>,
     pub(crate) optional: bool,
+    pub(crate) keep_existing_on_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +100,7 @@ pub(crate) struct CompiledPackageExtensionPeer {
     pub(crate) name: String,
     pub(crate) range: String,
     pub(crate) alias: Option<String>,
+    pub(crate) keep_existing_on_conflict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +110,6 @@ pub(crate) struct CompiledPackageExtensionRule {
     pub(crate) dependencies: Vec<CompiledPackageExtensionDep>,
     pub(crate) peer_dependencies: Vec<CompiledPackageExtensionPeer>,
     pub(crate) peer_dependencies_meta_optional: BTreeMap<String, bool>,
-    pub(crate) keep_existing_on_conflict: bool,
 }
 
 impl CompiledPackageExtensionRule {
@@ -202,22 +205,18 @@ impl PackageExtensionSet {
             let mut dependencies =
                 Vec::with_capacity(input.dependencies.len() + input.optional_dependencies.len());
             for (dep_name, raw_range) in &input.dependencies {
-                dependencies.push(compile_dep(
-                    selector,
-                    "dependencies",
-                    dep_name,
-                    raw_range,
-                    false,
-                )?);
+                let mut compiled =
+                    compile_dep(selector, "dependencies", dep_name, raw_range, false)?;
+                compiled.keep_existing_on_conflict = input.keep_existing_on_conflict
+                    || input.lenient_dependencies.contains(dep_name);
+                dependencies.push(compiled);
             }
             for (dep_name, raw_range) in &input.optional_dependencies {
-                dependencies.push(compile_dep(
-                    selector,
-                    "optionalDependencies",
-                    dep_name,
-                    raw_range,
-                    true,
-                )?);
+                let mut compiled =
+                    compile_dep(selector, "optionalDependencies", dep_name, raw_range, true)?;
+                compiled.keep_existing_on_conflict = input.keep_existing_on_conflict
+                    || input.lenient_dependencies.contains(dep_name);
+                dependencies.push(compiled);
             }
 
             let mut peer_dependencies = Vec::with_capacity(input.peer_dependencies.len());
@@ -228,6 +227,8 @@ impl PackageExtensionSet {
                     name: compiled.name,
                     range: compiled.range,
                     alias: compiled.alias,
+                    keep_existing_on_conflict: input.keep_existing_on_conflict
+                        || input.lenient_peer_dependencies.contains(peer_name),
                 });
             }
 
@@ -259,7 +260,6 @@ impl PackageExtensionSet {
                     dependencies,
                     peer_dependencies,
                     peer_dependencies_meta_optional: input.peer_dependencies_meta_optional.clone(),
-                    keep_existing_on_conflict: input.keep_existing_on_conflict,
                 });
         }
 
@@ -490,6 +490,7 @@ fn compile_dep(
             range: alias.range,
             alias: Some(alias.target),
             optional,
+            keep_existing_on_conflict: false,
         });
     }
 
@@ -517,6 +518,7 @@ fn compile_dep(
         range: raw_range.to_owned(),
         alias: None,
         optional,
+        keep_existing_on_conflict: false,
     })
 }
 
@@ -606,6 +608,17 @@ fn update_rule_hash(hasher: &mut Sha256, selector: &str, input: &PackageExtensio
     }
     if input.keep_existing_on_conflict {
         hasher.update(b"\x01keep_existing");
+    } else if !input.lenient_dependencies.is_empty() || !input.lenient_peer_dependencies.is_empty()
+    {
+        hasher.update(b"\x02keep_existing_keys");
+        hasher.update((input.lenient_dependencies.len() as u64).to_le_bytes());
+        for dep in &input.lenient_dependencies {
+            hash_str(hasher, dep);
+        }
+        hasher.update((input.lenient_peer_dependencies.len() as u64).to_le_bytes());
+        for peer in &input.lenient_peer_dependencies {
+            hash_str(hasher, peer);
+        }
     }
 }
 
@@ -1119,6 +1132,59 @@ mod tests {
                 .package_extension_conflict(&NpmVersion::new(1, 0, 0))
                 .is_some(),
             "two conflicting extension rules must still fail closed"
+        );
+    }
+
+    #[test]
+    fn per_key_lenient_and_strict_extensions_coexist_on_same_selector() {
+        let base = sample_info();
+        let pkg = CanonicalKey::from_dep_name("foo");
+
+        // Lenient `existing` (already declared on foo@1.0.0) + strict `added` (new) succeeds.
+        let mixed_ok = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([
+                        ("existing".to_owned(), "^9.0.0".to_owned()),
+                        ("added".to_owned(), "^3.0.0".to_owned()),
+                    ]),
+                    lenient_dependencies: BTreeSet::from(["existing".to_owned()]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let extended = ExtendedManifestOverlay::new(Some(mixed_ok)).apply(&pkg, Arc::clone(&base));
+        assert!(
+            extended
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+                .is_none(),
+            "lenient `existing` combined with strict unrelated `added` must not conflict"
+        );
+
+        // Strict `existing` (not in lenient_dependencies) still conflicts with upstream `existing`.
+        let strict_conflict = Arc::new(
+            PackageExtensionSet::compile(&BTreeMap::from([(
+                "foo".to_owned(),
+                PackageExtensionInput {
+                    dependencies: BTreeMap::from([
+                        ("existing".to_owned(), "^9.0.0".to_owned()),
+                        ("added".to_owned(), "^3.0.0".to_owned()),
+                    ]),
+                    lenient_dependencies: BTreeSet::from(["added".to_owned()]),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap(),
+        );
+        let extended_conflict =
+            ExtendedManifestOverlay::new(Some(strict_conflict)).apply(&pkg, Arc::clone(&base));
+        assert!(
+            extended_conflict
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+                .is_some(),
+            "strict key overriding an already-declared upstream dependency must still conflict"
         );
     }
 }

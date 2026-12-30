@@ -117,6 +117,11 @@ pub enum SpecifierParseError {
     /// `C` / `c` as the prefix, which masks the actual fix.
     #[error("Windows drive-letter path '{0}' — {hint}", hint = WINDOWS_PATH_HINT)]
     WindowsDriveLetterPath(String),
+    /// Home-relative `~/` paths are not expanded in `package.json`.
+    #[error(
+        "local path '{0}' uses `~`, which is not expanded in `package.json`; pass a relative or absolute path instead"
+    )]
+    UnsupportedTildePath(String),
 }
 
 const SUPPORTED_PROTOCOLS: &str = "Supported: npm:, jsr:, workspace:, file:, link:, catalog:, \
@@ -156,8 +161,29 @@ impl SpecifierParseError {
             Self::WindowsDriveLetterPath(_) => {
                 Cow::Owned(format!("Windows drive-letter path — {WINDOWS_PATH_HINT}"))
             }
+            Self::UnsupportedTildePath(_) => Cow::Borrowed(
+                "local path uses `~`, which is not expanded in `package.json`; pass a relative or absolute path instead",
+            ),
         }
     }
+}
+
+/// Returns true when `s` is a bare local filesystem path without a `file:` prefix
+/// (`./...`, `../...`, or `/...`).
+#[inline]
+pub fn is_bare_local_path(s: &str) -> bool {
+    s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
+}
+
+/// Returns the local filesystem path for an explicit `file:<path>` specifier
+/// or a bare relative/absolute local path (`./`, `../`, `/`).
+#[inline]
+pub fn local_file_specifier_path(spec: &str) -> Option<&str> {
+    let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix("file:") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    is_bare_local_path(trimmed).then_some(trimmed)
 }
 
 impl Specifier {
@@ -193,7 +219,7 @@ impl Specifier {
 
         // git+… — preserve the prefix in the URL (npm canonical form).
         if let Some(after_prefix) = s.strip_prefix("git+") {
-            let (url_no_prefix, refspec) = split_at_hash(after_prefix);
+            let (url_no_prefix, refspec) = split_git_hash(after_prefix);
             if url_no_prefix.is_empty() {
                 return Err(SpecifierParseError::GitEmptyUrl);
             }
@@ -205,7 +231,7 @@ impl Specifier {
 
         // git://<url> — promote to `git+git://...` for canonical form.
         if s.starts_with("git://") {
-            let (url, refspec) = split_at_hash(s);
+            let (url, refspec) = split_git_hash(s);
             return Ok(Specifier::Git {
                 url: format!("git+{url}"),
                 refspec,
@@ -224,7 +250,10 @@ impl Specifier {
                 let normalized_url = url.trim_end_matches('/');
                 return Ok(Specifier::Git {
                     url: format!("git+{normalized_url}"),
-                    refspec: fragment,
+                    refspec: fragment.and_then(|f| match normalize_yarn_git_fragment(&f) {
+                        Ok(value) => value,
+                        Err(_) => Some(f),
+                    }),
                 });
             }
             // Treat fragment as integrity only when it matches a known
@@ -257,6 +286,18 @@ impl Specifier {
             }
             return Ok(Specifier::Link {
                 path: rest.to_string(),
+            });
+        }
+
+        // Reject `~/` explicitly: home-relative tilde expansion is not supported in package.json.
+        if s.starts_with("~/") {
+            return Err(SpecifierParseError::UnsupportedTildePath(s.to_string()));
+        }
+
+        // Bare local paths (`./`, `../`, `/`) without an explicit `file:` prefix.
+        if is_bare_local_path(s) {
+            return Ok(Specifier::File {
+                path: s.to_string(),
             });
         }
 
@@ -628,7 +669,7 @@ fn parse_host_shorthand(s: &str) -> Result<Option<Specifier>, SpecifierParseErro
             if body.is_empty() {
                 return Err(SpecifierParseError::HostShorthandEmptyBody(s.to_string()));
             }
-            let (path, refspec) = split_at_hash(body);
+            let (path, refspec) = split_git_hash(body);
             // Symmetry with bare `user/repo`: prefixed forms must
             // also be exactly `user/repo` shape, not multi-segment paths.
             if !is_user_repo_shape(path) {
@@ -649,7 +690,7 @@ fn parse_host_shorthand(s: &str) -> Result<Option<Specifier>, SpecifierParseErro
         if body.is_empty() {
             return Err(SpecifierParseError::HostShorthandEmptyBody(s.to_string()));
         }
-        let (id, refspec) = split_at_hash(body);
+        let (id, refspec) = split_git_hash(body);
         let canonical_id = strip_dot_git(id);
         return Ok(Some(Specifier::Git {
             url: format!("git+https://gist.github.com/{canonical_id}.git"),
@@ -723,7 +764,7 @@ fn expand_github_shorthand(s: &str) -> Specifier {
     // Pre-validated by looks_like_github_shorthand; this is the
     // expansion step. Strip `.git` before re-adding so an input of
     // `foo/bar.git` doesn't canonicalize to `foo/bar.git.git`.
-    let (path, refspec) = split_at_hash(s);
+    let (path, refspec) = split_git_hash(s);
     let canonical_path = strip_dot_git(path);
     Specifier::Git {
         url: format!("git+https://github.com/{canonical_path}.git"),
@@ -745,6 +786,80 @@ fn split_at_hash(s: &str) -> (&str, Option<String>) {
         Some((before, _empty)) => (before, None),
         None => (s, None),
     }
+}
+
+fn split_git_hash(s: &str) -> (&str, Option<String>) {
+    let (before, after) = split_at_hash(s);
+    let normalized = after.and_then(|frag| match normalize_yarn_git_fragment(&frag) {
+        Ok(value) => value,
+        // Preserve malformed Yarn selector fragments verbatim so the GitHub
+        // source resolver surfaces an explicit error naming the dependency.
+        Err(_) => Some(frag),
+    });
+    (before, normalized)
+}
+
+/// Normalize Yarn-style Git URL fragments (`#commit=<rev>`, `#head=<ref>`,
+/// `#tag=<tag>`, with optional `&`-separated parameters).
+///
+/// - Rejects empty selectors (`#commit=`, `#head=`, `#tag=`).
+/// - Prefers `commit=` over `head=` / `tag=` regardless of parameter order.
+/// - Preserves branch vs tag ref namespaces (`refs/heads/...` vs `refs/tags/...`).
+/// - Preserves `workspace=<name>` verbatim so the GitHub resolver rejects it
+///   with an actionable error naming the dependency.
+pub fn normalize_yarn_git_fragment(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let has_yarn_param = trimmed.split('&').any(|part| {
+        part.starts_with("commit=")
+            || part.starts_with("head=")
+            || part.starts_with("tag=")
+            || part.starts_with("workspace=")
+    });
+    if !has_yarn_param {
+        return Ok(Some(trimmed.to_string()));
+    }
+    if trimmed
+        .split('&')
+        .any(|part| part.starts_with("workspace="))
+    {
+        return Ok(Some(trimmed.to_string()));
+    }
+    let mut commit: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut tag: Option<String> = None;
+    for part in trimmed.split('&') {
+        if let Some(val) = part.strip_prefix("commit=") {
+            let val = val.trim();
+            if val.is_empty() {
+                return Err("empty Yarn Git `#commit=` selector");
+            }
+            commit = Some(val.to_string());
+        } else if let Some(val) = part.strip_prefix("head=") {
+            let val = val.trim();
+            if val.is_empty() {
+                return Err("empty Yarn Git `#head=` selector");
+            }
+            head = Some(if val.starts_with("refs/") {
+                val.to_string()
+            } else {
+                format!("refs/heads/{val}")
+            });
+        } else if let Some(val) = part.strip_prefix("tag=") {
+            let val = val.trim();
+            if val.is_empty() {
+                return Err("empty Yarn Git `#tag=` selector");
+            }
+            tag = Some(if val.starts_with("refs/") {
+                val.to_string()
+            } else {
+                format!("refs/tags/{val}")
+            });
+        }
+    }
+    Ok(commit.or(head).or(tag))
 }
 
 fn is_valid_github_path_segment(segment: &str) -> bool {
@@ -1854,5 +1969,76 @@ mod tests {
         let parsed = parse(s);
         assert_eq!(parsed.to_string(), s);
         assert_eq!(parse(&parsed.to_string()), parsed);
+    }
+
+    #[test]
+    fn bare_relative_and_absolute_paths_parse_as_file_specifiers_and_tilde_is_rejected() {
+        for raw in ["./local-pkg", "../sibling-pkg", "/abs/pkg"] {
+            assert_eq!(
+                parse(raw),
+                Specifier::File {
+                    path: raw.to_string(),
+                }
+            );
+            assert_eq!(local_file_specifier_path(raw), Some(raw));
+        }
+        assert_eq!(
+            Specifier::parse("~/home-pkg"),
+            Err(SpecifierParseError::UnsupportedTildePath(
+                "~/home-pkg".to_string()
+            ))
+        );
+        assert_eq!(local_file_specifier_path("~/home-pkg"), None);
+        assert!(matches!(parse("~1.2.3"), Specifier::SemverRange(_)));
+    }
+
+    #[test]
+    fn yarn_git_fragments_normalize_precedence_namespaces_and_reject_empty_selectors() {
+        assert_eq!(
+            parse("https://github.com/org/repo.git#commit=abc123&prepare=true"),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("abc123".into()),
+            }
+        );
+        assert_eq!(
+            parse("git+https://github.com/org/repo.git#head=main&commit=abc123"),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("abc123".into()),
+            }
+        );
+        assert_eq!(
+            parse("git+https://github.com/org/repo.git#head=main"),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("refs/heads/main".into()),
+            }
+        );
+        assert_eq!(
+            parse("github:org/repo#tag=v1.2.3"),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("refs/tags/v1.2.3".into()),
+            }
+        );
+        assert_eq!(
+            parse("git+https://github.com/org/repo.git#head=main&workspace=pkg-a"),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("head=main&workspace=pkg-a".into()),
+            }
+        );
+        assert!(normalize_yarn_git_fragment("commit=").is_err());
+        assert!(normalize_yarn_git_fragment("head=").is_err());
+        assert!(normalize_yarn_git_fragment("tag=").is_err());
+        // Malformed empty selector is kept verbatim so github_source rejects it explicitly.
+        assert_eq!(
+            parse("git+https://github.com/org/repo.git#commit="),
+            Specifier::Git {
+                url: "git+https://github.com/org/repo.git".into(),
+                refspec: Some("commit=".into()),
+            }
+        );
     }
 }

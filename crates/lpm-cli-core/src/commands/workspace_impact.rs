@@ -1319,10 +1319,10 @@ pub(crate) fn resolve_manifest_dep_to_member(
 ) -> Option<usize> {
     let spec = expand_catalog_spec(dep_key, raw_spec, catalogs);
 
-    // 1. Local directory protocols: `link:`, `file:`, `portal:`, `workspace:./`, `workspace:../`
+    // 1. Local directory protocols: `link:`, `file:`, bare local paths (`./`, `../`, `/`), `portal:`, `workspace:./`, `workspace:../`
     let local_rel = spec
         .strip_prefix("link:")
-        .or_else(|| spec.strip_prefix("file:"))
+        .or_else(|| lpm_resolver::specifier::local_file_specifier_path(spec))
         .or_else(|| spec.strip_prefix("portal:"))
         .or_else(|| {
             spec.strip_prefix("workspace:").and_then(|rest| {

@@ -30,6 +30,8 @@ pub struct ParsedNpmLockfile {
     /// Installed paths (`packages` keys) marked `"devOptional": true` in npm's
     /// lockfile (optional in production and also reachable from dev).
     pub dev_optional_paths: HashSet<String>,
+    /// Direct per-importer locked semver versions keyed by importer path then local dependency name.
+    pub direct_pins: crate::DirectImporterPins,
 }
 
 const MAX_NPM_DEPENDENCIES_PER_PACKAGE: usize = 10_000;
@@ -40,6 +42,7 @@ const MAX_NPM_PACKAGE_DEPTH: usize = 256;
 struct V2PackagesDecoded {
     entries: Vec<RawEntry>,
     url_specs: HashMap<String, HashSet<String>>,
+    direct_pins: crate::DirectImporterPins,
 }
 
 struct NpmLockfile {
@@ -173,12 +176,14 @@ fn parse_snapshot_with_options(
 ) -> Result<ParsedNpmLockfile, LpmError> {
     let lockfile = decode_lockfile(content, allow_missing_resolved)?;
     let version = lockfile_version_from_field(lockfile.lockfile_version.as_ref())?;
-    let (packages, dev_optional_paths) = parse_lockfile_maps_with_meta(lockfile, version)?;
+    let (packages, dev_optional_paths, direct_pins) =
+        parse_lockfile_maps_with_meta(lockfile, version)?;
 
     Ok(ParsedNpmLockfile {
         version,
         packages,
         dev_optional_paths,
+        direct_pins,
     })
 }
 
@@ -226,9 +231,9 @@ fn lockfile_version_from_field(value: Option<&Value>) -> Result<u32, LpmError> {
             "package-lock.json lockfileVersion {raw} exceeds the supported integer range"
         ))
     })?;
-    if !(1..=3).contains(&version) {
+    if !(1..=4).contains(&version) {
         return Err(LpmError::Migrate(format!(
-            "unsupported npm lockfile version {version}; supported versions are 1, 2, and 3"
+            "unsupported npm lockfile version {version}; supported versions are 1, 2, 3, and 4"
         )));
     }
     Ok(version)
@@ -238,16 +243,23 @@ fn parse_lockfile_maps(
     lockfile: NpmLockfile,
     lockfile_version: u32,
 ) -> Result<Vec<MigratedPackage>, LpmError> {
-    parse_lockfile_maps_with_meta(lockfile, lockfile_version).map(|(packages, _)| packages)
+    parse_lockfile_maps_with_meta(lockfile, lockfile_version).map(|(packages, _, _)| packages)
 }
 
 fn parse_lockfile_maps_with_meta(
     lockfile: NpmLockfile,
     lockfile_version: u32,
-) -> Result<(Vec<MigratedPackage>, HashSet<String>), LpmError> {
-    if !(1..=3).contains(&lockfile_version) {
+) -> Result<
+    (
+        Vec<MigratedPackage>,
+        HashSet<String>,
+        crate::DirectImporterPins,
+    ),
+    LpmError,
+> {
+    if !(1..=4).contains(&lockfile_version) {
         return Err(LpmError::Migrate(format!(
-            "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, and 3"
+            "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, 3, and 4"
         )));
     }
     if let Some(packages) = lockfile.packages {
@@ -257,7 +269,8 @@ fn parse_lockfile_maps_with_meta(
             .filter(|entry| entry.is_dev_optional)
             .map(|entry| entry.key.clone())
             .collect();
-        return finalize_v2_decoded(packages).map(|pkgs| (pkgs, dev_optional_paths));
+        let direct_pins = packages.direct_pins.clone();
+        return finalize_v2_decoded(packages).map(|pkgs| (pkgs, dev_optional_paths, direct_pins));
     }
     if lockfile_version == 1 {
         return match lockfile.dependencies {
@@ -267,7 +280,20 @@ fn parse_lockfile_maps_with_meta(
                     .filter(|entry| entry.is_dev_optional)
                     .map(|entry| entry.key.clone())
                     .collect();
-                finalize_entries(entries).map(|pkgs| (pkgs, dev_optional_paths))
+                let mut direct_pins = crate::DirectImporterPins::new();
+                let mut root_pins = std::collections::BTreeMap::new();
+                for entry in &entries {
+                    if let Some(local_name) = entry.key.strip_prefix("node_modules/")
+                        && !local_name.contains("/node_modules/")
+                        && lpm_semver::Version::parse(&entry.version).is_ok()
+                    {
+                        root_pins.insert(local_name.to_owned(), entry.version.clone());
+                    }
+                }
+                if !root_pins.is_empty() {
+                    direct_pins.insert(".".to_owned(), root_pins);
+                }
+                finalize_entries(entries).map(|pkgs| (pkgs, dev_optional_paths, direct_pins))
             }
             Some(V1Dependencies::NonMap) => Err(LpmError::Migrate(
                 "npm dependencies must be a package map".to_string(),
@@ -284,9 +310,9 @@ fn parse_lockfile_maps_with_meta(
 
 /// Parse a previously decoded package-lock snapshot.
 pub fn parse_value(json: &Value, lockfile_version: u32) -> Result<Vec<MigratedPackage>, LpmError> {
-    if !(1..=3).contains(&lockfile_version) {
+    if !(1..=4).contains(&lockfile_version) {
         return Err(LpmError::Migrate(format!(
-            "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, and 3"
+            "unsupported npm lockfile version {lockfile_version}; supported versions are 1, 2, 3, and 4"
         )));
     }
 
@@ -307,16 +333,58 @@ pub fn parse_value(json: &Value, lockfile_version: u32) -> Result<Vec<MigratedPa
     ))
 }
 
+/// Extract direct per-importer locked semver versions from an npm lockfile snapshot
+/// using the bounded streaming parser.
+pub fn extract_direct_pins(content: &str) -> crate::DirectImporterPins {
+    parse_snapshot(content)
+        .map(|parsed| parsed.direct_pins)
+        .unwrap_or_default()
+}
+
+fn resolve_npm_direct_pin_from_versions(
+    version_by_key: &HashMap<String, Option<String>>,
+    importer_key: &str,
+    dep_name: &str,
+) -> Option<String> {
+    let mut prefix = importer_key;
+    loop {
+        let candidate = if prefix.is_empty() {
+            format!("node_modules/{dep_name}")
+        } else {
+            format!("{prefix}/node_modules/{dep_name}")
+        };
+        if let Some(version_opt) = version_by_key.get(&candidate) {
+            return version_opt.clone();
+        }
+        if prefix.is_empty() {
+            break;
+        }
+        prefix = prefix.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    None
+}
+
 fn should_keep_package_entry(
     has_resolved: bool,
     has_integrity: bool,
     is_bundled: bool,
     allow_missing_resolved: bool,
+    version: Option<&str>,
 ) -> bool {
-    has_resolved || (has_integrity && (allow_missing_resolved || !is_bundled))
+    if allow_missing_resolved {
+        has_resolved || has_integrity
+    } else {
+        has_resolved
+            || (has_integrity && !is_bundled)
+            || (!is_bundled
+                && version.is_some_and(|raw| {
+                    let (effective, _) = split_v1_alias(raw);
+                    lpm_semver::Version::parse(&effective).is_ok()
+                }))
+    }
 }
 
-/// Return the normalized identity of one registry-backed v2/v3 package row.
+/// Return the normalized identity of one registry-backed v2/v3/v4 package row.
 pub fn registry_package_identity<'a>(
     key: &str,
     value: &'a Value,
@@ -327,10 +395,11 @@ pub fn registry_package_identity<'a>(
         .unwrap_or(false);
     let has_resolved = value.get("resolved").and_then(Value::as_str).is_some();
     let has_integrity = value.get("integrity").and_then(Value::as_str).is_some();
+    let version = value.get("version").and_then(Value::as_str);
     if key.is_empty()
         || value.get("link").and_then(Value::as_bool).unwrap_or(false)
         || !key.contains("node_modules/")
-        || !should_keep_package_entry(has_resolved, has_integrity, in_bundle, false)
+        || !should_keep_package_entry(has_resolved, has_integrity, in_bundle, false, version)
     {
         return Ok(None);
     }
@@ -340,9 +409,12 @@ pub fn registry_package_identity<'a>(
             "package-lock.json contains an invalid package path: {key}"
         ))
     })?;
-    let Some(version) = value.get("version").and_then(Value::as_str) else {
+    let Some(version) = version else {
         return Ok(None);
     };
+    if !has_resolved && !has_integrity && !lpm_lockfile::is_valid_package_name(&name) {
+        return Ok(None);
+    }
     Ok(Some((name, version)))
 }
 
@@ -462,6 +534,7 @@ fn finalize_v2_decoded(decoded: V2PackagesDecoded) -> Result<Vec<MigratedPackage
     let V2PackagesDecoded {
         mut entries,
         url_specs,
+        direct_pins: _,
     } = decoded;
     enforce_package_limit(entries.len())?;
 
@@ -801,6 +874,7 @@ impl<'de> DeserializeSeed<'de> for V2DepMapSeed<'_> {
 
 struct V2PackageEntrySeed<'a> {
     may_keep: bool,
+    collect_pins: bool,
     url_specs: &'a mut HashMap<String, HashSet<String>>,
 }
 
@@ -827,6 +901,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
     {
         struct V2PackageEntryVisitor<'a> {
             may_keep: bool,
+            collect_pins: bool,
             url_specs: &'a mut HashMap<String, HashSet<String>>,
         }
 
@@ -866,7 +941,15 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
                         "dev" => entry.is_dev = map.next_value::<OptBool>()?.0,
                         "devOptional" => entry.is_dev_optional = map.next_value::<OptBool>()?.0,
                         "dependencies" | "optionalDependencies" => {
-                            if self.may_keep {
+                            let collect = self.may_keep || self.collect_pins;
+                            map.next_value_seed(V2DepMapSeed {
+                                collect_names: collect.then_some(&mut entry.dep_names),
+                                declared_count: collect.then_some(&mut entry.declared_dep_count),
+                                url_specs: self.url_specs,
+                            })?;
+                        }
+                        "devDependencies" => {
+                            if !self.may_keep && self.collect_pins {
                                 map.next_value_seed(V2DepMapSeed {
                                     collect_names: Some(&mut entry.dep_names),
                                     declared_count: Some(&mut entry.declared_dep_count),
@@ -880,7 +963,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
                                 })?;
                             }
                         }
-                        "devDependencies" | "peerDependencies" => {
+                        "peerDependencies" => {
                             map.next_value_seed(V2DepMapSeed {
                                 collect_names: None,
                                 declared_count: None,
@@ -934,6 +1017,7 @@ impl<'de> DeserializeSeed<'de> for V2PackageEntrySeed<'_> {
 
         deserializer.deserialize_any(V2PackageEntryVisitor {
             may_keep: self.may_keep,
+            collect_pins: self.collect_pins,
             url_specs: self.url_specs,
         })
     }
@@ -968,10 +1052,17 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
             where
                 A: MapAccess<'de>,
             {
+                let collect_pins = !self.allow_missing_resolved;
                 let capacity = map.size_hint().unwrap_or(0).min(1024);
                 let mut slots: Vec<Option<RawEntry>> = Vec::with_capacity(capacity);
                 let mut slot_by_key: HashMap<String, usize> = HashMap::with_capacity(capacity);
                 let mut url_specs: HashMap<String, HashSet<String>> = HashMap::new();
+                let mut importers: Vec<(String, Vec<String>)> = Vec::new();
+                let mut version_by_key: HashMap<String, Option<String>> = if collect_pins {
+                    HashMap::with_capacity(capacity)
+                } else {
+                    HashMap::new()
+                };
                 let mut entry_count = 0usize;
 
                 while let Some(key) = map.next_key::<String>()? {
@@ -983,19 +1074,47 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                     let may_keep = !key.is_empty() && key.contains("node_modules/");
                     let decoded = map.next_value_seed(V2PackageEntrySeed {
                         may_keep,
+                        collect_pins,
                         url_specs: &mut url_specs,
                     })?;
                     entry_count += 1;
 
+                    if !may_keep {
+                        if collect_pins
+                            && let Some(mut imp) = decoded
+                            && !imp.link
+                            && !imp.dep_names.is_empty()
+                        {
+                            if imp.declared_dep_count > MAX_NPM_DEPENDENCIES_PER_PACKAGE {
+                                return Err(de::Error::custom(
+                                    "npm importer declares more than 10,000 dependencies",
+                                ));
+                            }
+                            imp.dep_names.sort_unstable();
+                            imp.dep_names.dedup();
+                            importers.push((key, imp.dep_names));
+                        }
+                        continue;
+                    }
+
+                    if collect_pins && let Some(pkg) = decoded.as_ref() {
+                        let pin_ver = (!pkg.link)
+                            .then_some(pkg.version.as_deref())
+                            .flatten()
+                            .filter(|v| lpm_semver::Version::parse(v).is_ok())
+                            .map(str::to_owned);
+                        version_by_key.insert(key.clone(), pin_ver);
+                    }
+
                     let maybe_entry = match decoded {
                         Some(mut pkg)
-                            if may_keep
-                                && !pkg.link
+                            if !pkg.link
                                 && should_keep_package_entry(
                                     pkg.resolved.is_some(),
                                     pkg.integrity.is_some(),
                                     pkg.in_bundle,
                                     self.allow_missing_resolved,
+                                    pkg.version.as_deref(),
                                 ) =>
                         {
                             validate_package_path(&key).map_err(de::Error::custom)?;
@@ -1004,7 +1123,12 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                                     "package-lock.json contains an invalid package path: {key}"
                                 ))
                             })?;
-                            if let Some(version) = pkg.version {
+                            if pkg.resolved.is_none()
+                                && pkg.integrity.is_none()
+                                && !lpm_lockfile::is_valid_package_name(&name)
+                            {
+                                None
+                            } else if let Some(version) = pkg.version {
                                 if pkg.declared_dep_count > MAX_NPM_DEPENDENCIES_PER_PACKAGE {
                                     return Err(de::Error::custom(format!(
                                         "npm package {name} declares more than 10,000 dependencies"
@@ -1043,8 +1167,34 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                     }
                 }
 
+                let mut direct_pins = crate::DirectImporterPins::new();
+                for (importer_key, dep_names) in importers {
+                    let mut imp_pins = std::collections::BTreeMap::new();
+                    for dep_name in dep_names {
+                        if let Some(version) = resolve_npm_direct_pin_from_versions(
+                            &version_by_key,
+                            &importer_key,
+                            &dep_name,
+                        ) {
+                            imp_pins.insert(dep_name, version);
+                        }
+                    }
+                    if !imp_pins.is_empty() {
+                        let normalized = if importer_key.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            importer_key.trim_start_matches("./").replace('\\', "/")
+                        };
+                        direct_pins.insert(normalized, imp_pins);
+                    }
+                }
+
                 let entries = slots.into_iter().flatten().collect();
-                Ok(V2PackagesDecoded { entries, url_specs })
+                Ok(V2PackagesDecoded {
+                    entries,
+                    url_specs,
+                    direct_pins,
+                })
             }
         }
 
@@ -1613,7 +1763,11 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
                 integrity.is_some(),
                 bundled,
                 self.state.allow_missing_resolved,
+                Some(version.as_str()),
             )
+            && (resolved.is_some()
+                || integrity.is_some()
+                || lpm_lockfile::is_valid_package_name(&self.name))
         {
             let (version, registry_name) = split_v1_alias(&version);
             self.state.entries.push(RawEntry {
@@ -1785,7 +1939,16 @@ fn collect_v1_entries(
         if let Some(version) = value.get("version").and_then(Value::as_str)
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && should_keep_package_entry(resolved.is_some(), integrity.is_some(), bundled, false)
+            && should_keep_package_entry(
+                resolved.is_some(),
+                integrity.is_some(),
+                bundled,
+                false,
+                Some(version),
+            )
+            && (resolved.is_some()
+                || integrity.is_some()
+                || lpm_lockfile::is_valid_package_name(name))
         {
             let mut dep_names: Vec<String> = value
                 .get("requires")
@@ -2270,7 +2433,11 @@ mod tests {
             "lockfileVersion": 3,
             "packages": {
                 "": { "name": "proj", "version": "1.0.0" },
-                "node_modules/local-pkg": {
+                "node_modules/linked-pkg": {
+                    "version": "1.0.0",
+                    "link": true
+                },
+                "node_modules/bare-pkg": {
                     "version": "1.0.0"
                 },
                 "node_modules/lodash": {
@@ -2282,9 +2449,8 @@ mod tests {
         }"#;
 
         let result = parse_str(json, 3).unwrap();
-        // local-pkg without resolved URL should be skipped
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].name, "lodash");
+        let names: Vec<&str> = result.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["bare-pkg", "lodash"]);
     }
 
     #[test]
@@ -2749,7 +2915,7 @@ mod tests {
                 "lockfileVersion": 1,
                 "dependencies": {
                     "local-wrapper": {
-                        "version": "1.0.0",
+                        "version": "file:../local-wrapper",
                         "dependencies": {
                             "registry-child": {
                                 "version": "2.0.0",
@@ -2958,7 +3124,7 @@ mod tests {
     fn parse_rejects_unsupported_lockfile_version_even_with_packages_block() {
         let error = parse_str(
             r#"{
-                "lockfileVersion": 4,
+                "lockfileVersion": 5,
                 "packages": {
                     "node_modules/future": {
                         "version": "1.0.0",
@@ -2966,7 +3132,7 @@ mod tests {
                     }
                 }
             }"#,
-            4,
+            5,
         )
         .unwrap_err();
 
@@ -3200,5 +3366,72 @@ mod tests {
         let parsed_dom = parse_value(&json, 1).expect("v1 DOM parses");
         let dom_names: Vec<&str> = parsed_dom.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(dom_names, vec!["missing-resolved", "root-bundled"]);
+    }
+
+    #[test]
+    fn parse_v4_lockfile() {
+        let json = serde_json::json!({
+            "lockfileVersion": 4,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0" },
+                "node_modules/ms": {
+                    "version": "2.1.3",
+                    "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                    "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsFVVw6Qy6/M+cSyZDJhGAVoS1CNDaMhVTDcLP06bIXw=="
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        let parsed = parse_snapshot(&raw).expect("v4 snapshot parses");
+        assert_eq!(parsed.version, 4);
+        assert_eq!(parsed.packages.len(), 1);
+        assert_eq!(parsed.packages[0].name, "ms");
+
+        let parsed_str = parse_str(&raw, 4).expect("v4 str parses");
+        assert_eq!(parsed_str.len(), 1);
+
+        let parsed_dom = parse_value(&json, 4).expect("v4 DOM parses");
+        assert_eq!(parsed_dom.len(), 1);
+    }
+
+    #[test]
+    fn parse_keeps_semver_rows_without_resolved_or_integrity_unless_link_or_bundled() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0" },
+                "node_modules/bare-semver": {
+                    "version": "1.2.3"
+                },
+                "node_modules/linked-pkg": {
+                    "version": "1.0.0",
+                    "link": true
+                },
+                "node_modules/bundled-bare": {
+                    "version": "2.0.0",
+                    "inBundle": true
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        let parsed = parse_snapshot(&raw).expect("v3 snapshot parses");
+        let names: Vec<&str> = parsed.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["bare-semver"]);
+
+        let parsed_dom = parse_value(&json, 3).expect("v3 DOM parses");
+        let dom_names: Vec<&str> = parsed_dom.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(dom_names, vec!["bare-semver"]);
+
+        let v1_json = serde_json::json!({
+            "lockfileVersion": 1,
+            "dependencies": {
+                "bare-v1": { "version": "1.4.0" },
+                "bundled-v1": { "version": "2.0.0", "bundled": true }
+            }
+        });
+        let v1_raw = serde_json::to_string(&v1_json).unwrap();
+        let parsed_v1 = parse_snapshot(&v1_raw).expect("v1 snapshot parses");
+        let v1_names: Vec<&str> = parsed_v1.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(v1_names, vec!["bare-v1"]);
     }
 }

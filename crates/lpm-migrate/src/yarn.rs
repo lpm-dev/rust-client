@@ -21,6 +21,14 @@ pub fn parse(path: &Path, _project_dir: &Path) -> Result<Vec<MigratedPackage>, L
     parse_str(&content)
 }
 
+/// One decoded Yarn lockfile snapshot including direct per-importer pins.
+#[derive(Debug)]
+pub struct ParsedYarnLockfile {
+    pub packages: Vec<MigratedPackage>,
+    pub direct_pins: crate::DirectImporterPins,
+    pub is_berry: bool,
+}
+
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     let packages = if is_berry_lockfile(content) {
         parse_berry_str(content)?
@@ -30,6 +38,209 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
 
     enforce_package_limit(packages.len())?;
     Ok(packages)
+}
+
+/// Single-pass bounded parser for Yarn v1 and Berry lockfiles returning both
+/// migrated packages and direct per-importer version pins keyed by local
+/// dependency name (including nested Berry workspace members).
+pub fn parse_str_with_pins(
+    content: &str,
+    project_dir: &Path,
+) -> Result<ParsedYarnLockfile, LpmError> {
+    let is_berry = is_berry_lockfile(content);
+    let entries = if is_berry {
+        let BerryLockfile(entries) = serde_yaml::from_str::<BerryLockfile>(content)
+            .map_err(|e| LpmError::Migrate(format!("failed to parse Yarn Berry lockfile: {e}")))?;
+        entries
+    } else {
+        parse_entries(content)?
+    };
+
+    let direct_pins = extract_pins_from_entries(&entries, project_dir, is_berry);
+    let packages = resolve_entries(entries);
+    enforce_package_limit(packages.len())?;
+    Ok(ParsedYarnLockfile {
+        packages,
+        direct_pins,
+        is_berry,
+    })
+}
+
+/// Extract direct per-importer locked semver versions by matching each manifest's
+/// declared dependency specs against the Yarn lockfile entries.
+pub fn extract_direct_pins(content: &str, project_dir: &Path) -> crate::DirectImporterPins {
+    parse_str_with_pins(content, project_dir)
+        .map(|parsed| parsed.direct_pins)
+        .unwrap_or_default()
+}
+
+fn extract_pins_from_entries(
+    entries: &[YarnEntry],
+    project_dir: &Path,
+    include_nested_workspaces: bool,
+) -> crate::DirectImporterPins {
+    let mut spec_map: HashMap<String, String> = HashMap::with_capacity(entries.len() * 2);
+    for entry in entries {
+        if lpm_semver::Version::parse(&entry.version).is_err() {
+            continue;
+        }
+        for spec in &entry.specifiers {
+            spec_map.insert(spec.clone(), entry.version.clone());
+            if let Some((name, range)) = split_specifier(spec) {
+                if let Some(stripped) = range.strip_prefix("npm:") {
+                    spec_map
+                        .entry(format!("{name}@{stripped}"))
+                        .or_insert_with(|| entry.version.clone());
+                } else {
+                    spec_map
+                        .entry(format!("{name}@npm:{range}"))
+                        .or_insert_with(|| entry.version.clone());
+                }
+            }
+        }
+    }
+
+    let is_safe_nested_glob = |raw: &str| -> bool {
+        let body = raw.strip_prefix('!').unwrap_or(raw).trim();
+        if body.is_empty() || body.starts_with('/') || body.starts_with('\\') {
+            return false;
+        }
+        let bytes = body.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        !body.split(['/', '\\']).any(|seg| seg == "..")
+    };
+
+    let mut manifests: Vec<(String, std::path::PathBuf)> =
+        vec![(".".to_owned(), project_dir.to_path_buf())];
+    let mut visited = std::collections::BTreeSet::from([project_dir.to_path_buf()]);
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, Vec<String>)> =
+        std::collections::VecDeque::new();
+    let mut root_exclusions: Vec<String> = Vec::new();
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+        && workspace.root == project_dir
+    {
+        root_exclusions =
+            lpm_workspace::workspace_root_exclusion_globs(project_dir, &workspace.root_package);
+        for member in workspace.members {
+            if visited.insert(member.path.clone()) {
+                if let Ok(rel) = member.path.strip_prefix(project_dir) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.is_empty() && rel_str != "." {
+                        manifests.push((rel_str, member.path.clone()));
+                    }
+                }
+                if include_nested_workspaces
+                    && let Some(nested_ws) = member.package.workspaces.as_ref()
+                {
+                    let safe_globs: Vec<String> = nested_ws
+                        .patterns()
+                        .iter()
+                        .map(|p| p.trim())
+                        .filter(|p| is_safe_nested_glob(p))
+                        .map(str::to_owned)
+                        .collect();
+                    if !safe_globs.is_empty() {
+                        queue.push_back((member.path, safe_globs));
+                    }
+                }
+            }
+        }
+    }
+    while let Some((member_dir, safe_globs)) = queue.pop_front() {
+        let Ok(rel_member) = member_dir.strip_prefix(project_dir) else {
+            continue;
+        };
+        let rel_prefix = rel_member.to_string_lossy().replace('\\', "/");
+        if rel_prefix.is_empty() || rel_prefix == "." {
+            continue;
+        }
+        let mut discovery_globs: Vec<String> = safe_globs
+            .iter()
+            .map(|pat| {
+                if let Some(negated) = pat.strip_prefix('!') {
+                    let clean = negated.trim_start_matches("./").replace('\\', "/");
+                    format!("!{rel_prefix}/{clean}")
+                } else {
+                    let clean = pat.trim_start_matches("./").replace('\\', "/");
+                    format!("{rel_prefix}/{clean}")
+                }
+            })
+            .collect();
+        discovery_globs.extend(root_exclusions.iter().cloned());
+        if let Ok(sub_members) =
+            lpm_workspace::discover_members_for_globs(project_dir, &discovery_globs)
+        {
+            for sub_member in sub_members {
+                if visited.insert(sub_member.path.clone()) {
+                    if let Ok(rel) = sub_member.path.strip_prefix(project_dir) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !rel_str.is_empty() && rel_str != "." {
+                            manifests.push((rel_str, sub_member.path.clone()));
+                        }
+                    }
+                    if let Some(nested_ws) = sub_member.package.workspaces.as_ref() {
+                        let child_globs: Vec<String> = nested_ws
+                            .patterns()
+                            .iter()
+                            .map(|p| p.trim())
+                            .filter(|p| is_safe_nested_glob(p))
+                            .map(str::to_owned)
+                            .collect();
+                        if !child_globs.is_empty() {
+                            queue.push_back((sub_member.path, child_globs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pins = crate::DirectImporterPins::new();
+    let mut buf = String::new();
+    for (importer, dir) in manifests {
+        let Ok(raw) = lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(json) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+        else {
+            continue;
+        };
+        let mut imp_pins = std::collections::BTreeMap::new();
+        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+            let Some(dep_map) = json.get(section).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            for (dep_name, spec_val) in dep_map {
+                let Some(range) = spec_val.as_str() else {
+                    continue;
+                };
+                buf.clear();
+                buf.push_str(dep_name);
+                buf.push('@');
+                buf.push_str(range);
+                let found = spec_map.get(&buf).or_else(|| {
+                    buf.clear();
+                    buf.push_str(dep_name);
+                    buf.push_str("@npm:");
+                    buf.push_str(range);
+                    spec_map.get(&buf)
+                });
+                if let Some(version) = found {
+                    imp_pins.insert(dep_name.clone(), version.clone());
+                }
+            }
+        }
+        if !imp_pins.is_empty() {
+            pins.insert(importer, imp_pins);
+        }
+    }
+    pins
 }
 
 fn parse_v1_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
@@ -1541,5 +1752,53 @@ negotiator@0.6.3:
         let error = parse_str(&lockfile).unwrap_err();
 
         assert!(error.to_string().contains("package map exceeds"));
+    }
+
+    #[test]
+    fn yarn_berry_direct_pins_skip_root_excluded_malformed_nested_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*","!packages/suite/sub/ignored"]}"#,
+        )
+        .unwrap();
+        let suite = root.join("packages/suite");
+        let kept = suite.join("sub/kept");
+        let ignored = suite.join("sub/ignored");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(
+            suite.join("package.json"),
+            r#"{"name":"suite","workspaces":["sub/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            kept.join("package.json"),
+            r#"{"name":"kept","version":"1.0.0","dependencies":{"ms":"^2.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(ignored.join("package.json"), "{ invalid json").unwrap();
+
+        let lockfile = r#"__metadata:
+  version: 8
+
+"ms@npm:^2.1.0":
+  version: 2.1.2
+  resolution: "ms@npm:2.1.2"
+  checksum: 10/deadbeef
+"#;
+        let pins = parse_str_with_pins(lockfile, root).unwrap().direct_pins;
+        assert_eq!(
+            pins.get("packages/suite/sub/kept")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.2"),
+            "kept nested member must still receive its direct pin when excluded sibling is malformed: {pins:?}"
+        );
+        assert!(
+            !pins.contains_key("packages/suite/sub/ignored"),
+            "excluded nested member must not appear in direct pins: {pins:?}"
+        );
     }
 }

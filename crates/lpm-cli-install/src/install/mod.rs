@@ -466,6 +466,82 @@ fn locked_and_preferred_versions(
     }
 }
 
+fn load_direct_pins_for_install(
+    project_dir: &Path,
+    deps: &HashMap<String, String>,
+    loaded_lockfile: Option<&lpm_lockfile::Lockfile>,
+    lockfile_is_migrated: bool,
+    excluded: &HashSet<lpm_resolver::CanonicalKey>,
+) -> Option<lpm_resolver::DirectPinSet> {
+    let mut map = lpm_resolver::DirectPinMap::default();
+    if lockfile_is_migrated {
+        let importer_pins = if workspace_lockfile::active() {
+            workspace_lockfile::active_migrated_direct_pins()
+        } else {
+            lpm_migrate::read_migrate_pins(project_dir).and_then(|mut all| all.remove("."))
+        };
+        if let Some(importer_pins) = importer_pins {
+            for (local_name, raw_ver) in importer_pins {
+                let target_canonical = deps
+                    .get(&local_name)
+                    .and_then(|spec| lpm_resolver::ranges::parse_npm_alias(spec))
+                    .map_or_else(
+                        || lpm_resolver::CanonicalKey::from_dep_name(&local_name),
+                        |alias| lpm_resolver::CanonicalKey::from_dep_name(&alias.target),
+                    );
+                if excluded.contains(&target_canonical)
+                    || excluded.contains(&lpm_resolver::CanonicalKey::from_dep_name(&local_name))
+                {
+                    continue;
+                }
+                if let Ok(version) = lpm_resolver::NpmVersion::parse(&raw_ver) {
+                    map.insert(local_name, version);
+                }
+            }
+        }
+    } else if let Some(lockfile) = loaded_lockfile
+        && let Some(locked_importer) = lockfile.importers.get(".")
+        && !lockfile.root_resolutions.is_empty()
+    {
+        for (local_name, current_spec) in deps {
+            let locked_spec = locked_importer
+                .dependencies
+                .get(local_name)
+                .or_else(|| locked_importer.dev_dependencies.get(local_name))
+                .or_else(|| locked_importer.optional_dependencies.get(local_name));
+            if locked_spec.map(String::as_str) != Some(current_spec.as_str()) {
+                continue;
+            }
+            let alias = lpm_resolver::ranges::parse_npm_alias(current_spec);
+            let parsed_range = match alias.as_ref() {
+                Some(alias) => lpm_resolver::ranges::NpmRange::parse_registry_spec(&alias.range),
+                None => lpm_resolver::ranges::NpmRange::parse_registry_spec(current_spec),
+            };
+            let Ok(parsed) = parsed_range else {
+                continue;
+            };
+            if parsed.dist_tag().is_none() || parsed.is_dist_tag_union_with_semver() {
+                continue;
+            }
+            let target_canonical = match alias.as_ref() {
+                Some(alias) => lpm_resolver::CanonicalKey::from_dep_name(&alias.target),
+                None => lpm_resolver::CanonicalKey::from_dep_name(local_name),
+            };
+            if excluded.contains(&target_canonical)
+                || excluded.contains(&lpm_resolver::CanonicalKey::from_dep_name(local_name))
+            {
+                continue;
+            }
+            if let Some(root_res) = lockfile.root_resolutions.get(local_name)
+                && let Ok(version) = lpm_resolver::NpmVersion::parse(&root_res.version)
+            {
+                map.insert(local_name.clone(), version);
+            }
+        }
+    }
+    (!map.is_empty()).then(|| lpm_resolver::DirectPinSet::new(map))
+}
+
 fn locked_importer_resolution_mode_matches(
     project_dir: &Path,
     resolution_mode: lpm_resolver::ResolutionMode,
@@ -1037,6 +1113,7 @@ pub fn importer_matches_manifest_preflight(
         lockfile_scoped_peers,
         global_auto_install_peers,
         resolution_mode,
+        None,
     )
     .is_ok()
 }
@@ -3358,6 +3435,7 @@ async fn run_with_options_under_store_lock_inner(
         lockfile_path: &lockfile_path,
         package: &pkg,
         workspace_root_package: workspace_root_for_overrides.as_deref(),
+        workspace_root_dir: workspace.as_deref().map(|ws| ws.root.as_path()),
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
@@ -3391,27 +3469,30 @@ async fn run_with_options_under_store_lock_inner(
         let mut empty_unused_patches = Vec::new();
         let prior_patch_state = patch_state::read_state(project_dir);
         if !current_patches.is_empty() {
-            if !allow_unused_patches {
-                let key = current_patches.keys().min().expect("non-empty patches");
-                return Err(LpmError::NotFound(format!(
-                    "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
-                )));
-            }
+            let patch_ctx = workspace_lockfile::PatchBaseContext::for_project(project_dir);
             let mut sorted_keys: Vec<&String> = current_patches.keys().collect();
             sorted_keys.sort();
-            let mut verified_sha256: HashMap<&str, String> = HashMap::new();
-            for key in sorted_keys {
-                let entry = &current_patches[key];
-                let actual_sha256 = match verified_sha256.get(entry.path.as_str()) {
+            let mut verified_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
+            for key in &sorted_keys {
+                let entry = &current_patches[*key];
+                let deferred = patch_ctx.is_deferred(key);
+                if !deferred && !allow_unused_patches {
+                    return Err(LpmError::NotFound(format!(
+                        "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
+                    )));
+                }
+                let base_dir = patch_ctx.patch_base_dir(key);
+                let cache_key = (base_dir.to_path_buf(), entry.path.as_str());
+                let actual_sha256 = match verified_sha256.get(&cache_key) {
                     Some(sha256) => sha256.as_str(),
                     None => {
                         let computed =
-                            crate::patch_fs::patch_artifact_sha256(project_dir, &entry.path)?;
-                        verified_sha256.insert(entry.path.as_str(), computed);
-                        verified_sha256[entry.path.as_str()].as_str()
+                            crate::patch_fs::patch_artifact_sha256(base_dir, &entry.path)?;
+                        verified_sha256.insert(cache_key.clone(), computed);
+                        verified_sha256[&cache_key].as_str()
                     }
                 };
-                if let Some(record) = current_lockfile_patches.get(key)
+                if let Some(record) = current_lockfile_patches.get(*key)
                     && actual_sha256 != record.sha256
                 {
                     return Err(LpmError::Patch(format!(
@@ -3419,11 +3500,13 @@ async fn run_with_options_under_store_lock_inner(
                         entry.path, record.sha256, actual_sha256
                     )));
                 }
-                empty_unused_patches.push(key.clone());
-                if !json_output {
-                    output::warn(&format!(
-                        "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
-                    ));
+                if !deferred {
+                    empty_unused_patches.push((*key).clone());
+                    if !json_output {
+                        output::warn(&format!(
+                            "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
+                        ));
+                    }
                 }
             }
             if !frozen_lockfile_active && !offline {
@@ -4095,8 +4178,14 @@ async fn run_with_options_under_store_lock_inner(
             coordinator.fetch_coordinator()
         });
 
+    let standalone_lockfile_is_migrated = validated_lockfile.as_ref().is_some_and(|lf| {
+        lf.metadata.resolved_with.as_deref() == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+    });
+    let lockfile_is_migrated =
+        workspace_lockfile::has_migrated_staging() || standalone_lockfile_is_migrated;
     if lockfile_result.is_none() {
-        let has_lockfile = workspace_lockfile::exists(&lockfile_path);
+        let has_lockfile = workspace_lockfile::exists(&lockfile_path)
+            || workspace_lockfile::has_migrated_staging();
         let needs_release_age_kept = release_age_setting.is_some()
             && resolver_min_age_secs > 0
             && !release_age_checks_locked_versions;
@@ -4163,6 +4252,16 @@ async fn run_with_options_under_store_lock_inner(
                         .map(Arc::new)
                         .unwrap_or(locked_sets.exact);
                     resolver_policy = resolver_policy.with_enforced_locked_versions_set(enforced);
+                }
+                if let Some(direct_pins) = load_direct_pins_for_install(
+                    project_dir,
+                    &deps,
+                    validated_lockfile.as_deref(),
+                    lockfile_is_migrated,
+                    &excluded_staged,
+                ) {
+                    resolver_policy =
+                        resolver_policy.with_direct_preferred_versions(Arc::new(direct_pins));
                 }
             }
         }
@@ -4670,6 +4769,7 @@ async fn run_with_options_under_store_lock_inner(
         .as_ref()
         .is_some_and(|opts| opts.is_update);
     if bypass_lockfile_reuse && !is_update && !current_patches.is_empty() {
+        let patch_ctx = workspace_lockfile::PatchBaseContext::for_project(project_dir);
         let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
         for key in current_patches.keys() {
             let present = key.rsplit_once('@').is_some_and(|(name, version)| {
@@ -4677,7 +4777,12 @@ async fn run_with_options_under_store_lock_inner(
                     .iter()
                     .any(|pkg| pkg.name == name && pkg.version == version)
             });
-            if !present {
+            let deferred = patch_ctx.is_deferred(key);
+            if present {
+                if deferred {
+                    workspace_lockfile::record_matched_root_patch(key);
+                }
+            } else if !deferred {
                 return Err(LpmError::Lockfile(format!(
                     "{key} declared in lpm.patchedDependencies would be removed by deduplication — remove the stale registration with `lpm patch-remove {key}`"
                 )));
@@ -5746,6 +5851,12 @@ async fn run_with_options_under_store_lock_inner(
     drop(packages_for_lockfile);
     let wf_tail_lockfile_write_ms = lockfile_write_result.write_ms;
     let wf_tail_lockfile_write_count = lockfile_write_result.write_count;
+    if wf_tail_lockfile_write_count > 0
+        && !workspace_lockfile::active()
+        && standalone_lockfile_is_migrated
+    {
+        lpm_migrate::remove_migrate_pins(project_dir);
+    }
     if let Some(opts) = expectations.dedupe_options.as_ref() {
         opts.linked_node_modules
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6125,7 +6236,7 @@ fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
         return true;
     }
     if range_trimmed.starts_with("workspace:")
-        || range_trimmed.starts_with("file:")
+        || lpm_resolver::specifier::local_file_specifier_path(range_trimmed).is_some()
         || range_trimmed.starts_with("link:")
         || range_trimmed.starts_with("http://")
         || range_trimmed.starts_with("https://")

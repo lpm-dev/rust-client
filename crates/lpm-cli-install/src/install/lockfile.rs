@@ -3582,6 +3582,7 @@ fn package_inherits_root_overrides_and_extensions_only(
         && package.resolutions.is_empty()
         && package.pnpm_overrides_map().is_empty()
         && package.pnpm_package_extensions_value().is_none()
+        && package.top_level_package_extensions_value().is_none()
 }
 
 fn validate_direct_dependency_removals(
@@ -3817,10 +3818,20 @@ fn prepare_override_resolution_state_uncached<'a>(
         &mut override_catalog_resolutions,
         pnpm_override_catalog_resolutions,
     );
+    let is_workspace_root = input.workspace_root.is_some_and(|root| {
+        std::ptr::eq(input.package, root)
+            || input
+                .workspace
+                .zip(input.project_dir)
+                .is_some_and(|(ws, dir)| ws.root == dir)
+            || (input.project_dir.is_none()
+                && workspace_lockfile::active_importer_key().as_deref() == Some("."))
+    });
     let (package_extensions_config, ext_catalog_resolutions) =
         resolve_effective_package_extensions(
             input.package,
             input.workspace_root,
+            is_workspace_root,
             override_catalogs,
         )?;
     extend_catalog_resolutions(&mut override_catalog_resolutions, ext_catalog_resolutions);
@@ -3946,6 +3957,7 @@ fn prepare_override_resolution_state_uncached<'a>(
 fn resolve_effective_package_extensions(
     package: &lpm_workspace::PackageJson,
     workspace_root: Option<&lpm_workspace::PackageJson>,
+    is_workspace_root: bool,
     catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> Result<
     (
@@ -3954,6 +3966,8 @@ fn resolve_effective_package_extensions(
     ),
     LpmError,
 > {
+    let root_top_level_raw =
+        workspace_root.and_then(|root| root.top_level_package_extensions_value());
     let root_pnpm_raw = workspace_root.and_then(|root| root.pnpm_package_extensions_value());
     let root_yaml_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
@@ -3961,6 +3975,11 @@ fn resolve_effective_package_extensions(
     let root_json_raw = workspace_root
         .and_then(|root| root.lpm.as_ref())
         .and_then(|lpm| lpm.package_extensions.as_ref());
+    let pkg_top_level_raw = if !is_workspace_root {
+        package.top_level_package_extensions_value()
+    } else {
+        None
+    };
     let pkg_pnpm_raw = if workspace_root.is_none() {
         package.pnpm_package_extensions_value()
     } else {
@@ -3974,13 +3993,19 @@ fn resolve_effective_package_extensions(
     } else {
         None
     };
-    let pkg_json_raw = package
-        .lpm
-        .as_ref()
-        .and_then(|lpm| lpm.package_extensions.as_ref());
-    if root_pnpm_raw.is_none()
+    let pkg_json_raw = if !is_workspace_root {
+        package
+            .lpm
+            .as_ref()
+            .and_then(|lpm| lpm.package_extensions.as_ref())
+    } else {
+        None
+    };
+    if root_top_level_raw.is_none()
+        && root_pnpm_raw.is_none()
         && root_yaml_raw.is_none()
         && root_json_raw.is_none()
+        && pkg_top_level_raw.is_none()
         && pkg_pnpm_raw.is_none()
         && pkg_yaml_raw.is_none()
         && pkg_json_raw.is_none()
@@ -3992,6 +4017,16 @@ fn resolve_effective_package_extensions(
     }
 
     let mut merged = lpm_workspace::PackageExtensionsConfig::default();
+    if let Some(raw) = root_top_level_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid packageExtensions in workspace root package.json: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
     if let Some(raw) = root_pnpm_raw {
         let cfg = lpm_workspace::parse_package_extensions(Some(raw))
             .map_err(|error| {
@@ -4032,6 +4067,16 @@ fn resolve_effective_package_extensions(
                 }
             }
         }
+        merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
+    }
+    if let Some(raw) = pkg_top_level_raw {
+        let cfg = lpm_workspace::parse_package_extensions(Some(raw))
+            .map_err(|error| {
+                LpmError::PackageJson(format!(
+                    "invalid packageExtensions in package.json: {error}"
+                ))
+            })?
+            .with_keep_existing_on_conflict();
         merged = lpm_workspace::merge_package_extensions(&merged, &cfg);
     }
     if let Some(raw) = pkg_pnpm_raw {
@@ -4110,6 +4155,8 @@ pub fn compile_package_extensions(
                     peer_dependencies: spec.peer_dependencies.clone(),
                     peer_dependencies_meta_optional: meta_optional,
                     keep_existing_on_conflict: spec.keep_existing_on_conflict,
+                    lenient_dependencies: spec.lenient_dependencies.clone(),
+                    lenient_peer_dependencies: spec.lenient_peer_dependencies.clone(),
                 },
             )
         })
@@ -6842,7 +6889,10 @@ fn find_platform_package_requirer(
     target: &InstallPackage,
 ) -> Option<String> {
     if target.is_direct {
-        return Some("root package.json".to_string());
+        return Some(match workspace_lockfile::active_importer_key() {
+            Some(importer) if importer != "." => format!("{importer}/package.json"),
+            _ => "root package.json".to_string(),
+        });
     }
     let target_instance = target.instance_id;
     for candidate in packages {
@@ -8101,7 +8151,7 @@ impl<'a> LocalSourceReplayIndex<'a> {
             let mut direct = LocalFolders::default();
             let deps = self.deps;
             for (name, specifier) in deps {
-                if let Some(path) = specifier.strip_prefix("file:") {
+                if let Some(path) = lpm_resolver::specifier::local_file_specifier_path(specifier) {
                     if let Some(canonical) = self.canonicalize_relative(path) {
                         direct.copies.insert(canonical);
                     }
@@ -8184,7 +8234,8 @@ impl<'a> LocalSourceReplayIndex<'a> {
                 for spec in specs.iter() {
                     match spec.kind {
                         DepKind::FileDir => {
-                            if let Some(path) = spec.raw_spec.strip_prefix("file:")
+                            if let Some(path) =
+                                lpm_resolver::specifier::local_file_specifier_path(&spec.raw_spec)
                                 && let Ok(child) = source.join(path).canonicalize()
                                 && !reachable.copies.contains(&child)
                             {
@@ -9680,5 +9731,75 @@ mod rewrite_notice_tests {
         assert_eq!(skipped, 1);
         let kept_names: Vec<&str> = packages.iter().map(|pkg| pkg.name.as_str()).collect();
         assert_eq!(kept_names, vec!["root-app"]);
+    }
+
+    #[test]
+    fn resolve_effective_package_extensions_reads_top_level_lowest_precedence() {
+        let root_pkg: lpm_workspace::PackageJson =
+            serde_json::from_str(r#"{"name": "root"}"#).unwrap();
+        let pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "packageExtensions": {
+                    "foo@*": { "dependencies": { "a": "^1.0.0", "b": "^1.0.0" } }
+                },
+                "lpm": {
+                    "packageExtensions": {
+                        "foo@*": { "dependencies": { "a": "^2.0.0" } }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!package_inherits_root_overrides_and_extensions_only(
+            &pkg, &root_pkg
+        ));
+        let catalogs = HashMap::new();
+        let (effective, _) =
+            resolve_effective_package_extensions(&pkg, None, false, &catalogs).unwrap();
+        let rule = effective.entries.get("foo@*").expect("merged foo@* rule");
+        assert_eq!(
+            rule.dependencies.get("a").map(String::as_str),
+            Some("^2.0.0"),
+            "lpm.packageExtensions must override top-level packageExtensions"
+        );
+        assert_eq!(
+            rule.dependencies.get("b").map(String::as_str),
+            Some("^1.0.0"),
+            "top-level packageExtensions entries must be preserved when not overridden"
+        );
+
+        // Two separately parsed workspace-root manifests must not re-merge root top-level
+        // packageExtensions on top of pnpm.packageExtensions / lpm.packageExtensions.
+        let root_a: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "packageExtensions": {
+                    "foo@*": { "dependencies": { "a": "^1.0.0", "b": "^1.0.0" } }
+                },
+                "pnpm": {
+                    "packageExtensions": {
+                        "foo@*": { "dependencies": { "a": "^2.0.0" } }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let root_b = root_a.clone();
+        let (root_effective, _) =
+            resolve_effective_package_extensions(&root_a, Some(&root_b), true, &catalogs).unwrap();
+        let root_rule = root_effective
+            .entries
+            .get("foo@*")
+            .expect("merged root foo@* rule");
+        assert_eq!(
+            root_rule.dependencies.get("a").map(String::as_str),
+            Some("^2.0.0"),
+            "workspace root pnpm.packageExtensions must not be overwritten by cloned root top-level packageExtensions"
+        );
+        assert_eq!(
+            root_rule.dependencies.get("b").map(String::as_str),
+            Some("^1.0.0"),
+        );
     }
 }

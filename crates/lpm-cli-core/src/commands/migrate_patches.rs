@@ -64,11 +64,35 @@ use std::path::{Path, PathBuf};
 pub struct PnpmPatchesPlan {
     pub to_apply: Vec<PatchTranslation>,
     pub allow_unused_patches: Option<bool>,
+    pub yarn_rewrites: Vec<YarnPatchRewrite>,
+    pub member_yarn_rewrites: BTreeMap<PathBuf, Vec<YarnPatchRewrite>>,
+    pub warnings: Vec<String>,
+    pub pending_registry_integrities: Vec<PendingYarnIntegrity>,
     pub conflicts: Vec<PatchConflict>,
     pub parse_errors: Vec<KeyParseError>,
     pub unsupported_shapes: Vec<UnsupportedShape>,
     pub path_violations: Vec<PathViolation>,
     pub integrity_misses: Vec<IntegrityMiss>,
+}
+
+/// Manifest rewrite that replaces a Yarn `patch:...` specifier with its clean
+/// base dependency version once migrated to `lpm.patchedDependencies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YarnPatchRewrite {
+    pub section: &'static str,
+    pub key: String,
+    pub replacement_spec: String,
+}
+
+/// Yarn `patch:` translation awaiting registry integrity lookup (Yarn Berry's
+/// lockfile records a ZIP checksum rather than the npm tarball SRI).
+#[derive(Debug, Clone)]
+pub struct PendingYarnIntegrity {
+    pub translation: PatchTranslation,
+    pub name: String,
+    pub version: String,
+    pub rewrite: Option<YarnPatchRewrite>,
+    pub manifest_path: Option<PathBuf>,
 }
 
 /// One ready-to-apply patch translation. The migrate handler copies
@@ -198,7 +222,11 @@ impl PnpmPatchesPlan {
 
     /// True iff there are translations to apply after validation passed.
     pub fn has_entries(&self) -> bool {
-        !self.to_apply.is_empty() || self.allow_unused_patches.is_some()
+        !self.to_apply.is_empty()
+            || self.allow_unused_patches.is_some()
+            || !self.yarn_rewrites.is_empty()
+            || !self.member_yarn_rewrites.is_empty()
+            || !self.pending_registry_integrities.is_empty()
     }
 
     /// True iff there is nothing to translate AND no errors.
@@ -206,6 +234,10 @@ impl PnpmPatchesPlan {
     pub fn is_empty(&self) -> bool {
         self.to_apply.is_empty()
             && self.allow_unused_patches.is_none()
+            && self.yarn_rewrites.is_empty()
+            && self.member_yarn_rewrites.is_empty()
+            && self.warnings.is_empty()
+            && self.pending_registry_integrities.is_empty()
             && self.conflicts.is_empty()
             && self.parse_errors.is_empty()
             && self.unsupported_shapes.is_empty()
@@ -223,16 +255,54 @@ impl PnpmPatchesPlan {
 /// object). Per-entry problems are non-fatal at the plan-construction
 /// layer — they're surfaced as blocking errors via the plan's bucket
 /// fields so the caller can render every problem together.
+#[cfg(test)]
 pub fn build_plan(
     pkg: &PackageJson,
     project_dir: &Path,
     lockfile: &Lockfile,
+) -> Result<PnpmPatchesPlan, LpmError> {
+    build_plan_with_workspace(pkg, project_dir, lockfile, None)
+}
+
+/// Like [`build_plan`], and also inspects workspace member manifests for Yarn
+/// `patch:` specifiers so monorepo member patches are migrated alongside root.
+#[cfg(test)]
+pub fn build_plan_with_workspace(
+    pkg: &PackageJson,
+    project_dir: &Path,
+    lockfile: &Lockfile,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> Result<PnpmPatchesPlan, LpmError> {
+    build_plan_with_workspace_and_extra_members(pkg, project_dir, lockfile, workspace, &[])
+}
+
+/// Like [`build_plan_with_workspace`], and also inspects `extra_members` (such
+/// as nested Yarn Berry workspace members discovered for flattening) for Yarn
+/// `patch:` specifiers.
+pub fn build_plan_with_workspace_and_extra_members(
+    pkg: &PackageJson,
+    project_dir: &Path,
+    lockfile: &Lockfile,
+    workspace: Option<&lpm_workspace::Workspace>,
+    extra_members: &[lpm_workspace::WorkspaceMember],
 ) -> Result<PnpmPatchesPlan, LpmError> {
     let mut merged_entries: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let workspace_yaml_settings = lpm_workspace::read_pnpm_workspace_patch_settings(project_dir)
         .map_err(|e| LpmError::Migrate(e.to_string()))?;
     for (k, v) in workspace_yaml_settings.patched_dependencies {
         merged_entries.insert(k, serde_json::Value::String(v));
+    }
+
+    if let Some(top_level) = pkg.top_level_patched_dependencies_value() {
+        let entries = top_level.as_object().ok_or_else(|| {
+            LpmError::Migrate(format!(
+                "package.json > patchedDependencies must be an object, got {}",
+                json_kind(top_level)
+            ))
+        })?;
+        for (k, v) in entries {
+            merged_entries.insert(k.clone(), v.clone());
+        }
     }
 
     if let Some(pnpm) = pkg.pnpm.as_ref()
@@ -249,6 +319,31 @@ pub fn build_plan(
         }
     }
 
+    let mut yarn_entries = collect_yarn_patch_specs(pkg, None, None);
+    let mut seen_member_dirs = std::collections::HashSet::new();
+    if let Some(ws) = workspace {
+        for member in &ws.members {
+            if seen_member_dirs.insert(member.path.clone()) {
+                let manifest_path = member.path.join("package.json");
+                yarn_entries.extend(collect_yarn_patch_specs(
+                    &member.package,
+                    Some(member.path.clone()),
+                    Some(manifest_path),
+                ));
+            }
+        }
+    }
+    for member in extra_members {
+        if seen_member_dirs.insert(member.path.clone()) {
+            let manifest_path = member.path.join("package.json");
+            yarn_entries.extend(collect_yarn_patch_specs(
+                &member.package,
+                Some(member.path.clone()),
+                Some(manifest_path),
+            ));
+        }
+    }
+
     let pnpm_allow_unused = pkg
         .pnpm
         .as_ref()
@@ -261,7 +356,7 @@ pub fn build_plan(
     };
     let effective_allow_unused = lpm_allow_unused.or(pnpm_allow_unused).unwrap_or(false);
 
-    if merged_entries.is_empty() {
+    if merged_entries.is_empty() && yarn_entries.is_empty() {
         return Ok(PnpmPatchesPlan {
             allow_unused_patches: allow_unused_to_set,
             ..PnpmPatchesPlan::default()
@@ -492,7 +587,561 @@ pub fn build_plan(
         });
     }
 
+    let mut planned_sources: std::collections::HashMap<String, (PathBuf, String)> = plan
+        .to_apply
+        .iter()
+        .map(|t| {
+            (
+                t.lpm_key.clone(),
+                (t.src_absolute.clone(), t.src_relative.clone()),
+            )
+        })
+        .collect();
+
+    let push_yarn_rewrite =
+        |plan: &mut PnpmPatchesPlan, manifest_path: Option<PathBuf>, rewrite: YarnPatchRewrite| {
+            if let Some(path) = manifest_path {
+                plan.member_yarn_rewrites
+                    .entry(path)
+                    .or_default()
+                    .push(rewrite);
+            } else {
+                plan.yarn_rewrites.push(rewrite);
+            }
+        };
+
+    for yarn in yarn_entries {
+        match parse_yarn_patch_spec(yarn.section, &yarn.dep_key, &yarn.raw_spec) {
+            YarnPatchParsed::BuiltinOnly {
+                replacement_spec,
+                builtin_desc,
+            } => {
+                plan.warnings.push(format!(
+                    "skipped Yarn builtin patch for `{}` (`{builtin_desc}`): Yarn builtin compat patches are not portable patch files",
+                    yarn.dep_key
+                ));
+                push_yarn_rewrite(
+                    &mut plan,
+                    yarn.manifest_path,
+                    YarnPatchRewrite {
+                        section: yarn.section,
+                        key: yarn.dep_key,
+                        replacement_spec,
+                    },
+                );
+            }
+            YarnPatchParsed::Invalid(reason) => {
+                plan.parse_errors.push(KeyParseError {
+                    key: yarn.dep_key,
+                    reason,
+                });
+            }
+            YarnPatchParsed::FilePatch {
+                pkg_name,
+                version,
+                patch_path,
+                workspace_root_relative,
+                replacement_spec,
+                skipped_builtins,
+            } => {
+                for builtin in skipped_builtins {
+                    plan.warnings.push(format!(
+                        "skipped Yarn builtin patch `{builtin}` on `{}`",
+                        yarn.dep_key
+                    ));
+                }
+                let cleaned_key = format!("{pkg_name}@{version}");
+                let trimmed = patch_path.trim();
+                if trimmed.is_empty() {
+                    plan.path_violations.push(PathViolation {
+                        key: cleaned_key,
+                        raw_value: patch_path,
+                        kind: PathViolationKind::Empty,
+                        detail: "Yarn patch target path is empty".to_string(),
+                    });
+                    continue;
+                }
+                let base_dir = if workspace_root_relative {
+                    project_dir
+                } else {
+                    yarn.member_dir.as_deref().unwrap_or(project_dir)
+                };
+                let resolved_src = resolve_yarn_patch_path(project_dir, base_dir, trimmed);
+                let src_absolute = match resolved_src {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        let kind = if msg.contains("absolute path") {
+                            PathViolationKind::Absolute
+                        } else if msg.contains("`..`") || msg.contains("escapes project root") {
+                            PathViolationKind::ParentDir
+                        } else {
+                            PathViolationKind::SymlinkEscape
+                        };
+                        plan.path_violations.push(PathViolation {
+                            key: cleaned_key,
+                            raw_value: patch_path,
+                            kind,
+                            detail: msg,
+                        });
+                        continue;
+                    }
+                };
+                if !src_absolute.exists() {
+                    let detail = format!("source patch file not found at `{trimmed}`");
+                    plan.path_violations.push(PathViolation {
+                        key: cleaned_key,
+                        raw_value: patch_path,
+                        kind: PathViolationKind::MissingSource,
+                        detail,
+                    });
+                    continue;
+                }
+                if src_absolute.is_dir() {
+                    let detail = format!("`{trimmed}` resolves to a directory, not a file");
+                    plan.path_violations.push(PathViolation {
+                        key: cleaned_key,
+                        raw_value: patch_path,
+                        kind: PathViolationKind::DirectoryTarget,
+                        detail,
+                    });
+                    continue;
+                }
+                let parsed = match crate::patch_engine::parse_persisted_patch_key(&cleaned_key) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        plan.parse_errors.push(KeyParseError {
+                            key: cleaned_key,
+                            reason: "Yarn patch locator is not a valid package selector (`name@version` or `name@range`)",
+                        });
+                        continue;
+                    }
+                };
+                let is_exact = parsed.is_exact();
+                let dest_relative = if is_exact {
+                    let safe_key = cleaned_key.replace('/', "__");
+                    format!("patches/{safe_key}.patch")
+                } else {
+                    crate::commands::patch::patch_file_relative_path(parsed.name(), &cleaned_key)
+                };
+                let dest_absolute = project_dir.join(&dest_relative);
+                lpm_migrate::backup::validate_output_path(project_dir, &dest_absolute)?;
+                let is_self_copy = same_canonical_path(&src_absolute, &dest_absolute);
+
+                let rewrite = YarnPatchRewrite {
+                    section: yarn.section,
+                    key: yarn.dep_key,
+                    replacement_spec,
+                };
+
+                if let Some(existing) = lpm_patches.get(&cleaned_key) {
+                    if existing.path == dest_relative {
+                        push_yarn_rewrite(&mut plan, yarn.manifest_path, rewrite);
+                        continue;
+                    }
+                    plan.conflicts.push(PatchConflict {
+                        key: cleaned_key,
+                        pnpm_dest: dest_relative,
+                        lpm_path: existing.path.clone(),
+                    });
+                    continue;
+                }
+
+                if let Some((prev_src, prev_rel)) = planned_sources.get(&cleaned_key) {
+                    if same_canonical_path(prev_src, &src_absolute) {
+                        push_yarn_rewrite(&mut plan, yarn.manifest_path, rewrite);
+                        continue;
+                    }
+                    plan.conflicts.push(PatchConflict {
+                        key: cleaned_key,
+                        pnpm_dest: patch_path,
+                        lpm_path: prev_rel.clone(),
+                    });
+                    continue;
+                }
+                planned_sources.insert(
+                    cleaned_key.clone(),
+                    (src_absolute.clone(), patch_path.clone()),
+                );
+
+                match &parsed {
+                    crate::patch_engine::ParsedPatchKey::Exact { name, version } => {
+                        match lookup_integrity_indexed(&lockfile_integrities, name, version) {
+                            IntegrityLookup::Found(integrity) => {
+                                plan.to_apply.push(PatchTranslation {
+                                    lpm_key: cleaned_key.clone(),
+                                    pnpm_key: cleaned_key,
+                                    src_relative: patch_path,
+                                    src_absolute,
+                                    dest_relative,
+                                    dest_absolute,
+                                    integrity: Some(integrity),
+                                    applied: BTreeMap::new(),
+                                    is_self_copy,
+                                });
+                                push_yarn_rewrite(&mut plan, yarn.manifest_path, rewrite);
+                            }
+                            IntegrityLookup::NotInLockfile | IntegrityLookup::NoIntegrity => {
+                                plan.pending_registry_integrities
+                                    .push(PendingYarnIntegrity {
+                                        translation: PatchTranslation {
+                                            lpm_key: cleaned_key.clone(),
+                                            pnpm_key: cleaned_key,
+                                            src_relative: patch_path,
+                                            src_absolute,
+                                            dest_relative,
+                                            dest_absolute,
+                                            integrity: None,
+                                            applied: BTreeMap::new(),
+                                            is_self_copy,
+                                        },
+                                        name: name.clone(),
+                                        version: version.clone(),
+                                        rewrite: Some(rewrite),
+                                        manifest_path: yarn.manifest_path,
+                                    });
+                            }
+                        }
+                    }
+                    crate::patch_engine::ParsedPatchKey::Range { name, .. }
+                    | crate::patch_engine::ParsedPatchKey::Unversioned { name } => {
+                        let mut applied = BTreeMap::new();
+                        if let Some(packages) = lockfile_by_name.get(name.as_str()) {
+                            for package in packages {
+                                if parsed.matches(&package.name, &package.version)
+                                    && let Some(integ) = package.integrity.as_deref()
+                                    && !integ.is_empty()
+                                {
+                                    applied.insert(
+                                        package.version.clone(),
+                                        LockfilePatchApplied {
+                                            original_integrity: integ.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        plan.to_apply.push(PatchTranslation {
+                            lpm_key: cleaned_key.clone(),
+                            pnpm_key: cleaned_key,
+                            src_relative: patch_path,
+                            src_absolute,
+                            dest_relative,
+                            dest_absolute,
+                            integrity: None,
+                            applied,
+                            is_self_copy,
+                        });
+                        push_yarn_rewrite(&mut plan, yarn.manifest_path, rewrite);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(plan)
+}
+
+/// Resolve missing tarball SRI integrities for Yarn `patch:` entries via the
+/// configured registry client (cache or online fetch). Any entry whose base
+/// package integrity cannot be resolved (for example offline & uncached) is
+/// recorded in `plan.integrity_misses` as a blocking error.
+pub async fn resolve_pending_yarn_integrities(
+    plan: &mut PnpmPatchesPlan,
+    client: &lpm_registry::RegistryClient,
+    project_dir: &Path,
+) -> Result<(), LpmError> {
+    if plan.pending_registry_integrities.is_empty() {
+        return Ok(());
+    }
+    let pending = std::mem::take(&mut plan.pending_registry_integrities);
+    let route_table = super::install::load_install_route_table(project_dir, client)?;
+    for mut item in pending {
+        let route = route_table.route_for_package(&item.name);
+        let integrity = match client.get_npm_metadata_routed(&item.name, route).await {
+            Ok(meta) => meta
+                .versions
+                .get(&item.version)
+                .and_then(|ver| ver.dist.as_ref())
+                .and_then(|dist| dist.integrity.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            Err(_) => None,
+        };
+        if let Some(sri) = integrity {
+            item.translation.integrity = Some(sri);
+            plan.to_apply.push(item.translation);
+            if let Some(rewrite) = item.rewrite {
+                if let Some(path) = item.manifest_path {
+                    plan.member_yarn_rewrites
+                        .entry(path)
+                        .or_default()
+                        .push(rewrite);
+                } else {
+                    plan.yarn_rewrites.push(rewrite);
+                }
+            }
+        } else {
+            plan.integrity_misses.push(IntegrityMiss {
+                key: item.translation.lpm_key,
+                name: item.name,
+                version: item.version,
+                reason: IntegrityMissReason::LockfileMissingIntegrity,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a Yarn `patch:` file path relative to `base_dir` (either the project
+/// root or a workspace member directory) while strictly confining both lexical
+/// and canonicalized resolution inside `project_dir`.
+fn resolve_yarn_patch_path(
+    project_dir: &Path,
+    base_dir: &Path,
+    rel: &str,
+) -> Result<PathBuf, LpmError> {
+    use std::path::Component;
+
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() || rel_path.has_root() {
+        return Err(LpmError::Migrate(format!(
+            "patch path rejected: absolute path `{rel}` is not allowed"
+        )));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(LpmError::Migrate(format!(
+            "patch path rejected: absolute path `{rel}` is not allowed"
+        )));
+    }
+
+    let canonical_root = project_dir.canonicalize().map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to canonicalize project root {}: {e}",
+                project_dir.display()
+            ),
+        ))
+    })?;
+
+    let base_rel_owned = if let Ok(rel) = base_dir.strip_prefix(project_dir) {
+        rel.to_path_buf()
+    } else {
+        let canonical_base = base_dir.canonicalize().map_err(|_| {
+            LpmError::Migrate(format!(
+                "patch base directory `{}` escapes project root",
+                base_dir.display()
+            ))
+        })?;
+        canonical_base
+            .strip_prefix(&canonical_root)
+            .map_err(|_| {
+                LpmError::Migrate(format!(
+                    "patch base directory `{}` escapes project root",
+                    base_dir.display()
+                ))
+            })?
+            .to_path_buf()
+    };
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in base_rel_owned.components() {
+        match comp {
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+                return Err(LpmError::Migrate(format!(
+                    "patch path `{rel}` escapes project root"
+                )));
+            }
+        }
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(LpmError::Migrate(format!(
+                        "patch path `{rel}` escapes project root via `..`"
+                    )));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(LpmError::Migrate(format!(
+                    "patch path rejected: absolute path `{rel}` is not allowed"
+                )));
+            }
+        }
+    }
+
+    let mut normalized = canonical_root.clone();
+    for seg in &stack {
+        normalized.push(seg);
+    }
+
+    let probe = {
+        let mut current: &Path = &normalized;
+        loop {
+            if current.exists() {
+                break current.to_path_buf();
+            }
+            match current.parent() {
+                Some(parent) => current = parent,
+                None => {
+                    return Err(LpmError::Migrate(format!(
+                        "patch path `{rel}` has no existing ancestor inside project root"
+                    )));
+                }
+            }
+        }
+    };
+    let canonical_probe = probe.canonicalize().map_err(|e| {
+        LpmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to canonicalize patch path {}: {e}", probe.display()),
+        ))
+    })?;
+    if !canonical_probe.starts_with(&canonical_root) {
+        return Err(LpmError::Migrate(format!(
+            "patch path `{rel}` resolves outside project root via symlink"
+        )));
+    }
+    Ok(normalized)
+}
+
+struct RawYarnPatchSpec {
+    section: &'static str,
+    dep_key: String,
+    raw_spec: String,
+    member_dir: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
+}
+
+fn collect_yarn_patch_specs(
+    pkg: &PackageJson,
+    member_dir: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
+) -> Vec<RawYarnPatchSpec> {
+    let mut specs = Vec::new();
+    for (section, map) in [
+        ("dependencies", &pkg.dependencies),
+        ("devDependencies", &pkg.dev_dependencies),
+        ("optionalDependencies", &pkg.optional_dependencies),
+        ("resolutions", &pkg.resolutions),
+    ] {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for key in keys {
+            let val = &map[key];
+            if val.trim_start().starts_with("patch:") {
+                specs.push(RawYarnPatchSpec {
+                    section,
+                    dep_key: key.clone(),
+                    raw_spec: val.trim().to_owned(),
+                    member_dir: member_dir.clone(),
+                    manifest_path: manifest_path.clone(),
+                });
+            }
+        }
+    }
+    specs
+}
+
+enum YarnPatchParsed {
+    FilePatch {
+        pkg_name: String,
+        version: String,
+        patch_path: String,
+        workspace_root_relative: bool,
+        replacement_spec: String,
+        skipped_builtins: Vec<String>,
+    },
+    BuiltinOnly {
+        replacement_spec: String,
+        builtin_desc: String,
+    },
+    Invalid(&'static str),
+}
+
+fn parse_yarn_patch_spec(section: &str, dep_key: &str, raw_spec: &str) -> YarnPatchParsed {
+    let Some(body) = raw_spec.strip_prefix("patch:") else {
+        return YarnPatchParsed::Invalid("missing `patch:` prefix");
+    };
+    let Some((raw_locator, raw_target)) = body.split_once('#') else {
+        return YarnPatchParsed::Invalid("Yarn `patch:` specifier is missing `#<patch-path>`");
+    };
+    let decoded_locator = urlencoding::decode(raw_locator)
+        .map_or_else(|_| raw_locator.to_owned(), std::borrow::Cow::into_owned);
+    let Some(at_pos) = decoded_locator
+        .char_indices()
+        .find(|&(i, c)| c == '@' && i > 0)
+        .map(|(i, _)| i)
+    else {
+        return YarnPatchParsed::Invalid("Yarn `patch:` locator is missing `<name>@<version>`");
+    };
+    let pkg_name = decoded_locator[..at_pos].trim().to_owned();
+    let raw_ver = decoded_locator[at_pos + 1..].trim();
+    let version = raw_ver
+        .strip_prefix("npm:")
+        .unwrap_or(raw_ver)
+        .trim()
+        .to_owned();
+    if pkg_name.is_empty() || version.is_empty() {
+        return YarnPatchParsed::Invalid("Yarn `patch:` locator has empty package name or version");
+    }
+
+    let replacement_spec = if section != "resolutions" && dep_key != pkg_name {
+        format!("npm:{pkg_name}@{version}")
+    } else {
+        version.clone()
+    };
+
+    let mut file_paths: Vec<(String, bool)> = Vec::new();
+    let mut skipped_builtins = Vec::new();
+    for segment in raw_target.split('&') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let cleaned = seg.strip_prefix("optional!").unwrap_or(seg);
+        if cleaned.starts_with("builtin<") {
+            skipped_builtins.push(cleaned.to_owned());
+            continue;
+        }
+        let (normalized, workspace_root_relative) = match cleaned.strip_prefix("~/") {
+            Some(rest) => (format!("./{rest}"), true),
+            None => (cleaned.to_owned(), false),
+        };
+        file_paths.push((normalized, workspace_root_relative));
+    }
+
+    if file_paths.is_empty() {
+        if !skipped_builtins.is_empty() {
+            return YarnPatchParsed::BuiltinOnly {
+                replacement_spec,
+                builtin_desc: skipped_builtins.join(", "),
+            };
+        }
+        return YarnPatchParsed::Invalid("Yarn `patch:` specifier has no patch target path");
+    }
+
+    if file_paths.len() > 1 {
+        return YarnPatchParsed::Invalid(
+            "chained multi-file Yarn `patch:` specifiers (`#a.patch&b.patch`) are not supported; combine them into a single patch file before migrating",
+        );
+    }
+
+    let (patch_path, workspace_root_relative) = file_paths.remove(0);
+    YarnPatchParsed::FilePatch {
+        pkg_name,
+        version,
+        patch_path,
+        workspace_root_relative,
+        replacement_spec,
+        skipped_builtins,
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -1058,6 +1707,220 @@ mod tests {
             !t.dest_relative.contains('^'),
             "range destination must be Windows-safe: {}",
             t.dest_relative
+        );
+    }
+
+    #[test]
+    fn build_plan_migrates_top_level_bun_patched_dependencies() {
+        let (dir, _) = with_patch_file("diff", "patches/lodash@4.17.21.patch");
+        let pkg = pkg_from(
+            r#"{
+                "name": "bun-app",
+                "patchedDependencies": {
+                    "lodash@4.17.21": "patches/lodash@4.17.21.patch"
+                }
+            }"#,
+        );
+        let lf = lockfile_with(&[("lodash", "4.17.21", Some("sha512-lod"))]);
+
+        let plan = build_plan(&pkg, dir.path(), &lf).unwrap();
+        assert!(!plan.has_blocking_errors(), "{plan:?}");
+        assert_eq!(plan.to_apply.len(), 1);
+        assert_eq!(plan.to_apply[0].lpm_key, "lodash@4.17.21");
+        assert_eq!(plan.to_apply[0].integrity.as_deref(), Some("sha512-lod"));
+        assert!(plan.to_apply[0].is_self_copy);
+    }
+
+    #[test]
+    fn build_plan_migrates_yarn_patch_specifiers_and_skips_builtins_with_warning() {
+        let (dir, _) = with_patch_file("diff", ".yarn/patches/lodash-npm-4.17.21.patch");
+        let pkg = pkg_from(
+            r#"{
+                "name": "yarn-app",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#./.yarn/patches/lodash-npm-4.17.21.patch",
+                    "typescript": "patch:typescript@npm%3A5.8.0#optional!builtin<compat/typescript>"
+                },
+                "resolutions": {
+                    "ms": "patch:ms@npm%3A2.1.3#~/.yarn/patches/lodash-npm-4.17.21.patch"
+                }
+            }"#,
+        );
+        // lodash has integrity in lockfile; ms has none (Berry checksum only) -> pending registry lookup
+        let lf = lockfile_with(&[
+            ("lodash", "4.17.21", Some("sha512-lod")),
+            ("ms", "2.1.3", None),
+        ]);
+
+        let plan = build_plan(&pkg, dir.path(), &lf).unwrap();
+        assert!(!plan.has_blocking_errors(), "{plan:?}");
+        assert_eq!(plan.to_apply.len(), 1);
+        assert_eq!(plan.to_apply[0].lpm_key, "lodash@4.17.21");
+        assert_eq!(plan.to_apply[0].integrity.as_deref(), Some("sha512-lod"));
+        assert_eq!(plan.pending_registry_integrities.len(), 1);
+        assert_eq!(plan.pending_registry_integrities[0].name, "ms");
+        assert_eq!(plan.pending_registry_integrities[0].version, "2.1.3");
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].contains("builtin"));
+        assert!(
+            plan.yarn_rewrites
+                .iter()
+                .any(|r| r.section == "dependencies"
+                    && r.key == "lodash"
+                    && r.replacement_spec == "4.17.21")
+        );
+        assert!(
+            plan.yarn_rewrites
+                .iter()
+                .any(|r| r.section == "dependencies"
+                    && r.key == "typescript"
+                    && r.replacement_spec == "5.8.0")
+        );
+    }
+
+    #[test]
+    fn build_plan_rejects_chained_yarn_patches_and_duplicate_selector_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let patches_dir = dir.path().join(".yarn/patches");
+        std::fs::create_dir_all(&patches_dir).unwrap();
+        std::fs::write(patches_dir.join("a.patch"), "diff-a").unwrap();
+        std::fs::write(patches_dir.join("b.patch"), "diff-b").unwrap();
+
+        let chained_pkg = pkg_from(
+            r#"{
+                "name": "yarn-chained",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#./.yarn/patches/a.patch&./.yarn/patches/b.patch"
+                }
+            }"#,
+        );
+        let lf = lockfile_with(&[("lodash", "4.17.21", Some("sha512-lod"))]);
+        let chained_plan = build_plan(&chained_pkg, dir.path(), &lf).unwrap();
+        assert!(chained_plan.has_blocking_errors());
+        assert_eq!(chained_plan.parse_errors.len(), 1);
+        assert!(chained_plan.yarn_rewrites.is_empty());
+
+        let conflict_pkg = pkg_from(
+            r#"{
+                "name": "yarn-dup-conflict",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#./.yarn/patches/a.patch"
+                },
+                "resolutions": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#./.yarn/patches/b.patch"
+                }
+            }"#,
+        );
+        let conflict_plan = build_plan(&conflict_pkg, dir.path(), &lf).unwrap();
+        assert!(conflict_plan.has_blocking_errors());
+        assert_eq!(conflict_plan.conflicts.len(), 1);
+        assert_eq!(conflict_plan.conflicts[0].key, "lodash@4.17.21");
+    }
+
+    #[test]
+    fn build_plan_with_workspace_migrates_member_yarn_patch_specifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/app");
+        std::fs::create_dir_all(dir.path().join(".yarn/patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            dir.path().join(".yarn/patches/lodash.patch"),
+            "--- a/index.js\n+++ b/index.js\n",
+        )
+        .unwrap();
+        let root_pkg = pkg_from(r#"{"name": "root", "workspaces": ["packages/*"]}"#);
+        let member_pkg = pkg_from(
+            r#"{
+                "name": "app",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#~/.yarn/patches/lodash.patch"
+                }
+            }"#,
+        );
+        let ws = lpm_workspace::Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: root_pkg.clone(),
+            members: vec![lpm_workspace::WorkspaceMember {
+                path: member_dir.clone(),
+                package: member_pkg,
+            }],
+            skipped_member_symlinks: Vec::new(),
+        };
+        let lf = lockfile_with(&[("lodash", "4.17.21", Some("sha512-lod"))]);
+        let plan = build_plan_with_workspace(&root_pkg, dir.path(), &lf, Some(&ws)).unwrap();
+        assert!(!plan.has_blocking_errors(), "{plan:?}");
+        assert_eq!(plan.to_apply.len(), 1);
+        assert_eq!(plan.to_apply[0].lpm_key, "lodash@4.17.21");
+        let member_manifest = member_dir.join("package.json");
+        assert_eq!(
+            plan.member_yarn_rewrites
+                .get(&member_manifest)
+                .map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn build_plan_with_workspace_allows_member_parent_relative_yarn_patch_inside_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let member_dir = dir.path().join("packages/suite");
+        std::fs::create_dir_all(dir.path().join(".yarn/patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            dir.path().join(".yarn/patches/lodash.patch"),
+            "--- a/index.js\n+++ b/index.js\n",
+        )
+        .unwrap();
+        let root_pkg = pkg_from(r#"{"name": "root", "workspaces": ["packages/*"]}"#);
+        let member_pkg = pkg_from(
+            r#"{
+                "name": "suite",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#../../.yarn/patches/lodash.patch"
+                }
+            }"#,
+        );
+        let ws = lpm_workspace::Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: root_pkg.clone(),
+            members: vec![lpm_workspace::WorkspaceMember {
+                path: member_dir.clone(),
+                package: member_pkg,
+            }],
+            skipped_member_symlinks: Vec::new(),
+        };
+        let lf = lockfile_with(&[("lodash", "4.17.21", Some("sha512-lod"))]);
+        let plan = build_plan_with_workspace(&root_pkg, dir.path(), &lf, Some(&ws)).unwrap();
+        assert!(
+            !plan.has_blocking_errors(),
+            "member ../../ patch confined inside project root must be accepted: {plan:?}"
+        );
+        assert_eq!(plan.to_apply.len(), 1);
+        assert_eq!(plan.to_apply[0].lpm_key, "lodash@4.17.21");
+
+        // Traversal escaping ABOVE project root must still be rejected.
+        let escape_member_pkg = pkg_from(
+            r#"{
+                "name": "suite",
+                "dependencies": {
+                    "lodash": "patch:lodash@npm%3A4.17.21#../../../outside.patch"
+                }
+            }"#,
+        );
+        let escape_ws = lpm_workspace::Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: root_pkg.clone(),
+            members: vec![lpm_workspace::WorkspaceMember {
+                path: member_dir,
+                package: escape_member_pkg,
+            }],
+            skipped_member_symlinks: Vec::new(),
+        };
+        let escape_plan =
+            build_plan_with_workspace(&root_pkg, dir.path(), &lf, Some(&escape_ws)).unwrap();
+        assert!(
+            escape_plan.has_blocking_errors(),
+            "member patch escaping above project root must be rejected"
         );
     }
 }

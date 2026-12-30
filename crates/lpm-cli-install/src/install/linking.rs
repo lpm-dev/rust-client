@@ -1520,11 +1520,25 @@ pub(super) async fn run_link_and_finish(
     // matches the persisted fingerprint by the time we reach here, so
     // any read failures are an integrity bug rather than user-visible
     // drift.
-    let current_patches_for_link: HashMap<String, PatchedDependencyEntry> = pkg
-        .lpm
-        .as_ref()
-        .map(|l| l.patched_dependencies.clone())
-        .unwrap_or_default();
+    let declared_root_patches =
+        crate::workspace_discovery_cache::find_declared_member_workspace_with_root_patches(
+            project_dir,
+        );
+    let (ws_root_pkg, ws_root_dir) = match declared_root_patches.as_ref() {
+        Some(crate::workspace_discovery_cache::DeclaredMemberRootPatches::Scoped(ws)) => {
+            (Some(&ws.root_package), Some(ws.root.as_path()))
+        }
+        Some(crate::workspace_discovery_cache::DeclaredMemberRootPatches::Standalone(
+            root_dir,
+            root_pkg,
+        )) => (Some(root_pkg.as_ref()), Some(root_dir.as_path())),
+        None => (None, None),
+    };
+    let (current_patches_for_link, inherited_root_keys) =
+        validation::effective_patches_for_package(project_dir, pkg, ws_root_pkg, ws_root_dir);
+    if !inherited_root_keys.is_empty() {
+        workspace_lockfile::register_inherited_root_patches(inherited_root_keys);
+    }
     let patch_fingerprints = compute_patch_fingerprints(
         &current_patches_for_link,
         current_lockfile_patches,

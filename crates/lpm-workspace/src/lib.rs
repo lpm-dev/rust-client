@@ -41,7 +41,8 @@ pub use discovery::{
     WorkspaceDiscoveryWatchTargets, WorkspaceLocation, WorkspaceMember, WorkspaceMemberMatcher,
     WorkspaceWatchTimestamp, WorkspaceWatchedDir,
     capture_publish_workspace_generation_from_open_root, collect_all_dependencies,
-    directory_identity, discover_release_workspace_from_open_root,
+    directory_identity, discover_member_dirs_for_globs, discover_members_for_globs,
+    discover_release_workspace_from_open_root,
     discover_release_workspace_with_generation_from_open_root, discover_workspace,
     discover_workspace_for_env_contracts, discover_workspace_from_open_root, find_package_root,
     find_project_config_root, find_project_root, find_workspace_location,
@@ -55,7 +56,8 @@ pub use discovery::{
     read_pnpm_workspace_verify_deps_before_run, read_publish_projection_from_open_root,
     read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
     workspace_discovery_watch_snapshot, workspace_discovery_watch_targets,
-    workspace_manifest_paths_from_open_root, yarnrc_defines_catalogs,
+    workspace_manifest_paths_from_open_root, workspace_root_exclusion_globs,
+    yarnrc_defines_catalogs,
 };
 pub use error::WorkspaceError;
 pub use package_extensions::{

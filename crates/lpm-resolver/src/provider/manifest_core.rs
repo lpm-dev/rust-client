@@ -1629,6 +1629,7 @@ impl CachedPackageInfo {
             alias: Option<&'a str>,
             alias_id: Option<StringId>,
             optional: bool,
+            keep_existing_on_conflict: bool,
         }
         struct PreInternedPeer<'a> {
             name: &'a str,
@@ -1637,13 +1638,13 @@ impl CachedPackageInfo {
             range_id: StringId,
             alias: Option<&'a str>,
             alias_id: Option<StringId>,
+            keep_existing_on_conflict: bool,
         }
         struct PreInternedRule<'a> {
             selector: &'a str,
             deps: Vec<PreInternedDep<'a>>,
             peers: Vec<PreInternedPeer<'a>>,
             meta: Vec<(&'a str, bool)>,
-            keep_existing_on_conflict: bool,
         }
 
         let pre_rules: Vec<PreInternedRule<'_>> = rules
@@ -1672,6 +1673,7 @@ impl CachedPackageInfo {
                             intern_append_str(&mut data, &mut spans, &mut added_strings, a)
                         }),
                         optional: dep.optional,
+                        keep_existing_on_conflict: dep.keep_existing_on_conflict,
                     })
                     .collect();
                 let peers = rule
@@ -1696,6 +1698,7 @@ impl CachedPackageInfo {
                         alias_id: peer.alias.as_deref().map(|a| {
                             intern_append_str(&mut data, &mut spans, &mut added_strings, a)
                         }),
+                        keep_existing_on_conflict: peer.keep_existing_on_conflict,
                     })
                     .collect();
                 let meta = rule
@@ -1708,7 +1711,6 @@ impl CachedPackageInfo {
                     deps,
                     peers,
                     meta,
-                    keep_existing_on_conflict: rule.keep_existing_on_conflict,
                 }
             })
             .collect();
@@ -1820,7 +1822,7 @@ impl CachedPackageInfo {
                                     ext_dep.optional,
                                 ),
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_dep.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1859,7 +1861,7 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a peerDependency and a dependency",
                                 rule.selector, ext_dep.name,
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_dep.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1909,7 +1911,7 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a dependency and a peerDependency",
                                 rule.selector, ext_peer.name,
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_peer.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1949,7 +1951,7 @@ impl CachedPackageInfo {
                                 format_extension_dep_spec(existing_range, existing_alias, false),
                                 format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_peer.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,

@@ -317,14 +317,6 @@ async fn migrate_and_install(
         }
     }
 
-    // Print warnings
-    if !json && !result.warnings.is_empty() {
-        eprintln!();
-        for w in &result.warnings {
-            install_ui::warn_untrusted(w);
-        }
-    }
-
     let registry_changes = if result.custom_registry_packages.is_empty() {
         Vec::new()
     } else {
@@ -346,8 +338,10 @@ async fn migrate_and_install(
     // missing-integrity bindings surface up-front. Read package.json once
     // here; both plans + the install-time warning logic want it.
     let pkg_json_path = cwd.join("package.json");
-    let pkg = lpm_workspace::read_package_json(&pkg_json_path)
+    let mut pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("failed to read package.json: {e}")))?;
+    lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(cwd, &mut pkg)
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     let standalone_root_pkg = workspace
         .is_none()
         .then(|| lpm_workspace::read_workspace_root_package(cwd).ok())
@@ -356,17 +350,67 @@ async fn migrate_and_install(
         .as_ref()
         .map(|ws| &ws.root_package)
         .or(standalone_root_pkg.as_ref());
+    let nested_workspaces_plan = super::migrate_workspace::plan_nested_yarn_workspaces(
+        result.source.kind,
+        result.source.version,
+        cwd,
+        workspace.as_ref(),
+    );
     let overrides_plan = super::migrate_overrides::build_plan_with_root(
         &pkg,
         workspace_root_pkg,
         workspace.as_ref(),
     )?;
-    let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
+    let mut patches_plan = super::migrate_patches::build_plan_with_workspace_and_extra_members(
+        &pkg,
+        cwd,
+        &result.lockfile,
+        workspace.as_ref(),
+        &nested_workspaces_plan.nested_members,
+    )?;
+    if dry_run {
+        if !patches_plan.pending_registry_integrities.is_empty() {
+            let count = patches_plan.pending_registry_integrities.len();
+            patches_plan.warnings.push(format!(
+                "{count} Yarn `patch:` entr{} will resolve tarball integrity from the registry during migration (skipped in --dry-run)",
+                if count == 1 { "y" } else { "ies" }
+            ));
+        }
+    } else {
+        super::migrate_patches::resolve_pending_yarn_integrities(&mut patches_plan, client, cwd)
+            .await?;
+    }
+    result
+        .warnings
+        .extend(patches_plan.warnings.iter().cloned());
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
     let package_extensions_plan =
         super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
     let linker_plan = super::migrate_linker::build_plan(&pkg, cwd);
+    let bun_platform_plan = super::migrate_workspace::plan_bun_platform_deps(
+        result.source.kind,
+        &result.lockfile,
+        &result.direct_pins,
+        cwd,
+        &pkg,
+        workspace.as_ref(),
+    );
+    result
+        .warnings
+        .extend(nested_workspaces_plan.warnings.iter().cloned());
+    result
+        .warnings
+        .extend(bun_platform_plan.warnings.iter().cloned());
+
+    // Render all migration warnings (parser, patch, workspace, and platform plans)
+    // together so no manifest adjustment goes unreported to humans.
+    if !json && !result.warnings.is_empty() {
+        eprintln!();
+        for w in &result.warnings {
+            install_ui::warn_untrusted(w);
+        }
+    }
     let workspace_member_pairs: Vec<(String, std::path::PathBuf)> = workspace
         .as_ref()
         .map(|ws| {
@@ -562,6 +606,20 @@ async fn migrate_and_install(
                     linker_plan.source_label.unwrap_or("pnpm config"),
                 );
             }
+            if nested_workspaces_plan.has_entries() {
+                eprintln!(
+                    "  {} Would flatten {} nested Yarn workspace glob(s) into package.json",
+                    "dry-run".cyan().bold(),
+                    nested_workspaces_plan.globs_to_add.len(),
+                );
+            }
+            if bun_platform_plan.has_entries() {
+                eprintln!(
+                    "  {} Would move platform-specific Bun dependencies to `optionalDependencies` in {} manifest(s)",
+                    "dry-run".cyan().bold(),
+                    bun_platform_plan.manifest_moves.len(),
+                );
+            }
             if turbo_plan.has_entries() {
                 let n = turbo_plan.task_count();
                 let files = turbo_plan.files_to_write.len();
@@ -590,12 +648,15 @@ async fn migrate_and_install(
         .filter(|_| !no_install)
         .into_iter()
         .flat_map(|workspace| &workspace.members)
-        .flat_map(|member| {
-            [
-                member.path.join(LOCKFILE_NAME),
-                member.path.join("lpm.lockb"),
-            ]
-        })
+        .map(|member| member.path.as_path())
+        .chain(
+            (!no_install)
+                .then_some(nested_workspaces_plan.nested_member_dirs.iter())
+                .into_iter()
+                .flatten()
+                .map(std::path::PathBuf::as_path),
+        )
+        .flat_map(|member_dir| [member_dir.join(LOCKFILE_NAME), member_dir.join("lpm.lockb")])
         .collect();
     let mut backup_paths =
         Vec::with_capacity(4 + patches_plan.to_apply.len() + member_lock_paths.len());
@@ -611,8 +672,15 @@ async fn migrate_and_install(
         || audit_config_plan.has_entries()
         || package_extensions_plan.has_entries()
         || linker_plan.has_entries()
+        || nested_workspaces_plan.has_entries()
     {
         backup_paths.push(&pkg_json_path);
+    }
+    for path in patches_plan.member_yarn_rewrites.keys() {
+        backup_paths.push(path.as_path());
+    }
+    for path in bun_platform_plan.manifest_paths() {
+        backup_paths.push(path);
     }
     for translation in &patches_plan.to_apply {
         if !translation.is_self_copy {
@@ -639,9 +707,29 @@ async fn migrate_and_install(
         }
 
         if let Err(e) = result.lockfile.write_all(&lockfile_path) {
+            lpm_migrate::remove_migrate_pins(cwd);
             render_migration_failure_with_rollback(&e, &mut migration_backup);
             return Err(lockfile_failure("failed to write lockfile", e));
         }
+
+        struct MigratePinsCleanupGuard<'a> {
+            cwd: &'a Path,
+            armed: bool,
+        }
+        impl Drop for MigratePinsCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    lpm_migrate::remove_migrate_pins(self.cwd);
+                }
+            }
+        }
+
+        if let Err(e) = lpm_migrate::write_migrate_pins(cwd, &result.direct_pins) {
+            lpm_migrate::remove_migrate_pins(cwd);
+            render_migration_failure_with_rollback(&e, &mut migration_backup);
+            return Err(e);
+        }
+        let mut migrate_pins_guard = MigratePinsCleanupGuard { cwd, armed: true };
 
         // Coalesce validated `pnpm.overrides`, `pnpm.patchedDependencies`, and
         // `pnpm.peerDependencyRules` updates into one atomic package.json write.
@@ -660,7 +748,9 @@ async fn migrate_and_install(
                 &audit_config_plan,
                 &package_extensions_plan,
                 &linker_plan,
-            ) {
+            )
+            .and_then(|()| apply_member_yarn_patch_rewrites(&patches_plan.member_yarn_rewrites))
+            {
                 render_migration_failure_with_rollback(&e, &mut migration_backup);
                 return Err(e);
             }
@@ -718,6 +808,26 @@ async fn migrate_and_install(
             }
         }
 
+        if nested_workspaces_plan.has_entries()
+            && let Err(e) = super::migrate_workspace::apply_nested_workspaces(
+                &pkg_json_path,
+                &nested_workspaces_plan,
+            )
+        {
+            lpm_migrate::remove_migrate_pins(cwd);
+            render_migration_failure_with_rollback(&e, &mut migration_backup);
+            return Err(e);
+        }
+
+        if bun_platform_plan.has_entries()
+            && let Err(e) =
+                super::migrate_workspace::apply_bun_platform_deps(&bun_platform_plan)
+        {
+            lpm_migrate::remove_migrate_pins(cwd);
+            render_migration_failure_with_rollback(&e, &mut migration_backup);
+            return Err(e);
+        }
+
         if turbo_plan.has_entries() {
             for write in &turbo_plan.files_to_write {
                 if let Err(e) =
@@ -741,6 +851,9 @@ async fn migrate_and_install(
         if !no_npmrc {
             configure_npmrc(cwd, json, &mut migration_backup)?;
         }
+        // All pre-install writes succeeded; hand off .lpm/migrate-pins.json so
+        // install (or a user retry under --no-install) can consume it.
+        migrate_pins_guard.armed = false;
 
         // Step N: Install (optional, default on)
         let mut locked_retention = None;
@@ -867,7 +980,7 @@ async fn migrate_and_install(
                                     .is_some_and(|versions| versions.contains(version))
                                 {
                                     kept += 1;
-                                } else if post.contains_key(name) {
+                                } else {
                                     changed += 1;
                                 }
                             }
@@ -1359,6 +1472,7 @@ fn run_rollback(cwd: &Path, force: bool, json: bool) -> Result<(), LpmError> {
     }
 
     let restored = backup::rollback_from_backups(&root, force)?.restored;
+    lpm_migrate::remove_migrate_pins(&root);
 
     if json {
         let output = serde_json::json!({
@@ -1571,6 +1685,51 @@ fn apply_package_json_translations(
     }
 
     lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+}
+
+fn apply_member_yarn_patch_rewrites(
+    member_rewrites: &std::collections::BTreeMap<
+        std::path::PathBuf,
+        Vec<super::migrate_patches::YarnPatchRewrite>,
+    >,
+) -> Result<(), LpmError> {
+    for (manifest_path, rewrites) in member_rewrites {
+        if rewrites.is_empty() {
+            continue;
+        }
+        let raw = lpm_common::read_text_file_capped(
+            manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(|e| {
+            lpm_migrate::bounded_read_error(
+                format_args!("package.json at {manifest_path:?} unreadable"),
+                e,
+            )
+        })?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))?;
+        for rewrite in rewrites {
+            if let Some(section_obj) = value
+                .as_object_mut()
+                .and_then(|root| root.get_mut(rewrite.section))
+                .and_then(|v| v.as_object_mut())
+                && section_obj.contains_key(&rewrite.key)
+            {
+                section_obj.insert(
+                    rewrite.key.clone(),
+                    serde_json::Value::String(rewrite.replacement_spec.clone()),
+                );
+            }
+        }
+        let mut output = serde_json::to_string_pretty(&value)
+            .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        lpm_common::write_file_atomic(manifest_path, output.as_bytes()).map_err(LpmError::Io)?;
+    }
+    Ok(())
 }
 
 fn apply_audit_config_into_value(
@@ -2043,6 +2202,20 @@ fn apply_patches_into_value(
                 };
                 patches_obj.insert(t.lpm_key.clone(), entry);
             }
+        }
+    }
+
+    for rewrite in &patches_plan.yarn_rewrites {
+        if let Some(section_obj) = value
+            .as_object_mut()
+            .and_then(|root| root.get_mut(rewrite.section))
+            .and_then(|v| v.as_object_mut())
+            && section_obj.contains_key(&rewrite.key)
+        {
+            section_obj.insert(
+                rewrite.key.clone(),
+                serde_json::Value::String(rewrite.replacement_spec.clone()),
+            );
         }
     }
 

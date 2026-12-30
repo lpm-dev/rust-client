@@ -50,6 +50,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) package: &'a lpm_workspace::PackageJson,
     pub(super) workspace_root_package: Option<&'a lpm_workspace::PackageJson>,
+    pub(super) workspace_root_dir: Option<&'a Path>,
     pub(super) lpm_overrides: &'a HashMap<String, String>,
     pub(super) overrides: &'a HashMap<String, String>,
     pub(super) resolutions: &'a HashMap<String, String>,
@@ -186,10 +187,46 @@ pub(super) fn importer_snapshot_for_current_manifest(
 /// importer snapshot of the manifest as it stands.
 struct CurrentImporterState {
     patches: HashMap<String, PatchedDependencyEntry>,
+    inherited_root_keys: HashSet<String>,
+    own_patches_fingerprint: Option<String>,
     allow_unused_patches: bool,
     patch_fingerprint: String,
     lockfile_patches: lpm_lockfile::LockfilePatches,
     importer_snapshot: lpm_lockfile::ImporterSnapshot,
+}
+
+pub(super) fn effective_patches_for_package(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    workspace_root_dir: Option<&Path>,
+) -> (HashMap<String, PatchedDependencyEntry>, HashSet<String>) {
+    let has_own_patches = package
+        .lpm
+        .as_ref()
+        .is_some_and(|l| !l.patched_dependencies.is_empty());
+    let has_root_patches = workspace_root
+        .and_then(|root| root.lpm.as_ref())
+        .is_some_and(|l| !l.patched_dependencies.is_empty());
+    if !has_own_patches && !has_root_patches {
+        return (HashMap::new(), HashSet::new());
+    }
+    let mut merged: HashMap<String, PatchedDependencyEntry> = HashMap::new();
+    let mut inherited = HashSet::new();
+    let is_different_dir = workspace_root_dir.is_some_and(|root| root != project_dir);
+    if is_different_dir && let Some(root_lpm) = workspace_root.and_then(|root| root.lpm.as_ref()) {
+        for (key, entry) in &root_lpm.patched_dependencies {
+            merged.insert(key.clone(), entry.clone());
+            inherited.insert(key.clone());
+        }
+    }
+    if let Some(own_lpm) = package.lpm.as_ref() {
+        for (key, entry) in &own_lpm.patched_dependencies {
+            merged.insert(key.clone(), entry.clone());
+            inherited.remove(key);
+        }
+    }
+    (merged, inherited)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +234,7 @@ fn current_importer_state(
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     workspace_root: Option<&lpm_workspace::PackageJson>,
+    workspace_root_dir: Option<&Path>,
     lpm_overrides: &HashMap<String, String>,
     overrides: &HashMap<String, String>,
     resolutions: &HashMap<String, String>,
@@ -206,15 +244,52 @@ fn current_importer_state(
     resolution_mode: Option<&str>,
     auto_install_peers: bool,
 ) -> Result<CurrentImporterState, LpmError> {
-    let patches: HashMap<String, PatchedDependencyEntry> = package
-        .lpm
-        .as_ref()
-        .map(|l| l.patched_dependencies.clone())
-        .unwrap_or_default();
+    let (patches, inherited_root_keys) =
+        effective_patches_for_package(project_dir, package, workspace_root, workspace_root_dir);
+    let own_patches_fingerprint = if inherited_root_keys.is_empty() {
+        None
+    } else {
+        package
+            .lpm
+            .as_ref()
+            .filter(|l| !l.patched_dependencies.is_empty())
+            .map(|l| patch_state::compute_fingerprint(&l.patched_dependencies))
+    };
+    if !inherited_root_keys.is_empty() {
+        workspace_lockfile::register_inherited_root_patches(inherited_root_keys.iter().cloned());
+    }
     let allow_unused_patches = resolve_allow_unused_patches(package, workspace_root);
     let patch_fingerprint = patch_state::compute_fingerprint(&patches);
     let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
-    let lockfile_patches = patch_state::lockfile_patches_from_manifest(project_dir, &patches)?;
+    let lockfile_patches = if patches.is_empty() {
+        lpm_lockfile::LockfilePatches::new()
+    } else if inherited_root_keys.is_empty() {
+        patch_state::lockfile_patches_from_manifest(project_dir, &patches)?
+    } else {
+        let root_dir = workspace_root_dir.unwrap_or(project_dir);
+        let mut out = lpm_lockfile::LockfilePatches::new();
+        let mut sorted: Vec<(&String, &PatchedDependencyEntry)> = patches.iter().collect();
+        sorted.sort_by_key(|(a, _)| *a);
+        for (key, entry) in sorted {
+            patch_engine::validate_patch_entry(key, entry)?;
+            let base = if inherited_root_keys.contains(key) {
+                root_dir
+            } else {
+                project_dir
+            };
+            let sha256 = crate::patch_fs::patch_artifact_sha256(base, &entry.path)?;
+            out.insert(
+                key.clone(),
+                lpm_lockfile::LockfilePatch {
+                    path: entry.path.clone(),
+                    sha256,
+                    original_integrity: entry.original_integrity.clone(),
+                    applied: std::collections::BTreeMap::new(),
+                },
+            );
+        }
+        out
+    };
     let mut importer_snapshot = importer_snapshot_for_current_manifest(
         package,
         lpm_overrides,
@@ -238,6 +313,8 @@ fn current_importer_state(
     importer_snapshot.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
     Ok(CurrentImporterState {
         patches,
+        inherited_root_keys,
+        own_patches_fingerprint,
         allow_unused_patches,
         patch_fingerprint,
         lockfile_patches,
@@ -323,6 +400,7 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         project_dir,
         package,
         workspace.map(|workspace| &workspace.root_package),
+        workspace.map(|workspace| workspace.root.as_path()),
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
         overrides.resolutions.as_ref(),
@@ -333,7 +411,21 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         auto_install_peers,
     )?
     .with_locked_root_providers(project_dir, Some(lockfile));
-    validate_lockfile_patch_records(lockfile_path, lockfile, &current.lockfile_patches)?;
+    let root_locked_patch_state = (!current.inherited_root_keys.is_empty())
+        .then(|| {
+            workspace_lockfile::existing_root_importer_patches(
+                workspace.map(|workspace| workspace.root.as_path()),
+            )
+        })
+        .flatten();
+    validate_lockfile_patch_records(
+        lockfile_path,
+        lockfile,
+        &current.lockfile_patches,
+        &current.inherited_root_keys,
+        root_locked_patch_state.as_ref().map(|(_, patches)| patches),
+        false,
+    )?;
     if force {
         return Err(frozen_force_refusal());
     }
@@ -341,7 +433,93 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         lpm_lockfile::verify_frozen_fixed_point_for_layout(lockfile, Some(false))
             .map_err(|e| LpmError::Lockfile(e.to_string()))?;
     }
-    validate_frozen_importer_snapshot(lockfile_path, lockfile, &current.importer_snapshot)
+    let root_locks_inherited = root_locks_inherited_patches(
+        workspace.map(|workspace| &workspace.root_package),
+        &current.inherited_root_keys,
+        &current.lockfile_patches,
+        root_locked_patch_state.as_ref(),
+    );
+    validate_frozen_importer_snapshot(
+        lockfile_path,
+        lockfile,
+        &current.importer_snapshot,
+        root_locks_inherited,
+        current.own_patches_fingerprint.as_deref(),
+        current.allow_unused_patches,
+    )
+}
+
+/// Workspace-level preflight cache for verifying legacy members that omit
+/// inherited root patches, computing root patch SHA-256 hashes at most once
+/// across all members and zero times on current-format lockfiles.
+pub(super) struct FrozenRootPatchPreflightCache {
+    root_dir: PathBuf,
+    root_locked: Option<(Option<String>, lpm_lockfile::LockfilePatches)>,
+    verified_keys: std::cell::OnceCell<Option<HashSet<String>>>,
+}
+
+impl FrozenRootPatchPreflightCache {
+    pub(super) fn from_lockfile(root_dir: &Path, lockfile: &lpm_lockfile::Lockfile) -> Self {
+        let root_locked = lockfile.importers.get(".").map(|root| {
+            let patches = if !root.patches.is_empty() {
+                root.patches.clone()
+            } else {
+                lockfile.patches.clone()
+            };
+            (root.patches_fingerprint.clone(), patches)
+        });
+        Self {
+            root_dir: root_dir.to_path_buf(),
+            root_locked,
+            verified_keys: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn root_locks_inherited_for_member(
+        &self,
+        workspace_root: &lpm_workspace::PackageJson,
+        member: &lpm_workspace::PackageJson,
+    ) -> bool {
+        let Some(root_patches) = workspace_root
+            .lpm
+            .as_ref()
+            .map(|l| &l.patched_dependencies)
+            .filter(|m| !m.is_empty())
+        else {
+            return false;
+        };
+        let verified = self.verified_keys.get_or_init(|| {
+            let (locked_fp, locked_patches) = self.root_locked.as_ref()?;
+            let expected_root_fp = patch_state::compute_fingerprint(root_patches);
+            if locked_fp.as_deref() != Some(expected_root_fp.as_str()) {
+                return None;
+            }
+            let mut keys = HashSet::with_capacity(root_patches.len());
+            for (k, entry) in root_patches {
+                let Some(locked_rec) = locked_patches.get(k) else {
+                    continue;
+                };
+                if locked_rec.path == entry.path
+                    && locked_rec.original_integrity == entry.original_integrity
+                    && crate::patch_fs::patch_artifact_sha256(&self.root_dir, &entry.path)
+                        .ok()
+                        .as_deref()
+                        == Some(locked_rec.sha256.as_str())
+                {
+                    keys.insert(k.clone());
+                }
+            }
+            Some(keys)
+        });
+        let Some(verified_keys) = verified.as_ref() else {
+            return false;
+        };
+        let own_patches = member.lpm.as_ref().map(|l| &l.patched_dependencies);
+        root_patches
+            .keys()
+            .filter(|k| own_patches.is_none_or(|own| !own.contains_key(*k)))
+            .all(|k| verified_keys.contains(k))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,6 +533,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     lockfile_scoped_peers: bool,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
+    root_patch_cache: Option<&FrozenRootPatchPreflightCache>,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
     let importer_dir = workspace
@@ -373,11 +552,39 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         project_dir: importer_dir.as_deref(),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
-    let patches: HashMap<String, PatchedDependencyEntry> = package
+    let has_own_patches = package
         .lpm
         .as_ref()
-        .map(|l| l.patched_dependencies.clone())
-        .unwrap_or_default();
+        .is_some_and(|l| !l.patched_dependencies.is_empty());
+    let has_root_patches = importer != "."
+        && !importer.is_empty()
+        && workspace_root
+            .lpm
+            .as_ref()
+            .is_some_and(|l| !l.patched_dependencies.is_empty());
+    let patches: HashMap<String, PatchedDependencyEntry> = if !has_own_patches && !has_root_patches
+    {
+        HashMap::new()
+    } else {
+        let mut merged = HashMap::new();
+        if has_root_patches && let Some(root_lpm) = workspace_root.lpm.as_ref() {
+            merged.extend(
+                root_lpm
+                    .patched_dependencies
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        if let Some(own_lpm) = package.lpm.as_ref() {
+            merged.extend(
+                own_lpm
+                    .patched_dependencies
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        merged
+    };
     let patch_fingerprint = patch_state::compute_fingerprint(&patches);
     let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
     let auto_install_peers = package
@@ -411,10 +618,74 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
     // Root-provider fingerprint is resolved per member from the projected lockfile later.
     current.workspace_root_peer_providers_fingerprint =
         locked.workspace_root_peer_providers_fingerprint.clone();
+    let own_patches_fingerprint = if has_root_patches {
+        package
+            .lpm
+            .as_ref()
+            .filter(|l| !l.patched_dependencies.is_empty())
+            .map(|l| patch_state::compute_fingerprint(&l.patched_dependencies))
+    } else {
+        None
+    };
     let tolerate_legacy_pre_scoped_peers = !lockfile_scoped_peers && !locked.scoped_peers;
-    if let Some(diff) =
-        first_importer_snapshot_diff_with_legacy(&current, locked, tolerate_legacy_pre_scoped_peers)
-    {
+    let needs_legacy_root_patch_check = has_root_patches
+        && locked.patches_fingerprint != current.patches_fingerprint
+        && locked.patches_fingerprint.as_deref() == own_patches_fingerprint.as_deref();
+    let root_locks_inherited = if needs_legacy_root_patch_check {
+        if let Some(cache) = root_patch_cache {
+            cache.root_locks_inherited_for_member(workspace_root, package)
+        } else {
+            let root_dir = workspace.map(|ws| ws.root.as_path());
+            let root_locked_state = workspace_lockfile::existing_root_importer_patches(root_dir);
+            let root_patches = workspace_root.lpm.as_ref().map(|l| &l.patched_dependencies);
+            let expected_root_fp = root_patches
+                .filter(|m| !m.is_empty())
+                .map(patch_state::compute_fingerprint);
+            let own_patches = package.lpm.as_ref().map(|l| &l.patched_dependencies);
+            root_locked_state
+                .as_ref()
+                .is_some_and(|(locked_fp, locked_patches)| {
+                    expected_root_fp.is_some()
+                        && locked_fp.as_deref() == expected_root_fp.as_deref()
+                        && root_patches.is_some_and(|rp| {
+                            rp.iter()
+                                .filter(|(k, _)| {
+                                    own_patches.is_none_or(|own| !own.contains_key(*k))
+                                })
+                                .all(|(k, entry)| {
+                                    locked_patches.get(k).is_some_and(|locked_rec| {
+                                        locked_rec.path == entry.path
+                                            && locked_rec.original_integrity
+                                                == entry.original_integrity
+                                            && root_dir.is_some_and(|dir| {
+                                                crate::patch_fs::patch_artifact_sha256(
+                                                    dir,
+                                                    &entry.path,
+                                                )
+                                                .ok()
+                                                .as_deref()
+                                                    == Some(locked_rec.sha256.as_str())
+                                            })
+                                    })
+                                })
+                        })
+                })
+        }
+    } else {
+        false
+    };
+    let effective_current = normalize_legacy_inherited_root_patch_snapshot(
+        &current,
+        locked,
+        root_locks_inherited,
+        own_patches_fingerprint.as_deref(),
+        allow_unused_patches,
+    );
+    if let Some(diff) = first_importer_snapshot_diff_with_legacy(
+        &effective_current,
+        locked,
+        tolerate_legacy_pre_scoped_peers,
+    ) {
         return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        {}",
             diff.kind,
@@ -510,6 +781,7 @@ pub(super) fn validate_install_lockfile_state(
         input.project_dir,
         input.package,
         input.workspace_root_package,
+        input.workspace_root_dir,
         input.lpm_overrides,
         input.overrides,
         input.resolutions,
@@ -636,13 +908,45 @@ pub(super) fn validate_install_lockfile_state(
     };
     let CurrentImporterState {
         patches: current_patches,
+        inherited_root_keys,
+        own_patches_fingerprint,
         allow_unused_patches,
         patch_fingerprint: current_patch_fingerprint,
         lockfile_patches: mut current_lockfile_patches,
         importer_snapshot: current_importer_snapshot,
     } = current.with_locked_root_providers(input.project_dir, lockfile_for_validation.as_deref());
+    let root_patch_state = if inherited_root_keys.is_empty() {
+        workspace_lockfile::RootImporterPatchState::Unavailable
+    } else {
+        workspace_lockfile::existing_root_importer_patch_state(input.workspace_root_dir)
+    };
+    let root_locked_patch_state = match &root_patch_state {
+        workspace_lockfile::RootImporterPatchState::Present(fp, patches) => {
+            Some((fp.clone(), patches.clone()))
+        }
+        workspace_lockfile::RootImporterPatchState::MissingRootImporter
+        | workspace_lockfile::RootImporterPatchState::Unavailable => None,
+    };
+    let allow_missing_root_importer = !input.frozen_lockfile_active
+        && matches!(
+            root_patch_state,
+            workspace_lockfile::RootImporterPatchState::MissingRootImporter
+        )
+        && lockfile_for_validation.as_ref().is_some_and(|lockfile| {
+            lockfile.importers.get(".").is_some_and(|locked| {
+                locked.patches_fingerprint != current_importer_snapshot.patches_fingerprint
+                    && locked.patches_fingerprint.as_deref() == own_patches_fingerprint.as_deref()
+            })
+        });
     if let Some(lockfile) = lockfile_for_validation.as_ref() {
-        validate_lockfile_patch_records(input.lockfile_path, lockfile, &current_lockfile_patches)?;
+        validate_lockfile_patch_records(
+            input.lockfile_path,
+            lockfile,
+            &current_lockfile_patches,
+            &inherited_root_keys,
+            root_locked_patch_state.as_ref().map(|(_, patches)| patches),
+            allow_missing_root_importer,
+        )?;
         for (selector, record) in &mut current_lockfile_patches {
             if record.original_integrity.is_none()
                 && let Some(locked) = lockfile.patches.get(selector)
@@ -667,10 +971,19 @@ pub(super) fn validate_install_lockfile_state(
             lpm_lockfile::verify_frozen_fixed_point_for_layout(lockfile, Some(false))
                 .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         }
+        let root_locks_inherited = root_locks_inherited_patches(
+            input.workspace_root_package,
+            &inherited_root_keys,
+            &current_lockfile_patches,
+            root_locked_patch_state.as_ref(),
+        );
         validate_frozen_importer_snapshot(
             input.lockfile_path,
             lockfile,
             &current_importer_snapshot,
+            root_locks_inherited,
+            own_patches_fingerprint.as_deref(),
+            allow_unused_patches,
         )?;
     }
 
@@ -730,10 +1043,61 @@ fn importer_overrides_match(
         && locked.pnpm_overrides == current.pnpm_overrides
 }
 
+fn root_locks_inherited_patches(
+    workspace_root_package: Option<&lpm_workspace::PackageJson>,
+    inherited_root_keys: &HashSet<String>,
+    current_lockfile_patches: &lpm_lockfile::LockfilePatches,
+    root_locked_patch_state: Option<&(Option<String>, lpm_lockfile::LockfilePatches)>,
+) -> bool {
+    if inherited_root_keys.is_empty() {
+        return false;
+    }
+    let expected_root_fp = workspace_root_package
+        .and_then(|root| root.lpm.as_ref())
+        .filter(|lpm| !lpm.patched_dependencies.is_empty())
+        .map(|lpm| patch_state::compute_fingerprint(&lpm.patched_dependencies));
+    root_locked_patch_state.is_some_and(|(root_fp, root_patches)| {
+        expected_root_fp.is_some()
+            && root_fp.as_deref() == expected_root_fp.as_deref()
+            && inherited_root_keys.iter().all(|selector| {
+                current_lockfile_patches.get(selector).is_some_and(|cur| {
+                    root_patches.get(selector).is_some_and(|locked| {
+                        cur.path == locked.path
+                            && cur.sha256 == locked.sha256
+                            && cur.original_integrity == locked.original_integrity
+                    })
+                })
+            })
+    })
+}
+
+fn normalize_legacy_inherited_root_patch_snapshot<'a>(
+    current: &'a lpm_lockfile::ImporterSnapshot,
+    locked: &lpm_lockfile::ImporterSnapshot,
+    has_inherited_root_patches: bool,
+    own_patches_fingerprint: Option<&str>,
+    allow_unused_patches: bool,
+) -> std::borrow::Cow<'a, lpm_lockfile::ImporterSnapshot> {
+    if has_inherited_root_patches
+        && locked.patches_fingerprint != current.patches_fingerprint
+        && locked.patches_fingerprint.as_deref() == own_patches_fingerprint
+    {
+        let mut adjusted = current.clone();
+        adjusted.patches_fingerprint = locked.patches_fingerprint.clone();
+        adjusted.allow_unused_patches =
+            (allow_unused_patches && adjusted.patches_fingerprint.is_some()).then_some(true);
+        return std::borrow::Cow::Owned(adjusted);
+    }
+    std::borrow::Cow::Borrowed(current)
+}
+
 fn validate_frozen_importer_snapshot(
     lockfile_path: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     current: &lpm_lockfile::ImporterSnapshot,
+    has_inherited_root_patches: bool,
+    own_patches_fingerprint: Option<&str>,
+    allow_unused_patches: bool,
 ) -> Result<(), LpmError> {
     if lockfile.metadata.lockfile_version < MIN_FROZEN_LOCKFILE_VERSION {
         return Err(LpmError::Lockfile(format!(
@@ -754,9 +1118,18 @@ fn validate_frozen_importer_snapshot(
     };
 
     let tolerate_legacy_pre_scoped_peers = !lockfile.metadata.scoped_peers && !locked.scoped_peers;
-    if let Some(diff) =
-        first_importer_snapshot_diff_with_legacy(current, locked, tolerate_legacy_pre_scoped_peers)
-    {
+    let effective_current = normalize_legacy_inherited_root_patch_snapshot(
+        current,
+        locked,
+        has_inherited_root_patches,
+        own_patches_fingerprint,
+        allow_unused_patches,
+    );
+    if let Some(diff) = first_importer_snapshot_diff_with_legacy(
+        &effective_current,
+        locked,
+        tolerate_legacy_pre_scoped_peers,
+    ) {
         return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        {}",
             diff.kind,
@@ -793,8 +1166,17 @@ fn validate_lockfile_patch_records(
     lockfile_path: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     current: &lpm_lockfile::LockfilePatches,
+    inherited_root_keys: &HashSet<String>,
+    root_locked_patches: Option<&lpm_lockfile::LockfilePatches>,
+    allow_missing_root_importer: bool,
 ) -> Result<(), LpmError> {
-    let Some(diff) = first_lockfile_patch_diff(current, &lockfile.patches) else {
+    let Some(diff) = first_lockfile_patch_diff(
+        current,
+        &lockfile.patches,
+        inherited_root_keys,
+        root_locked_patches,
+        allow_missing_root_importer,
+    ) else {
         return Ok(());
     };
     Err(LpmError::Lockfile(format!(
@@ -817,6 +1199,9 @@ struct LockfilePatchDiff {
 fn first_lockfile_patch_diff(
     current: &lpm_lockfile::LockfilePatches,
     locked: &lpm_lockfile::LockfilePatches,
+    inherited_root_keys: &HashSet<String>,
+    root_locked_patches: Option<&lpm_lockfile::LockfilePatches>,
+    allow_missing_root_importer: bool,
 ) -> Option<LockfilePatchDiff> {
     if current.len() == locked.len()
         && current
@@ -867,6 +1252,46 @@ fn first_lockfile_patch_diff(
                 }
             }
             (Some(current), None) => {
+                if inherited_root_keys.contains(selector) {
+                    if let Some(root_locked) =
+                        root_locked_patches.and_then(|patches| patches.get(selector))
+                    {
+                        if current.path != root_locked.path {
+                            return Some(LockfilePatchDiff {
+                                selector: selector.clone(),
+                                field: "path",
+                                current: current.path.clone(),
+                                lockfile: root_locked.path.clone(),
+                            });
+                        }
+                        if current.sha256 != root_locked.sha256 {
+                            return Some(LockfilePatchDiff {
+                                selector: selector.clone(),
+                                field: "sha256",
+                                current: current.sha256.clone(),
+                                lockfile: root_locked.sha256.clone(),
+                            });
+                        }
+                        if current.original_integrity != root_locked.original_integrity {
+                            return Some(LockfilePatchDiff {
+                                selector: selector.clone(),
+                                field: "original-integrity",
+                                current: current
+                                    .original_integrity
+                                    .clone()
+                                    .unwrap_or_else(|| "<absent>".to_string()),
+                                lockfile: root_locked
+                                    .original_integrity
+                                    .clone()
+                                    .unwrap_or_else(|| "<absent>".to_string()),
+                            });
+                        }
+                        continue;
+                    }
+                    if allow_missing_root_importer {
+                        continue;
+                    }
+                }
                 return Some(LockfilePatchDiff {
                     selector: selector.clone(),
                     field: "record",
@@ -1063,6 +1488,7 @@ mod tests {
             lockfile_path: &dir.join(lpm_lockfile::LOCKFILE_NAME),
             package: &pkg,
             workspace_root_package: None,
+            workspace_root_dir: None,
             lpm_overrides: &empty,
             overrides: &empty,
             resolutions: &empty,
@@ -1082,6 +1508,627 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = run_validation(dir.path(), false).unwrap();
         assert!(state.loaded_lockfile.is_none());
+    }
+
+    #[test]
+    fn workspace_member_inherits_root_patches_with_root_relative_paths_and_local_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(member_dir.join("patches")).unwrap();
+        std::fs::write(root_dir.join("patches/a@1.0.0.patch"), "--- a\n+++ b\n").unwrap();
+        std::fs::write(
+            root_dir.join("patches/b@1.0.0.patch"),
+            "--- root\n+++ root\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("patches/b@1.0.0.patch"),
+            "--- local\n+++ local\n",
+        )
+        .unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "lpm": {
+                    "patchedDependencies": {
+                        "a@1.0.0": { "path": "patches/a@1.0.0.patch", "originalIntegrity": "sha512-AAA" },
+                        "b@1.0.0": { "path": "patches/b@1.0.0.patch", "originalIntegrity": "sha512-ROOT" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "lpm": {
+                    "patchedDependencies": {
+                        "b@1.0.0": { "path": "patches/b@1.0.0.patch", "originalIntegrity": "sha512-LOCAL" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        let state = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &root_dir.join(lpm_lockfile::LOCKFILE_NAME),
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: false,
+            force: false,
+            json_output: true,
+        })
+        .unwrap();
+
+        assert!(state.current_patches.contains_key("a@1.0.0"));
+        assert_eq!(
+            state.current_patches["b@1.0.0"]
+                .original_integrity
+                .as_deref(),
+            Some("sha512-LOCAL"),
+            "member patch must win over workspace root patch on conflict"
+        );
+        assert!(state.current_lockfile_patches.contains_key("a@1.0.0"));
+        assert!(state.current_lockfile_patches.contains_key("b@1.0.0"));
+    }
+
+    #[test]
+    fn legacy_lockfile_without_member_inherited_root_patch_passes_frozen_and_mutable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(root_dir.join("patches/a@1.0.0.patch"), "--- a\n+++ b\n").unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "workspaces": ["packages/*"],
+                "lpm": {
+                    "allowUnusedPatches": true,
+                    "patchedDependencies": {
+                        "a@1.0.0": { "path": "patches/a@1.0.0.patch", "originalIntegrity": "sha512-AAA" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "version": "1.0.0"
+            }"#,
+        )
+        .unwrap();
+
+        let root_patches = &root_pkg.lpm.as_ref().unwrap().patched_dependencies;
+        let locked_root_patches =
+            patch_state::lockfile_patches_from_manifest(root_dir, root_patches).unwrap();
+        let root_fp = patch_state::compute_fingerprint(root_patches);
+        let mut root_lock = lpm_lockfile::Lockfile::new();
+        root_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                patches_fingerprint: Some(root_fp),
+                allow_unused_patches: Some(true),
+                patches: locked_root_patches,
+                ..Default::default()
+            },
+        );
+        root_lock
+            .write_to_file(&root_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let mut legacy_lock = lpm_lockfile::Lockfile::new();
+        legacy_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        let lockfile_path = member_dir.join(lpm_lockfile::LOCKFILE_NAME);
+        legacy_lock.write_to_file(&lockfile_path).unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        let mutable_state = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &lockfile_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: false,
+            force: false,
+            json_output: true,
+        })
+        .expect("mutable install must accept legacy member lockfile missing root patch record");
+        assert!(
+            mutable_state.importer_snapshot_changed,
+            "mutable install must upgrade legacy member snapshot with inherited root patch fingerprint"
+        );
+
+        validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &lockfile_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: true,
+            force: false,
+            json_output: true,
+        })
+        .expect("frozen install must accept legacy member lockfile missing root patch record");
+    }
+
+    #[test]
+    fn inherited_root_patch_with_invalid_key_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(root_dir.join("patches/bad.patch"), "--- a\n+++ b\n").unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "lpm": {
+                    "patchedDependencies": {
+                        "bad@@version": { "path": "patches/bad.patch" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson =
+            serde_json::from_str(r#"{"name": "app"}"#).unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        let err = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &root_dir.join(lpm_lockfile::LOCKFILE_NAME),
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: false,
+            force: false,
+            json_output: true,
+        })
+        .err()
+        .expect("invalid inherited root patch key must be rejected");
+        assert!(
+            err.to_string().contains("bad@@version"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn frozen_member_install_rejects_unlocked_or_tampered_root_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(root_dir.join("patches/a@1.0.0.patch"), "--- a\n+++ b\n").unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "workspaces": ["packages/*"],
+                "lpm": {
+                    "allowUnusedPatches": true,
+                    "patchedDependencies": {
+                        "a@1.0.0": { "path": "patches/a@1.0.0.patch", "originalIntegrity": "sha512-AAA" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "version": "1.0.0"
+            }"#,
+        )
+        .unwrap();
+
+        // Case 1: root lpm.lock has NO record for the newly added root patch.
+        let mut unlocked_root_lock = lpm_lockfile::Lockfile::new();
+        unlocked_root_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        unlocked_root_lock
+            .write_to_file(&root_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        member_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        let member_lock_path = member_dir.join(lpm_lockfile::LOCKFILE_NAME);
+        member_lock.write_to_file(&member_lock_path).unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        let err = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &member_lock_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: true,
+            force: false,
+            json_output: true,
+        })
+        .err()
+        .expect("frozen member install must reject unlocked root patch");
+        assert!(
+            err.to_string().contains("Patch lockfile mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Case 2: root lpm.lock locks original sha256, then the root .patch file is tampered.
+        let root_patches = &root_pkg.lpm.as_ref().unwrap().patched_dependencies;
+        let locked_root_patches =
+            patch_state::lockfile_patches_from_manifest(root_dir, root_patches).unwrap();
+        let root_fp = patch_state::compute_fingerprint(root_patches);
+        let mut locked_root_lock = lpm_lockfile::Lockfile::new();
+        locked_root_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                patches_fingerprint: Some(root_fp),
+                allow_unused_patches: Some(true),
+                patches: locked_root_patches,
+                ..Default::default()
+            },
+        );
+        locked_root_lock
+            .write_to_file(&root_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        // Tamper with the root patch file on disk.
+        std::fs::write(
+            root_dir.join("patches/a@1.0.0.patch"),
+            "--- a\n+++ tampered\n",
+        )
+        .unwrap();
+        let err = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &member_lock_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: true,
+            force: false,
+            json_output: true,
+        })
+        .err()
+        .expect("frozen member install must reject tampered root patch file");
+        assert!(
+            err.to_string().contains("sha256"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mutable_install_upgrades_legacy_member_only_lockfile_while_frozen_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(root_dir.join("patches/a@1.0.0.patch"), "--- a\n+++ b\n").unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "workspaces": ["packages/*"],
+                "lpm": {
+                    "allowUnusedPatches": true,
+                    "patchedDependencies": {
+                        "a@1.0.0": { "path": "patches/a@1.0.0.patch", "originalIntegrity": "sha512-AAA" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "version": "1.0.0"
+            }"#,
+        )
+        .unwrap();
+
+        // Legacy member-only workspace lockfile: has `packages/app` importer, NO `.` root importer.
+        let mut workspace_lock = lpm_lockfile::Lockfile::new();
+        workspace_lock.importers.insert(
+            "packages/app".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        workspace_lock
+            .write_to_file(&root_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let mut projected_member_lock = lpm_lockfile::Lockfile::new();
+        projected_member_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        let member_lock_path = member_dir.join(lpm_lockfile::LOCKFILE_NAME);
+        projected_member_lock
+            .write_to_file(&member_lock_path)
+            .unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+
+        for force in [false, true] {
+            let state = validate_install_lockfile_state(LockfileValidationInput {
+                project_dir: &member_dir,
+                lockfile_path: &member_lock_path,
+                package: &member_pkg,
+                workspace_root_package: Some(&root_pkg),
+                workspace_root_dir: Some(root_dir),
+                lpm_overrides: &empty,
+                overrides: &empty,
+                resolutions: &empty,
+                pnpm_overrides: &empty,
+                catalogs: &empty_catalogs,
+                package_extensions_fingerprint: None,
+                resolution_mode: None,
+                auto_install_peers: true,
+                frozen_lockfile_active: false,
+                force,
+                json_output: true,
+            })
+            .expect("mutable install must accept and upgrade legacy member-only lockfile");
+            assert!(
+                state.importer_snapshot_changed,
+                "mutable install must mark member snapshot changed so upgraded patch record is written"
+            );
+        }
+
+        let err = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &member_lock_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: true,
+            force: false,
+            json_output: true,
+        })
+        .err()
+        .expect("frozen install must still reject legacy member-only lockfile lacking root patch record");
+        assert!(
+            err.to_string().contains("Patch lockfile mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mutable_install_rejects_current_format_member_missing_checksum_even_without_root_importer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path();
+        let member_dir = root_dir.join("packages/app");
+        std::fs::create_dir_all(root_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(root_dir.join("patches/a@1.0.0.patch"), "--- a\n+++ b\n").unwrap();
+
+        let root_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "root",
+                "workspaces": ["packages/*"],
+                "lpm": {
+                    "allowUnusedPatches": true,
+                    "patchedDependencies": {
+                        "a@1.0.0": { "path": "patches/a@1.0.0.patch", "originalIntegrity": "sha512-AAA" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+            r#"{
+                "name": "app",
+                "version": "1.0.0"
+            }"#,
+        )
+        .unwrap();
+
+        let root_patches = &root_pkg.lpm.as_ref().unwrap().patched_dependencies;
+        let effective_fp = patch_state::compute_fingerprint(root_patches);
+
+        // Workspace lockfile lacks `.` root importer, while member already uses the
+        // current-format patches_fingerprint covering the inherited root patch,
+        // yet the checksum record was removed from member lockfile.patches and
+        // the patch file on disk was modified.
+        let mut workspace_lock = lpm_lockfile::Lockfile::new();
+        workspace_lock.importers.insert(
+            "packages/app".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                patches_fingerprint: Some(effective_fp.clone()),
+                allow_unused_patches: Some(true),
+                ..Default::default()
+            },
+        );
+        workspace_lock
+            .write_to_file(&root_dir.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let mut projected_member_lock = lpm_lockfile::Lockfile::new();
+        projected_member_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                patches_fingerprint: Some(effective_fp),
+                allow_unused_patches: Some(true),
+                ..Default::default()
+            },
+        );
+        let member_lock_path = member_dir.join(lpm_lockfile::LOCKFILE_NAME);
+        projected_member_lock
+            .write_to_file(&member_lock_path)
+            .unwrap();
+
+        std::fs::write(
+            root_dir.join("patches/a@1.0.0.patch"),
+            "--- a\n+++ tampered\n",
+        )
+        .unwrap();
+
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        for force in [false, true] {
+            let err = validate_install_lockfile_state(LockfileValidationInput {
+                project_dir: &member_dir,
+                lockfile_path: &member_lock_path,
+                package: &member_pkg,
+                workspace_root_package: Some(&root_pkg),
+                workspace_root_dir: Some(root_dir),
+                lpm_overrides: &empty,
+                overrides: &empty,
+                resolutions: &empty,
+                pnpm_overrides: &empty,
+                catalogs: &empty_catalogs,
+                package_extensions_fingerprint: None,
+                resolution_mode: None,
+                auto_install_peers: true,
+                frozen_lockfile_active: false,
+                force,
+                json_output: true,
+            })
+            .err()
+            .expect("current-format member missing patch checksum record must be rejected on mutable install");
+            assert!(
+                err.to_string().contains("Patch lockfile mismatch"),
+                "unexpected error (force={force}): {err}"
+            );
+        }
+
+        // Unreadable workspace lockfile must also fail closed even on a legacy member snapshot.
+        std::fs::write(
+            root_dir.join(lpm_lockfile::LOCKFILE_NAME),
+            "not valid toml = [[[",
+        )
+        .unwrap();
+        let mut legacy_member_lock = lpm_lockfile::Lockfile::new();
+        legacy_member_lock.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        legacy_member_lock.write_to_file(&member_lock_path).unwrap();
+        let err = validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: &member_dir,
+            lockfile_path: &member_lock_path,
+            package: &member_pkg,
+            workspace_root_package: Some(&root_pkg),
+            workspace_root_dir: Some(root_dir),
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: false,
+            force: false,
+            json_output: true,
+        })
+        .err()
+        .expect("unreadable root lockfile must not be treated as a readable missing-root-importer lockfile");
+        assert!(
+            err.to_string().contains("Patch lockfile mismatch"),
+            "unexpected error for corrupt root lockfile: {err}"
+        );
     }
 
     #[test]

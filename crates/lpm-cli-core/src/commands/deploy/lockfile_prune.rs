@@ -82,7 +82,7 @@ fn collect_allowed_pins<'a>(
 fn is_local_or_protocol_override_spec(spec: &str) -> bool {
     let trimmed = spec.trim();
     trimmed.starts_with("workspace:")
-        || trimmed.starts_with("file:")
+        || lpm_resolver::specifier::local_file_specifier_path(trimmed).is_some()
         || trimmed.starts_with("link:")
         || trimmed.starts_with("portal:")
         || trimmed.starts_with("catalog:")
@@ -201,7 +201,7 @@ fn expand_root_override_spec_classified(
             rel_path: rel.trim().to_string(),
         });
     }
-    if let Some(rel) = final_spec.strip_prefix("file:") {
+    if let Some(rel) = lpm_resolver::specifier::local_file_specifier_path(&final_spec) {
         return Ok(ExpandedRootOverride::Local {
             spec: final_spec.clone(),
             is_link: false,
@@ -1285,7 +1285,7 @@ fn populate_deploy_root_importer(
         .chain(pkg.optional_dependencies.values())
         .chain(pkg.peer_dependencies.values())
         .any(|spec| {
-            spec.starts_with("file:")
+            lpm_resolver::specifier::local_file_specifier_path(spec).is_some()
                 || spec.starts_with("link:")
                 || spec.starts_with("portal:")
                 || spec.starts_with("workspace:")
@@ -1717,7 +1717,7 @@ fn collect_registry_specs_from_deploy_manifests(
                     return Ok(None);
                 };
                 if spec.starts_with("workspace:")
-                    || spec.starts_with("file:")
+                    || lpm_resolver::specifier::local_file_specifier_path(spec).is_some()
                     || spec.starts_with("link:")
                     || spec.starts_with("portal:")
                 {

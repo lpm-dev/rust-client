@@ -3,7 +3,7 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy_for_edge};
+use super::version::{VersionPick, find_best_version_with_policy_for_direct_edge};
 
 #[inline]
 pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
@@ -382,13 +382,14 @@ pub(super) fn process_edge_with_preferred(
     let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
     let natural_pick = preferred.map_or_else(
         || {
-            let prefer_lowest = edge_prefers_lowest(edge, state);
-            find_best_version_with_policy_for_edge(
+            let is_direct = is_direct_manifest_edge(edge, state);
+            find_best_version_with_policy_for_direct_edge(
                 &edge.canonical,
+                &edge.local_name,
                 info,
                 &edge.range,
                 &state.policy,
-                prefer_lowest,
+                is_direct,
             )
         },
         VersionPick::Picked,
@@ -759,13 +760,14 @@ fn process_edge_inner(
     let (target_version, override_selected, override_hit, from_local_override) = match selected {
         Some(selection) => selection,
         None => {
-            let prefer_lowest = edge_prefers_lowest(edge, state);
-            let version = match find_best_version_with_policy_for_edge(
+            let is_direct = is_direct_manifest_edge(edge, state);
+            let version = match find_best_version_with_policy_for_direct_edge(
                 &edge.canonical,
+                &edge.local_name,
                 info,
                 &edge.range,
                 &state.policy,
-                prefer_lowest,
+                is_direct,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {

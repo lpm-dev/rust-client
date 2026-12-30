@@ -1065,6 +1065,289 @@ fn find_best_version_lowest_direct_respects_release_age_and_skips_blocked_lowest
     );
 }
 
+#[test]
+fn find_best_version_dist_tag_keeps_locked_version_only_for_direct_pin_when_enforced() {
+    let info = runtime_packument(serde_json::json!({
+        "latest": "2.0.0",
+        "next": "2.0.0",
+        "legacy": "1.0.0"
+    }));
+
+    let canonical = CanonicalKey::npm("runtime");
+    let mut shared_map = crate::PreferredVersionMap::default();
+    shared_map.insert(canonical.clone(), vec![NpmVersion::parse("1.5.0").unwrap()]);
+    let shared = Arc::new(crate::PreferredVersionSet::new(shared_map));
+
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert("runtime".to_string(), NpmVersion::parse("1.5.0").unwrap());
+    let direct = Arc::new(crate::DirectPinSet::new(direct_map));
+
+    let latest = NpmRange::parse("latest").unwrap();
+    let next = NpmRange::parse_registry_spec("next").unwrap();
+    let union_range = NpmRange::parse_registry_spec(">=2.0.0 || legacy").unwrap();
+
+    // Shared preferred_versions alone must NEVER hijack dist-tags even when locked versions are enforced.
+    let shared_only_enforced = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&shared))
+        .with_enforced_locked_versions(true);
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical,
+            &info,
+            &latest,
+            &shared_only_enforced,
+            true,
+        ))
+        .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical,
+            &info,
+            &next,
+            &shared_only_enforced,
+            true,
+        ))
+        .to_string(),
+        "2.0.0"
+    );
+
+    // Without enforced locked versions (e.g. --update), dist-tag resolves to newest tag target.
+    let relaxed = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&shared))
+        .with_direct_preferred_versions(Arc::clone(&direct));
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &latest, &relaxed, true,
+        ))
+        .to_string(),
+        "2.0.0"
+    );
+
+    // With explicit direct pin and enforced locked versions, pure dist-tags keep 1.5.0 for direct edges...
+    let enforced = ResolverPolicy::default()
+        .with_preferred_versions(shared)
+        .with_direct_preferred_versions(direct)
+        .with_enforced_locked_versions(true);
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &latest, &enforced, true,
+        ))
+        .to_string(),
+        "1.5.0"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &next, &enforced, true,
+        ))
+        .to_string(),
+        "1.5.0"
+    );
+    // ...but NEVER hijack semver-or-tag union ranges (`>=2.0.0 || legacy`) or non-direct edges.
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical,
+            &info,
+            &union_range,
+            &enforced,
+            true,
+        ))
+        .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &canonical, &info, &latest, &enforced, false,
+        ))
+        .to_string(),
+        "2.0.0"
+    );
+}
+
+#[test]
+fn find_best_version_prefers_direct_pin_over_higher_shared_locked_version_and_preserves_aliases() {
+    let info = mk_info(
+        &["4.17.21", "4.17.20", "3.10.1", "2.1.3", "2.1.2", "2.1.1"],
+        &[],
+    );
+    let canonical = CanonicalKey::npm("lodash");
+    let mut shared_map = crate::PreferredVersionMap::default();
+    shared_map.insert(
+        canonical.clone(),
+        vec![
+            NpmVersion::parse("4.17.21").unwrap(),
+            NpmVersion::parse("4.17.20").unwrap(),
+            NpmVersion::parse("3.10.1").unwrap(),
+        ],
+    );
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert("lodash".to_string(), NpmVersion::parse("4.17.20").unwrap());
+    direct_map.insert(
+        "lodash-v3".to_string(),
+        NpmVersion::parse("3.10.1").unwrap(),
+    );
+
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(shared_map)))
+        .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct_map)))
+        .with_enforced_locked_versions(true);
+
+    let v4_range = NpmRange::parse("^4.17.0").unwrap();
+    let v3_range = NpmRange::parse("^3.10.0").unwrap();
+    assert_eq!(
+        picked(
+            super::version::find_best_version_with_policy_for_direct_edge(
+                &canonical, "lodash", &info, &v4_range, &policy, true,
+            )
+        )
+        .to_string(),
+        "4.17.20"
+    );
+    assert_eq!(
+        picked(
+            super::version::find_best_version_with_policy_for_direct_edge(
+                &canonical,
+                "lodash-v3",
+                &info,
+                &v3_range,
+                &policy,
+                true,
+            )
+        )
+        .to_string(),
+        "3.10.1"
+    );
+    assert_eq!(
+        picked(
+            super::version::find_best_version_with_policy_for_direct_edge(
+                &canonical, "lodash", &info, &v4_range, &policy, false,
+            )
+        )
+        .to_string(),
+        "4.17.21"
+    );
+}
+
+#[test]
+fn range_resolves_against_uses_edge_local_name_for_aliased_direct_pin() {
+    let info = mk_info(&["4.17.20", "3.10.0"], &[]);
+    let canonical = CanonicalKey::npm("lodash");
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert("lodash".to_string(), NpmVersion::parse("4.17.20").unwrap());
+    direct_map.insert(
+        "lodash-v3".to_string(),
+        NpmVersion::parse("3.10.1").unwrap(),
+    );
+    let policy = ResolverPolicy::default()
+        .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct_map)))
+        .with_enforced_locked_versions(true);
+    let edge = super::types::Edge {
+        parent: 0,
+        local_name: "lodash-v3".to_string(),
+        canonical,
+        range: NpmRange::parse("^3.10.0").unwrap(),
+        behavior: super::types::DepBehavior::default(),
+    };
+
+    assert!(
+        !super::manifest::range_resolves_against(&info, &edge, &policy, true),
+        "missing aliased direct pin 3.10.1 must force manifest revalidation instead of downgrading to 3.10.0"
+    );
+    assert!(
+        super::manifest::range_resolves_against(&info, &edge, &policy, false),
+        "non-direct edge must not apply direct pin"
+    );
+}
+
+#[test]
+fn adjust_root_worker_specs_preserves_distinct_direct_pins_for_shared_target_and_range() {
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert("lodash".to_string(), NpmVersion::parse("4.17.20").unwrap());
+    direct_map.insert(
+        "lodash-other".to_string(),
+        NpmVersion::parse("4.17.21").unwrap(),
+    );
+    let policy = ResolverPolicy::default()
+        .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct_map)))
+        .with_enforced_locked_versions(true);
+    let root_deps = HashMap::from([
+        ("lodash".to_string(), "^4.17.0".to_string()),
+        ("lodash-other".to_string(), "npm:lodash@^4.17.0".to_string()),
+    ]);
+    let mut specs = vec![("lodash".to_string(), "^4.17.0".to_string())];
+
+    super::fused::adjust_root_worker_specs_for_preferred_versions(&mut specs, &root_deps, &policy);
+
+    assert!(
+        specs.contains(&("lodash".to_string(), "4.17.20".to_string())),
+        "specs must include direct pin 4.17.20: {specs:?}"
+    );
+    assert!(
+        specs.contains(&("lodash".to_string(), "4.17.21".to_string())),
+        "specs must also include aliased direct pin 4.17.21: {specs:?}"
+    );
+}
+
+#[test]
+fn adjust_root_worker_specs_preserves_range_when_sibling_alias_is_unpinned() {
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert(
+        "foo-pinned".to_string(),
+        NpmVersion::parse("1.5.0").unwrap(),
+    );
+    let policy = ResolverPolicy::default()
+        .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct_map)))
+        .with_enforced_locked_versions(true);
+    let root_deps = HashMap::from([
+        ("foo-pinned".to_string(), "npm:foo@latest".to_string()),
+        ("foo-unpinned".to_string(), "npm:foo@latest".to_string()),
+    ]);
+    let mut specs = vec![("foo".to_string(), "latest".to_string())];
+
+    super::fused::adjust_root_worker_specs_for_preferred_versions(&mut specs, &root_deps, &policy);
+
+    assert!(
+        specs.contains(&("foo".to_string(), "latest".to_string())),
+        "unpinned alias sharing `(foo, latest)` must preserve original `latest` spec: {specs:?}"
+    );
+    assert!(
+        specs.contains(&("foo".to_string(), "1.5.0".to_string())),
+        "pinned alias must still append its exact direct pin `1.5.0`: {specs:?}"
+    );
+}
+
+#[test]
+fn adjust_root_worker_specs_falls_back_to_preferred_when_unpinned_sibling_has_no_matching_direct_pin()
+ {
+    let mut direct_map = crate::DirectPinMap::default();
+    direct_map.insert(
+        "foo-stale-pin".to_string(),
+        NpmVersion::parse("1.0.0").unwrap(),
+    );
+    let mut preferred_map = crate::PreferredVersionMap::new();
+    preferred_map.insert(
+        CanonicalKey::from_dep_name("foo"),
+        vec![NpmVersion::parse("2.3.4").unwrap()],
+    );
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred_map)))
+        .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct_map)));
+    let root_deps = HashMap::from([
+        ("foo-stale-pin".to_string(), "npm:foo@^2.0.0".to_string()),
+        ("foo-unpinned".to_string(), "npm:foo@^2.0.0".to_string()),
+    ]);
+    let mut specs = vec![("foo".to_string(), "^2.0.0".to_string())];
+
+    super::fused::adjust_root_worker_specs_for_preferred_versions(&mut specs, &root_deps, &policy);
+
+    assert_eq!(
+        specs,
+        vec![("foo".to_string(), "2.3.4".to_string())],
+        "when has_unpinned has no matching direct pin, fallback to preferred_versions_for must still apply"
+    );
+}
+
 struct CountingTreeProvider {
     manifests: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     cached: Mutex<AHashSet<CanonicalKey>>,

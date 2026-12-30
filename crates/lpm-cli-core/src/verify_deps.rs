@@ -466,22 +466,11 @@ fn check_omit_install_state(
                 return Some((false, omit_policy));
             }
         }
-        let declared_patches = pkg
-            .lpm
-            .as_ref()
-            .map(|lpm| &lpm.patched_dependencies)
-            .filter(|patches| !patches.is_empty());
-        let patches_ok = match declared_patches {
-            Some(patches) => {
-                let current_fp = crate::install_state::patched_dependencies_fingerprint_for_map(
-                    project_dir,
-                    patches,
-                );
-                state.patch_fingerprint.is_some() && state.patch_fingerprint == current_fp
-            }
-            None => state.patch_fingerprint.is_none(),
-        };
-        if !patches_ok {
+        if !crate::install_state::effective_patched_dependencies_match(
+            project_dir,
+            pkg_content,
+            state.patch_fingerprint.as_deref(),
+        ) {
             return Some((false, omit_policy));
         }
         let lock_owned;

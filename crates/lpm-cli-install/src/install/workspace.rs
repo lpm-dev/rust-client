@@ -902,8 +902,7 @@ impl DeclaredNames {
         let mut names: HashMap<String, DeclaredName> = effective
             .into_iter()
             .map(|(name, spec)| {
-                let local_dir = spec
-                    .strip_prefix("file:")
+                let local_dir = lpm_resolver::specifier::local_file_specifier_path(spec)
                     .or_else(|| spec.strip_prefix("link:"))
                     .or_else(|| lpm_workspace::workspace_relative_path(spec))
                     .map(|path| canonicalize(&project_dir.join(path)));
@@ -2570,8 +2569,7 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
     let mut local_path_deps = deps
         .iter()
         .filter_map(|(local_name, raw)| {
-            let path = raw
-                .strip_prefix("file:")
+            let path = lpm_resolver::specifier::local_file_specifier_path(raw)
                 .or_else(|| raw.strip_prefix("link:"))
                 .or_else(|| lpm_workspace::workspace_relative_path(raw))?;
             Some((local_name, raw, path))
@@ -2603,7 +2601,7 @@ pub(super) fn pre_extract_file_link_workspace_members_with(
         // Only `file:` deps that target a directory participate in
         // (file: tarballs are content-integrity-locked, never workspace
         // members). `link:` always targets a directory.
-        if raw.starts_with("file:") {
+        if lpm_resolver::specifier::local_file_specifier_path(raw).is_some() {
             let Ok(meta) = std::fs::metadata(&realpath) else {
                 continue;
             };

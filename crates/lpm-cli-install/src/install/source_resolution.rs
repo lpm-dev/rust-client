@@ -1382,19 +1382,20 @@ pub(super) fn copies_missing_member_edges(
                     .is_ok()
                 })
             }
-            DepKind::FileDir | DepKind::Link => spec
-                .raw_spec
-                .strip_prefix("file:")
-                .or_else(|| spec.raw_spec.strip_prefix("link:"))
-                .or_else(|| lpm_workspace::workspace_relative_path(&spec.raw_spec))
-                .and_then(|path| {
-                    crate::workspace_discovery_cache::canonicalize_cached(&folder.join(path)).ok()
-                })
-                .is_some_and(|target| {
-                    index
-                        .by_canonical_path
-                        .contains_key(&canonical_workspace_path_key(&target))
-                }),
+            DepKind::FileDir | DepKind::Link => {
+                lpm_resolver::specifier::local_file_specifier_path(&spec.raw_spec)
+                    .or_else(|| spec.raw_spec.strip_prefix("link:"))
+                    .or_else(|| lpm_workspace::workspace_relative_path(&spec.raw_spec))
+                    .and_then(|path| {
+                        crate::workspace_discovery_cache::canonicalize_cached(&folder.join(path))
+                            .ok()
+                    })
+                    .is_some_and(|target| {
+                        index
+                            .by_canonical_path
+                            .contains_key(&canonical_workspace_path_key(&target))
+                    })
+            }
             DepKind::Registry | DepKind::Git => false,
         };
         if specs
@@ -1885,7 +1886,8 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 | lpm_resolver::SpecifierParseError::HostShorthandInvalidShape(_)
                 | lpm_resolver::SpecifierParseError::JsrMissingScope
                 | lpm_resolver::SpecifierParseError::InvalidJsrPackageName { .. }
-                | lpm_resolver::SpecifierParseError::JsrMissingPackageName { .. }),
+                | lpm_resolver::SpecifierParseError::JsrMissingPackageName { .. }
+                | lpm_resolver::SpecifierParseError::UnsupportedTildePath(_)),
             ) => {
                 return Err(LpmError::PackageJson(format!(
                     "dep '{local_name}' in package.json has invalid spec '{}': {}",
@@ -4867,7 +4869,9 @@ fn recurse_local_source_deps_with_index(
             DepKind::FileDir | DepKind::Link => {
                 let link = matches!(spec.kind, DepKind::Link);
                 let is_workspace_rel = lpm_workspace::workspace_relative_path(&spec.raw_spec);
-                let path_str = if let Some(p) = spec.raw_spec.strip_prefix("file:") {
+                let path_str = if let Some(p) =
+                    lpm_resolver::specifier::local_file_specifier_path(&spec.raw_spec)
+                {
                     p
                 } else if let Some(p) = spec.raw_spec.strip_prefix("link:") {
                     p

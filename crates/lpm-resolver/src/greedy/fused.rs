@@ -3162,7 +3162,7 @@ fn adjust_worker_specs_for_preferred_versions(
     }
     for (name, range) in specs.iter_mut() {
         let canonical = CanonicalKey::from_dep_name(name);
-        let Some(preferred) = policy.preferred_versions_for(&canonical) else {
+        let Some(shared) = policy.preferred_versions_for(&canonical) else {
             continue;
         };
         if policy.release_age_applies_to_package(&canonical)
@@ -3170,16 +3170,109 @@ fn adjust_worker_specs_for_preferred_versions(
         {
             continue;
         }
-        let Ok(parsed) = NpmRange::parse(range) else {
+        let Ok(parsed) = NpmRange::parse_registry_spec(range) else {
             continue;
         };
         if parsed.exact_version().is_some() || parsed.dist_tag().is_some() {
             continue;
         }
-        if let Some(version) = preferred.iter().find(|v| parsed.satisfies(v)) {
+        if let Some(version) = shared.iter().find(|v| parsed.satisfies(v)) {
             *range = version.to_string();
         }
     }
+    let mut seen = AHashSet::with_capacity(specs.len());
+    specs.retain(|spec| seen.insert(spec.clone()));
+}
+
+pub(super) fn adjust_root_worker_specs_for_preferred_versions(
+    specs: &mut Vec<(String, String)>,
+    root_deps: &HashMap<String, String>,
+    policy: &ResolverPolicy,
+) {
+    if !policy.has_preferred_versions() {
+        return;
+    }
+    if policy.direct_preferred_versions_fingerprint().is_none() {
+        adjust_worker_specs_for_preferred_versions(specs, policy);
+        return;
+    }
+    struct SpecDirectPins<'a> {
+        pins: Vec<&'a NpmVersion>,
+        has_unpinned: bool,
+    }
+    let mut direct_by_spec: HashMap<(String, String), SpecDirectPins<'_>> = HashMap::new();
+    for (local_name, raw_range) in root_deps {
+        let key = match crate::ranges::parse_npm_alias(raw_range) {
+            Some(alias) => (alias.target, alias.range),
+            None => (local_name.clone(), raw_range.clone()),
+        };
+        let entry = direct_by_spec.entry(key).or_insert_with(|| SpecDirectPins {
+            pins: Vec::new(),
+            has_unpinned: false,
+        });
+        if let Some(pin) = policy.direct_pin_for(local_name) {
+            if !entry.pins.contains(&pin) {
+                entry.pins.push(pin);
+            }
+        } else {
+            entry.has_unpinned = true;
+        }
+    }
+    let mut extra_specs: Vec<(String, String)> = Vec::new();
+    for (name, range) in specs.iter_mut() {
+        let canonical = CanonicalKey::from_dep_name(name);
+        if policy.release_age_applies_to_package(&canonical)
+            || policy.trust_policy_applies_to_package(&canonical)
+        {
+            continue;
+        }
+        let Ok(parsed) = NpmRange::parse_registry_spec(range) else {
+            continue;
+        };
+        if parsed.exact_version().is_some() {
+            continue;
+        }
+        let is_pure_tag = super::version::is_pure_dist_tag(&parsed);
+        if let Some(entry) = direct_by_spec.get(&(name.clone(), range.clone()))
+            && !entry.pins.is_empty()
+        {
+            let mut matched = entry.pins.iter().copied().filter(|pin| {
+                if is_pure_tag {
+                    policy.enforces_locked_versions()
+                } else {
+                    parsed.satisfies(pin)
+                }
+            });
+            if entry.has_unpinned {
+                // Keep the original range/dist-tag intact for the unpinned alias
+                // and append every matched direct pin separately. Only skip the
+                // shared preferred-version fallback when at least one direct pin
+                // actually matched this spec.
+                let mut any_matched = false;
+                for pin in matched {
+                    extra_specs.push((name.clone(), pin.to_string()));
+                    any_matched = true;
+                }
+                if any_matched {
+                    continue;
+                }
+            } else if let Some(first) = matched.next() {
+                *range = first.to_string();
+                for extra in matched {
+                    extra_specs.push((name.clone(), extra.to_string()));
+                }
+                continue;
+            }
+        }
+        if parsed.dist_tag().is_none()
+            && let Some(version) = policy
+                .preferred_versions_for(&canonical)
+                .and_then(|list| list.iter().find(|v| parsed.satisfies(v)))
+        {
+            *range = version.to_string();
+        }
+    }
+    specs.extend(extra_specs);
     let mut seen = AHashSet::with_capacity(specs.len());
     specs.retain(|spec| seen.insert(spec.clone()));
 }
@@ -4017,7 +4110,7 @@ pub(super) async fn resolve_fused_pass(
                             }))
                 })
                 .collect();
-        adjust_worker_specs_for_preferred_versions(&mut specs, &policy);
+        adjust_root_worker_specs_for_preferred_versions(&mut specs, &state.root_deps, &policy);
         specs
     } else {
         Vec::new()
@@ -4186,25 +4279,40 @@ pub(super) async fn resolve_fused_pass(
                     && state
                         .overrides
                         .may_match_package(&edge.canonical.to_string());
+                let is_direct_edge = super::edge::is_direct_manifest_edge(&edge, &state);
                 let prefer_lowest_edge = super::edge::edge_prefers_lowest(&edge, &state)
                     && edge.range.dist_tag().is_none();
-                let preferred_candidate =
-                    if policy.has_preferred_versions() && edge.range.dist_tag().is_none() {
+                let preferred_candidate = if policy.has_preferred_versions() {
+                    let direct_pick = is_direct_edge
+                        .then(|| policy.direct_pin_for(&edge.local_name))
+                        .flatten()
+                        .filter(|v| {
+                            (if super::version::is_pure_dist_tag(&edge.range) {
+                                policy.enforces_locked_versions()
+                            } else {
+                                edge.range.satisfies(v)
+                            }) && !info_arc.is_version_refused(v)
+                        });
+                    direct_pick.or_else(|| {
+                        if edge.range.dist_tag().is_some() {
+                            return None;
+                        }
+                        let is_usable = |v: &&NpmVersion| {
+                            edge.range.satisfies(v) && !info_arc.is_version_refused(v)
+                        };
                         policy
                             .preferred_versions_for(&edge.canonical)
                             .and_then(|list| {
-                                let is_usable = |v: &&NpmVersion| {
-                                    edge.range.satisfies(v) && !info_arc.is_version_refused(v)
-                                };
                                 if prefer_lowest_edge {
                                     list.iter().rev().find(is_usable)
                                 } else {
                                     list.iter().find(is_usable)
                                 }
                             })
-                    } else {
-                        None
-                    };
+                    })
+                } else {
+                    None
+                };
                 let preferred_locked_edge = preferred_candidate.is_some();
                 let preferred_locked_covered = preferred_candidate.is_some_and(|candidate| {
                     info_arc.contains_version(candidate)
@@ -4537,11 +4645,23 @@ pub(super) async fn resolve_fused_pass(
             let canonical = edge.canonical.clone();
             let overrides_match = !state.overrides.is_empty()
                 && state.overrides.may_match_package(&canonical.to_string());
+            let is_direct_edge = super::edge::is_direct_manifest_edge(&edge, &state);
             let prefer_lowest_edge =
                 super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
+            let direct_pin_candidate = is_direct_edge
+                .then(|| policy.direct_pin_for(&edge.local_name))
+                .flatten()
+                .filter(|version| {
+                    if super::version::is_pure_dist_tag(&edge.range) {
+                        policy.enforces_locked_versions()
+                    } else {
+                        edge.range.satisfies(version)
+                    }
+                });
             let preferred_locked_edge = policy.has_preferred_versions()
-                && edge.range.dist_tag().is_none()
-                && policy.preferred_versions_for(&canonical).is_some();
+                && (direct_pin_candidate.is_some()
+                    || (edge.range.dist_tag().is_none()
+                        && policy.preferred_versions_for(&canonical).is_some()));
             let preferred_locked_exact = (!overrides_match
                 && preferred_locked_edge
                 && edge.range.exact_version().is_none()
@@ -4555,17 +4675,21 @@ pub(super) async fn resolve_fused_pass(
                         )
                 ))
             .then(|| {
-                policy
-                    .preferred_versions_for(&canonical)
-                    .and_then(|preferred| {
-                        let is_usable = |version: &&NpmVersion| edge.range.satisfies(version);
-                        let picked = if prefer_lowest_edge {
-                            preferred.iter().rev().find(is_usable)
-                        } else {
-                            preferred.iter().find(is_usable)
-                        };
-                        picked.map(ToString::to_string)
-                    })
+                direct_pin_candidate.map(ToString::to_string).or_else(|| {
+                    if edge.range.dist_tag().is_some() {
+                        return None;
+                    }
+                    policy
+                        .preferred_versions_for(&canonical)
+                        .and_then(|preferred| {
+                            let picked = if prefer_lowest_edge {
+                                preferred.iter().rev().find(|v| edge.range.satisfies(v))
+                            } else {
+                                preferred.iter().find(|v| edge.range.satisfies(v))
+                            };
+                            picked.map(ToString::to_string)
+                        })
+                })
             })
             .flatten();
             let exact_is_preferred_only = preferred_locked_exact.is_some();
@@ -5878,6 +6002,25 @@ mod range_aware_worker_batch_tests {
                 ("shared".to_string(), "legacy".to_string()),
                 ("shared".to_string(), "1.1.0".to_string()),
                 ("other".to_string(), "^1.0.0".to_string()),
+            ]
+        );
+
+        // Transitive parked-edge worker spec adjustment must ignore direct pins.
+        let mut direct = crate::DirectPinMap::new();
+        direct.insert("shared".to_string(), NpmVersion::parse("1.1.0").unwrap());
+        let direct_policy = policy
+            .with_direct_preferred_versions(Arc::new(crate::DirectPinSet::new(direct)))
+            .with_enforced_locked_versions(true);
+        let mut transitive_specs = vec![
+            ("shared".to_string(), "^1.0.0".to_string()),
+            ("shared".to_string(), "legacy".to_string()),
+        ];
+        adjust_worker_specs_for_preferred_versions(&mut transitive_specs, &direct_policy);
+        assert_eq!(
+            transitive_specs,
+            vec![
+                ("shared".to_string(), "1.2.3".to_string()),
+                ("shared".to_string(), "legacy".to_string()),
             ]
         );
     }

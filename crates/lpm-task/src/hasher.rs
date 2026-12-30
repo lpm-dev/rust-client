@@ -1599,7 +1599,13 @@ fn local_dependency_names_from_package_json_str(content: &str) -> Vec<String> {
             let Some(spec) = spec.as_str() else {
                 continue;
             };
-            if !spec.starts_with("file:") && !spec.starts_with("link:") {
+            let trimmed = spec.trim();
+            if !trimmed.starts_with("file:")
+                && !trimmed.starts_with("link:")
+                && !trimmed.starts_with("./")
+                && !trimmed.starts_with("../")
+                && !trimmed.starts_with('/')
+            {
                 continue;
             }
             if is_safe_node_modules_dep_name(name) {
@@ -6848,5 +6854,25 @@ mod tests {
         )
         .unwrap();
         assert_ne!(fsnap1.key, fsnap2.key);
+    }
+
+    #[test]
+    fn local_dependency_names_include_bare_local_path_specifiers() {
+        let pkg = r#"{
+            "name": "app",
+            "dependencies": {
+                "explicit": "file:../explicit",
+                "linked": "link:../linked",
+                "bare-cur": "./local",
+                "bare-parent": "../olocal",
+                "bare-abs": "/opt/pkg",
+                "registry": "^1.0.0"
+            }
+        }"#;
+        let names = local_dependency_names_from_package_json_str(pkg);
+        assert_eq!(
+            names,
+            vec!["bare-abs", "bare-cur", "bare-parent", "explicit", "linked"]
+        );
     }
 }

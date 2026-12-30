@@ -1086,6 +1086,13 @@ pub(super) async fn run_install_freshness_phase(
         && source_analysis_caches_ready
         && (input.policy_extension_configs.is_empty() || fast_path_policy_extension_stats.is_some())
     {
+        if workspace_lockfile::active() {
+            record_matched_workspace_root_patches_for_packages(
+                input.project_dir,
+                input.package,
+                fast_path_packages,
+            );
+        }
         let request_client = UpToDateRequestClient::new(input.client, route_table.as_ref());
         crate::install_state::cleanup_stale_self_link_on_up_to_date(
             input.project_dir,
@@ -1271,6 +1278,84 @@ pub(super) async fn run_install_freshness_phase(
         completed: None,
         direct_versions: HashMap::new(),
     })
+}
+
+fn matched_root_patch_selectors<'a>(
+    effective_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    inherited_root_keys: &HashSet<String>,
+    is_root: bool,
+    packages: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    if effective_patches.is_empty() || (!is_root && inherited_root_keys.is_empty()) {
+        return Vec::new();
+    }
+    let parsed: Vec<(String, patch_engine::ParsedPatchKey, bool)> = effective_patches
+        .keys()
+        .filter_map(|key| {
+            let from_root = is_root || inherited_root_keys.contains(key);
+            patch_engine::parse_persisted_patch_key(key)
+                .ok()
+                .map(|parsed_key| (key.clone(), parsed_key, from_root))
+        })
+        .collect();
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    let patch_index = patch_engine::PatchIndex::build(&parsed);
+    let mut matched = Vec::new();
+    for (name, version) in packages {
+        if !patch_index.contains_name(name) {
+            continue;
+        }
+        if let Ok(Some((selector, _, &from_root))) = patch_index.resolve(name, version)
+            && from_root
+        {
+            matched.push(selector.to_string());
+        }
+    }
+    matched
+}
+
+fn record_matched_workspace_root_patches_for_packages(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    packages: &[InstallPackage],
+) {
+    let active_ws = crate::workspace_discovery_cache::active_workspace(project_dir);
+    let fallback_root_dir = active_ws
+        .is_none()
+        .then(workspace_lockfile::active_workspace_root)
+        .flatten();
+    let fallback_root_pkg = fallback_root_dir
+        .as_deref()
+        .and_then(|root| crate::workspace_discovery_cache::read_workspace_root_package(root).ok());
+    let ws_root_pkg = active_ws
+        .as_deref()
+        .map(|ws| &ws.root_package)
+        .or(fallback_root_pkg.as_ref());
+    let ws_root_dir = active_ws
+        .as_deref()
+        .map(|ws| ws.root.as_path())
+        .or(fallback_root_dir.as_deref());
+    let Some(root_lpm) = ws_root_pkg.and_then(|pkg| pkg.lpm.as_ref()) else {
+        return;
+    };
+    if root_lpm.patched_dependencies.is_empty() {
+        return;
+    }
+    let is_root = workspace_lockfile::active_importer_key().as_deref() == Some(".");
+    let (effective_patches, inherited_root_keys) =
+        validation::effective_patches_for_package(project_dir, package, ws_root_pkg, ws_root_dir);
+    for selector in matched_root_patch_selectors(
+        &effective_patches,
+        &inherited_root_keys,
+        is_root,
+        packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str())),
+    ) {
+        workspace_lockfile::record_matched_root_patch(&selector);
+    }
 }
 
 /// The client the up-to-date path sends its requests with, built when the
@@ -2306,6 +2391,41 @@ mod workspace_freshness_tests {
         assert!(
             freshness.up_to_date,
             "unchanged regular manifests must hit the fast freshness path:\n{state}"
+        );
+    }
+
+    #[test]
+    fn warm_root_patch_matching_respects_member_exact_override() {
+        let mut effective = HashMap::new();
+        effective.insert(
+            "foo@^1".to_string(),
+            lpm_workspace::PatchedDependencyEntry {
+                path: "patches/foo-range.patch".to_string(),
+                original_integrity: None,
+            },
+        );
+        effective.insert(
+            "foo@1.2.3".to_string(),
+            lpm_workspace::PatchedDependencyEntry {
+                path: "patches/foo-exact.patch".to_string(),
+                original_integrity: Some("sha512-local".to_string()),
+            },
+        );
+        let inherited = HashSet::from(["foo@^1".to_string()]);
+
+        let shadowed =
+            matched_root_patch_selectors(&effective, &inherited, false, [("foo", "1.2.3")]);
+        assert!(
+            shadowed.is_empty(),
+            "member exact override must prevent root range selector from being marked matched: {shadowed:?}"
+        );
+
+        let fallback =
+            matched_root_patch_selectors(&effective, &inherited, false, [("foo", "1.5.0")]);
+        assert_eq!(
+            fallback,
+            vec!["foo@^1".to_string()],
+            "non-overridden version must still record root range selector as matched"
         );
     }
 }

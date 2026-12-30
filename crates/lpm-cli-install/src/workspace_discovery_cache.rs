@@ -605,6 +605,92 @@ pub fn find_workspace_root_package(
     lpm_workspace::find_workspace_root_package(start_dir)
 }
 
+/// Workspace root patch state for a declared non-root workspace member.
+/// Avoids cloning `PackageJson` when an active discovery scope is present.
+pub enum DeclaredMemberRootPatches {
+    Scoped(Arc<Workspace>),
+    Standalone(PathBuf, Box<lpm_workspace::PackageJson>),
+}
+
+impl DeclaredMemberRootPatches {
+    pub fn root_dir(&self) -> &Path {
+        match self {
+            Self::Scoped(ws) => ws.root.as_path(),
+            Self::Standalone(root, _) => root.as_path(),
+        }
+    }
+
+    pub fn root_patches(
+        &self,
+    ) -> &std::collections::HashMap<String, lpm_workspace::PatchedDependencyEntry> {
+        static EMPTY: std::sync::OnceLock<
+            std::collections::HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+        > = std::sync::OnceLock::new();
+        let pkg = match self {
+            Self::Scoped(ws) => &ws.root_package,
+            Self::Standalone(_, pkg) => pkg.as_ref(),
+        };
+        pkg.lpm.as_ref().map_or_else(
+            || EMPTY.get_or_init(std::collections::HashMap::new),
+            |lpm| &lpm.patched_dependencies,
+        )
+    }
+}
+
+/// Return workspace root patch info only if `project_dir` is an exact declared
+/// non-root workspace member AND the workspace root declares non-empty
+/// `lpm.patchedDependencies`. Zero `PackageJson` clones inside an active scope,
+/// and never falls through to disk when an active scope already knows there is
+/// no workspace.
+pub fn find_declared_member_workspace_with_root_patches(
+    project_dir: &Path,
+) -> Option<DeclaredMemberRootPatches> {
+    if let Ok(Some(scoped_answer)) = ACTIVE_WORKSPACE.try_with(|context| {
+        if !project_dir.starts_with(&context.scope_root) {
+            return None;
+        }
+        let Some(workspace) = context.workspace.as_ref() else {
+            return Some(None);
+        };
+        if workspace.root == project_dir {
+            return Some(None);
+        }
+        if workspace
+            .root_package
+            .lpm
+            .as_ref()
+            .is_none_or(|lpm| lpm.patched_dependencies.is_empty())
+        {
+            return Some(None);
+        }
+        let canonical = canonicalize_or_original(project_dir);
+        let is_declared = context
+            .freshness_cache
+            .canonical_member_paths(workspace)
+            .contains(&canonical);
+        Some(is_declared.then(|| DeclaredMemberRootPatches::Scoped(Arc::clone(workspace))))
+    }) {
+        return scoped_answer;
+    }
+    let (location, root_pkg) =
+        lpm_workspace::find_workspace_location_with_package(project_dir).ok()??;
+    if location.root != project_dir
+        && location.member == Some(project_dir)
+        && location.undeclared_project.is_none()
+        && root_pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| !lpm.patched_dependencies.is_empty())
+    {
+        Some(DeclaredMemberRootPatches::Standalone(
+            location.root,
+            Box::new(root_pkg),
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn read_workspace_root_package(
     root: &Path,
 ) -> Result<lpm_workspace::PackageJson, WorkspaceError> {

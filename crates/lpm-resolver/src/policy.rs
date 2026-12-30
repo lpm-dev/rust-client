@@ -303,6 +303,57 @@ impl PreferredVersionSet {
     }
 }
 
+/// Direct per-importer version pins keyed by local dependency name (so
+/// aliases targeting the same package keep independent pins).
+pub type DirectPinMap = ahash::AHashMap<String, NpmVersion>;
+
+/// Pre-fingerprinted set of direct per-importer pins for `ResolverPolicy`.
+#[derive(Debug, Clone)]
+pub struct DirectPinSet {
+    pins: DirectPinMap,
+    fingerprint: String,
+}
+
+impl DirectPinSet {
+    pub fn new(pins: DirectPinMap) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(&str, &NpmVersion)> =
+            pins.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut hasher = Sha256::new();
+        for (local_name, version) in entries {
+            hasher.update(local_name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(version.to_string().as_bytes());
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        Self { pins, fingerprint }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, local_name: &str) -> Option<&NpmVersion> {
+        self.pins.get(local_name)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -330,6 +381,7 @@ pub struct ResolverPolicy {
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
     preferred_versions: Option<Arc<PreferredVersionSet>>,
+    direct_preferred_versions: Option<Arc<DirectPinSet>>,
     enforce_locked_versions: bool,
     enforced_locked_versions_set: Option<Arc<PreferredVersionSet>>,
     resolution_mode: ResolutionMode,
@@ -357,6 +409,7 @@ impl Default for ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -390,6 +443,8 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
+        let direct_preferred_versions_key =
+            self.direct_preferred_versions_fingerprint().unwrap_or("");
         let enforced_locked_key = self
             .enforced_locked_versions_set
             .as_deref()
@@ -399,7 +454,7 @@ impl ResolverPolicy {
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.release_age_strict,
             self.cutoff_unix,
@@ -413,6 +468,7 @@ impl ResolverPolicy {
             self.block_exotic_subdeps,
             package_extensions_key,
             preferred_versions_key,
+            direct_preferred_versions_key,
             self.enforce_locked_versions,
             enforced_locked_key,
             self.resolution_mode.as_str(),
@@ -547,6 +603,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -666,6 +723,12 @@ impl ResolverPolicy {
     }
 
     #[must_use]
+    pub fn with_direct_preferred_versions(mut self, versions: Arc<DirectPinSet>) -> Self {
+        self.direct_preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[must_use]
     pub fn with_enforced_locked_versions(mut self, enforce: bool) -> Self {
         self.enforce_locked_versions = enforce;
         self
@@ -700,7 +763,7 @@ impl ResolverPolicy {
 
     #[inline]
     pub fn has_preferred_versions(&self) -> bool {
-        self.preferred_versions.is_some()
+        self.preferred_versions.is_some() || self.direct_preferred_versions.is_some()
     }
 
     #[inline]
@@ -711,10 +774,38 @@ impl ResolverPolicy {
     }
 
     #[inline]
+    pub fn direct_preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.direct_preferred_versions
+            .as_deref()
+            .map(DirectPinSet::fingerprint)
+    }
+
+    #[inline]
     pub fn preferred_versions_for(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
         self.preferred_versions
             .as_deref()
             .and_then(|set| set.get(package))
+    }
+
+    #[inline]
+    pub fn direct_pin_for(&self, local_name: &str) -> Option<&NpmVersion> {
+        self.direct_preferred_versions
+            .as_deref()
+            .and_then(|set| set.get(local_name))
+    }
+
+    #[inline]
+    pub fn direct_pin_for_edge(
+        &self,
+        local_name: Option<&str>,
+        canonical: &CanonicalKey,
+    ) -> Option<&NpmVersion> {
+        let set = self.direct_preferred_versions.as_deref()?;
+        if let Some(name) = local_name {
+            set.get(name)
+        } else {
+            set.get(canonical.as_canonical_cow().as_ref())
+        }
     }
 
     #[cfg(test)]
@@ -743,6 +834,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -776,6 +868,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -809,6 +902,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,

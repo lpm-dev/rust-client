@@ -238,7 +238,8 @@ pub(super) fn compute_patch_fingerprints<'a>(
 
     // Validate every declared patch record binding (and on-disk checksum when
     // project_dir is provided) before the linker materializes shared v2 entries.
-    let mut verified_disk_sha256: HashMap<&str, String> = HashMap::new();
+    let patch_ctx = project_dir.map(super::workspace_lockfile::PatchBaseContext::for_project);
+    let mut verified_disk_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
     for (key, _, entry) in &parsed_entries {
         let record = patch_records.get(key).ok_or_else(|| {
             LpmError::Patch(format!(
@@ -246,13 +247,15 @@ pub(super) fn compute_patch_fingerprints<'a>(
             ))
         })?;
         validate_patch_record_binding(key, entry, record)?;
-        if let Some(dir) = project_dir {
-            let actual_sha256 = match verified_disk_sha256.get(entry.path.as_str()) {
+        if let Some(ctx) = patch_ctx.as_ref() {
+            let base_dir = ctx.patch_base_dir(key);
+            let cache_key = (base_dir.to_path_buf(), entry.path.as_str());
+            let actual_sha256 = match verified_disk_sha256.get(&cache_key) {
                 Some(sha256) => sha256.as_str(),
                 None => {
-                    let computed = crate::patch_fs::patch_artifact_sha256(dir, &entry.path)?;
-                    verified_disk_sha256.insert(entry.path.as_str(), computed);
-                    verified_disk_sha256[entry.path.as_str()].as_str()
+                    let computed = crate::patch_fs::patch_artifact_sha256(base_dir, &entry.path)?;
+                    verified_disk_sha256.insert(cache_key.clone(), computed);
+                    verified_disk_sha256[&cache_key].as_str()
                 }
             };
             validate_apply_sha256(key, entry, actual_sha256, record)?;
@@ -322,6 +325,7 @@ struct MatchedV2Patch {
     key: String,
     is_exact: bool,
     artifact_path: String,
+    base_dir: PathBuf,
     expected_integrity: Option<String>,
 }
 
@@ -329,8 +333,7 @@ struct MatchedV2Patch {
 /// matched patch against pristine store objects BEFORE linking, applies patches
 /// inside each entry's private staging directory before atomic rename, and
 /// heals any reused entry before `link_v2_finalize` touches `node_modules`.
-pub(super) struct V2PatchSealer<'a> {
-    project_dir: &'a Path,
+pub(super) struct V2PatchSealer {
     require_locked_applied: bool,
     multi_patch: bool,
     matched_by_coord: HashMap<(String, String), MatchedV2Patch>,
@@ -338,18 +341,17 @@ pub(super) struct V2PatchSealer<'a> {
     sealed: SealedV2PatchCounts,
 }
 
-impl<'a> V2PatchSealer<'a> {
+impl V2PatchSealer {
     pub(super) fn prepare(
-        project_dir: &'a Path,
-        patches: &'a HashMap<String, PatchedDependencyEntry>,
-        patch_records: &'a lpm_lockfile::LockfilePatches,
+        project_dir: &Path,
+        patches: &HashMap<String, PatchedDependencyEntry>,
+        patch_records: &lpm_lockfile::LockfilePatches,
         require_locked_applied: bool,
         store_v2: &lpm_store::v2::Store,
         v2_targets: &[lpm_linker::v2::V2Target],
     ) -> Result<Self, LpmError> {
         if patches.is_empty() {
             return Ok(Self {
-                project_dir,
                 require_locked_applied,
                 multi_patch: false,
                 matched_by_coord: HashMap::new(),
@@ -397,7 +399,6 @@ impl<'a> V2PatchSealer<'a> {
 
         if planned.is_empty() {
             return Ok(Self {
-                project_dir,
                 require_locked_applied,
                 multi_patch: false,
                 matched_by_coord: HashMap::new(),
@@ -408,6 +409,7 @@ impl<'a> V2PatchSealer<'a> {
 
         let mut loaded_artifacts: HashMap<String, crate::patch_fs::PatchArtifact> =
             HashMap::with_capacity(needed_artifact_paths.len());
+        let patch_ctx = super::workspace_lockfile::PatchBaseContext::for_project(project_dir);
         for (key, _, entry) in &parsed_entries {
             let path_key = entry.path.as_str();
             if !needed_artifact_paths.contains(path_key) {
@@ -418,11 +420,13 @@ impl<'a> V2PatchSealer<'a> {
                     "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
                 ))
             })?;
-            if !loaded_artifacts.contains_key(path_key) {
-                let artifact = crate::patch_fs::load_patch_artifact(project_dir, path_key)?;
-                loaded_artifacts.insert(path_key.to_string(), artifact);
+            let base_dir = patch_ctx.patch_base_dir(key);
+            let artifact_key = format!("{}\0{path_key}", base_dir.display());
+            if !loaded_artifacts.contains_key(&artifact_key) {
+                let artifact = crate::patch_fs::load_patch_artifact(base_dir, path_key)?;
+                loaded_artifacts.insert(artifact_key.clone(), artifact);
             }
-            let artifact = &loaded_artifacts[path_key];
+            let artifact = &loaded_artifacts[&artifact_key];
             validate_apply_artifact_checksum(key, entry, artifact, record)?;
         }
 
@@ -430,7 +434,9 @@ impl<'a> V2PatchSealer<'a> {
         let mut matched_by_coord = HashMap::with_capacity(planned.len());
         for (name, version, source_sri, key, parsed_key, entry) in planned {
             let record = &patch_records[key];
-            let artifact = &loaded_artifacts[entry.path.as_str()];
+            let base_dir = patch_ctx.patch_base_dir(key);
+            let artifact_key = format!("{}\0{}", base_dir.display(), entry.path);
+            let artifact = &loaded_artifacts[&artifact_key];
             let expected_integrity: Option<&str> = if parsed_key.is_exact() {
                 entry.original_integrity.as_deref()
             } else if let Some(locked_applied) = record.applied.get(version) {
@@ -448,7 +454,8 @@ impl<'a> V2PatchSealer<'a> {
                 .or_insert_with(|| MatchedV2Patch {
                     key: key.to_string(),
                     is_exact: parsed_key.is_exact(),
-                    artifact_path: entry.path.clone(),
+                    artifact_path: artifact_key.clone(),
+                    base_dir: base_dir.to_path_buf(),
                     expected_integrity: expected_integrity.map(str::to_string),
                 });
 
@@ -470,7 +477,7 @@ impl<'a> V2PatchSealer<'a> {
             if let Ok(object_dir) = store_v2.resolved_object_dir(source_sri)
                 && object_dir.is_dir()
             {
-                let patch_file = project_dir.join(&artifact.relative_path);
+                let patch_file = base_dir.join(&artifact.relative_path);
                 patch_engine::validate_authored_patch(
                     &object_dir,
                     &patch_file,
@@ -482,7 +489,6 @@ impl<'a> V2PatchSealer<'a> {
         }
 
         Ok(Self {
-            project_dir,
             require_locked_applied,
             multi_patch,
             matched_by_coord,
@@ -537,7 +543,7 @@ impl<'a> V2PatchSealer<'a> {
             integrity: source_sri.to_string(),
             layout: lpm_store::PackageBaselineLayout::V2,
         };
-        let patch_file = self.project_dir.join(&artifact.relative_path);
+        let patch_file = matched.base_dir.join(&artifact.relative_path);
         let locations = [&staging_mat];
         let applied = patch_engine::apply_patch_bytes_from_baseline(
             &locations,
@@ -615,7 +621,7 @@ impl<'a> V2PatchSealer<'a> {
             [location.destination.as_path()],
             lpm_root,
         )?;
-        let patch_file = self.project_dir.join(&artifact.relative_path);
+        let patch_file = matched.base_dir.join(&artifact.relative_path);
         let locations = [location];
         let mut needs_atomic_restage = false;
         let apply_result = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
@@ -704,10 +710,16 @@ pub(super) fn check_unused_patches_for_lockfile<'a>(
         }
         if let Some((selector, _, _)) = patch_index.resolve(&package.name, &package.version)? {
             matched_selectors.insert(selector);
+            if super::workspace_lockfile::is_active_target_root_patch_deferred(selector) {
+                super::workspace_lockfile::record_matched_root_patch(selector);
+            }
         }
     }
     for (key, _, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
+            continue;
+        }
+        if super::workspace_lockfile::is_active_target_root_patch_deferred(key) {
             continue;
         }
         if allow_unused_patches {
@@ -819,30 +831,33 @@ pub(super) fn apply_patches_for_install(
     // Validate every declared patch artifact (path safety + SHA-256), even when
     // unused or omitted. Deduplicate by path and stream-hash unused files so
     // unused selectors cannot multiply memory usage.
-    let mut loaded_artifacts: HashMap<&str, crate::patch_fs::PatchArtifact> =
+    let patch_ctx = super::workspace_lockfile::PatchBaseContext::for_project(project_dir);
+    let mut loaded_artifacts: HashMap<(std::path::PathBuf, &str), crate::patch_fs::PatchArtifact> =
         HashMap::with_capacity(needed_artifact_paths.len());
-    let mut verified_unused_sha256: HashMap<&str, String> = HashMap::new();
+    let mut verified_unused_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
     for (key, _, entry) in &parsed_entries {
         let record = patch_records.get(key).ok_or_else(|| {
             LpmError::Patch(format!(
                 "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
             ))
         })?;
+        let base_dir = patch_ctx.patch_base_dir(key);
         let path_key = entry.path.as_str();
+        let cache_key = (base_dir.to_path_buf(), path_key);
         if needed_artifact_paths.contains(path_key) {
-            if !loaded_artifacts.contains_key(path_key) {
-                let artifact = crate::patch_fs::load_patch_artifact(project_dir, path_key)?;
-                loaded_artifacts.insert(path_key, artifact);
+            if !loaded_artifacts.contains_key(&cache_key) {
+                let artifact = crate::patch_fs::load_patch_artifact(base_dir, path_key)?;
+                loaded_artifacts.insert(cache_key.clone(), artifact);
             }
-            let artifact = &loaded_artifacts[path_key];
+            let artifact = &loaded_artifacts[&cache_key];
             validate_apply_artifact_checksum(key, entry, artifact, record)?;
         } else {
-            let actual_sha256 = match verified_unused_sha256.get(path_key) {
+            let actual_sha256 = match verified_unused_sha256.get(&cache_key) {
                 Some(sha256) => sha256.as_str(),
                 None => {
-                    let computed = crate::patch_fs::patch_artifact_sha256(project_dir, path_key)?;
-                    verified_unused_sha256.insert(path_key, computed);
-                    verified_unused_sha256[path_key].as_str()
+                    let computed = crate::patch_fs::patch_artifact_sha256(base_dir, path_key)?;
+                    verified_unused_sha256.insert(cache_key.clone(), computed);
+                    verified_unused_sha256[&cache_key].as_str()
                 }
             };
             validate_apply_sha256(key, entry, actual_sha256, record)?;
@@ -871,7 +886,8 @@ pub(super) fn apply_patches_for_install(
     } in apply_plan
     {
         let record = &patch_records[key];
-        let artifact = &loaded_artifacts[entry.path.as_str()];
+        let base_dir = patch_ctx.patch_base_dir(key);
+        let artifact = &loaded_artifacts[&(base_dir.to_path_buf(), entry.path.as_str())];
         let expected_integrity: Option<&str> = if parsed_key.is_exact() {
             entry.original_integrity.as_deref()
         } else if let Some(locked_applied) = record.applied.get(version) {
@@ -969,7 +985,7 @@ pub(super) fn apply_patches_for_install(
                 locations.to_vec()
             };
 
-        let patch_file = project_dir.join(&artifact.relative_path);
+        let patch_file = base_dir.join(&artifact.relative_path);
         let mut applied = if unsealed_locations.is_empty() {
             patch_engine::AppliedPatch {
                 selector: key.to_string(),
@@ -1056,6 +1072,12 @@ pub(super) fn apply_patches_for_install(
     let mut unused = Vec::new();
     for (key, _, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
+            if patch_ctx.is_deferred(key) {
+                super::workspace_lockfile::record_matched_root_patch(key);
+            }
+            continue;
+        }
+        if patch_ctx.is_deferred(key) {
             continue;
         }
         if allow_unused_patches {

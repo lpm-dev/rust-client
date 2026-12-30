@@ -194,7 +194,7 @@ fn package_has_patches_or_local_file_deps(pkg: &lpm_workspace::PackageJson) -> b
         .values()
         .chain(pkg.dev_dependencies.values())
         .chain(pkg.optional_dependencies.values())
-        .any(|spec| spec.starts_with("file:"))
+        .any(|spec| lpm_resolver::specifier::local_file_specifier_path(spec).is_some())
 }
 
 fn lockfile_matches_current_manifests(

@@ -1751,15 +1751,17 @@ pub(super) async fn refresh_missing_range(
     {
         return Ok(info);
     }
+    let is_direct = super::edge::is_direct_manifest_edge(edge, state);
     // A range the earlier document already answers keeps resolving against
     // it, so another edge's refresh never changes this edge's version, in
     // whichever order the edges arrive.
     if let Some(before) = refreshes.documents_before.get(&edge.canonical)
-        && range_resolves_against(before, edge, policy)
+        && range_resolves_against(before, edge, policy, is_direct)
     {
         return Ok(Arc::clone(before));
     }
-    if !info.workspace_versions.is_empty() || range_resolves_against(&info, edge, policy) {
+    if !info.workspace_versions.is_empty() || range_resolves_against(&info, edge, policy, is_direct)
+    {
         return Ok(info);
     }
     let info = if refreshes.refreshed.contains(&edge.canonical) {
@@ -1801,12 +1803,13 @@ pub(super) async fn refresh_missing_range(
     // version (e.g. a lagging mirror listing), attempt a bounded exact-version
     // document fetch keyed by `(canonical, version)` so persistent failures on
     // one locked major never poison a different locked major of the same package.
-    if let Some(missing_ver) = super::version::missing_enforced_locked_version_for_direct(
+    if let Some(missing_ver) = super::version::missing_enforced_locked_version_for_direct_named(
         &edge.canonical,
+        Some(&edge.local_name),
         &info,
         &edge.range,
         policy,
-        edge.parent == 0,
+        is_direct,
     ) {
         let exact_key = (edge.canonical.clone(), missing_ver.clone());
         if let Some(error) = refreshes.exact_replayed.get(&exact_key) {
@@ -1858,7 +1861,12 @@ pub(super) async fn refresh_missing_range(
 /// lifetime. Likewise, an enforced locked version absent from `info` requires
 /// revalidation so stale cache or mirror listings cannot trigger a silent
 /// downgrade.
-fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge, policy: &ResolverPolicy) -> bool {
+pub(super) fn range_resolves_against(
+    info: &CachedPackageInfo,
+    edge: &Edge,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> bool {
     if edge
         .range
         .exact_version_ref()
@@ -1866,12 +1874,13 @@ fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge, policy: &Resolv
     {
         return true;
     }
-    if super::version::missing_enforced_locked_version_for_direct(
+    if super::version::missing_enforced_locked_version_for_direct_named(
         &edge.canonical,
+        Some(&edge.local_name),
         info,
         &edge.range,
         policy,
-        edge.parent == 0,
+        is_direct,
     )
     .is_some()
     {

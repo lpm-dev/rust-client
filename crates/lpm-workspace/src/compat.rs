@@ -355,8 +355,8 @@ fn detect_pnpm_patches_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
 /// they belong to so the doctor output is unambiguous:
 /// `ignoreMissing:react`, `allowAny:@babel/*`, `allowedVersions:react`.
 fn detect_pnpm_peer_rules_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
-    let pnpm = pkg.pnpm.as_ref()?;
-    let block = pnpm.peer_dependency_rules.as_object()?;
+    let rules_val = pkg.effective_pnpm_peer_dependency_rules_value()?;
+    let block = rules_val.as_object()?;
     if block.is_empty() {
         return None;
     }
@@ -464,8 +464,8 @@ fn detect_pnpm_peer_rules_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue
 }
 
 fn detect_pnpm_audit_config_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
-    let pnpm_audit = pkg.pnpm.as_ref().map(|p| &p.audit_config)?;
-    let extracted = crate::audit_config::extract_pnpm_audit_config_ids(pnpm_audit);
+    let pnpm_audit = pkg.effective_pnpm_audit_config_value()?;
+    let extracted = crate::audit_config::extract_pnpm_audit_config_ids(&pnpm_audit);
     if extracted.is_empty() {
         return None;
     }
@@ -1030,5 +1030,46 @@ mod tests {
                 "GHSA-scoped-only-2222".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn pnpm_workspace_yaml_peer_rules_and_audit_config_surface_drift_until_mirrored() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(dir.path(), r#"{"name":"my-app","version":"1.0.0"}"#);
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "peerDependencyRules:\n  ignoreMissing:\n    - react\n  allowedVersions:\n    react: '19'\n  allowAny:\n    - '@babel/*'\nauditConfig:\n  ignoreGhsas:\n    - GHSA-1111-2222-3333\n  ignoreCves:\n    - CVE-2026-0001\n",
+        )
+        .unwrap();
+        let mut pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        crate::merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg).unwrap();
+
+        let issues = pkg.manifest_compat_issues();
+        let peer_drift = issue_with_code(&issues, "pnpm_peer_rules_drift")
+            .expect("pnpm-workspace.yaml peerDependencyRules must report drift");
+        assert!(
+            peer_drift
+                .entries
+                .contains(&"ignoreMissing:react".to_string())
+        );
+        assert!(
+            peer_drift
+                .entries
+                .contains(&"allowedVersions:react".to_string())
+        );
+        assert!(
+            peer_drift
+                .entries
+                .contains(&"allowAny:@babel/*".to_string())
+        );
+
+        let audit_drift = issue_with_code(&issues, "pnpm_audit_config_drift")
+            .expect("pnpm-workspace.yaml auditConfig must report drift");
+        assert!(
+            audit_drift
+                .entries
+                .contains(&"GHSA-1111-2222-3333".to_string())
+        );
+        assert!(audit_drift.entries.contains(&"CVE-2026-0001".to_string()));
     }
 }

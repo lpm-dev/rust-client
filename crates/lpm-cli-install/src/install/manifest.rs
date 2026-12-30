@@ -4527,12 +4527,12 @@ fn finalized_importer_snapshot(
         project_dir: Some(project_dir),
         catalog_resolutions: &mut catalog_resolutions,
     })?;
-    let current_patches = package
-        .lpm
-        .as_ref()
-        .map(|lpm| &lpm.patched_dependencies)
-        .cloned()
-        .unwrap_or_default();
+    let (current_patches, _) = validation::effective_patches_for_package(
+        project_dir,
+        package,
+        workspace_root_for_overrides.as_deref(),
+        workspace.map(|ws| ws.root.as_path()),
+    );
     let patch_fingerprint =
         (!current_patches.is_empty()).then(|| patch_state::compute_fingerprint(&current_patches));
 
