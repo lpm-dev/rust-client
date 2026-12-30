@@ -327,7 +327,12 @@ pub async fn run(
             "if token retirement completed, the protected file retains recovery state. Rerun `lpm setup ci npmrc` with the same registry",
         )))?;
 
+    let destination_notes =
+        target.user_destination_notes(&registry, super::npmrc::SetupCommand::Ci);
+
     if json_output {
+        let mut json_warnings = destination_notes;
+        json_warnings.extend(ignore_warnings);
         let safe_content = format!(
             "{GENERATED_HEADER}\n{}:_authToken=<redacted>\n{registry_line}\n{GENERATED_END}\n",
             registry.auth_scope()
@@ -344,15 +349,15 @@ pub async fn run(
             "storage_backend": storage_status.backend_json_value(),
             "storage_degraded": storage_status.degraded,
             "note": "JSON redacts the bearer; the protected on-disk .npmrc contains the runtime-resolved literal token for npm-compatible clients.",
-            "warnings": ignore_warnings,
+            "warnings": json_warnings,
         });
         let rendered = serde_json::to_string_pretty(&json)?;
         println!("{rendered}");
     } else {
         install_ui::done("Generated .npmrc");
         hint_line(&npmrc_path.display().to_string());
-        for note in target.user_destination_notes(&registry, super::npmrc::SetupCommand::Ci) {
-            install_ui::phase_untrusted(&note);
+        for note in &destination_notes {
+            install_ui::phase_untrusted(note);
         }
         for warning in &ignore_warnings {
             crate::output::warn(warning);

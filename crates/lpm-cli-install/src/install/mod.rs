@@ -234,6 +234,48 @@ fn is_from_its_registry(
     }
 }
 
+/// Whether a locked registry package from another mirror may still retain its
+/// locked version during resolution because `lpm.lock` records a valid SRI
+/// hash that `LockedIntegrities` will enforce against the active mirror.
+fn is_cross_mirror_registry_with_valid_integrity(package: &lpm_lockfile::LockedPackage) -> bool {
+    if package.name.starts_with("@lpm.dev/") {
+        return false;
+    }
+    let is_registry = matches!(
+        package.source_kind(),
+        Some(Ok(lpm_lockfile::Source::Registry { .. })) | None
+    );
+    if !is_registry {
+        return false;
+    }
+    package
+        .integrity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|sri| lpm_common::Sri::parse(sri).is_ok())
+}
+
+#[derive(Clone)]
+struct LockedVersionSets {
+    exact: Arc<lpm_resolver::PreferredVersionSet>,
+    preferred: Arc<lpm_resolver::PreferredVersionSet>,
+    has_cross_mirror: bool,
+}
+
+impl LockedVersionSets {
+    fn empty() -> Self {
+        let empty = Arc::new(lpm_resolver::PreferredVersionSet::new(
+            lpm_resolver::PreferredVersionMap::default(),
+        ));
+        Self {
+            exact: Arc::clone(&empty),
+            preferred: empty,
+            has_cross_mirror: false,
+        }
+    }
+}
+
 fn apply_preferred_versions_with_patches<V>(
     resolver_policy: lpm_resolver::ResolverPolicy,
     preferred_versions: &Arc<lpm_resolver::PreferredVersionSet>,
@@ -270,15 +312,35 @@ fn apply_preferred_versions_with_patches<V>(
 
 /// The version of each package the lockfile has from its registry, read once
 /// per routing/registry configuration for all members of a workspace that share it.
+#[cfg(test)]
 fn locked_versions(
     project_dir: &Path,
     lockfile_path: &Path,
     routes: &RouteTable,
     client: &lpm_registry::RegistryClient,
 ) -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
-    struct LockedVersionsCache(
-        std::sync::Mutex<HashMap<String, Arc<lpm_resolver::PreferredVersionSet>>>,
-    );
+    Ok(locked_and_preferred_versions(project_dir, lockfile_path, routes, client)?.exact)
+}
+
+/// Locked versions preferred during online resolution, including cross-mirror
+/// registry entries backed by a valid recorded SRI hash.
+#[cfg(test)]
+fn preferred_locked_versions(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+    Ok(locked_and_preferred_versions(project_dir, lockfile_path, routes, client)?.preferred)
+}
+
+fn locked_and_preferred_versions(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> Result<LockedVersionSets, LpmError> {
+    struct LockedVersionsCache(std::sync::Mutex<HashMap<String, LockedVersionSets>>);
     let active_path = workspace_lockfile::active_lockfile_path(project_dir);
     let effective_path = if lockfile_path.exists() {
         lockfile_path
@@ -286,35 +348,59 @@ fn locked_versions(
         active_path.as_path()
     };
     let collect_from_packages = |packages: &[&lpm_lockfile::LockedPackage]| {
-        let mut versions = lpm_resolver::PreferredVersionMap::default();
+        let mut exact = lpm_resolver::PreferredVersionMap::default();
+        let mut cross_mirror = lpm_resolver::PreferredVersionMap::default();
         for &package in packages {
-            if is_from_its_registry(package, routes, client)
-                && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
-            {
-                versions
-                    .entry(lpm_resolver::CanonicalKey::from_dep_name(&package.name))
-                    .or_default()
-                    .push(version);
+            let is_exact = is_from_its_registry(package, routes, client);
+            let is_cross_mirror =
+                !is_exact && is_cross_mirror_registry_with_valid_integrity(package);
+            if !(is_exact || is_cross_mirror) {
+                continue;
+            }
+            let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version) else {
+                continue;
+            };
+            let key = lpm_resolver::CanonicalKey::from_dep_name(&package.name);
+            if is_exact {
+                exact.entry(key).or_default().push(version);
+            } else {
+                cross_mirror.entry(key).or_default().push(version);
             }
         }
-        for versions in versions.values_mut() {
+        for versions in exact.values_mut() {
             versions.sort_unstable_by(|a, b| b.cmp(a));
             versions.dedup();
         }
-        Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
+        if cross_mirror.is_empty() {
+            let exact = Arc::new(lpm_resolver::PreferredVersionSet::new(exact));
+            return LockedVersionSets {
+                preferred: Arc::clone(&exact),
+                exact,
+                has_cross_mirror: false,
+            };
+        }
+        let mut preferred = exact.clone();
+        for (key, versions) in cross_mirror {
+            preferred.entry(key).or_default().extend(versions);
+        }
+        for versions in preferred.values_mut() {
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            versions.dedup();
+        }
+        LockedVersionSets {
+            exact: Arc::new(lpm_resolver::PreferredVersionSet::new(exact)),
+            preferred: Arc::new(lpm_resolver::PreferredVersionSet::new(preferred)),
+            has_cross_mirror: true,
+        }
     };
-    let read_workspace_full = || -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+    let read_workspace_full = || -> Result<LockedVersionSets, LpmError> {
         Ok(workspace_lockfile::with_existing_workspace_packages(
             effective_path,
             collect_from_packages,
         )
-        .unwrap_or_else(|| {
-            Arc::new(lpm_resolver::PreferredVersionSet::new(
-                lpm_resolver::PreferredVersionMap::default(),
-            ))
-        }))
+        .unwrap_or_else(LockedVersionSets::empty))
     };
-    let read_standalone = || -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+    let read_standalone = || -> Result<LockedVersionSets, LpmError> {
         let lockfile = match workspace_lockfile::read_full_shared(effective_path) {
             Ok(lockfile) => Ok(lockfile),
             Err(err) if validation::is_lockfile_not_found(&err) => {
@@ -331,9 +417,7 @@ fn locked_versions(
                     .collect();
                 Ok(collect_from_packages(&packages))
             }
-            Err(err) if validation::is_lockfile_not_found(&err) => Ok(Arc::new(
-                lpm_resolver::PreferredVersionSet::new(lpm_resolver::PreferredVersionMap::default()),
-            )),
+            Err(err) if validation::is_lockfile_not_found(&err) => Ok(LockedVersionSets::empty()),
             Err(err) => Err(validation::unreadable_lockfile_error(effective_path, &err)),
         }
     };
@@ -367,11 +451,10 @@ fn locked_versions(
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(Arc::clone(
-                guard
-                    .entry(cache_key)
-                    .or_insert_with(|| Arc::clone(&computed)),
-            ))
+            Ok(guard
+                .entry(cache_key)
+                .or_insert_with(|| computed.clone())
+                .clone())
         }
         _ => match workspace_lockfile::with_existing_workspace_packages(
             effective_path,
@@ -4031,12 +4114,17 @@ async fn run_with_options_under_store_lock_inner(
         }
 
         if needs_release_age_kept || needs_implicit_locked_preferred {
-            let locked = locked_versions(project_dir, &lockfile_path, &route_table, &arc_client)?;
+            let locked_sets = locked_and_preferred_versions(
+                project_dir,
+                &lockfile_path,
+                &route_table,
+                &arc_client,
+            )?;
             if needs_release_age_kept {
                 resolver_policy =
-                    resolver_policy.with_release_age_kept_versions(Arc::clone(&locked));
+                    resolver_policy.with_release_age_kept_versions(Arc::clone(&locked_sets.exact));
             }
-            if needs_implicit_locked_preferred && !locked.is_empty() {
+            if needs_implicit_locked_preferred && !locked_sets.preferred.is_empty() {
                 let mut excluded_staged = HashSet::new();
                 if let Some(finalizer) = manifest_finalizer.as_ref() {
                     for entry in &finalizer.staged.entries {
@@ -4053,16 +4141,29 @@ async fn run_with_options_under_store_lock_inner(
                         }
                     }
                 }
-                let preferred = locked
+                let preferred = locked_sets
+                    .preferred
                     .without_packages(&excluded_staged)
                     .map(Arc::new)
-                    .unwrap_or(locked);
+                    .unwrap_or(locked_sets.preferred);
+                // Keep locked-version enforcement active globally for exact-registry
+                // `(package, version)` pairs, while allowing cross-mirror versions to
+                // act as soft preferences so partial or full mirror switches resolve
+                // cleanly without weakening anti-downgrade checks on active registries.
                 resolver_policy = apply_preferred_versions_with_patches(
                     resolver_policy,
                     &preferred,
                     &current_patches,
                 )
                 .with_enforced_locked_versions(true);
+                if locked_sets.has_cross_mirror {
+                    let enforced = locked_sets
+                        .exact
+                        .without_packages(&excluded_staged)
+                        .map(Arc::new)
+                        .unwrap_or(locked_sets.exact);
+                    resolver_policy = resolver_policy.with_enforced_locked_versions_set(enforced);
+                }
             }
         }
     }

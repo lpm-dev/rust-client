@@ -390,3 +390,141 @@ async fn search_human_banner_names_project_npmrc_registry() {
         vec![Some(format!("Bearer {TOKEN}"))]
     );
 }
+
+#[tokio::test]
+async fn manifest_free_cwd_and_explicit_cwd_flag_route_info_and_search() {
+    let project = TempProject::empty(r#"{"name":"other-dir","version":"1.0.0"}"#);
+    let manifest_free = project.home().join("no-manifest-dir");
+    std::fs::create_dir_all(&manifest_free).unwrap();
+
+    let mock = MockRegistry::start().await;
+    let mock_url = mock.url();
+    let host_no_scheme = mock_url
+        .strip_prefix("http://")
+        .or_else(|| mock_url.strip_prefix("https://"))
+        .unwrap_or(&mock_url);
+    let npmrc_path = manifest_free.join(".npmrc");
+    std::fs::write(
+        &npmrc_path,
+        format!(
+            "registry={}/\n//{host_no_scheme}/:_authToken={TOKEN}\n",
+            mock.url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&npmrc_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    mount_auth_required_npm_package(&mock).await;
+    mount_auth_required_npm_search(&mock, PACKAGE_NAME, 20).await;
+
+    let direct_info = lpm_with_registry(&project, &mock.url())
+        .current_dir(&manifest_free)
+        .env_remove("LPM_TOKEN")
+        .args(["info", PACKAGE_NAME, "--json"])
+        .output()
+        .expect("run lpm info in manifest-free cwd");
+    assert!(
+        direct_info.status.success(),
+        "manifest-free cwd info failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&direct_info.stdout),
+        String::from_utf8_lossy(&direct_info.stderr)
+    );
+    assert_eq!(parse_json_output(&direct_info.stdout)["name"], PACKAGE_NAME);
+
+    let cwd_info = lpm_with_registry(&project, &mock.url())
+        .env_remove("LPM_TOKEN")
+        .args([
+            "info",
+            PACKAGE_NAME,
+            "--cwd",
+            manifest_free.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run lpm info --cwd");
+    assert!(
+        cwd_info.status.success(),
+        "info --cwd failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cwd_info.stdout),
+        String::from_utf8_lossy(&cwd_info.stderr)
+    );
+
+    let cwd_search = lpm_with_registry(&project, &mock.url())
+        .env_remove("LPM_TOKEN")
+        .args([
+            "search",
+            PACKAGE_NAME,
+            "--cwd",
+            manifest_free.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run lpm search --cwd");
+    assert!(
+        cwd_search.status.success(),
+        "search --cwd failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cwd_search.stdout),
+        String::from_utf8_lossy(&cwd_search.stderr)
+    );
+
+    // Relative `--cwd ../scratch` from inside a project directory must be canonicalized
+    // before discovery so the current directory's package.json is not walked through lexically.
+    let sibling_parent = project.home().join("dotdot-root");
+    let dotdot_project = sibling_parent.join("project");
+    let dotdot_scratch = sibling_parent.join("scratch");
+    std::fs::create_dir_all(&dotdot_project).unwrap();
+    std::fs::create_dir_all(&dotdot_scratch).unwrap();
+    std::fs::write(
+        dotdot_project.join("package.json"),
+        r#"{"name":"dotdot-project","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dotdot_project.join(".npmrc"),
+        "registry=http://127.0.0.1:1/\n",
+    )
+    .unwrap();
+    let scratch_npmrc = dotdot_scratch.join(".npmrc");
+    std::fs::write(
+        &scratch_npmrc,
+        format!(
+            "registry={}/\n//{host_no_scheme}/:_authToken={TOKEN}\n",
+            mock.url()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&scratch_npmrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let dotdot_info = lpm_with_registry(&project, &mock.url())
+        .current_dir(&dotdot_project)
+        .env_remove("LPM_TOKEN")
+        .args(["info", PACKAGE_NAME, "--cwd", "../scratch", "--json"])
+        .output()
+        .expect("run lpm info --cwd ../scratch");
+    assert!(
+        dotdot_info.status.success(),
+        "info --cwd ../scratch must canonicalize away from project/package.json:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dotdot_info.stdout),
+        String::from_utf8_lossy(&dotdot_info.stderr)
+    );
+    assert_eq!(parse_json_output(&dotdot_info.stdout)["name"], PACKAGE_NAME);
+
+    let missing_cwd = project.home().join("does-not-exist-dir");
+    let bad = lpm_with_registry(&project, &mock.url())
+        .args(["info", PACKAGE_NAME, "--cwd", missing_cwd.to_str().unwrap()])
+        .output()
+        .expect("run lpm info with missing --cwd");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("--cwd") && stderr.contains("does not exist"),
+        "expected missing --cwd error, got:\n{stderr}"
+    );
+}

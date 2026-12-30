@@ -1222,6 +1222,17 @@ impl DefaultClient {
         }
     }
 
+    pub(super) fn extra_root_cert_count(&self) -> Option<usize> {
+        match self {
+            Self::Built(client) => match client.inner.as_ref() {
+                #[cfg(test)]
+                CachedClientKind::Eager(_) => None,
+                CachedClientKind::Lazy(lazy) => Some(lazy.roots.extra_cert_count()),
+            },
+            Self::Lazy(_) => None,
+        }
+    }
+
     /// The identity fingerprint, without building a client set that would
     /// carry none.
     pub(super) fn identity_fp(&self) -> Option<&str> {

@@ -4449,3 +4449,524 @@ async fn warm_cache_signed_sha1_to_sha512_upgrade_passes_without_cache_eviction(
         String::from_utf8_lossy(&ci_out.stderr)
     );
 }
+
+#[tokio::test]
+async fn mirror_switch_retains_locked_version_enforces_integrity_and_supports_replace_registry_host()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let registry_a = MockRegistry::start().await;
+    let mirror_b = MockRegistry::start().await;
+
+    let tarball_v1 = make_tarball("mirror-pkg", "1.0.0");
+    let tarball_v1_sri = compute_integrity(&tarball_v1);
+    let tarball_v2 = make_tarball("mirror-pkg", "1.1.0");
+    let tarball_v2_sri = compute_integrity(&tarball_v2);
+
+    // Registry A serves 1.0.0.
+    registry_a
+        .with_package("mirror-pkg", "1.0.0", &tarball_v1)
+        .await;
+
+    // Mirror B serves BOTH 1.0.0 (with dist.tarball pointing at registry_a!) and 1.1.0.
+    let mirror_prefix = "/artifactory/api/npm/virtual";
+    let mirror_b_url = format!("{}{mirror_prefix}", mirror_b.url());
+    Mock::given(method("GET"))
+        .and(path(format!("{mirror_prefix}/mirror-pkg")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "mirror-pkg",
+            "dist-tags": { "latest": "1.1.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "mirror-pkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/mirror-pkg/-/mirror-pkg-1.0.0.tgz", registry_a.url()),
+                        "integrity": tarball_v1_sri,
+                    }
+                },
+                "1.1.0": {
+                    "name": "mirror-pkg",
+                    "version": "1.1.0",
+                    "dist": {
+                        "tarball": format!("{mirror_b_url}/mirror-pkg/-/mirror-pkg-1.1.0.tgz"),
+                        "integrity": tarball_v2_sri,
+                    }
+                }
+            },
+            "time": {
+                "1.0.0": "2024-01-01T00:00:00.000Z",
+                "1.1.0": "2024-02-01T00:00:00.000Z"
+            }
+        })))
+        .mount(mirror_b.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "{mirror_prefix}/mirror-pkg/-/mirror-pkg-1.0.0.tgz"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tarball_v1.clone())
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .expect(1)
+        .mount(mirror_b.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mirror-switch","version":"1.0.0","dependencies":{"mirror-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry_a.url()));
+
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("version = \"1.0.0\"")
+    );
+
+    // Switch to mirror B with replace-registry-host=always and evict local cache/store.
+    evict_all_install_state(&project);
+    project.write_file(
+        ".npmrc",
+        &format!("registry={mirror_b_url}/\nreplace-registry-host=always\n"),
+    );
+
+    let switched = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run install after mirror switch");
+    assert!(
+        switched.status.success(),
+        "mirror switch install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&switched.stdout),
+        String::from_utf8_lossy(&switched.stderr)
+    );
+
+    let updated_lock = project.read_file("lpm.lock");
+    assert!(
+        updated_lock.contains("version = \"1.0.0\"")
+            && !updated_lock.contains("version = \"1.1.0\""),
+        "mirror switch must retain locked 1.0.0 instead of silently upgrading to 1.1.0:\n{updated_lock}"
+    );
+    assert!(
+        updated_lock.contains(&mirror_b_url),
+        "updated lockfile should record mirror B source:\n{updated_lock}"
+    );
+}
+
+#[tokio::test]
+async fn mirror_switch_refuses_tampered_tarball_for_locked_version() {
+    let registry_a = MockRegistry::start().await;
+    let mirror_b = MockRegistry::start().await;
+
+    let original_tarball = make_tarball("tamper-pkg", "1.0.0");
+    let tampered_tarball = support::mock_registry::make_tarball_with_files(
+        "tamper-pkg",
+        "1.0.0",
+        &[("evil.js", b"console.log('tampered');\n")],
+    );
+    assert_ne!(
+        compute_integrity(&original_tarball),
+        compute_integrity(&tampered_tarball)
+    );
+
+    registry_a
+        .with_package("tamper-pkg", "1.0.0", &original_tarball)
+        .await;
+    mirror_b
+        .with_package("tamper-pkg", "1.0.0", &tampered_tarball)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mirror-tamper","version":"1.0.0","dependencies":{"tamper-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry_a.url()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    evict_all_install_state(&project);
+    project.write_file(".npmrc", &format!("registry={}/\n", mirror_b.url()));
+
+    let out = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run install against tampered mirror");
+    assert!(
+        !out.status.success(),
+        "mirror serving tampered bytes for locked version must be refused:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("integrity"),
+        "expected integrity refusal error, got:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn mirror_switch_resolves_available_version_when_mirror_lacks_locked_version() {
+    let registry_a = MockRegistry::start().await;
+    let mirror_b = MockRegistry::start().await;
+
+    let tarball_v1 = make_tarball("subset-pkg", "1.0.0");
+    let tarball_v2 = make_tarball("subset-pkg", "1.1.0");
+
+    registry_a
+        .with_package("subset-pkg", "1.0.0", &tarball_v1)
+        .await;
+    mirror_b
+        .with_package("subset-pkg", "1.1.0", &tarball_v2)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mirror-subset","version":"1.0.0","dependencies":{"subset-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry_a.url()));
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("version = \"1.0.0\"")
+    );
+
+    evict_all_install_state(&project);
+    project.write_file(".npmrc", &format!("registry={}/\n", mirror_b.url()));
+
+    let out = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run install against mirror missing locked version");
+    assert!(
+        out.status.success(),
+        "mirror lacking locked 1.0.0 should resolve available 1.1.0 cleanly:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let updated_lock = project.read_file("lpm.lock");
+    assert!(
+        updated_lock.contains("version = \"1.1.0\""),
+        "updated lockfile should resolve to available 1.1.0:\n{updated_lock}"
+    );
+}
+
+#[tokio::test]
+async fn mirror_switch_for_scoped_registry_allows_scope_fallback_while_keeping_public_locked_enforcement()
+ {
+    let public_reg = MockRegistry::start().await;
+    let corp_mirror_a = MockRegistry::start().await;
+    let corp_mirror_b = MockRegistry::start().await;
+
+    let pub_v1 = make_tarball("pub-pkg", "1.0.0");
+    let pub_v2 = make_tarball("pub-pkg", "1.1.0");
+    let corp_v1 = make_tarball("@corp/lib", "1.0.0");
+    let corp_v2 = make_tarball("@corp/lib", "1.1.0");
+
+    public_reg.with_package("pub-pkg", "1.0.0", &pub_v1).await;
+    corp_mirror_a
+        .with_package("@corp/lib", "1.0.0", &corp_v1)
+        .await;
+    // New @corp mirror lacks 1.0.0 and only serves 1.1.0.
+    corp_mirror_b
+        .with_package("@corp/lib", "1.1.0", &corp_v2)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"scoped-mirror-enforcement","version":"1.0.0","dependencies":{"pub-pkg":"^1.0.0","@corp/lib":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        ".npmrc",
+        &format!(
+            "registry={}/\n@corp:registry={}/\n",
+            public_reg.url(),
+            corp_mirror_a.url()
+        ),
+    );
+    support::lpm(&project).args(INSTALL).assert().success();
+    let initial_lock = project.read_file("lpm.lock");
+    assert!(initial_lock.contains("pub-pkg") && initial_lock.contains("@corp/lib"));
+
+    // Now switch ONLY @corp:registry to corp_mirror_b, while public_reg stops serving
+    // locked pub-pkg@1.0.0 (only serves 1.1.0). Exact-registry enforcement on pub-pkg
+    // must STILL refuse to silently move off locked 1.0.0!
+    public_reg.server().reset().await;
+    public_reg.with_package("pub-pkg", "1.1.0", &pub_v2).await;
+
+    evict_all_install_state(&project);
+    project.write_file(
+        ".npmrc",
+        &format!(
+            "registry={}/\n@corp:registry={}/\n",
+            public_reg.url(),
+            corp_mirror_b.url()
+        ),
+    );
+
+    let refused = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run install with unchanged default registry missing locked pub-pkg@1.0.0");
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "switching @corp:registry must NOT disable locked-version enforcement for unchanged pub-pkg:\nstdout: {}\nstderr: {refused_stderr}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert!(
+        refused_stderr.contains("pub-pkg") && refused_stderr.contains("1.0.0"),
+        "expected locked-version refusal to name pub-pkg@1.0.0, got:\n{refused_stderr}"
+    );
+
+    // Once public_reg serves locked pub-pkg@1.0.0 again, install succeeds: pub-pkg stays
+    // on 1.0.0 while cross-mirror @corp/lib cleanly falls back to 1.1.0.
+    public_reg.server().reset().await;
+    public_reg.with_package("pub-pkg", "1.0.0", &pub_v1).await;
+    evict_all_install_state(&project);
+
+    let ok = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run install with pub-pkg@1.0.0 restored");
+    assert!(
+        ok.status.success(),
+        "install should succeed keeping pub-pkg@1.0.0 and resolving @corp/lib@1.1.0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let updated_lock = project.read_file("lpm.lock");
+    assert!(
+        updated_lock.contains("name = \"pub-pkg\"\nversion = \"1.0.0\"")
+            && updated_lock.contains("name = \"@corp/lib\"\nversion = \"1.1.0\""),
+        "expected pub-pkg@1.0.0 pinned and @corp/lib@1.1.0 resolved:\n{updated_lock}"
+    );
+}
+
+#[tokio::test]
+async fn partial_mirror_switch_enforces_migrated_version_while_allowing_unmigrated_version_fallback()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let mirror_a = MockRegistry::start().await;
+    let mirror_b = MockRegistry::start().await;
+
+    let v1 = make_tarball("dual-pkg", "1.0.0");
+    let v1_sri = compute_integrity(&v1);
+    let v1_1 = make_tarball("dual-pkg", "1.1.0");
+    let v1_1_sri = compute_integrity(&v1_1);
+    let v2_0 = make_tarball("dual-pkg", "2.0.0");
+    let v2_0_sri = compute_integrity(&v2_0);
+    let v2_1 = make_tarball("dual-pkg", "2.1.0");
+    let v2_1_sri = compute_integrity(&v2_1);
+
+    // Mirror A serves 1.0.0 and 2.0.0.
+    Mock::given(method("GET"))
+        .and(path("/dual-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "dual-pkg",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "dual-pkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/dual-pkg/-/dual-pkg-1.0.0.tgz", mirror_a.url()),
+                        "integrity": v1_sri,
+                    }
+                },
+                "2.0.0": {
+                    "name": "dual-pkg",
+                    "version": "2.0.0",
+                    "dist": {
+                        "tarball": format!("{}/dual-pkg/-/dual-pkg-2.0.0.tgz", mirror_a.url()),
+                        "integrity": v2_0_sri,
+                    }
+                }
+            }
+        })))
+        .mount(mirror_a.server())
+        .await;
+    for (ver, bytes) in [("1.0.0", &v1), ("2.0.0", &v2_0)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/dual-pkg/-/dual-pkg-{ver}.tgz")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes.clone())
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(mirror_a.server())
+            .await;
+    }
+
+    let mount_mirror_b = |include_v1_0: bool| {
+        let server = mirror_b.server();
+        let base_url = mirror_b.url();
+        let v1 = v1.clone();
+        let v1_sri = v1_sri.clone();
+        let v1_1 = v1_1.clone();
+        let v1_1_sri = v1_1_sri.clone();
+        let v2_1 = v2_1.clone();
+        let v2_1_sri = v2_1_sri.clone();
+        async move {
+            server.reset().await;
+            let mut versions = serde_json::Map::new();
+            if include_v1_0 {
+                versions.insert(
+                    "1.0.0".to_string(),
+                    serde_json::json!({
+                        "name": "dual-pkg",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": format!("{base_url}/dual-pkg/-/dual-pkg-1.0.0.tgz"),
+                            "integrity": v1_sri,
+                        }
+                    }),
+                );
+            }
+            versions.insert(
+                "1.1.0".to_string(),
+                serde_json::json!({
+                    "name": "dual-pkg",
+                    "version": "1.1.0",
+                    "dist": {
+                        "tarball": format!("{base_url}/dual-pkg/-/dual-pkg-1.1.0.tgz"),
+                        "integrity": v1_1_sri,
+                    }
+                }),
+            );
+            versions.insert(
+                "2.1.0".to_string(),
+                serde_json::json!({
+                    "name": "dual-pkg",
+                    "version": "2.1.0",
+                    "dist": {
+                        "tarball": format!("{base_url}/dual-pkg/-/dual-pkg-2.1.0.tgz"),
+                        "integrity": v2_1_sri,
+                    }
+                }),
+            );
+            Mock::given(method("GET"))
+                .and(path("/dual-pkg"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "dual-pkg",
+                    "dist-tags": { "latest": "2.1.0" },
+                    "versions": versions,
+                })))
+                .mount(server)
+                .await;
+            for (ver, bytes) in [("1.0.0", &v1), ("1.1.0", &v1_1), ("2.1.0", &v2_1)] {
+                if ver == "1.0.0" && !include_v1_0 {
+                    continue;
+                }
+                Mock::given(method("GET"))
+                    .and(path(format!("/dual-pkg/-/dual-pkg-{ver}.tgz")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_bytes(bytes.clone())
+                            .insert_header("content-type", "application/octet-stream"),
+                    )
+                    .mount(server)
+                    .await;
+            }
+        }
+    };
+
+    // Mirror B initially serves 1.0.0, 1.1.0, and 2.1.0 (lacks 2.0.0).
+    mount_mirror_b(true).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"partial-mirror-ws","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"dual-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"b","version":"1.0.0","dependencies":{"dual-pkg":"^2.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", mirror_a.url()));
+
+    support::lpm(&project).args(INSTALL).assert().success();
+    let initial_lock = project.read_file("lpm.lock");
+    assert!(
+        initial_lock.contains("version = \"1.0.0\"")
+            && initial_lock.contains("version = \"2.0.0\""),
+        "initial install should lock dual-pkg@1.0.0 and dual-pkg@2.0.0:\n{initial_lock}"
+    );
+
+    // Switch to mirror B and partially migrate ONLY member `a` (putting dual-pkg@1.0.0
+    // on mirror B while dual-pkg@2.0.0 remains recorded from mirror A).
+    evict_all_install_state(&project);
+    project.write_file(".npmrc", &format!("registry={}/\n", mirror_b.url()));
+    let partial = support::lpm(&project)
+        .args([
+            "install",
+            "--filter",
+            "a",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run filtered install for member a");
+    assert!(
+        partial.status.success(),
+        "filtered install for member a failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&partial.stdout),
+        String::from_utf8_lossy(&partial.stderr)
+    );
+    let mixed_lock = project.read_file("lpm.lock");
+    assert!(
+        mixed_lock.contains(&format!(
+            "version = \"1.0.0\"\nsource = \"registry+{}\"",
+            mirror_b.url()
+        )) && mixed_lock.contains(&format!(
+            "version = \"2.0.0\"\nsource = \"registry+{}\"",
+            mirror_a.url()
+        )),
+        "filtered install must produce a mixed-origin lockfile (1.0.0 on mirror B, 2.0.0 on mirror A):\n{mixed_lock}"
+    );
+
+    // With that mixed-origin lockfile, if migrated 1.0.0 disappears from mirror B
+    // (leaving 1.1.0 and 2.1.0), full install MUST refuse instead of silently drifting v1.
+    mount_mirror_b(false).await;
+    evict_all_install_state(&project);
+    let refused_missing_v1 = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run full workspace install while migrated dual-pkg@1.0.0 is missing");
+    let refused_stderr = String::from_utf8_lossy(&refused_missing_v1.stderr);
+    assert!(
+        !refused_missing_v1.status.success(),
+        "full install must refuse missing migrated mirror-B dual-pkg@1.0.0 even while mirror-A 2.0.0 is cross-mirror:\nstdout: {}\nstderr: {refused_stderr}",
+        String::from_utf8_lossy(&refused_missing_v1.stdout)
+    );
+    assert!(
+        refused_stderr.contains("dual-pkg") && refused_stderr.contains("1.0.0"),
+        "expected refusal to name dual-pkg@1.0.0, got:\n{refused_stderr}"
+    );
+
+    // Restore 1.0.0 alongside 1.1.0 and 2.1.0 on mirror B: full workspace install must
+    // keep migrated dual-pkg@1.0.0 pinned (not 1.1.0) while unmigrated 2.0.0 falls back to 2.1.0!
+    mount_mirror_b(true).await;
+    evict_all_install_state(&project);
+    let full = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run full workspace install after partial mirror switch");
+    assert!(
+        full.status.success(),
+        "full install after partial mirror switch must resolve dual-pkg@2.1.0 instead of enforcing stale mirror-A 2.0.0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&full.stdout),
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let final_lock = project.read_file("lpm.lock");
+    assert!(
+        final_lock.contains("version = \"1.0.0\"")
+            && !final_lock.contains("version = \"1.1.0\"")
+            && final_lock.contains("version = \"2.1.0\"")
+            && !final_lock.contains("version = \"2.0.0\""),
+        "expected dual-pkg@1.0.0 pinned (not 1.1.0) and dual-pkg@2.1.0 resolved:\n{final_lock}"
+    );
+}

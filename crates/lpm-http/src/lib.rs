@@ -894,6 +894,28 @@ impl PreconfiguredTlsConfig {
         })
     }
 
+    /// Build a reusable TLS configuration trusting the bundled Mozilla roots
+    /// plus the supplied additive DER roots.
+    pub fn trusting_bundled_plus<'a>(
+        roots: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, String> {
+        let mut store = (*bundled_root_cert_store()).clone();
+        for (index, der) in roots.into_iter().enumerate() {
+            store
+                .add(rustls::pki_types::CertificateDer::from(der))
+                .map_err(|error| {
+                    format!("certificate #{} rejected by rustls: {error}", index + 1)
+                })?;
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(PreconfiguredTlsConfigInner {
+                store: std::sync::Arc::new(store),
+                h2: std::sync::OnceLock::new(),
+                h1: std::sync::OnceLock::new(),
+            }),
+        })
+    }
+
     /// Build a reqwest client using this preconfigured TLS backend.
     ///
     /// Callers must not layer builder-level TLS overrides (`identity`,
@@ -1227,6 +1249,19 @@ pub fn client_builder_trusting_only(
         reqwest::Client::builder()
             .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
             .tls_certs_only(roots),
+    )
+}
+
+/// Build an asynchronous reqwest client with the workspace redirect policy
+/// that trusts the [bundled root certificates](bundled_root_certificates)
+/// plus the supplied additive `roots`.
+pub fn client_builder_trusting_bundled_plus(
+    roots: impl IntoIterator<Item = reqwest::Certificate>,
+) -> reqwest::ClientBuilder {
+    apply_nested_session_proxy(
+        reqwest::Client::builder()
+            .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
+            .tls_certs_only(bundled_root_certificates().chain(roots)),
     )
 }
 
@@ -4825,5 +4860,32 @@ mod permanent_tls_failure_tests {
     fn preconfigured_trusting_only_rejects_malformed_der() {
         let result = PreconfiguredTlsConfig::trusting_only([b"not-valid-der".as_slice()]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn preconfigured_trusting_bundled_plus_adds_roots_and_rejects_malformed_der() {
+        let err = PreconfiguredTlsConfig::trusting_bundled_plus([b"not-valid-der".as_slice()]);
+        assert!(err.is_err());
+
+        let sample_der = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let preconfigured = PreconfiguredTlsConfig::trusting_bundled_plus([sample_der])
+            .expect("bundled plus valid DER builds");
+        assert!(
+            preconfigured.inner.store.len() >= bundled_root_cert_store().len(),
+            "bundled roots must be retained"
+        );
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, false)
+            .build()
+            .expect("h2 bundled+additive client builds");
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, true)
+            .build()
+            .expect("h1 bundled+additive client builds");
+
+        let cert = reqwest::Certificate::from_der(sample_der).expect("valid DER cert");
+        client_builder_trusting_bundled_plus([cert])
+            .build()
+            .expect("reqwest bundled+additive client builds");
     }
 }

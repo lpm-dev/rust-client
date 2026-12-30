@@ -775,3 +775,46 @@ async fn an_unchanged_install_restores_a_recorded_skill_over_the_registrys_npmrc
         "the skill comes over the registry's .npmrc trust:\n{output}"
     );
 }
+
+#[tokio::test]
+async fn node_extra_ca_certs_trusts_custom_ca_additively_and_rejects_malformed_bundle() {
+    let project = TempProject::empty(r#"{"name":"node-extra-ca","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    mock.with_health().await;
+    let front = TlsFront::start(&mock, project.home());
+
+    // Without NODE_EXTRA_CA_CERTS or .npmrc cafile, handshake fails.
+    let untrusted = support::lpm(&project)
+        .args(["--registry", &front.url, "--json", "health"])
+        .output()
+        .expect("run health without CA");
+    assert!(!untrusted.status.success());
+
+    // With NODE_EXTRA_CA_CERTS pointing to the front's CA cert, handshake succeeds.
+    let trusted = support::lpm(&project)
+        .env("NODE_EXTRA_CA_CERTS", &front.ca_path)
+        .args(["--registry", &front.url, "--json", "health"])
+        .output()
+        .expect("run health with NODE_EXTRA_CA_CERTS");
+    assert!(
+        trusted.status.success(),
+        "NODE_EXTRA_CA_CERTS must trust the custom CA:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&trusted.stdout),
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+
+    // Malformed NODE_EXTRA_CA_CERTS fails closed naming NODE_EXTRA_CA_CERTS.
+    let bad_ca = project.home().join("bad-extra-ca.pem");
+    std::fs::write(&bad_ca, "not a certificate").unwrap();
+    let malformed = support::lpm(&project)
+        .env("NODE_EXTRA_CA_CERTS", &bad_ca)
+        .args(["--registry", &front.url, "health"])
+        .output()
+        .expect("run health with malformed NODE_EXTRA_CA_CERTS");
+    assert!(!malformed.status.success());
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(
+        stderr.contains("NODE_EXTRA_CA_CERTS"),
+        "malformed bundle must name NODE_EXTRA_CA_CERTS:\n{stderr}"
+    );
+}

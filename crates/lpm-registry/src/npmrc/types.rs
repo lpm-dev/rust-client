@@ -82,6 +82,169 @@ pub struct TaggedPackageImportMethod {
     pub line: usize,
 }
 
+/// How `replace-registry-host` rewrites registry tarball URLs before download.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum ReplaceRegistryHost {
+    Always,
+    Npmjs,
+    Host {
+        raw: Arc<str>,
+        host_lower: Arc<str>,
+        port: Option<u16>,
+    },
+    #[default]
+    Never,
+}
+
+impl ReplaceRegistryHost {
+    pub fn parse_npmrc(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("always") {
+            return Some(Self::Always);
+        }
+        if trimmed.eq_ignore_ascii_case("npmjs") {
+            return Some(Self::Npmjs);
+        }
+        if trimmed.eq_ignore_ascii_case("never") {
+            return Some(Self::Never);
+        }
+        if trimmed.is_empty()
+            || !trimmed.is_ascii()
+            || trimmed
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+        {
+            return None;
+        }
+        // Extract any explicit `:port` before WHATWG URL parsing so explicit default
+        // ports like `:443` remain pinned instead of being elided.
+        let (host_raw, port) = if trimmed.starts_with('[') {
+            let close = trimmed.find(']')?;
+            let host_part = &trimmed[..=close];
+            let rest = &trimmed[close + 1..];
+            let port = if rest.is_empty() {
+                None
+            } else {
+                let port_str = rest.strip_prefix(':')?;
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let p = port_str.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                Some(p)
+            };
+            (host_part, port)
+        } else if let Some((host_part, port_str)) = trimmed.rsplit_once(':') {
+            if host_part.contains(':')
+                || port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let p = port_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            (host_part, Some(p))
+        } else {
+            (trimmed, None)
+        };
+
+        if host_raw.is_empty() {
+            return None;
+        }
+        let host_probe = format!("https://{host_raw}/");
+        let parsed = reqwest::Url::parse(&host_probe).ok()?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
+        let host_trimmed = host_raw.strip_suffix('.').unwrap_or(host_raw);
+        let parsed_host = parsed.host_str()?.trim_end_matches('.');
+        let is_valid_host = if host_raw.starts_with('[') {
+            parsed_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+        } else if host_trimmed.parse::<std::net::Ipv4Addr>().is_ok() {
+            true
+        } else {
+            // Reject integer/hex/octal IPv4 shorthands (e.g. `123456`, `0x7f000001`)
+            // that WHATWG URL normalizes into an IPv4 address, while accepting
+            // single-label and dotted internal hostnames (e.g. `verdaccio`, `nexus`, `my_nexus.corp`).
+            parsed_host.parse::<std::net::Ipv4Addr>().is_err()
+                && !host_trimmed.is_empty()
+                && host_trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+                && host_trimmed.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        };
+        if !is_valid_host {
+            return None;
+        }
+        let host_lower: Arc<str> = Arc::from(parsed_host.to_ascii_lowercase());
+        let canonical_raw: Arc<str> = match port {
+            Some(p) => Arc::from(format!("{host_lower}:{p}")),
+            None => Arc::clone(&host_lower),
+        };
+        Some(Self::Host {
+            raw: canonical_raw,
+            host_lower,
+            port,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Always => "always",
+            Self::Npmjs => "npmjs",
+            Self::Host { raw, .. } => raw.as_ref(),
+            Self::Never => "never",
+        }
+    }
+
+    pub fn matches_url(&self, source: &reqwest::Url) -> bool {
+        let Some(source_host) = source.host_str().map(|h| h.trim_end_matches('.')) else {
+            return false;
+        };
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Npmjs => source_host.eq_ignore_ascii_case("registry.npmjs.org"),
+            Self::Host {
+                host_lower, port, ..
+            } => {
+                if !source_host.eq_ignore_ascii_case(host_lower.as_ref()) {
+                    return false;
+                }
+                match port {
+                    Some(expected_port) => source.port_or_known_default() == Some(*expected_port),
+                    None => true,
+                }
+            }
+        }
+    }
+}
+
+/// `replace-registry-host` setting tagged with its contributing source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedReplaceRegistryHost {
+    pub value: ReplaceRegistryHost,
+    pub source: String,
+    pub line: usize,
+}
+
 /// Filesystem path tagged with its contributing source — used for
 /// `certfile=` / `keyfile=` (global and per-origin). Path is stored
 /// verbatim from `.npmrc`; the loader resolves and reads at client-
@@ -205,6 +368,12 @@ pub struct TlsOverrides {
     /// decoupled from the TLS stack.
     pub extra_roots: Vec<TaggedRoot>,
 
+    /// Additive root certificates from `NODE_EXTRA_CA_CERTS`. Unlike
+    /// `extra_roots`, these extend the bundled Mozilla trust store when no
+    /// `.npmrc` CA override is configured, or extend the `.npmrc` CA set when
+    /// `cafile=` / `ca=` is also present.
+    pub additive_roots: Vec<TaggedRoot>,
+
     /// `strict-ssl=false` → `Some(TaggedBool { value: false, .. })`.
     /// Explicit `strict-ssl=true` → `Some(TaggedBool { value: true, .. })`.
     /// Default (line not present anywhere) → `None`.
@@ -242,13 +411,75 @@ impl TlsOverrides {
     pub fn uses_default_trust(&self) -> bool {
         self.is_empty()
     }
+}
 
+pub(crate) fn validate_pem_root_with_prefix(
+    pem_bytes: &[u8],
+    prefix: &str,
+) -> Result<Vec<Vec<u8>>, lpm_common::LpmError> {
+    use base64::Engine as _;
+    let text = std::str::from_utf8(pem_bytes).map_err(|e| {
+        lpm_common::LpmError::Cert(format!("{prefix}: PEM is not valid UTF-8: {e}"))
+    })?;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    if !text.contains(BEGIN) {
+        return Err(lpm_common::LpmError::Cert(format!(
+            "{prefix}: no '{BEGIN}' marker"
+        )));
+    }
+    let mut cursor = text;
+    let mut block_no: usize = 0;
+    let mut ders = Vec::new();
+    while let Some(begin_off) = cursor.find(BEGIN) {
+        block_no += 1;
+        let after_begin = &cursor[begin_off + BEGIN.len()..];
+        let end_off = after_begin.find(END).ok_or_else(|| {
+            lpm_common::LpmError::Cert(format!("{prefix} block #{block_no}: no '{END}' marker"))
+        })?;
+        let body: String = after_begin[..end_off]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if body.is_empty() {
+            return Err(lpm_common::LpmError::Cert(format!(
+                "{prefix} block #{block_no}: empty certificate body"
+            )));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&body)
+            .map_err(|e| {
+                lpm_common::LpmError::Cert(format!(
+                    "{prefix} block #{block_no}: certificate body is not valid base64: {e}"
+                ))
+            })?;
+        if decoded.is_empty() {
+            return Err(lpm_common::LpmError::Cert(format!(
+                "{prefix} block #{block_no}: certificate body decodes to zero bytes"
+            )));
+        }
+        ders.push(decoded);
+        cursor = &after_begin[end_off + END.len()..];
+    }
+    Ok(ders)
+}
+
+impl TlsOverrides {
     pub(crate) fn is_empty(&self) -> bool {
         self.extra_roots.is_empty()
+            && self.additive_roots.is_empty()
             && !matches!(self.strict_ssl.as_ref(), Some(setting) if !setting.value)
             && self.identity_certfile.is_none()
             && self.identity_keyfile.is_none()
             && self.per_origin.is_empty()
+    }
+
+    pub fn has_non_additive_overrides(&self) -> bool {
+        !self.extra_roots.is_empty()
+            || matches!(self.strict_ssl.as_ref(), Some(setting) if !setting.value)
+            || self.identity_certfile.is_some()
+            || self.identity_keyfile.is_some()
+            || !self.per_origin.is_empty()
     }
 
     /// Compute a canonical SHA-256 fingerprint of all effective TLS overrides
@@ -273,6 +504,13 @@ impl TlsOverrides {
 
         hasher.update((self.extra_roots.len() as u64).to_le_bytes());
         for root in &self.extra_roots {
+            let bytes = root.pem_bytes.as_ref();
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+
+        hasher.update((self.additive_roots.len() as u64).to_le_bytes());
+        for root in &self.additive_roots {
             let bytes = root.pem_bytes.as_ref();
             hasher.update((bytes.len() as u64).to_le_bytes());
             hasher.update(bytes);

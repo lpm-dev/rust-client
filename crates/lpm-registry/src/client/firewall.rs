@@ -233,6 +233,10 @@ impl RegistryClient {
             hasher.update(b"\0groot=");
             hasher.update(root.pem_bytes.as_slice());
         }
+        for root in &tls.additive_roots {
+            hasher.update(b"\0aroot=");
+            hasher.update(root.pem_bytes.as_slice());
+        }
         if let Some(entry) = origin_tls {
             for cafile in &entry.cafiles {
                 hasher.update(b"\0ocafile=");

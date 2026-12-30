@@ -2,8 +2,8 @@ mod json;
 
 use crate::install_ui;
 use crate::npm_public_source::{
-    LockfileRootIndex, NpmMetadataSource, lockfile_npm_metadata_source,
-    read_optional_project_lockfile,
+    LockfileNpmMetadataDisposition, LockfileRootIndex, NpmMetadataSource, SkippedPrivatePackages,
+    classify_lockfile_npm_metadata_source, read_optional_project_lockfile,
 };
 use futures::StreamExt;
 use lpm_common::{LpmError, PackageName};
@@ -180,8 +180,14 @@ type LookupOutcome = Result<OutdatedResult, LookupFailure>;
 pub async fn run_sources(
     client: &RegistryClient,
     project_dir: &Path,
+    allow_registry_env: &[String],
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let parsed_allow_env: Vec<crate::commands::add::shadcn::AllowRegistryEnv> = allow_registry_env
+        .iter()
+        .map(|raw| crate::commands::add::shadcn::AllowRegistryEnv::parse(raw))
+        .collect::<Result<_, _>>()?;
+
     let (state, _) = crate::added_sources_state::load_state_with_snapshot(project_dir)?;
     let packages = state.packages;
     if packages.is_empty() {
@@ -198,7 +204,10 @@ pub async fn run_sources(
         return Ok(());
     }
 
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     let release_age_policy = crate::release_age_selection::resolver_policy_for_project(
         project_dir,
         None,
@@ -223,7 +232,7 @@ pub async fn run_sources(
             crate::commands::add::shadcn::configured_lpm_origins(client.base_url());
         Some(crate::commands::add::shadcn::RegistryEnvTrust::load(
             project_dir,
-            &[],
+            &parsed_allow_env,
             allowed_lpm_origins,
             true,
             json_output,
@@ -341,9 +350,9 @@ pub async fn run_sources(
                 )
             }),
         };
-        let context = crate::commands::registry_reads::prepare_registry_read_context(
+        let context = crate::commands::registry_reads::configure_registry_read_context(
             client,
-            project_dir,
+            route_table,
             reads,
         )?;
         if !json_output {
@@ -630,7 +639,7 @@ pub async fn run(
     let mut resolved_ranges = resolve_catalog_ranges(project_dir, &pkg, &dep_entries)?;
 
     let mut dependencies = Vec::with_capacity(dep_entries.len());
-    let mut skipped_private: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_private = SkippedPrivatePackages::default();
     let mut skipped_non_registry: BTreeSet<String> = BTreeSet::new();
     for dependency in dep_entries {
         let resolved_range = resolved_ranges.remove(&dependency.name).ok_or_else(|| {
@@ -680,11 +689,20 @@ pub async fn run(
             MetadataRoute::Lpm
         } else if include_npm {
             validate_registry_lookup_name(&dependency.name, &lookup_name)?;
-            match lockfile_npm_metadata_source(&roots, &dependency.name, &lookup_name, client) {
-                Some(NpmMetadataSource::PublicNpm) => MetadataRoute::PublicNpm,
-                Some(NpmMetadataSource::ConfiguredRegistry) => MetadataRoute::ConfiguredRegistry,
-                None => {
-                    skipped_private.insert(dependency.name);
+            match classify_lockfile_npm_metadata_source(
+                &roots,
+                &dependency.name,
+                &lookup_name,
+                client,
+            ) {
+                LockfileNpmMetadataDisposition::Metadata(NpmMetadataSource::PublicNpm) => {
+                    MetadataRoute::PublicNpm
+                }
+                LockfileNpmMetadataDisposition::Metadata(NpmMetadataSource::ConfiguredRegistry) => {
+                    MetadataRoute::ConfiguredRegistry
+                }
+                LockfileNpmMetadataDisposition::Skipped(kind) => {
+                    skipped_private.record(dependency.name, kind);
                     continue;
                 }
             }
@@ -934,7 +952,7 @@ pub async fn run(
                 install_ui::packages_word(outdated.len()),
             ));
         }
-        crate::npm_public_source::warn_skipped_private(&skipped_private);
+        skipped_private.warn();
         if !skipped_non_registry.is_empty() {
             install_ui::warn_untrusted(&format!(
                 "skipped {} local, workspace, Git, tarball, or JSR {}",
@@ -1377,7 +1395,7 @@ mod tests {
             &mut bytes,
             &[],
             failures,
-            &BTreeSet::new(),
+            &super::SkippedPrivatePackages::default(),
             &BTreeSet::new(),
         )
         .unwrap();

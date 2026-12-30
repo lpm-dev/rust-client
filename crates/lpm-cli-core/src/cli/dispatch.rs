@@ -293,7 +293,9 @@ fn build_cli_registry_lpm_only_notice_at(
     if npm_transport_url.is_some_and(|url| url.trim_end_matches('/') == normalized_cli) {
         return None;
     }
-    let route_root = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let home = lpm_common::npm_home_dir();
+    let route_root =
+        lpm_workspace::find_package_root(cwd, home.as_deref()).unwrap_or_else(|| cwd.to_path_buf());
     let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
         &route_root,
         Some(session_registry_url),
@@ -2039,8 +2041,9 @@ async fn async_main(
             let registry_args::InfoArgs {
                 package,
                 package_version,
+                cwd,
             } = args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let cwd = resolve_command_cwd(cwd)?;
             commands::info::run(
                 &client,
                 &cwd,
@@ -2052,11 +2055,8 @@ async fn async_main(
             .await
         }
         Commands::Search(args) => {
-            let registry_args::SearchArgs {
-                query,
-                limit,
-            } = args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let registry_args::SearchArgs { query, limit, cwd } = args;
+            let cwd = resolve_command_cwd(cwd)?;
             commands::search::run(&client, &cwd, &query, limit, cli.json).await
         }
         Commands::Quality(args) => {
@@ -2122,7 +2122,9 @@ async fn async_main(
             let before_cutoff_nanos =
                 crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
                 &config_dir,
                 prefer_offline,
@@ -3482,6 +3484,7 @@ async fn async_main(
             let lifecycle_args::OutdatedArgs {
                 registry_only,
                 sources,
+                allow_registry_env,
                 prefer_offline,
                 no_prefer_offline,
                 offline,
@@ -3519,7 +3522,13 @@ async fn async_main(
                 let prefer_offline_client = eff_prefer_offline
                     .then(|| client.clone_with_config().with_prefer_offline(true));
                 let effective_client = prefer_offline_client.as_ref().unwrap_or(&client);
-                commands::outdated::run_sources(effective_client, &cwd, cli.json).await
+                commands::outdated::run_sources(
+                    effective_client,
+                    &cwd,
+                    &allow_registry_env,
+                    cli.json,
+                )
+                .await
             } else {
                 let cwd = package_root_for(&raw_cwd, cli.json);
                 let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
@@ -4315,7 +4324,9 @@ async fn async_main(
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = !refresh
                 && crate::prefer_offline_config::resolve_prefer_offline(
                     &config_dir,
@@ -4359,7 +4370,9 @@ async fn async_main(
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = !refresh
                 && crate::prefer_offline_config::resolve_prefer_offline(
                     &config_dir,
@@ -6059,6 +6072,36 @@ fn preflight_focus_before_verify_deps(
         filters.is_empty() && filter_prod.is_empty() && !affected,
     )?;
     Ok(())
+}
+
+fn resolve_command_cwd(
+    explicit_cwd: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, lpm_common::LpmError> {
+    let current = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+    let Some(dir) = explicit_cwd else {
+        return Ok(current);
+    };
+    let resolved = if dir.is_absolute() {
+        dir
+    } else {
+        current.join(dir)
+    };
+    match std::fs::metadata(&resolved) {
+        Ok(metadata) if metadata.is_dir() => {
+            std::fs::canonicalize(&resolved).map_err(lpm_common::LpmError::Io)
+        }
+        Ok(_) => Err(lpm_common::LpmError::ProjectFile(format!(
+            "--cwd path is not a directory: {}",
+            resolved.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(lpm_common::LpmError::NotFound(format!(
+                "--cwd directory does not exist: {}",
+                resolved.display()
+            )))
+        }
+        Err(error) => Err(lpm_common::LpmError::Io(error)),
+    }
 }
 
 #[cfg(test)]

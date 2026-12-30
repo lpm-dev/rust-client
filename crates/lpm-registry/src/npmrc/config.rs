@@ -1,6 +1,6 @@
 use super::types::{
     AuthBuffer, AuthScope, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryTarget, TaggedBool,
-    TaggedPackageImportMethod, TaggedPath, TaggedRoot, TlsOverrides,
+    TaggedPackageImportMethod, TaggedPath, TaggedReplaceRegistryHost, TaggedRoot, TlsOverrides,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,6 +71,8 @@ pub struct NpmrcConfig {
     pub dedupe_peer_dependents: Option<TaggedBool>,
     /// `package-import-method=auto|hardlink|clone|copy|clone-or-copy` parsed across `.npmrc` layers.
     pub package_import_method: Option<TaggedPackageImportMethod>,
+    /// `replace-registry-host=always|npmjs|never` parsed across `.npmrc` layers.
+    pub replace_registry_host: Option<TaggedReplaceRegistryHost>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -78,6 +80,8 @@ pub struct NpmrcConfig {
     /// Private — callers should reach for `origin_auth` after finalize,
     /// or `auth_for_url` for lookup.
     pub(super) auth_buffers: HashMap<AuthScope, AuthBuffer>,
+    pub(super) default_registry_cleared: bool,
+    pub(super) cleared_scope_registries: std::collections::HashSet<String>,
 
     pub(super) pending_ca_roots: Option<Vec<TaggedRoot>>,
     pub(super) pending_cafile: Option<TaggedPath>,
@@ -271,10 +275,21 @@ impl NpmrcConfig {
             return;
         }
         self.expanded_data_bytes = combined_expanded_bytes;
-        if other.default_registry.is_some() {
+        if other.default_registry_cleared {
+            self.default_registry = None;
+            self.default_registry_cleared = true;
+        } else if other.default_registry.is_some() {
             self.default_registry = other.default_registry;
+            self.default_registry_cleared = false;
         }
-        self.scope_registries.extend(other.scope_registries);
+        for scope in other.cleared_scope_registries {
+            self.scope_registries.remove(&scope);
+            self.cleared_scope_registries.insert(scope);
+        }
+        for (scope, target) in other.scope_registries {
+            self.cleared_scope_registries.remove(&scope);
+            self.scope_registries.insert(scope, target);
+        }
         for (origin, other_buf) in other.auth_buffers {
             self.auth_buffers
                 .entry(origin)
@@ -308,6 +323,9 @@ impl NpmrcConfig {
         if other.package_import_method.is_some() {
             self.package_import_method = other.package_import_method;
         }
+        if other.replace_registry_host.is_some() {
+            self.replace_registry_host = other.replace_registry_host;
+        }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());
         let other_unknown_count = other.unknown_configs.len();
@@ -332,6 +350,7 @@ impl NpmrcConfig {
         //   `~/.npmrc strict-ssl=false` persists across projects unless a
         //   project explicitly says `=true`.
         self.tls.extra_roots.extend(other.tls.extra_roots);
+        self.tls.additive_roots.extend(other.tls.additive_roots);
         if other.tls.strict_ssl.is_some() {
             self.tls.strict_ssl = other.tls.strict_ssl;
         }

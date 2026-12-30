@@ -1,4 +1,5 @@
 use super::{LookupFailure, OUTDATED_JSON_SCHEMA_VERSION, OutdatedResult, OutdatedSourceResult};
+use crate::npm_public_source::SkippedPrivatePackages;
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use std::collections::BTreeSet;
@@ -70,7 +71,7 @@ pub(super) fn write(
     writer: impl std::io::Write,
     results: &[OutdatedResult],
     failures: &[LookupFailure],
-    skipped_private: &BTreeSet<String>,
+    skipped_private: &SkippedPrivatePackages,
     skipped_non_registry: &BTreeSet<String>,
 ) -> serde_json::Result<()> {
     serde_json::to_writer_pretty(
@@ -87,7 +88,7 @@ pub(super) fn write(
 struct OutdatedJson<'a> {
     results: &'a [OutdatedResult],
     failures: &'a [LookupFailure],
-    skipped_private: &'a BTreeSet<String>,
+    skipped_private: &'a SkippedPrivatePackages,
     skipped_non_registry: &'a BTreeSet<String>,
 }
 
@@ -115,9 +116,10 @@ impl Serialize for OutdatedJson<'_> {
             map.serialize_entry("error_code", shared_error_code(self.failures))?;
         }
         if !self.skipped_private.is_empty() {
-            map.serialize_entry("skipped_private_count", &self.skipped_private.len())?;
-            map.serialize_entry("skipped_private", self.skipped_private)?;
-            map.serialize_entry("skipped_private_reason", "Packages without a recorded public npm or LPM-registry source were skipped to avoid leaking private names to registry.npmjs.org. Run `lpm install` to resolve sources, then re-run.")?;
+            let skipped_names = self.skipped_private.all_names();
+            map.serialize_entry("skipped_private_count", &skipped_names.len())?;
+            map.serialize_entry("skipped_private", &skipped_names)?;
+            map.serialize_entry("skipped_private_reason", self.skipped_private.reason())?;
         }
         if !self.skipped_non_registry.is_empty() {
             map.serialize_entry(

@@ -892,6 +892,7 @@ fn info_subcommand_long_version_parses_as_package_version() {
         Some(Commands::Info(registry::InfoArgs {
             package,
             package_version,
+            cwd: None,
         })) => {
             assert_eq!(package, "react");
             assert_eq!(package_version.as_deref(), Some("1.0.0"));
@@ -4233,4 +4234,41 @@ fn internal_cert_store_args_round_trip_through_cli_parsing() {
         .unwrap();
         assert_eq!(parsed, expected);
     }
+}
+
+#[test]
+fn outdated_accepts_repeatable_allow_registry_env_only_with_sources() {
+    assert!(
+        Cli::try_parse_from([
+            "lpm",
+            "outdated",
+            "--allow-registry-env",
+            "ui.acme.com:ACME_TOKEN",
+        ])
+        .is_err(),
+        "--allow-registry-env on outdated must require --sources"
+    );
+
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "outdated",
+        "--sources",
+        "--allow-registry-env",
+        "ui.acme.com:ACME_TOKEN",
+        "--allow-registry-env",
+        "ui.beta.com:BETA_TOKEN",
+    ])
+    .expect("outdated --sources --allow-registry-env must parse");
+    assert!(matches!(cli.command, Some(Commands::Outdated(_))));
+}
+
+#[test]
+fn info_and_search_accept_cwd_flag() {
+    let info_cli = Cli::try_parse_from(["lpm", "info", "react", "--cwd", "/tmp/project"])
+        .expect("info --cwd must parse");
+    assert!(matches!(info_cli.command, Some(Commands::Info(_))));
+
+    let search_cli = Cli::try_parse_from(["lpm", "search", "react", "--cwd", "/tmp/project"])
+        .expect("search --cwd must parse");
+    assert!(matches!(search_cli.command, Some(Commands::Search(_))));
 }

@@ -2583,3 +2583,53 @@ fn ci_uninstall_checks_member_lockfiles_and_leaves_global_removal_separate() {
     assert!(output.status.success(), "{output:?}");
     assert!(!unlocked.read_file("package.json").contains("\"ms\""));
 }
+
+#[tokio::test]
+async fn ci_reports_registry_route_mismatch_instead_of_manifest_error() {
+    use support::mock_registry::{MockRegistry, make_tarball};
+
+    let registry_a = MockRegistry::start().await;
+    let registry_b = MockRegistry::start().await;
+    let tarball = make_tarball("mirror-lib", "1.0.0");
+    registry_a
+        .with_package("mirror-lib", "1.0.0", &tarball)
+        .await;
+    registry_b
+        .with_package("mirror-lib", "1.0.0", &tarball)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"frozen-mirror","version":"1.0.0","dependencies":{"mirror-lib":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry_a.url()));
+
+    let install_out = lpm(&project)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("initial install against registry A");
+    assert!(
+        install_out.status.success(),
+        "initial install failed:\n{}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    // Switch .npmrc to registry B without updating lpm.lock, then run `lpm ci`.
+    project.write_file(".npmrc", &format!("registry={}/\n", registry_b.url()));
+    let ci_out = lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run lpm ci against switched registry");
+    assert!(
+        !ci_out.status.success(),
+        "lpm ci must fail on switched registry"
+    );
+    let stderr = String::from_utf8_lossy(&ci_out.stderr);
+    assert!(
+        stderr.contains(&registry_a.url()) && stderr.contains(&registry_b.url()),
+        "expected locked and active registry URLs in frozen mismatch error:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("cannot satisfy the current manifest"),
+        "registry switch error must not blame package.json:\n{stderr}"
+    );
+}

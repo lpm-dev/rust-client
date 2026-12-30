@@ -6637,3 +6637,287 @@ fn locked_importer_resolution_mode_matches_reads_metadata_shared() {
         lpm_resolver::ResolutionMode::Highest,
     ));
 }
+
+#[test]
+fn frozen_lockfile_registry_route_mismatch_reports_registry_urls_not_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let lockfile = current_leaf_lockfile(
+        "widget",
+        "1.0.0",
+        "registry+https://registry-a.example/secret-token-a",
+    );
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let mut deps = HashMap::new();
+    deps.insert("widget".to_string(), "^1.0.0".to_string());
+    let optional_roots = HashSet::new();
+    let required_members = HashSet::new();
+    let empty_linked = || Arc::new(HashSet::new());
+    let member_copies = ExpectedMemberCopies::default();
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+    let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join(".lpm-home"));
+
+    let mirror_npmrc = lpm_registry::NpmrcConfig::parse(
+        "registry=https://mirror-b.example/secret-token-b/\n",
+        "test",
+        &|_| None,
+    );
+    let mirror_routes = RouteTable::new(lpm_registry::RouteMode::Direct, mirror_npmrc).unwrap();
+
+    let err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &mirror_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("registry mismatch must refuse frozen install");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("https://registry-a.example"),
+        "expected locked registry origin in error: {msg}"
+    );
+    assert!(
+        msg.contains("https://mirror-b.example"),
+        "expected active registry origin in error: {msg}"
+    );
+    assert!(
+        !msg.contains("secret-token-a") && !msg.contains("secret-token-b"),
+        "registry diagnostic must redact path segments / path-embedded tokens: {msg}"
+    );
+    assert!(
+        !msg.contains("cannot satisfy the current manifest"),
+        "registry mismatch must not blame package.json / manifest: {msg}"
+    );
+
+    // Same origin with a different registry path must note the path difference without printing path segments.
+    let same_origin_npmrc = lpm_registry::NpmrcConfig::parse(
+        "registry=https://registry-a.example/other-secret-path/\n",
+        "test",
+        &|_| None,
+    );
+    let same_origin_routes =
+        RouteTable::new(lpm_registry::RouteMode::Direct, same_origin_npmrc).unwrap();
+    let same_origin_err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &same_origin_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("same-origin different-path registry mismatch must refuse frozen install");
+    let same_origin_msg = same_origin_err.to_string();
+    assert!(
+        same_origin_msg.contains("https://registry-a.example")
+            && same_origin_msg.contains("different registry path"),
+        "expected same-origin path difference note: {same_origin_msg}"
+    );
+    assert!(
+        !same_origin_msg.contains("secret-token-a")
+            && !same_origin_msg.contains("other-secret-path"),
+        "same-origin diagnostic must never leak path segments: {same_origin_msg}"
+    );
+
+    // Genuine manifest mismatch must keep using the manifest mismatch message.
+    let mut changed_deps = HashMap::new();
+    changed_deps.insert("widget".to_string(), "^2.0.0".to_string());
+    let manifest_err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &changed_deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &mirror_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("manifest mismatch must refuse frozen install");
+    assert!(
+        manifest_err
+            .to_string()
+            .contains("cannot satisfy the current manifest"),
+        "genuine manifest mismatch should keep existing message: {manifest_err}"
+    );
+}
+
+#[test]
+fn preferred_locked_versions_keeps_cross_mirror_entries_only_with_valid_integrity() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let valid_sri = Integrity::from_bytes(HashAlgorithm::Sha512, b"tarball-v1").to_string();
+
+    let mut lockfile = current_leaf_lockfile(
+        "verified-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    );
+    lockfile.packages[0].integrity = Some(valid_sri.clone());
+
+    let mut unverified = current_leaf_lockfile(
+        "unverified-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    );
+    unverified.packages[0].integrity = None;
+    lockfile
+        .root_resolutions
+        .extend(unverified.root_resolutions);
+    lockfile.add_package(unverified.packages.remove(0));
+
+    let mut git_pkg = current_leaf_lockfile(
+        "git-pkg",
+        "1.0.0",
+        "git+https://github.com/org/repo.git#0123456789abcdef0123456789abcdef01234567",
+    );
+    git_pkg.packages[0].integrity = Some(valid_sri);
+    lockfile.root_resolutions.extend(git_pkg.root_resolutions);
+    lockfile.add_package(git_pkg.packages.remove(0));
+
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let mut malformed = current_leaf_lockfile(
+        "malformed-sri-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    )
+    .packages
+    .remove(0);
+    malformed.integrity = Some("sha512-not-valid-base64!!!".to_string());
+    assert!(
+        !super::super::is_cross_mirror_registry_with_valid_integrity(&malformed),
+        "entries with invalid SRI must not be retained across mirrors"
+    );
+
+    let client = RegistryClient::new();
+    let mirror_npmrc =
+        lpm_registry::NpmrcConfig::parse("registry=https://mirror-b.example/\n", "test", &|_| None);
+    let mirror_routes = RouteTable::new(lpm_registry::RouteMode::Direct, mirror_npmrc).unwrap();
+
+    // Exact locked_versions (used for release-age exemptions) must stay strict.
+    let exact =
+        super::super::locked_versions(dir.path(), &lockfile_path, &mirror_routes, &client).unwrap();
+    assert!(
+        exact
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .is_none(),
+        "release-age locked_versions must NOT carry across registry hosts"
+    );
+
+    // Cross-mirror preferred_locked_versions keeps verified-pkg only.
+    let preferred = super::super::preferred_locked_versions(
+        dir.path(),
+        &lockfile_path,
+        &mirror_routes,
+        &client,
+    )
+    .unwrap();
+    assert_eq!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
+    assert!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("unverified-pkg"))
+            .is_none(),
+        "entries without integrity must not be retained across mirrors"
+    );
+    assert!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("git-pkg"))
+            .is_none(),
+        "non-registry entries must not be retained across mirrors"
+    );
+
+    let combined = super::super::locked_and_preferred_versions(
+        dir.path(),
+        &lockfile_path,
+        &mirror_routes,
+        &client,
+    )
+    .unwrap();
+    assert!(
+        combined.has_cross_mirror,
+        "cross-mirror lockfile entries must mark has_cross_mirror=true"
+    );
+    assert!(combined.exact.is_empty());
+    assert_eq!(
+        combined
+            .preferred
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
+}

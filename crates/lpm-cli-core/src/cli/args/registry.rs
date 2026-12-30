@@ -12,6 +12,10 @@ pub(crate) struct InfoArgs {
     /// Select an exact version, dist-tag, or semantic-version range instead of the default.
     #[arg(long = "version")]
     pub(crate) package_version: Option<String>,
+
+    /// Run as if started in this directory (for `.npmrc` discovery).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -22,6 +26,10 @@ pub(crate) struct SearchArgs {
     /// Maximum results (1-20).
     #[arg(long, default_value = "20", value_parser = clap::value_parser!(u32).range(1..=20))]
     pub(crate) limit: u32,
+
+    /// Run as if started in this directory (for `.npmrc` discovery).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]

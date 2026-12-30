@@ -2315,3 +2315,87 @@ source = "registry+https://lpm.dev"
         String::from_utf8_lossy(&second.stderr)
     );
 }
+
+#[test]
+fn outdated_sources_validates_allow_registry_env_before_empty_return() {
+    let project = TempProject::empty(r#"{"name":"outdated-env-grant","version":"1.0.0"}"#);
+    project.write_file("lpm-sources.json", r#"{"schemaVersion":1,"packages":{}}"#);
+
+    let bad = lpm(&project)
+        .args([
+            "outdated",
+            "--sources",
+            "--allow-registry-env",
+            "missing_colon",
+        ])
+        .output()
+        .expect("run outdated --sources with malformed --allow-registry-env");
+    assert!(
+        !bad.status.success(),
+        "malformed --allow-registry-env must fail even when lpm-sources.json is empty"
+    );
+
+    let ok = lpm(&project)
+        .args([
+            "outdated",
+            "--sources",
+            "--allow-registry-env",
+            "ui.acme.com:ACME_TOKEN",
+            "--json",
+        ])
+        .output()
+        .expect("run outdated --sources with valid --allow-registry-env");
+    assert!(
+        ok.status.success(),
+        "valid --allow-registry-env must succeed on empty sources:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        !project.home().join(".lpm/registry-env-trust.json").exists(),
+        "outdated --sources --allow-registry-env must not persist approvals"
+    );
+}
+
+#[test]
+fn outdated_distinguishes_recorded_custom_registry_from_missing_source() {
+    let project = TempProject::empty(
+        r#"{"name":"custom-outdated","version":"1.0.0","dependencies":{"@corp/internal":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 4
+
+[root_resolutions."@corp/internal"]
+package = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+
+[[packages]]
+name = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+"#,
+    );
+
+    let output = lpm(&project)
+        .args(["outdated", "--json"])
+        .output()
+        .expect("run outdated --json for custom registry dep");
+    assert!(
+        output.status.success(),
+        "outdated --json failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["skipped_private_count"], 1);
+    assert_eq!(
+        json["skipped_private"],
+        serde_json::json!(["@corp/internal"])
+    );
+    let reason = json["skipped_private_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("custom or private registry") && !reason.contains("Run `lpm install`"),
+        "expected custom-registry guidance without misleading install prompt: {reason}"
+    );
+}

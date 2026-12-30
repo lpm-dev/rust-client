@@ -7639,4 +7639,103 @@ mod routing_tests {
         .await
         .expect("partitioned custom-route metadata sharing");
     }
+
+    #[tokio::test]
+    async fn additive_node_extra_ca_certs_workspace_members_retain_ca_and_share_http_pool() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBkjCCATegAwIBAgIUNbOM1jHkETbsaRWLvT4rL2qHMU0wCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTbHBtLXRlc3QtY2EuaW52YWxpZDAeFw0yNjEyMzAxNTIxMzJa
+Fw0zNjEyMjcxNTIxMzJaMB4xHDAaBgNVBAMME2xwbS10ZXN0LWNhLmludmFsaWQw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASjTKv+p0Q6yyhKFhyaK0RUcQ0XdZS3
+w8ArkVg8H22PZ3SQfMcxnSuW55Tk45XK+TINeOuF/vp26pssNqjCA1Pqo1MwUTAd
+BgNVHQ4EFgQUEScI3MeNpnz58o9kgK22mEnP7aQwHwYDVR0jBBgwFoAUEScI3MeN
+pnz58o9kgK22mEnP7aQwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBG
+AiEApfQI0lrOyO/Zrr2zEKIp10/cOGU0hNJV1XWfLfCMOEcCIQDiDVp2KHSulLBp
+ravM1c/NwNMkjR9YZZSEtSsxmtvGKA==
+-----END CERTIFICATE-----
+";
+
+        let server = MockServer::start().await;
+        let package = "additive-ca-shared-pkg";
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package,
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": package,
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": format!("{}/{package}/-/{package}-1.0.0.tgz", server.uri()),
+                            "integrity": "sha512-test"
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let shared_client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None)
+            .clone_with_metadata_memory_cache();
+        let mut npmrc = lpm_registry::NpmrcConfig::default();
+        npmrc.tls.additive_roots.push(lpm_registry::TaggedRoot {
+            pem_bytes: Arc::new(TEST_CA_PEM.as_bytes().to_vec()),
+            source: "NODE_EXTRA_CA_CERTS (/tmp/test-ca.pem)".to_string(),
+            line: 1,
+        });
+        npmrc.finalize();
+        let route_table =
+            RouteTable::new(lpm_registry::RouteMode::Direct, npmrc).expect("valid route table");
+        assert!(
+            !route_table.supports_workspace_fetch_sharing(),
+            "additive NODE_EXTRA_CA_CERTS must route through workspace_resolution::shared_route_client_for so TLS roots are attached"
+        );
+
+        let coordinator = Arc::new(workspace_resolution::WorkspaceResolutionCoordinator::new(
+            1, 1,
+        ));
+        workspace_resolution::scope(coordinator, 0, async {
+            let member_1 =
+                configure_install_client_for_routing(&shared_client, &route_table, &[], true)?;
+            let member_2 =
+                configure_install_client_for_routing(&shared_client, &route_table, &[], true)?;
+
+            assert_eq!(
+                member_1.render_effective_tls_summary().as_deref(),
+                Some("TLS overrides active: 1 extra root certificate"),
+                "workspace member client must retain NODE_EXTRA_CA_CERTS root"
+            );
+            assert!(
+                std::ptr::eq(
+                    member_1.http().for_url_no_build(&server.uri()),
+                    member_2.http().for_url_no_build(&server.uri()),
+                ),
+                "sibling workspace members with matching NODE_EXTRA_CA_CERTS must share the HttpClients pool"
+            );
+
+            let route = route_table.route_for_package(package);
+            assert_eq!(
+                member_1
+                    .get_npm_metadata_routed(package, route.clone())
+                    .await?
+                    .name,
+                package
+            );
+            assert_eq!(
+                member_2.get_npm_metadata_routed(package, route).await?.name,
+                package
+            );
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .expect("workspace additive CA routing");
+    }
 }

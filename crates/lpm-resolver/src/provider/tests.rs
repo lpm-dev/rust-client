@@ -2746,3 +2746,156 @@ fn pubgrub_non_strict_release_age_falls_back_for_sole_immature_and_preferred_loc
         "relaxed pass must accept sole immature preferred_locked 1.0.0 instead of returning None"
     );
 }
+
+#[test]
+fn pick_natural_version_walks_preferred_order_for_enforced_checks() {
+    let make_info = |vers: &[&str]| {
+        let versions = vers
+            .iter()
+            .map(|&ver| crate::ManifestVersion {
+                version: NpmVersion::parse(ver).unwrap(),
+                dependencies: Vec::new(),
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: crate::CachedDistInfo::default(),
+            })
+            .collect();
+        CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            vers.first().map(|v| NpmVersion::parse(v).unwrap()),
+            versions,
+        )
+    };
+
+    let pkg = ResolverPackage::npm("patched-pubgrub");
+    let key = CanonicalKey::from(&pkg);
+    let mut preferred = crate::PreferredVersionMap::default();
+    preferred.insert(
+        key.clone(),
+        vec![NpmVersion::new(1, 1, 0), NpmVersion::new(1, 2, 0)],
+    );
+    let mut enforced = crate::PreferredVersionMap::default();
+    enforced.insert(
+        key,
+        vec![NpmVersion::new(1, 2, 0), NpmVersion::new(1, 1, 0)],
+    );
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(enforced)));
+
+    let range = Ranges::between(NpmVersion::new(1, 0, 0), NpmVersion::new(2, 0, 0));
+
+    // Missing prioritized patched exact 1.1.0 with 1.2.0 present -> must refuse (None).
+    let missing_1_1_provider =
+        make_provider_with_cache(HashMap::new(), vec![(pkg.clone(), make_info(&["1.2.0"]))])
+            .with_policy(policy.clone());
+    assert_eq!(
+        missing_1_1_provider.pick_natural_version(&pkg, &range),
+        None,
+        "missing prioritized patched exact 1.1.0 must refuse instead of unpatching to 1.2.0"
+    );
+
+    // Present prioritized patched 1.1.0 with 1.2.0 absent -> must pick 1.1.0.
+    let present_1_1_provider =
+        make_provider_with_cache(HashMap::new(), vec![(pkg.clone(), make_info(&["1.1.0"]))])
+            .with_policy(policy);
+    assert_eq!(
+        present_1_1_provider.pick_natural_version(&pkg, &range),
+        Some(NpmVersion::new(1, 1, 0)),
+        "available prioritized patched 1.1.0 must be picked even when 1.2.0 is absent"
+    );
+}
+
+#[test]
+fn pick_natural_version_does_not_short_circuit_on_policy_blocked_soft_version() {
+    let make_timed_info = |specs: &[(&str, &str, i64)]| {
+        let versions = specs
+            .iter()
+            .map(
+                |(ver, published_at, published_at_unix)| crate::ManifestVersion {
+                    version: NpmVersion::parse(ver).unwrap(),
+                    dependencies: Vec::new(),
+                    peer_dependencies: Vec::new(),
+                    node_engine: None,
+                    platform: None,
+                    dist: crate::CachedDistInfo {
+                        published_at: Some((*published_at).to_string()),
+                        published_at_unix: Some(*published_at_unix),
+                        ..Default::default()
+                    },
+                },
+            )
+            .collect();
+        CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            specs.first().map(|(v, _, _)| NpmVersion::parse(v).unwrap()),
+            versions,
+        )
+    };
+
+    let pkg = ResolverPackage::npm("aged-mixed-pubgrub");
+    let key = CanonicalKey::from(&pkg);
+    let mut preferred = crate::PreferredVersionMap::default();
+    preferred.insert(
+        key.clone(),
+        vec![NpmVersion::new(1, 3, 0), NpmVersion::new(1, 0, 0)],
+    );
+    let mut enforced = crate::PreferredVersionMap::default();
+    enforced.insert(key, vec![NpmVersion::new(1, 0, 0)]);
+
+    let cutoff_unix = 1_760_486_400;
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default())
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(enforced)));
+
+    // Range ^1.0.0 ([1.0.0, 2.0.0)) with registry [1.3.0 (too new), 1.2.0 (mature)].
+    let caret_provider = make_provider_with_cache(
+        HashMap::new(),
+        vec![(
+            pkg.clone(),
+            make_timed_info(&[
+                ("1.3.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+                ("1.2.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+            ]),
+        )],
+    )
+    .with_policy(policy.clone());
+    let range_caret = Ranges::between(NpmVersion::new(1, 0, 0), NpmVersion::new(2, 0, 0));
+    assert_eq!(
+        caret_provider.pick_natural_version(&pkg, &range_caret),
+        None,
+        "policy-blocked soft 1.3.0 must not bypass missing enforced 1.0.0 for ^1.0.0"
+    );
+
+    // Range >=0.9.0 with registry [1.3.0 (too new), 0.9.0 (mature)].
+    let downgrade_provider = make_provider_with_cache(
+        HashMap::new(),
+        vec![(
+            pkg.clone(),
+            make_timed_info(&[
+                ("1.3.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+                ("0.9.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+            ]),
+        )],
+    )
+    .with_policy(policy);
+    let range_ge = Ranges::higher_than(NpmVersion::new(0, 9, 0));
+    assert_eq!(
+        downgrade_provider.pick_natural_version(&pkg, &range_ge),
+        None,
+        "policy-blocked soft 1.3.0 must not allow silent downgrade to 0.9.0 when enforced 1.0.0 is missing"
+    );
+}

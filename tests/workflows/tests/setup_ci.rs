@@ -2087,3 +2087,69 @@ async fn setup_ci_npmrc_oidc_reports_the_registry_s_reason_for_refusing_a_read_p
     );
     assert!(!project.path().join(".npmrc").exists());
 }
+
+#[test]
+fn setup_ci_npmrc_json_includes_tracked_npmrc_and_userconfig_warnings() {
+    let project = TempProject::empty(r#"{"name":"tracked-ci","version":"1.0.0"}"#);
+    project.write_private_file(".npmrc", "fund=false\n");
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "--", ".npmrc"]);
+
+    let userconfig = project.home().join("ci-custom.npmrc");
+    let output = lpm(&project)
+        .env("NPM_CONFIG_USERCONFIG", &userconfig)
+        .env("LPM_TOKEN", "ci-runtime-token")
+        .args([
+            "--registry",
+            "https://lpm.example.test",
+            "setup",
+            "ci",
+            "npmrc",
+            "--json",
+        ])
+        .output()
+        .expect("run setup ci npmrc --json with tracked .npmrc");
+
+    assert!(
+        output.status.success(),
+        "setup ci npmrc --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{stdout}"));
+    assert_eq!(envelope["success"], serde_json::json!(true));
+    assert_eq!(envelope["location"], serde_json::json!("user"));
+    let warnings = envelope["warnings"]
+        .as_array()
+        .expect("warnings must be an array");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("NPM_CONFIG_USERCONFIG"))),
+        "warnings must surface NPM_CONFIG_USERCONFIG note: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Git tracks"))),
+        "warnings must surface tracked-.npmrc note: {warnings:?}"
+    );
+    assert!(
+        !stdout.contains("ci-runtime-token"),
+        "JSON output must redact bearer token"
+    );
+
+    insta::with_settings!({
+        filters => vec![
+            (r"[^\s\x22']+ci-custom\.npmrc", "[USERCONFIG_PATH]"),
+        ],
+    }, {
+        insta::assert_json_snapshot!(
+            "setup_ci_npmrc_json_tracked_userconfig_warnings",
+            envelope
+        );
+    });
+}

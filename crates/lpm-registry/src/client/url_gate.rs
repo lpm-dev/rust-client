@@ -76,55 +76,8 @@ pub(super) fn validate_pem_root(
     source: &str,
     line: usize,
 ) -> Result<Vec<Vec<u8>>, LpmError> {
-    use base64::Engine as _;
-    let text = std::str::from_utf8(pem_bytes).map_err(|e| {
-        LpmError::Cert(format!(
-            "npmrc cafile/ca at {source}:{line}: PEM is not valid UTF-8: {e}"
-        ))
-    })?;
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    if !text.contains(BEGIN) {
-        return Err(LpmError::Cert(format!(
-            "npmrc cafile/ca at {source}:{line}: no '{BEGIN}' marker"
-        )));
-    }
-    let mut cursor = text;
-    let mut block_no: usize = 0;
-    let mut ders = Vec::new();
-    while let Some(begin_off) = cursor.find(BEGIN) {
-        block_no += 1;
-        let after_begin = &cursor[begin_off + BEGIN.len()..];
-        let end_off = after_begin.find(END).ok_or_else(|| {
-            LpmError::Cert(format!(
-                "npmrc cafile/ca at {source}:{line} block #{block_no}: no '{END}' marker"
-            ))
-        })?;
-        let body: String = after_begin[..end_off]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if body.is_empty() {
-            return Err(LpmError::Cert(format!(
-                "npmrc cafile/ca at {source}:{line} block #{block_no}: empty certificate body"
-            )));
-        }
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&body)
-            .map_err(|e| {
-                LpmError::Cert(format!(
-                    "npmrc cafile/ca at {source}:{line} block #{block_no}: certificate body is not valid base64: {e}"
-                ))
-            })?;
-        if decoded.is_empty() {
-            return Err(LpmError::Cert(format!(
-                "npmrc cafile/ca at {source}:{line} block #{block_no}: certificate body decodes to zero bytes"
-            )));
-        }
-        ders.push(decoded);
-        cursor = &after_begin[end_off + END.len()..];
-    }
-    Ok(ders)
+    let prefix = format!("npmrc cafile/ca at {source}:{line}");
+    crate::npmrc::validate_pem_root_with_prefix(pem_bytes, &prefix)
 }
 
 /// Check if a URL uses the HTTP scheme.

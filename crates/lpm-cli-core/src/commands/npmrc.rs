@@ -518,7 +518,11 @@ pub async fn run(
         install_ui::done("Read-only token created.");
     }
 
+    let destination_notes = target.user_destination_notes(&registry, SetupCommand::Local);
+
     if json_output {
+        let mut json_warnings = destination_notes;
+        json_warnings.extend(warnings);
         let json = serde_json::json!({
             "success": true,
             "npmrc_path": npmrc_path.display().to_string(),
@@ -529,7 +533,7 @@ pub async fn run(
             "expires_at": expires_at,
             "expiry_days": days,
             "gitignore_updated": gitignore_updated,
-            "warnings": warnings,
+            "warnings": json_warnings,
         });
         let rendered = serde_json::to_string_pretty(&json)?;
         println!("{rendered}");
@@ -543,8 +547,8 @@ pub async fn run(
                 npmrc_path.display()
             )),
         }
-        for note in target.user_destination_notes(&registry, SetupCommand::Local) {
-            install_ui::phase_untrusted(&note);
+        for note in &destination_notes {
+            install_ui::phase_untrusted(note);
         }
         for warning in &warnings {
             crate::output::warn(warning);

@@ -2012,3 +2012,316 @@ fn adaptive_in_memory_tarball_tiers_follow_host_memory_limit() {
         24 * 1024 * 1024
     );
 }
+
+#[tokio::test]
+async fn replace_registry_host_rewrites_tarballs_with_prefix_and_reevaluates_auth() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let origin_a = MockServer::start().await;
+    let mirror_b = MockServer::start().await;
+
+    let origin_a_host = origin_a.uri().strip_prefix("http://").unwrap().to_string();
+    let mirror_b_host = mirror_b.uri().strip_prefix("http://").unwrap().to_string();
+
+    let npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/artifactory/api/npm/virtual/\n\
+             replace-registry-host=always\n\
+             //{origin_a_host}/:_authToken=TOKEN_A\n\
+             //{mirror_b_host}/artifactory/api/npm/virtual/:_authToken=TOKEN_B\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    assert!(npmrc.errors.is_empty(), "errors: {:?}", npmrc.errors);
+    let route_table =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, npmrc).expect("route table");
+    let client = RegistryClient::new();
+
+    Mock::given(method("GET"))
+        .and(path("/artifactory/api/npm/virtual/pkg/-/pkg-1.0.0.tgz"))
+        .and(header("authorization", "Bearer TOKEN_B"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+        .expect(2)
+        .mount(&mirror_b)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/-/pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"wrong-origin".to_vec()))
+        .expect(0)
+        .mount(&origin_a)
+        .await;
+
+    let source_url = format!("{}/pkg/-/pkg-1.0.0.tgz", origin_a.uri());
+    let downloaded = client
+        .download_tarball_routed(&route_table, "pkg", &source_url)
+        .await
+        .expect("file download should rewrite to mirror_b");
+    assert_eq!(
+        std::fs::read(downloaded.file.path()).unwrap(),
+        b"tarball-bytes"
+    );
+
+    let streamed = client
+        .download_tarball_streaming_routed(&route_table, "pkg", &source_url)
+        .await
+        .expect("streaming download should rewrite to mirror_b");
+    assert_eq!(streamed.bytes().await.unwrap().as_ref(), b"tarball-bytes");
+
+    // Signed external URLs must NOT be rewritten and must NOT receive mirror_b's token.
+    Mock::given(method("GET"))
+        .and(path("/signed/pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"signed-bytes".to_vec()))
+        .expect(1)
+        .mount(&origin_a)
+        .await;
+    let signed_url = format!(
+        "{}/signed/pkg-1.0.0.tgz?X-Amz-Signature=abc",
+        origin_a.uri()
+    );
+    let signed = client
+        .download_tarball_routed(&route_table, "pkg", &signed_url)
+        .await
+        .expect("signed URL stays unrewritten");
+    assert_eq!(std::fs::read(signed.file.path()).unwrap(), b"signed-bytes");
+    let origin_reqs = origin_a.received_requests().await.unwrap();
+    assert_eq!(origin_reqs.len(), 1);
+    assert!(
+        !origin_reqs[0].headers.contains_key("authorization"),
+        "signed external URL must not receive mirror auth"
+    );
+
+    // Unsafe URLs must be rejected before rewriting.
+    for unsafe_url in [
+        format!("{}/pkg/../../admin/secret.tgz", origin_a.uri()),
+        format!("http://user:s3cr3t-pw@{origin_a_host}/pkg/-/pkg-1.0.0.tgz"),
+        "file:///etc/passwd".to_string(),
+    ] {
+        let err = client
+            .download_tarball_routed(&route_table, "pkg", &unsafe_url)
+            .await
+            .expect_err("unsafe tarball URL must be rejected");
+        assert!(
+            !err.to_string().contains("s3cr3t-pw"),
+            "error must not leak credentials: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replace_registry_host_never_leaks_origin_a_token_and_respects_npmjs_mode() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let origin_a = MockServer::start().await;
+    let mirror_b = MockServer::start().await;
+    let origin_a_host = origin_a.uri().strip_prefix("http://").unwrap().to_string();
+
+    // Always mode: origin A has a token, mirror B has NO token.
+    let npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/npm/\n\
+             replace-registry-host=always\n\
+             //{origin_a_host}/:_authToken=ORIGIN_A_SECRET\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    let route_table =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, npmrc).unwrap();
+    let client = RegistryClient::new();
+
+    Mock::given(method("GET"))
+        .and(path("/npm/pkg/-/pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+        .expect(2)
+        .mount(&mirror_b)
+        .await;
+
+    // Without prefix -> adds /npm prefix; with /npm prefix -> does not double-prefix.
+    for src in [
+        format!("{}/pkg/-/pkg-1.0.0.tgz", origin_a.uri()),
+        format!("{}/npm/pkg/-/pkg-1.0.0.tgz", origin_a.uri()),
+    ] {
+        client
+            .download_tarball_routed(&route_table, "pkg", &src)
+            .await
+            .expect("rewritten download succeeds");
+    }
+    let mirror_reqs = mirror_b.received_requests().await.unwrap();
+    assert_eq!(mirror_reqs.len(), 2);
+    for req in &mirror_reqs {
+        assert!(
+            !req.headers.contains_key("authorization"),
+            "origin A token must NEVER be sent to mirror B"
+        );
+    }
+
+    // Npmjs mode: only rewrites registry.npmjs.org, leaving non-npmjs origin_a untouched.
+    let npmjs_npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/npm/\n\
+             replace-registry-host=npmjs\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    let npmjs_routes =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, npmjs_npmrc).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/npm/other/-/other-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"from-mirror".to_vec()))
+        .expect(1)
+        .mount(&mirror_b)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/third/-/third-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"from-origin-a".to_vec()))
+        .expect(1)
+        .mount(&origin_a)
+        .await;
+
+    let from_npmjs = client
+        .download_tarball_routed(
+            &npmjs_routes,
+            "other",
+            "https://registry.npmjs.org/other/-/other-1.0.0.tgz",
+        )
+        .await
+        .expect("npmjs URL should rewrite in npmjs mode");
+    assert_eq!(
+        std::fs::read(from_npmjs.file.path()).unwrap(),
+        b"from-mirror"
+    );
+
+    let from_other = client
+        .download_tarball_routed(
+            &npmjs_routes,
+            "third",
+            &format!("{}/third/-/third-1.0.0.tgz", origin_a.uri()),
+        )
+        .await
+        .expect("non-npmjs URL should stay unrewritten in npmjs mode");
+    assert_eq!(
+        std::fs::read(from_other.file.path()).unwrap(),
+        b"from-origin-a"
+    );
+}
+
+#[tokio::test]
+async fn replace_registry_host_blocks_backslash_traversal_upgrades_http_handles_prefix_collision_and_exact_host()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mirror_b = MockServer::start().await;
+    let origin_a = MockServer::start().await;
+    let client = RegistryClient::new();
+
+    // 1. WHATWG backslash traversal without any forward slash before authority must be rejected.
+    let always_npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/npm/\nreplace-registry-host=always\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    let always_routes =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, always_npmrc).unwrap();
+    let backslash_err = client
+        .download_tarball_routed(
+            &always_routes,
+            "pkg",
+            r"https://origin.example\pkg\..\..\admin\secret.tgz",
+        )
+        .await
+        .expect_err("WHATWG backslash traversal must be rejected");
+    assert!(
+        backslash_err.to_string().contains("unsafe path"),
+        "expected unsafe path error, got: {backslash_err}"
+    );
+
+    // 2. Non-loopback http:// tarball is allowed to rewrite to the trusted mirror, AND
+    //    a package named `npm` (`/npm/-/npm-1.0.0.tgz`) must not collide with prefix `/npm`!
+    Mock::given(method("GET"))
+        .and(path("/npm/npm/-/npm-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"npm-pkg".to_vec()))
+        .expect(1)
+        .mount(&mirror_b)
+        .await;
+    let downloaded = client
+        .download_tarball_routed(
+            &always_routes,
+            "npm",
+            "http://legacy.registry.example/npm/-/npm-1.0.0.tgz",
+        )
+        .await
+        .expect("http tarball should rewrite to trusted mirror with preserved /npm prefix");
+    assert_eq!(std::fs::read(downloaded.file.path()).unwrap(), b"npm-pkg");
+
+    // 3. Exact hostname mode rewrites ONLY matching hostname.
+    let origin_a_authority = origin_a.uri().strip_prefix("http://").unwrap().to_string();
+    let host_npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/npm/\nreplace-registry-host={origin_a_authority}\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    assert!(host_npmrc.errors.is_empty(), "{:?}", host_npmrc.errors);
+    let host_routes =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, host_npmrc).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/npm/only-match/-/only-match-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"matched-host".to_vec()))
+        .expect(1)
+        .mount(&mirror_b)
+        .await;
+    let matched = client
+        .download_tarball_routed(
+            &host_routes,
+            "only-match",
+            &format!("{}/only-match/-/only-match-1.0.0.tgz", origin_a.uri()),
+        )
+        .await
+        .expect("matching hostname should rewrite");
+    assert_eq!(std::fs::read(matched.file.path()).unwrap(), b"matched-host");
+
+    // 4. Already-served GitLab group -> project download URL stays intact without double prefix.
+    let gitlab_npmrc = crate::npmrc::NpmrcConfig::parse(
+        &format!(
+            "registry={}/api/v4/groups/123/-/packages/npm/\nreplace-registry-host=always\n",
+            mirror_b.uri()
+        ),
+        "test",
+        &|_| None,
+    );
+    let gitlab_routes =
+        crate::route::RouteTable::new(crate::route::RouteMode::Direct, gitlab_npmrc).unwrap();
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v4/projects/456/packages/npm/@corp/pkg/-/@corp/pkg-1.0.0.tgz",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"gitlab-ok".to_vec()))
+        .expect(1)
+        .mount(&mirror_b)
+        .await;
+    let gitlab_dl = client
+        .download_tarball_routed(
+            &gitlab_routes,
+            "@corp/pkg",
+            &format!(
+                "{}/api/v4/projects/456/packages/npm/@corp/pkg/-/@corp/pkg-1.0.0.tgz",
+                mirror_b.uri()
+            ),
+        )
+        .await
+        .expect("already-served GitLab project URL must stay intact");
+    assert_eq!(std::fs::read(gitlab_dl.file.path()).unwrap(), b"gitlab-ok");
+}

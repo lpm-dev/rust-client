@@ -854,6 +854,9 @@ pub(super) fn select_lockfile_install_plan(
             },
         )
         .ok_or_else(|| {
+            if let Some(registry_error) = diagnose_frozen_registry_route_mismatch(&input) {
+                return registry_error;
+            }
             LpmError::Lockfile(format!(
                 "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lockfile cannot satisfy the current manifest; {}",
                 super::frozen_mismatch_hint()
@@ -7526,6 +7529,79 @@ pub(super) fn locked_registry_source_matches_active_route(
         registry_source.registry_client,
     );
     locked_registry_source_matches_url(package, &expected)
+}
+
+fn sanitize_registry_url_for_diagnostic(raw: &str) -> String {
+    lpm_common::safe_url_origin(raw.trim())
+}
+
+fn diagnose_frozen_registry_route_mismatch(input: &LockfileSelectionInput<'_>) -> Option<LpmError> {
+    let lockfile = workspace_lockfile::read_full_shared(input.lockfile_path).ok()?;
+    if lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
+        return None;
+    }
+    let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+        .collect();
+    let rows = LockedRows::indexed(&packages);
+    let lockfile_dir = input.lockfile_path.parent().unwrap_or(Path::new("."));
+    if !locked_catalogs_and_roots_match_manifest(
+        &lockfile,
+        &rows,
+        LockedManifest {
+            deps: input.deps,
+            catalog_resolutions: input.catalog_resolutions,
+            optional_root_names: input.optional_root_names,
+        },
+        lockfile_dir,
+        false,
+    ) {
+        return None;
+    }
+
+    let registry_source = RegistrySourceContext {
+        route_table: input.route_table,
+        registry_client: input.client,
+    };
+    let mut first_mismatch: Option<(String, String, String)> = None;
+    let mut mismatch_count: usize = 0;
+    for &package in &packages {
+        if locked_registry_source_matches_active_route(package, registry_source) {
+            continue;
+        }
+        let locked_raw = match package.source_kind() {
+            Some(Ok(lpm_lockfile::Source::Registry { url })) => url,
+            None => lpm_common::NPM_REGISTRY_URL.to_string(),
+            _ => continue,
+        };
+        mismatch_count += 1;
+        if first_mismatch.is_none() {
+            let active_raw =
+                registry_source_url_for(&package.name, input.route_table, input.client);
+            first_mismatch = Some((
+                format!("{}@{}", package.name, package.version),
+                sanitize_registry_url_for_diagnostic(&locked_raw),
+                sanitize_registry_url_for_diagnostic(&active_raw),
+            ));
+        }
+    }
+
+    let (package_label, locked_origin, active_origin) = first_mismatch?;
+    let extra_suffix = if mismatch_count > 1 {
+        format!(" (+{} more)", mismatch_count - 1)
+    } else {
+        String::new()
+    };
+    let same_origin_note = if locked_origin == active_origin {
+        " (different registry path on the same origin)"
+    } else {
+        ""
+    };
+    Some(LpmError::Lockfile(format!(
+        "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  package     {package_label}{extra_suffix}\n  locked      {locked_origin}\n  active      {active_origin}{same_origin_note}\n  reason      locked registry route does not match the active registry configuration\n  hint        configure .npmrc or NPM_CONFIG_REGISTRY to match lpm.lock, or run `lpm install` to update lpm.lock for the active registry"
+    )))
 }
 
 pub(super) fn locked_registry_source_matches_url(

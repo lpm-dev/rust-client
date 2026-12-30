@@ -782,6 +782,14 @@ pub(crate) struct OutdatedArgs {
     #[arg(long, conflicts_with_all = ["registry_only", "offline"])]
     pub(crate) sources: bool,
 
+    /// Allow sending an environment variable to a shadcn registry host without prompting (`<host>:<ENV_VAR>`).
+    #[arg(
+        long = "allow-registry-env",
+        value_name = "HOST:ENV_VAR",
+        requires = "sources"
+    )]
+    pub(crate) allow_registry_env: Vec<String>,
+
     /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
     #[arg(long, conflicts_with_all = ["no_prefer_offline", "offline"])]
     pub(crate) prefer_offline: bool,

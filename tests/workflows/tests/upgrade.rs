@@ -3345,3 +3345,57 @@ async fn upgrade_single_package_reuses_unchanged_locked_subgraphs() {
         );
     }
 }
+
+#[test]
+fn upgrade_distinguishes_recorded_custom_registry_from_missing_source() {
+    let project = TempProject::empty(
+        r#"{"name":"custom-upgrade","version":"1.0.0","dependencies":{"@corp/internal":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 4
+
+[root_resolutions."@corp/internal"]
+package = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+
+[[packages]]
+name = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+"#,
+    );
+
+    let dry_run = support::lpm(&project)
+        .args(["upgrade", "--dry-run", "--json"])
+        .output()
+        .expect("run upgrade --dry-run --json");
+    assert!(
+        dry_run.status.success(),
+        "upgrade --dry-run --json failed:\n{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(
+        json["skipped_private"],
+        serde_json::json!(["@corp/internal"])
+    );
+    let reason = json["skipped_private_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("custom or private registry") && !reason.contains("Run `lpm install`"),
+        "expected custom-registry guidance: {reason}"
+    );
+
+    let targeted = support::lpm(&project)
+        .args(["upgrade", "@corp/internal"])
+        .output()
+        .expect("run upgrade @corp/internal");
+    assert!(!targeted.status.success());
+    let stderr = String::from_utf8_lossy(&targeted.stderr);
+    assert!(
+        stderr.contains("custom or private registry") && !stderr.contains("Run `lpm install`"),
+        "targeted upgrade error must distinguish custom registry from missing source:\n{stderr}"
+    );
+}

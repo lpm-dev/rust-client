@@ -1258,6 +1258,25 @@ fn render_effective_tls_summary_pluralizes_extra_roots() {
         summary.contains("2 extra root certificates"),
         "got: {summary}"
     );
+
+    let multi_bundle_tls = TlsOverrides {
+        additive_roots: vec![TaggedRoot {
+            pem_bytes: bundle.into(),
+            source: "NODE_EXTRA_CA_CERTS (/tmp/bundle.pem)".into(),
+            line: 1,
+        }],
+        ..Default::default()
+    };
+    let multi_client = RegistryClient::new()
+        .with_tls_overrides_for(&multi_bundle_tls, &[])
+        .expect("build ok");
+    let multi_summary = multi_client
+        .render_effective_tls_summary()
+        .expect("multi summary");
+    assert!(
+        multi_summary.contains("2 extra root certificates"),
+        "multi-cert PEM bundle must count parsed certificates, got: {multi_summary}"
+    );
 }
 
 #[test]

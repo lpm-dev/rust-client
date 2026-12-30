@@ -1,8 +1,8 @@
 use crate::install_ui;
 use crate::manifest_dependency::ManifestDependencySpec;
 use crate::npm_public_source::{
-    LockfileRootIndex, NpmMetadataSource, lockfile_npm_metadata_source,
-    read_optional_project_lockfile,
+    LockfileNpmMetadataDisposition, LockfileRootIndex, NpmMetadataSource, SkippedPrivatePackages,
+    classify_lockfile_npm_metadata_source, read_optional_project_lockfile,
 };
 use crate::prompt::prompt_err;
 #[cfg(test)]
@@ -345,7 +345,7 @@ pub async fn run(
     let lockfile = read_optional_project_lockfile(project_dir)?;
     let roots = LockfileRootIndex::new(lockfile.as_ref());
 
-    let mut skipped_private: Vec<String> = Vec::new();
+    let mut skipped_private = SkippedPrivatePackages::default();
     let mut skipped_non_registry: Vec<String> = Vec::new();
     let all_deps = filter_requested_deps(extract_deps_from_value(&doc), requested_packages)?;
     let mut upgradeable_deps = Vec::with_capacity(all_deps.len());
@@ -397,25 +397,27 @@ pub async fn run(
             continue;
         }
 
-        if let Some(source) = lockfile_npm_metadata_source(&roots, &name, &lookup_name, client) {
-            upgradeable_deps.push(UpgradeDependency {
-                name,
-                lookup_name,
-                range,
-                manifest_value,
-                dependency_kind,
-                route: match source {
-                    NpmMetadataSource::PublicNpm => MetadataRoute::PublicNpm,
-                    NpmMetadataSource::ConfiguredRegistry => MetadataRoute::ConfiguredRegistry,
-                },
-                manifest_spec,
-            });
-            continue;
+        match classify_lockfile_npm_metadata_source(&roots, &name, &lookup_name, client) {
+            LockfileNpmMetadataDisposition::Metadata(source) => {
+                upgradeable_deps.push(UpgradeDependency {
+                    name,
+                    lookup_name,
+                    range,
+                    manifest_value,
+                    dependency_kind,
+                    route: match source {
+                        NpmMetadataSource::PublicNpm => MetadataRoute::PublicNpm,
+                        NpmMetadataSource::ConfiguredRegistry => MetadataRoute::ConfiguredRegistry,
+                    },
+                    manifest_spec,
+                });
+                continue;
+            }
+            LockfileNpmMetadataDisposition::Skipped(kind) => {
+                skipped_private.record(name, kind);
+            }
         }
-
-        skipped_private.push(name);
     }
-    skipped_private.sort();
     skipped_non_registry.sort();
 
     if !requested_packages.is_empty() && !skipped_non_registry.is_empty() {
@@ -425,10 +427,9 @@ pub async fn run(
         )));
     }
     if !requested_packages.is_empty() && !skipped_private.is_empty() {
-        return Err(LpmError::Lockfile(format!(
-            "cannot upgrade requested package(s) without a recorded public npm or LPM-registry source: {}. Run `lpm install` to record sources in lpm.lock, then re-run.",
-            skipped_private.join(", ")
-        )));
+        return Err(LpmError::Lockfile(
+            skipped_private.requested_upgrade_error(),
+        ));
     }
 
     if !json_output {
@@ -1360,7 +1361,7 @@ fn emit_upgrade_json(
     candidates: &[EnrichedCandidate],
     dry_run: bool,
     fetch_errors: usize,
-    skipped_private: &[String],
+    skipped_private: &SkippedPrivatePackages,
     skipped_non_registry: &[String],
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
     dependency_skills: Option<&crate::dependency_skills::ReconcileReport>,
@@ -1398,19 +1399,18 @@ fn emit_upgrade_json(
     Ok(())
 }
 
-fn attach_skipped_private(json: &mut serde_json::Value, skipped_private: &[String]) {
+fn attach_skipped_private(json: &mut serde_json::Value, skipped_private: &SkippedPrivatePackages) {
     if skipped_private.is_empty() {
         return;
     }
 
+    let names = skipped_private.all_names();
     json.as_object_mut()
         .unwrap()
-        .insert("skipped_private".into(), serde_json::json!(skipped_private));
+        .insert("skipped_private".into(), serde_json::json!(names));
     json.as_object_mut().unwrap().insert(
         "skipped_private_reason".into(),
-        serde_json::json!(
-            "Packages without a recorded public npm or LPM-registry source were skipped to avoid leaking private names to registry.npmjs.org. Run `lpm install` to resolve sources, then re-run."
-        ),
+        serde_json::json!(skipped_private.reason()),
     );
 }
 
@@ -1431,8 +1431,8 @@ fn up_to_date_message(checked: usize, skipped: usize, requested: bool) -> Option
     }
 }
 
-fn warn_skipped_private(skipped_private: &[String]) {
-    crate::npm_public_source::warn_skipped_private(skipped_private);
+fn warn_skipped_private(skipped_private: &SkippedPrivatePackages) {
+    skipped_private.warn();
 }
 
 fn warn_skipped_non_registry(skipped_non_registry: &[String]) {

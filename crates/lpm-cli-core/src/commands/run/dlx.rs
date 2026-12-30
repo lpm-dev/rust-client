@@ -89,6 +89,15 @@ fn lockfile_package_for_dlx<'a>(
 }
 
 fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarget, LpmError> {
+    let home = lpm_common::npm_home_dir();
+    resolve_dlx_target_with_home(project_dir, home.as_deref(), package_spec)
+}
+
+fn resolve_dlx_target_with_home(
+    project_dir: &Path,
+    home: Option<&Path>,
+    package_spec: &str,
+) -> Result<DlxTarget, LpmError> {
     let (package_name, requested_spec) = lpm_runner::dlx::parse_package_spec(package_spec);
     let mut target = DlxTarget {
         package_name,
@@ -104,7 +113,11 @@ fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarge
         return Ok(target);
     }
 
-    let lockfile = match lpm_lockfile::Lockfile::read_for_project(project_dir) {
+    let Some(package_root) = lpm_workspace::find_package_root(project_dir, home) else {
+        return Ok(target);
+    };
+
+    let lockfile = match lpm_lockfile::Lockfile::read_for_project(&package_root) {
         Ok(project) => project.lockfile,
         Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(target),
         Err(error) => {
@@ -521,8 +534,9 @@ async fn dlx_under_store_lock(
     options: DlxOptions<'_>,
     root: &LpmRoot,
 ) -> Result<(), LpmError> {
-    let caller_root =
-        lpm_workspace::find_project_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    let home = lpm_common::npm_home_dir();
+    let caller_root = lpm_workspace::find_package_root(project_dir, home.as_deref())
+        .unwrap_or_else(|| project_dir.to_path_buf());
     let target = resolve_dlx_target(&caller_root, package_spec)?;
     let caller_policy = super::dlx_policy::authorize(client, &caller_root, &options)?;
     let receipt = caller_policy.receipt.as_deref();
@@ -967,5 +981,49 @@ mod initializer_tests {
                 .unwrap_or_else(|| panic!("dist-tag `{tag}` must match locked prerelease root"));
             assert_eq!(pkg.version, "2.0.0-beta.1");
         }
+    }
+
+    #[test]
+    fn resolve_dlx_target_does_not_read_home_lockfile_from_manifest_free_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let child = home.join("scratch");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            home.join("package.json"),
+            r#"{"name":"home-stray","version":"1.0.0","dependencies":{"demo-cli":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let source = "registry+https://registry.npmjs.org";
+        let instance_id =
+            lpm_common::PackageInstanceId::derive("demo-cli", "1.0.0", source, "root/demo-cli");
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "demo-cli".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "demo-cli".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "demo-cli".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+        lockfile
+            .write_all(&home.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let resolved =
+            super::resolve_dlx_target_with_home(&child, Some(home), "demo-cli@^1.0.0").unwrap();
+        assert!(
+            resolved.expected_identity.is_none(),
+            "stray ~/package.json + ~/lpm.lock must not hijack manifest-free child dlx"
+        );
+        assert_eq!(resolved.install_spec, "demo-cli@^1.0.0");
     }
 }

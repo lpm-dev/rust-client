@@ -612,6 +612,299 @@ fn find_best_version_preferred_versions_pins_locked_and_collapses_compatible_dup
 }
 
 #[test]
+fn enforced_locked_versions_set_scopes_enforcement_per_package_and_per_version() {
+    let info_v1_missing = mk_info(&["1.1.0"], &[]);
+    let info_v2_missing = mk_info(&["1.0.0", "2.1.0"], &[]);
+    let range_v1 = NpmRange::parse("^1.0.0").unwrap();
+    let range_v2 = NpmRange::parse("^2.0.0").unwrap();
+    let corp = CanonicalKey::npm("@corp/pkg");
+    let public = CanonicalKey::npm("public-pkg");
+    let partial = CanonicalKey::npm("partial-pkg");
+
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(corp.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+    preferred.insert(public.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+    preferred.insert(
+        partial.clone(),
+        vec![
+            NpmVersion::parse("2.0.0").unwrap(),
+            NpmVersion::parse("1.0.0").unwrap(),
+        ],
+    );
+
+    let mut enforced = crate::PreferredVersionMap::new();
+    enforced.insert(public.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+    enforced.insert(partial.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(enforced)));
+
+    assert!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &corp,
+            &info_v1_missing,
+            &range_v1,
+            &policy,
+            true,
+        )
+        .is_none(),
+        "cross-mirror package absent from enforced set must allow fallback"
+    );
+    assert_eq!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &public,
+            &info_v1_missing,
+            &range_v1,
+            &policy,
+            true,
+        )
+        .map(ToString::to_string),
+        Some("1.0.0".to_string()),
+        "exact-registry package must continue refusing silent fallback when locked version is missing"
+    );
+    assert!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &partial,
+            &info_v2_missing,
+            &range_v2,
+            &policy,
+            true,
+        )
+        .is_none(),
+        "unmigrated cross-mirror major 2.0.0 of a partially-migrated package must allow fallback to 2.1.0"
+    );
+    assert_eq!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &partial,
+            &info_v1_missing,
+            &range_v1,
+            &policy,
+            true,
+        )
+        .map(ToString::to_string),
+        Some("1.0.0".to_string()),
+        "migrated exact-registry major 1.0.0 of the same package must remain strictly enforced"
+    );
+}
+
+#[test]
+fn enforced_locked_check_walks_preferred_order_for_patches_and_cross_mirror() {
+    let range = NpmRange::parse("^1.0.0").unwrap();
+    let pkg = CanonicalKey::npm("patched-pkg");
+    let unrelated = CanonicalKey::npm("@corp/other");
+
+    // Simulate patched 1.1.0 prioritized ahead of exact 1.2.0 in `preferred`,
+    // alongside an unrelated cross-mirror entry that activates `enforced_locked_versions_set`.
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(
+        pkg.clone(),
+        vec![
+            NpmVersion::parse("1.1.0").unwrap(),
+            NpmVersion::parse("1.2.0").unwrap(),
+        ],
+    );
+    preferred.insert(unrelated, vec![NpmVersion::parse("1.0.0").unwrap()]);
+
+    // `enforced` preserves descending exact order (not patch-reordered).
+    let mut enforced = crate::PreferredVersionMap::new();
+    enforced.insert(
+        pkg.clone(),
+        vec![
+            NpmVersion::parse("1.2.0").unwrap(),
+            NpmVersion::parse("1.1.0").unwrap(),
+        ],
+    );
+
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(enforced)));
+
+    // Case 1: Patched 1.1.0 is missing while 1.2.0 is present -> must refuse with 1.1.0
+    // instead of silently unpatching to 1.2.0.
+    let info_only_1_2 = mk_info(&["1.2.0"], &[]);
+    assert_eq!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &pkg,
+            &info_only_1_2,
+            &range,
+            &policy,
+            true,
+        )
+        .map(ToString::to_string),
+        Some("1.1.0".to_string()),
+        "missing prioritized patched exact version 1.1.0 must be refused even when 1.2.0 exists"
+    );
+
+    // Case 2: Patched 1.1.0 is present while unpatched 1.2.0 is missing -> must allow
+    // picking 1.1.0 instead of failing due to missing 1.2.0.
+    let info_only_1_1 = mk_info(&["1.1.0"], &[]);
+    assert!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &pkg,
+            &info_only_1_1,
+            &range,
+            &policy,
+            true,
+        )
+        .is_none(),
+        "available prioritized patched version 1.1.0 must not fail because lower-priority 1.2.0 is missing"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &pkg,
+            &info_only_1_1,
+            &range,
+            &policy,
+            true,
+        ))
+        .to_string(),
+        "1.1.0"
+    );
+
+    // Case 3: Available higher-priority cross-mirror version 1.3.0 satisfies range even when
+    // lower-priority exact version 1.0.0 is missing -> must allow picking 1.3.0.
+    let mut mixed_pref = crate::PreferredVersionMap::new();
+    mixed_pref.insert(
+        pkg.clone(),
+        vec![
+            NpmVersion::parse("1.3.0").unwrap(),
+            NpmVersion::parse("1.0.0").unwrap(),
+        ],
+    );
+    let mut mixed_enforced = crate::PreferredVersionMap::new();
+    mixed_enforced.insert(pkg.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+    let mixed_policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(mixed_pref)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(
+            mixed_enforced,
+        )));
+    let info_only_1_3 = mk_info(&["1.3.0"], &[]);
+    assert!(
+        super::version::missing_enforced_locked_version_for_direct(
+            &pkg,
+            &info_only_1_3,
+            &range,
+            &mixed_policy,
+            true,
+        )
+        .is_none(),
+        "available higher-priority cross-mirror version 1.3.0 must be picked even when exact 1.0.0 is absent"
+    );
+    assert_eq!(
+        picked(super::version::find_best_version_with_policy_for_edge(
+            &pkg,
+            &info_only_1_3,
+            &range,
+            &mixed_policy,
+            true,
+        ))
+        .to_string(),
+        "1.3.0"
+    );
+}
+
+#[test]
+fn enforced_locked_check_does_not_short_circuit_on_policy_blocked_soft_version() {
+    let make_timed_info = |specs: &[(&str, &str, i64)]| {
+        let versions = specs
+            .iter()
+            .map(
+                |(ver, published_at, published_at_unix)| crate::ManifestVersion {
+                    version: NpmVersion::parse(ver).unwrap(),
+                    dependencies: Vec::new(),
+                    peer_dependencies: Vec::new(),
+                    node_engine: None,
+                    platform: None,
+                    dist: CachedDistInfo {
+                        published_at: Some((*published_at).to_string()),
+                        published_at_unix: Some(*published_at_unix),
+                        ..CachedDistInfo::default()
+                    },
+                },
+            )
+            .collect();
+        CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            specs.first().map(|(v, _, _)| NpmVersion::parse(v).unwrap()),
+            versions,
+        )
+    };
+
+    let pkg = CanonicalKey::npm("aged-mixed");
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(
+        pkg.clone(),
+        vec![
+            NpmVersion::parse("1.3.0").unwrap(),
+            NpmVersion::parse("1.0.0").unwrap(),
+        ],
+    );
+    let mut enforced = crate::PreferredVersionMap::new();
+    enforced.insert(pkg.clone(), vec![NpmVersion::parse("1.0.0").unwrap()]);
+
+    // Cutoff at 2025-10-15T00:00:00Z; 1.3.0 published after cutoff (blocked by release age),
+    // 1.2.0 and 0.9.0 published well before cutoff (mature).
+    let cutoff_unix = 1_760_486_400;
+    let policy = ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default())
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(Arc::new(crate::PreferredVersionSet::new(enforced)));
+
+    // Range ^1.0.0 with registry [1.3.0 (too new), 1.2.0 (mature)]:
+    // soft 1.3.0 is blocked by release age so we must keep walking and refuse missing enforced 1.0.0.
+    let info_caret = make_timed_info(&[
+        ("1.3.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+        ("1.2.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+    ]);
+    let range_caret = NpmRange::parse("^1.0.0").unwrap();
+    assert!(
+        matches!(
+            super::version::find_best_version_with_policy_for_edge(
+                &pkg,
+                &info_caret,
+                &range_caret,
+                &policy,
+                true,
+            ),
+            super::version::VersionPick::MissingLockedVersion { ref version }
+                if version.to_string() == "1.0.0"
+        ),
+        "policy-blocked soft 1.3.0 must not bypass missing enforced 1.0.0 for ^1.0.0"
+    );
+
+    // Range >=0.9.0 with registry [1.3.0 (too new), 0.9.0 (mature)]:
+    // must refuse missing enforced 1.0.0 instead of silently downgrading to 0.9.0.
+    let info_downgrade = make_timed_info(&[
+        ("1.3.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+        ("0.9.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+    ]);
+    let range_ge = NpmRange::parse(">=0.9.0").unwrap();
+    assert!(
+        matches!(
+            super::version::find_best_version_with_policy_for_edge(
+                &pkg,
+                &info_downgrade,
+                &range_ge,
+                &policy,
+                true,
+            ),
+            super::version::VersionPick::MissingLockedVersion { ref version }
+                if version.to_string() == "1.0.0"
+        ),
+        "policy-blocked soft 1.3.0 must not allow silent downgrade to 0.9.0 when enforced 1.0.0 is missing"
+    );
+}
+
+#[test]
 fn find_best_version_lowest_direct_picks_lowest_for_direct_and_highest_for_transitive() {
     let mut info = mk_info(&["1.5.0", "1.2.0", "1.0.0"], &[]);
     info.latest_version = Some(NpmVersion::parse("1.5.0").unwrap());

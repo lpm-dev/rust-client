@@ -825,6 +825,90 @@ impl RegistryClient {
     /// [`MAX_COMPRESSED_TARBALL_SIZE`] (500 MB). The streaming sibling
     /// [`Self::download_tarball_streaming_routed`] is preferable when the
     /// consumer can stream-extract.
+    fn rewrite_tarball_url_for_registry_host<'a>(
+        &self,
+        url: &'a str,
+        target_base_url: &str,
+        mode: &crate::npmrc::ReplaceRegistryHost,
+    ) -> Result<std::borrow::Cow<'a, str>, LpmError> {
+        if *mode == crate::npmrc::ReplaceRegistryHost::Never {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        let source = reqwest::Url::parse(url).map_err(|_| {
+            LpmError::Registry(format!(
+                "tarball URL is invalid (got: {})",
+                lpm_common::safe_url_origin(url)
+            ))
+        })?;
+        if !matches!(source.scheme(), "http" | "https") {
+            return Err(LpmError::Registry(format!(
+                "tarball URL must use HTTPS (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+        if !source.username().is_empty() || source.password().is_some() {
+            return Err(LpmError::Registry(format!(
+                "tarball URL must not include embedded credentials (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+
+        // Preserve signed external URLs (query/fragment) unmodified.
+        if source.query().is_some() || source.fragment().is_some() {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        if !mode.matches_url(&source) {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        let target = reqwest::Url::parse(target_base_url).map_err(|_| {
+            LpmError::Registry(format!(
+                "configured registry URL is invalid (got: {})",
+                lpm_common::safe_url_origin(target_base_url)
+            ))
+        })?;
+        if !target.username().is_empty() || target.password().is_some() {
+            return Err(LpmError::Registry(format!(
+                "configured registry URL must not include embedded credentials (got: {})",
+                lpm_common::safe_url_origin(target_base_url)
+            )));
+        }
+
+        // Keep URLs already served by the active destination registry intact
+        // (e.g. GitLab group -> project download URLs or GitHub Packages /download/).
+        if crate::route::registry_serves_tarball(&source, &target) {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        if raw_url_has_unsafe_path_components(url, source.path()) {
+            return Err(LpmError::Registry(format!(
+                "tarball URL contains unsafe path components (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+
+        let target_prefix = target.path().trim_end_matches('/');
+        let source_path = source.path();
+        let already_prefixed = !target_prefix.is_empty()
+            && (source_path == target_prefix
+                || source_path
+                    .strip_prefix(target_prefix)
+                    .is_some_and(|rest| rest.starts_with('/') && !rest.starts_with("/-/")));
+        let rewritten_path = if target_prefix.is_empty() || already_prefixed {
+            source_path.to_string()
+        } else {
+            format!("{target_prefix}{source_path}")
+        };
+
+        let mut rewritten = target;
+        rewritten.set_path(&rewritten_path);
+        rewritten.set_query(None);
+        rewritten.set_fragment(None);
+        Ok(std::borrow::Cow::Owned(rewritten.to_string()))
+    }
+
     pub fn download_tarball_routed<'fut>(
         &'fut self,
         route_table: &'fut crate::route::RouteTable,
@@ -832,9 +916,16 @@ impl RegistryClient {
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
         Box::pin(async move {
+            let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &target.base_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     let auth = Self::custom_route_tarball_auth_parsed(
                         &target.base_url,
                         auth.as_deref(),
@@ -852,7 +943,19 @@ impl RegistryClient {
                     self.download_tarball_to_file(url).await
                 }
                 crate::route::UpstreamRoute::LpmWorker => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = if *replace_mode == crate::npmrc::ReplaceRegistryHost::Never
+                        || self.is_base_url_scope(url)
+                    {
+                        std::borrow::Cow::Borrowed(url)
+                    } else {
+                        self.rewrite_tarball_url_for_registry_host(
+                            url,
+                            &self.npm_registry_url,
+                            replace_mode,
+                        )?
+                    };
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     self.download_tarball_to_file_with_auth_destination(
                         &destination,
@@ -862,7 +965,13 @@ impl RegistryClient {
                     .await
                 }
                 crate::route::UpstreamRoute::NpmDirect => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &self.npm_registry_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     let auth = self.npm_direct_tarball_auth_parsed(
                         route_table,
@@ -1003,9 +1112,16 @@ impl RegistryClient {
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
         Box::pin(async move {
+            let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &target.base_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     let auth = Self::custom_route_tarball_auth_parsed(
                         &target.base_url,
                         auth.as_deref(),
@@ -1019,13 +1135,31 @@ impl RegistryClient {
                     self.download_tarball_streaming(url).await
                 }
                 crate::route::UpstreamRoute::LpmWorker => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = if *replace_mode == crate::npmrc::ReplaceRegistryHost::Never
+                        || self.is_base_url_scope(url)
+                    {
+                        std::borrow::Cow::Borrowed(url)
+                    } else {
+                        self.rewrite_tarball_url_for_registry_host(
+                            url,
+                            &self.npm_registry_url,
+                            replace_mode,
+                        )?
+                    };
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     self.download_tarball_streaming_with_auth_destination(&destination, None)
                         .await
                 }
                 crate::route::UpstreamRoute::NpmDirect => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &self.npm_registry_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     let auth = self.npm_direct_tarball_auth_parsed(
                         route_table,
@@ -1257,6 +1391,26 @@ pub(super) fn flush_tarball_file(writer: &mut impl std::io::Write) -> Result<(),
             format!("failed to flush tarball temp file: {e}"),
         ))
     })
+}
+
+fn raw_url_has_unsafe_path_components(raw_url: &str, parsed_path: &str) -> bool {
+    if lpm_common::path_has_encoded_traversal(parsed_path) {
+        return true;
+    }
+    let after_scheme = raw_url.split_once("://").map_or(raw_url, |(_, rest)| rest);
+    let before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query.contains('\\') || before_query.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let raw_path = before_query
+        .find(['/', '\\'])
+        .map_or("", |idx| &before_query[idx..]);
+    if lpm_common::path_has_encoded_traversal(raw_path) {
+        return true;
+    }
+    raw_path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
 }
 
 #[cfg(test)]

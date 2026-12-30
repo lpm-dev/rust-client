@@ -61,22 +61,32 @@ pub(super) fn missing_enforced_locked_version_for_direct<'a>(
     let preferred = policy.preferred_versions_for(canonical)?;
     let prefer_lowest =
         is_direct && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect;
+    let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
+    let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
+    let check = |version: &'a NpmVersion| -> Option<Option<&'a NpmVersion>> {
+        if !range.satisfies(version) || info.is_version_refused(version) {
+            return None;
+        }
+        if info.contains_version(version) {
+            let policy_allowed = (!check_time_cutoff
+                || matches!(
+                    release_age_status_for_version_unprofiled(canonical, info, version, policy),
+                    ReleaseTimeStatus::Allowed
+                ))
+                && (!check_trust
+                    || trust_downgrade_violation_unprofiled(canonical, info, version, policy)
+                        .is_none());
+            return policy_allowed.then_some(None);
+        }
+        policy
+            .is_locked_version_enforced(canonical, version)
+            .then_some(Some(version))
+    };
     if prefer_lowest {
-        for version in preferred.iter().rev() {
-            if !range.satisfies(version) || info.is_version_refused(version) {
-                continue;
-            }
-            return (!info.contains_version(version)).then_some(version);
-        }
+        preferred.iter().rev().find_map(check).flatten()
     } else {
-        for version in preferred {
-            if !range.satisfies(version) || info.is_version_refused(version) {
-                continue;
-            }
-            return (!info.contains_version(version)).then_some(version);
-        }
+        preferred.iter().find_map(check).flatten()
     }
-    None
 }
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets

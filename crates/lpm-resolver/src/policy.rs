@@ -331,6 +331,7 @@ pub struct ResolverPolicy {
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
     preferred_versions: Option<Arc<PreferredVersionSet>>,
     enforce_locked_versions: bool,
+    enforced_locked_versions_set: Option<Arc<PreferredVersionSet>>,
     resolution_mode: ResolutionMode,
 }
 
@@ -357,6 +358,7 @@ impl Default for ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -388,12 +390,16 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
+        let enforced_locked_key = self
+            .enforced_locked_versions_set
+            .as_deref()
+            .map_or("", PreferredVersionSet::fingerprint);
         let kept_versions_key = self
             .release_age_kept_versions
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.release_age_strict,
             self.cutoff_unix,
@@ -408,6 +414,7 @@ impl ResolverPolicy {
             package_extensions_key,
             preferred_versions_key,
             self.enforce_locked_versions,
+            enforced_locked_key,
             self.resolution_mode.as_str(),
         )
     }
@@ -541,6 +548,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -663,9 +671,31 @@ impl ResolverPolicy {
         self
     }
 
+    /// Restrict mandatory locked-version enforcement to the exact `(package, version)`
+    /// pairs in `versions`, while allowing any additional entries in `preferred_versions`
+    /// (such as cross-mirror entries) to act as soft preferences.
+    #[must_use]
+    pub fn with_enforced_locked_versions_set(mut self, versions: Arc<PreferredVersionSet>) -> Self {
+        self.enforced_locked_versions_set = Some(versions);
+        self
+    }
+
     #[inline]
     pub const fn enforces_locked_versions(&self) -> bool {
         self.enforce_locked_versions
+    }
+
+    #[inline]
+    pub fn is_locked_version_enforced(&self, package: &CanonicalKey, version: &NpmVersion) -> bool {
+        if !self.enforce_locked_versions {
+            return false;
+        }
+        match self.enforced_locked_versions_set.as_deref() {
+            Some(enforced) => enforced
+                .get(package)
+                .is_some_and(|versions| versions.contains(version)),
+            None => true,
+        }
     }
 
     #[inline]
@@ -714,6 +744,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -746,6 +777,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -778,6 +810,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
