@@ -854,10 +854,10 @@ pub(super) fn select_lockfile_install_plan(
             },
         )
         .ok_or_else(|| {
-            LpmError::Lockfile(
-                "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lockfile cannot satisfy the current manifest; run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile"
-                    .into(),
-            )
+            LpmError::Lockfile(format!(
+                "Frozen lockfile mismatch\n  lockfile    lpm.lock\n  hint        lockfile cannot satisfy the current manifest; {}",
+                super::frozen_mismatch_hint()
+            ))
         })?;
         if lockfile_needs_peer_state_repair(&candidate.lockfile, input.auto_install_peers) {
             return Err(LpmError::Lockfile(format!(
@@ -5512,30 +5512,66 @@ fn override_direct_range_satisfies_root_selection(
     lockfile: &lpm_lockfile::Lockfile,
     local_name: &str,
     target: &str,
+    requested_spec: &str,
     locked_version: &str,
 ) -> bool {
-    if target != local_name {
+    let alias = lpm_resolver::ranges::parse_npm_alias(requested_spec);
+    let is_manifest_alias = alias.as_ref().is_some_and(|a| a.target == target);
+    if target != local_name && !is_manifest_alias {
         return false;
     }
+    let requested_range = alias
+        .as_ref()
+        .map_or(requested_spec, |a| a.range.as_str())
+        .trim();
+    let requested_exact = lpm_resolver::NpmVersion::parse(requested_range).ok();
     lockfile.importers.values().any(|imp| {
-        imp.lpm_overrides
-            .iter()
-            .chain(imp.overrides.iter())
-            .chain(imp.resolutions.iter())
-            .chain(imp.pnpm_overrides.iter())
-            .any(|(key, val)| {
+        let sources = [
+            (
+                &imp.lpm_overrides,
+                lpm_resolver::OverrideSource::LpmOverrides,
+            ),
+            (&imp.overrides, lpm_resolver::OverrideSource::Overrides),
+            (&imp.resolutions, lpm_resolver::OverrideSource::Resolutions),
+            (
+                &imp.pnpm_overrides,
+                lpm_resolver::OverrideSource::PnpmOverrides,
+            ),
+        ];
+        sources.into_iter().any(|(map, source)| {
+            map.iter().any(|(key, val)| {
                 let trimmed = val.trim();
-                !trimmed.is_empty()
-                    && trimmed != "-"
-                    && lpm_resolver::ranges::parse_npm_alias(trimmed).is_none()
-                    && !trimmed.starts_with("workspace:")
-                    && !trimmed.starts_with("local-override:")
-                    && lpm_resolver::override_selector_target_name(key)
-                        .ok()
-                        .as_deref()
-                        == Some(local_name)
+                if trimmed.is_empty()
+                    || trimmed == "-"
+                    || lpm_resolver::ranges::parse_npm_alias(trimmed).is_some()
+                    || trimmed.starts_with("workspace:")
+                    || trimmed.starts_with("local-override:")
+                {
+                    return false;
+                }
+                let Ok(selector) = lpm_resolver::parse_override_selector(key, source) else {
+                    return false;
+                };
+                let selector_matches_root = match &selector {
+                    lpm_resolver::OverrideSelector::Name { name } => name == target,
+                    lpm_resolver::OverrideSelector::NameRange { name, range } => {
+                        if name != target {
+                            false
+                        } else if let Some(ref exact_ver) = requested_exact {
+                            range.satisfies(exact_ver)
+                        } else if let Ok(req_range) = lpm_resolver::NpmRange::parse(requested_range)
+                        {
+                            range.overlaps_range(&req_range)
+                        } else {
+                            true
+                        }
+                    }
+                    lpm_resolver::OverrideSelector::Path { .. } => false,
+                };
+                selector_matches_root
                     && locked_version_satisfies_requested_range(locked_version, trimmed)
             })
+        })
     })
 }
 
@@ -5575,6 +5611,7 @@ pub(super) fn select_locked_root_package_from_rows<'a>(
                 lockfile,
                 local_name,
                 target,
+                requested_spec,
                 &selection.version,
             );
         if lockfile.metadata.lockfile_version
@@ -5850,7 +5887,7 @@ fn collect_locked_direct_versions_from_rows(
             select_locked_package_for_requested_spec_from_rows(packages, &target, requested_spec)
         {
             versions
-                .entry(target)
+                .entry(local.clone())
                 .or_insert_with(|| candidate.version.clone());
         }
     }

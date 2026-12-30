@@ -89,6 +89,7 @@ pub use committed_approvals::{
     inspect_project_committed_approvals, inspect_workspace_committed_approvals,
     managed_policy_trusts_committed_approvals, normalize_manifest_hash,
     scope_committed_approval_options, validate_committed_approvals_for_scope,
+    validate_committed_entry_against_locked_packages,
     validate_workspace_committed_approvals_for_scope,
 };
 pub use firewall_bypass::{

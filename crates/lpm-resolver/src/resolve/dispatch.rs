@@ -496,6 +496,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         packages,
                         cache: std::sync::Arc::new(cache),
                         applied_overrides,
+                        override_warnings: Vec::new(),
                         platform_skipped,
                         root_aliases,
                         root_resolutions,

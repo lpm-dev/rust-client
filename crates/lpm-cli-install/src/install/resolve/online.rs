@@ -53,6 +53,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) force: bool,
     pub(in crate::install) bypass_lockfile_reuse: bool,
     pub(in crate::install) pin_unchanged_locked_roots: bool,
+    pub(in crate::install) is_update: bool,
     pub(in crate::install) skip_tarball_prefetch: bool,
     pub(in crate::install) offline: bool,
     pub(in crate::install) omit_policy: InstallOmitPolicy,
@@ -181,6 +182,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         force,
         bypass_lockfile_reuse,
         pin_unchanged_locked_roots,
+        is_update,
         skip_tarball_prefetch,
         offline,
         omit_policy,
@@ -277,6 +279,10 @@ pub(in crate::install) async fn run_online_resolution_phase(
         if bypass_lockfile_reuse
             && pin_unchanged_locked_roots
             && let Some(pinned) = pin_unchanged_locked_roots_from_lockfile(lockfile_path, deps)
+        {
+            *deps = pinned;
+        } else if should_pin_unchanged_locked_git_roots(force, is_update)
+            && let Some(pinned) = pin_unchanged_locked_git_roots_from_lockfile(lockfile_path, deps)
         {
             *deps = pinned;
         }
@@ -1613,6 +1619,26 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     .map(|(name, version)| (name.as_str(), version)),
                             );
                         applied_overrides = resolve_result.applied_overrides.clone();
+                        for warning in &resolve_result.override_warnings {
+                            let message = format!(
+                                "override `{}` could not select target `{}` for {}: {}",
+                                warning.raw_key, warning.target, warning.package, warning.reason,
+                            );
+                            if json_output {
+                                super::super::report_capture::push_structured_warning(
+                                    serde_json::json!({
+                                        "code": "override_not_applied",
+                                        "override_key": warning.raw_key,
+                                        "package": warning.package,
+                                        "target": warning.target,
+                                        "reason": warning.reason,
+                                        "message": message,
+                                    }),
+                                );
+                            } else if super::super::workspace_resolution::should_emit_human_override_warning(&message) {
+                                output::warn(&message);
+                            }
+                        }
                         peer_conflicts = resolve_result.peer_conflicts.clone();
 
                         let platform_skipped = resolve_result.platform_skipped;
@@ -2179,7 +2205,32 @@ fn pin_unchanged_locked_roots_from_lockfile(
     deps: &HashMap<String, String>,
 ) -> Option<HashMap<String, String>> {
     workspace_lockfile::with_existing_projection_packages(lockfile_path, |prior, prior_packages| {
-        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps)
+        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps, false)
+    })
+    .flatten()
+}
+
+pub(in crate::install) fn should_pin_unchanged_locked_git_roots(
+    force: bool,
+    is_update: bool,
+) -> bool {
+    !force && !is_update
+}
+
+pub(in crate::install) fn pin_unchanged_locked_git_roots_from_lockfile(
+    lockfile_path: &Path,
+    deps: &HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    if !deps.values().any(|spec| {
+        matches!(
+            lpm_resolver::Specifier::parse(spec),
+            Ok(lpm_resolver::Specifier::Git { .. })
+        )
+    }) {
+        return None;
+    }
+    workspace_lockfile::with_existing_projection_packages(lockfile_path, |prior, prior_packages| {
+        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps, true)
     })
     .flatten()
 }
@@ -2188,6 +2239,7 @@ fn pin_unchanged_locked_roots_in_projection(
     prior: &lpm_lockfile::Lockfile,
     prior_packages: &[&lpm_lockfile::LockedPackage],
     deps: &HashMap<String, String>,
+    git_only: bool,
 ) -> Option<HashMap<String, String>> {
     let importer = prior.importers.get(".")?;
     let mut pinned: Option<HashMap<String, String>> = None;
@@ -2232,6 +2284,7 @@ fn pin_unchanged_locked_roots_in_projection(
                     }
                 })
             }
+            _ if git_only => None,
             Ok(lpm_resolver::Specifier::Tarball {
                 url,
                 integrity: None,
@@ -2507,7 +2560,7 @@ mod tests {
             ("range-dep".to_string(), "^1.0.0".to_string()),
         ]);
 
-        let pinned = pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps)
+        let pinned = pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps, false)
             .expect("unchanged git, tarball, and dist-tag roots must pin");
         assert_eq!(
             pinned.get("gh-dep").map(String::as_str),
@@ -2528,6 +2581,18 @@ mod tests {
             "normal semver ranges must stay unpinned so dedupe can collapse them"
         );
 
+        let git_only_pinned =
+            pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps, true)
+                .expect("git-only mode must still pin unchanged git branch deps");
+        assert_eq!(
+            git_only_pinned.get("gh-dep").map(String::as_str),
+            Some(format!("git+https://github.com/acme/widget.git#{sha}").as_str())
+        );
+        assert_eq!(
+            git_only_pinned.get("tag-dep").map(String::as_str),
+            Some("legacy")
+        );
+
         // An explicit GitHub commit SHA that differs from the stale lockfile must NOT be overridden.
         let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
         let mut stale_prior = prior.clone();
@@ -2545,9 +2610,28 @@ mod tests {
             format!("git+https://github.com/acme/widget.git#{other_sha}"),
         )]);
         assert!(
-            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps)
+            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps, false)
                 .is_none(),
             "stale lockfile commit must not override a mismatched explicit GitHub SHA"
+        );
+
+        // `lpm update` sets `is_update = true`, allowing floating Git branch/tag dependencies
+        // to advance, while `lpm dedupe --strategy highest` (`is_update = false`) preserves
+        // unchanged locked Git commits.
+        assert!(should_pin_unchanged_locked_git_roots(false, false));
+        assert!(!should_pin_unchanged_locked_git_roots(false, true));
+        assert!(!should_pin_unchanged_locked_git_roots(true, false));
+        assert!(!should_pin_unchanged_locked_git_roots(true, true));
+
+        // When no dependency is a Git specifier, git-only pinning returns None immediately
+        // without opening the lockfile.
+        let non_git_deps = HashMap::from_iter([("ms".to_string(), "^2.1.3".to_string())]);
+        assert!(
+            pin_unchanged_locked_git_roots_from_lockfile(
+                Path::new("/nonexistent/path/lpm.lock"),
+                &non_git_deps,
+            )
+            .is_none()
         );
     }
 }

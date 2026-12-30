@@ -3155,7 +3155,35 @@ pub fn emit_workspace_sync_noop_report(
     hit: &WorkspaceSyncNoopHit,
     mode: &crate::install_state::FastLaneMode,
     elapsed_ms: u64,
+    root_package_json: Option<&str>,
 ) {
+    if super::is_node_env_production() {
+        let root_selected = hit.targets.iter().any(|target| target.rel_path == ".");
+        let root_has_dev_deps = root_selected
+            && root_package_json.is_some_and(super::manifest_content_has_dev_dependencies);
+        let workspace_has_dev_dependencies = root_has_dev_deps
+            || hit.targets.iter().any(|target| {
+                if target.rel_path == "." && root_package_json.is_some() {
+                    return false;
+                }
+                let manifest_path = if target.rel_path == "." {
+                    workspace_root.join("package.json")
+                } else {
+                    workspace_root.join(&target.rel_path).join("package.json")
+                };
+                lpm_common::read_text_regular_file_capped_with_metadata(
+                    &manifest_path,
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .ok()
+                .is_some_and(|(content, _)| super::manifest_content_has_dev_dependencies(&content))
+            });
+        super::maybe_warn_node_env_production_ignored(
+            super::InstallOmitPolicy::default(),
+            workspace_has_dev_dependencies,
+            mode.json,
+        );
+    }
     if mode.json {
         let timing_requested = crate::json_contract::install_timing_requested(mode.timing);
         let targets: Vec<serde_json::Value> = hit
@@ -3251,6 +3279,7 @@ pub fn emit_workspace_sync_noop_report(
             });
         }
         super::report_capture::attach_security_warnings(&mut report);
+        super::report_capture::attach_pending_structured_warnings(&mut report);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         let _ = crate::security_approval::take_security_warnings();

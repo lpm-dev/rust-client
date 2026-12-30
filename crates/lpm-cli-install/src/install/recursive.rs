@@ -740,6 +740,9 @@ async fn run_selected_workspace_install(
         )
         .await;
         let lockfile_coordinator_started = Instant::now();
+        if commits_lockfile {
+            super::report_capture::clear_pending_structured_warnings();
+        }
         let workspace_lockfile_coordinator = match enclosing_mutation_coordinator {
             Some(coordinator) => coordinator,
             None => Arc::new(
@@ -809,15 +812,47 @@ async fn run_selected_workspace_install(
             workspace_lockfile_coordinator.validate_migration_targets(
                 targets.iter().map(|target| target.importer.as_str()),
             )?;
+            workspace_lockfile_coordinator.validate_conflict_targets(
+                targets.iter().map(|target| target.importer.as_str()),
+            )?;
+            workspace_lockfile_coordinator.emit_pending_conflict_notice();
         }
         let workspace_project_state_coordinator =
             Arc::new(workspace_project_state::WorkspaceProjectStateCoordinator::new(targets.len()));
+        if !options.omit_policy.dev && super::is_node_env_production() {
+            let member_dev_deps_by_path: HashMap<&Path, bool> = workspace
+                .members
+                .iter()
+                .map(|member| {
+                    (
+                        member.path.as_path(),
+                        !member.package.dev_dependencies.is_empty(),
+                    )
+                })
+                .collect();
+            let workspace_has_dev_dependencies = targets.iter().any(|target| {
+                if target.kind == "root" {
+                    !workspace.root_package.dev_dependencies.is_empty()
+                } else {
+                    member_dev_deps_by_path
+                        .get(target.path.as_path())
+                        .copied()
+                        .unwrap_or(false)
+                }
+            });
+            super::maybe_warn_node_env_production_ignored(
+                options.omit_policy,
+                workspace_has_dev_dependencies,
+                options.json_output,
+            );
+        }
+        super::maybe_warn_cli_registry_lpm_only(options.json_output);
         let root_target_index = targets.iter().position(|target| target.kind == "root");
         let root_provider_fingerprint = root_target_index
             .and_then(|_| {
                 workspace_lockfile_coordinator
                     .with_projection_packages(".", |metadata, packages| {
-                        workspace_resolution::root_provider_fingerprint_from_projection_parts(
+                        workspace_resolution::root_provider_fingerprint_source_from_projection_parts(
                             &workspace.root,
                             &metadata,
                             packages,
@@ -827,7 +862,7 @@ async fn run_selected_workspace_install(
                     .ok()
                     .flatten()
             })
-            .map(Arc::<str>::from);
+            .map(Arc::new);
         let lockfile_coordinator_ms = duration_ms(lockfile_coordinator_started.elapsed());
 
         let replay_check_started = Instant::now();
@@ -1236,6 +1271,11 @@ async fn run_selected_workspace_install(
         } else {
             None
         };
+        let _shared_store_publish_epoch = (!dedupe_skip_workspace_mutation).then(|| {
+            lpm_linker::enter_shared_store_publish_epoch(
+                &lpm_linker::v2::project_store::project_virtual_store_root(&workspace_root),
+            )
+        });
         let cleanup_created_shared_store = || {
             if let Some(root_had_node_modules) = shared_virtual_store_created {
                 if !root_had_node_modules {
@@ -2011,7 +2051,7 @@ fn spawn_workspace_target_install(
     )>,
     root_provider_coordinator: Option<Arc<workspace_resolution::WorkspaceRootProviderCoordinator>>,
     workspace_freshness_cache: Arc<crate::workspace_discovery_cache::WorkspaceFreshnessCache>,
-    root_provider_fingerprint: Option<Arc<str>>,
+    root_provider_fingerprint: Option<Arc<workspace_resolution::RootProviderFingerprintSource>>,
     root_manifest_stamp: Option<RootManifestStamp>,
     any_script_ran: Arc<AtomicBool>,
     shared_node_versions: Arc<lpm_runtime::effective::PathNodeVersionCache>,
@@ -2041,6 +2081,7 @@ fn spawn_workspace_target_install(
     let linker_override_scope = options
         .linker_override
         .or_else(crate::linker_config::current_linker_override);
+    let ci_subcommand_scope = super::is_ci_subcommand();
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -2071,12 +2112,19 @@ fn spawn_workspace_target_install(
                     crate::linker_config::scope_strict_hoist_override(
                         strict_hoist_scope,
                         async move {
-                            if let Some(committed_scope) = committed_approval_scope {
-                                crate::security_approval::scope_committed_approval_options(
-                                    committed_scope,
-                                    install,
-                                )
-                                .await
+                            let install = async move {
+                                if let Some(committed_scope) = committed_approval_scope {
+                                    crate::security_approval::scope_committed_approval_options(
+                                        committed_scope,
+                                        install,
+                                    )
+                                    .await
+                                } else {
+                                    install.await
+                                }
+                            };
+                            if ci_subcommand_scope {
+                                super::scope_ci_subcommand(install).await
                             } else {
                                 install.await
                             }
@@ -2148,7 +2196,7 @@ async fn run_workspace_target_install(
     options: Arc<RecursiveInstallOptions>,
     locked_integrities: Option<Arc<super::LockedIntegrities>>,
     workspace_freshness_cache: Arc<crate::workspace_discovery_cache::WorkspaceFreshnessCache>,
-    root_provider_fingerprint: Option<Arc<str>>,
+    root_provider_fingerprint: Option<Arc<workspace_resolution::RootProviderFingerprintSource>>,
     root_manifest_stamp: Option<RootManifestStamp>,
     any_script_ran: Arc<AtomicBool>,
     shared_root_route_table: Option<lpm_registry::RouteTable>,
@@ -3393,7 +3441,7 @@ fn workspace_targets_are_lockfile_replay_ready(
     targets: &[WorkspaceInstallTarget],
     options: &RecursiveInstallOptions,
     lockfile_coordinator: &workspace_lockfile::WorkspaceLockfileCoordinator,
-    root_provider_fingerprint: Option<&str>,
+    root_provider_fingerprint: Option<&workspace_resolution::RootProviderFingerprintSource>,
 ) -> bool {
     if options.force
         || options.offline
@@ -3482,7 +3530,7 @@ struct ReplayReadinessContext<'a> {
     global_auto_install_peers: Option<bool>,
     resolution_mode_base: &'a crate::resolution_mode_config::WorkspaceResolutionModeBase,
     dedupe_policy_batch: &'a super::setup::WorkspaceDedupePolicyBatch,
-    root_provider_fingerprint: Option<&'a str>,
+    root_provider_fingerprint: Option<&'a workspace_resolution::RootProviderFingerprintSource>,
     root_route_table: &'a RouteTable,
 }
 
@@ -3587,18 +3635,17 @@ fn target_lockfile_is_replay_ready(
     );
     let dedupe_peers = dedupe_policy_batch.resolve_dedupe_for_member(project_dir, package);
     current_importer.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
-    let locked_uses_root_providers = lockfile
-        .importers
-        .get(".")
-        .and_then(|importer| {
-            importer
-                .workspace_root_peer_providers_fingerprint
-                .as_deref()
-        })
-        .is_some();
-    if project_dir != workspace.root && locked_uses_root_providers {
-        current_importer.workspace_root_peer_providers_fingerprint =
-            root_provider_fingerprint.map(str::to_string);
+    let locked_root_provider_fp = lockfile.importers.get(".").and_then(|importer| {
+        importer
+            .workspace_root_peer_providers_fingerprint
+            .as_deref()
+    });
+    if project_dir != workspace.root
+        && let Some(locked_fp) = locked_root_provider_fp
+    {
+        current_importer.workspace_root_peer_providers_fingerprint = root_provider_fingerprint
+            .map(|source| source.fingerprint_matching(Some(locked_fp)))
+            .map(|fp| fp.to_string());
     }
     if lockfile.importers.get(".") != Some(&current_importer) {
         return false;
@@ -3645,6 +3692,114 @@ fn target_lockfile_is_replay_ready(
 /// [`super::member_closure::WorkspaceLinkGraph`]), the root among them when
 /// one links it; a project selected only through `filter_prod` follows its
 /// production links. In a run of everything the root installs last, after
+/// Mark every workspace project (root `0`, or member `i + 1`) selected by
+/// `--filter` / `--filter-prod` and its link-graph dependency closure via a
+/// single multi-source BFS over [`super::member_closure::WorkspaceLinkGraph`].
+#[allow(clippy::too_many_arguments)]
+fn mark_filtered_workspace_projects(
+    workspace: &Arc<lpm_workspace::Workspace>,
+    links: &mut super::member_closure::WorkspaceLinkGraph<'_>,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    omit_policy: InstallOmitPolicy,
+    selected: &mut [bool],
+) -> Result<(), LpmError> {
+    use super::member_closure::WorkspaceLinkGraph;
+
+    let graph = WorkspaceGraph::from_workspace(workspace);
+    let select = |all: &[String], prod: &[String]| {
+        crate::workspace_select::select_workspace_target_set(
+            &graph,
+            &workspace.root,
+            all,
+            prod,
+            changed_files_ignore_pattern,
+            test_pattern,
+            false,
+            "main",
+        )
+    };
+    let with_all_edges = if filters.is_empty() {
+        HashSet::new()
+    } else {
+        select(filters, &[])?
+    };
+    let with_prod_edges = if filter_prod.is_empty() {
+        HashSet::new()
+    } else {
+        select(&[], filter_prod)?
+    };
+    // Member `i` of the workspace graph is project `i + 1`. A project
+    // reached only through `filter_prod` follows its production links.
+    let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
+    let mut visited: HashSet<(usize, bool)> = HashSet::new();
+    for &member in &with_all_edges {
+        if visited.insert((member + 1, false)) {
+            queue.push_back((member + 1, false));
+        }
+    }
+    for &member in &with_prod_edges {
+        if !visited.contains(&(member + 1, false)) && visited.insert((member + 1, true)) {
+            queue.push_back((member + 1, true));
+        }
+    }
+    let mut production_links = None;
+    while let Some((id, production)) = queue.pop_front() {
+        selected[id] = true;
+        let next = if production {
+            let graph = match &mut production_links {
+                Some(graph) => graph,
+                None => production_links.insert(WorkspaceLinkGraph::new(
+                    workspace,
+                    InstallOmitPolicy {
+                        dev: true,
+                        ..omit_policy
+                    },
+                )?),
+            };
+            graph.links(id).to_vec()
+        } else {
+            links.links(id).to_vec()
+        };
+        for linked in next {
+            if !visited.contains(&(linked, false)) && visited.insert((linked, production)) {
+                queue.push_back((linked, production));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return a project selection mask (`[0]` = workspace root, `[i + 1]` =
+/// `workspace.members[i]`) for filtered workspace installs, matching
+/// [`select_workspace_install_targets`].
+pub fn select_filtered_workspace_project_mask(
+    workspace: &Arc<lpm_workspace::Workspace>,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    omit_policy: InstallOmitPolicy,
+) -> Result<Vec<bool>, LpmError> {
+    use super::member_closure::WorkspaceLinkGraph;
+
+    let mut links = WorkspaceLinkGraph::new(workspace, omit_policy)?;
+    let mut selected = vec![false; links.len()];
+    mark_filtered_workspace_projects(
+        workspace,
+        &mut links,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        omit_policy,
+        &mut selected,
+    )?;
+    Ok(selected)
+}
+
 /// every member, unless a member links it: then it installs before that
 /// member.
 fn select_workspace_install_targets(
@@ -3670,67 +3825,16 @@ fn select_workspace_install_targets(
             changed_files_ignore_pattern,
             test_pattern,
         } => {
-            let graph = WorkspaceGraph::from_workspace(workspace);
-            let select = |all: &[String], prod: &[String]| {
-                crate::workspace_select::select_workspace_target_set(
-                    &graph,
-                    &workspace.root,
-                    all,
-                    prod,
-                    changed_files_ignore_pattern,
-                    test_pattern,
-                    false,
-                    "main",
-                )
-            };
-            let with_all_edges = if filters.is_empty() {
-                HashSet::new()
-            } else {
-                select(filters, &[])?
-            };
-            let with_prod_edges = if filter_prod.is_empty() {
-                HashSet::new()
-            } else {
-                select(&[], filter_prod)?
-            };
-            // Member `i` of the workspace graph is project `i + 1`. A project
-            // reached only through `filter_prod` follows its production links.
-            let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
-            let mut visited: HashSet<(usize, bool)> = HashSet::new();
-            for &member in &with_all_edges {
-                if visited.insert((member + 1, false)) {
-                    queue.push_back((member + 1, false));
-                }
-            }
-            for &member in &with_prod_edges {
-                if !visited.contains(&(member + 1, false)) && visited.insert((member + 1, true)) {
-                    queue.push_back((member + 1, true));
-                }
-            }
-            let mut production_links = None;
-            while let Some((id, production)) = queue.pop_front() {
-                selected[id] = true;
-                let next = if production {
-                    let graph = match &mut production_links {
-                        Some(graph) => graph,
-                        None => production_links.insert(WorkspaceLinkGraph::new(
-                            workspace,
-                            InstallOmitPolicy {
-                                dev: true,
-                                ..omit_policy
-                            },
-                        )?),
-                    };
-                    graph.links(id).to_vec()
-                } else {
-                    links.links(id).to_vec()
-                };
-                for linked in next {
-                    if !visited.contains(&(linked, false)) && visited.insert((linked, production)) {
-                        queue.push_back((linked, production));
-                    }
-                }
-            }
+            mark_filtered_workspace_projects(
+                workspace,
+                &mut links,
+                filters,
+                filter_prod,
+                changed_files_ignore_pattern,
+                test_pattern,
+                omit_policy,
+                &mut selected,
+            )?;
         }
         TargetSelection::FocusedActive => {
             selected.fill(true);
@@ -4143,6 +4247,7 @@ fn emit_workspace_install_report(
         super::lockfile_libc::attach_to_report(&mut report);
         lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut report);
         super::report_capture::attach_security_warnings(&mut report);
+        super::report_capture::attach_pending_structured_warnings(&mut report);
         attach_aggregate_telemetry(
             &mut report,
             duration_ms,

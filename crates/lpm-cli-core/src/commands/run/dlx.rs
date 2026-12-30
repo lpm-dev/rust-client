@@ -85,7 +85,7 @@ fn lockfile_package_for_dlx<'a>(
         lookup,
     )?;
     let version = lpm_resolver::NpmVersion::parse(&candidate.version).ok()?;
-    range.satisfies(&version).then_some(candidate)
+    (range.dist_tag().is_some() || range.satisfies(&version)).then_some(candidate)
 }
 
 fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarget, LpmError> {
@@ -932,6 +932,40 @@ mod initializer_tests {
         }
         for invalid in ["", "-y", "@", "@/app", "vite@", "a b"] {
             assert!(initializer_package(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn lockfile_package_for_dlx_accepts_prerelease_selected_by_dist_tag() {
+        let source = "registry+https://registry.npmjs.org";
+        let instance_id = lpm_common::PackageInstanceId::derive(
+            "demo-cli",
+            "2.0.0-beta.1",
+            source,
+            "root/demo-cli",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "demo-cli".to_string(),
+            version: "2.0.0-beta.1".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "demo-cli".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "demo-cli".to_string(),
+                version: "2.0.0-beta.1".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+
+        for tag in ["next", "latest"] {
+            let pkg = super::lockfile_package_for_dlx(&lockfile, "demo-cli", tag)
+                .unwrap_or_else(|| panic!("dist-tag `{tag}` must match locked prerelease root"));
+            assert_eq!(pkg.version, "2.0.0-beta.1");
         }
     }
 }

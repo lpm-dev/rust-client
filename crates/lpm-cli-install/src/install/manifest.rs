@@ -2,13 +2,11 @@ use super::*;
 
 /// placeholder spec written into the manifest for bare installs whose
 /// final save spec depends on the resolved version. The full install
-/// pipeline sees this as "any version", resolves it normally, and
+/// pipeline sees this as the `latest` dist-tag (matching npm/pnpm, including
+/// prerelease `latest` tags with cooldown fallback), and
 /// [`finalize_packages_in_manifest`] then replaces it with the
 /// resolved-version-derived spec.
-///
-/// This string MUST be a valid `node_semver` range so the resolver
-/// accepts it. `*` is the canonical "any version" spec.
-pub(super) const STAGE_PLACEHOLDER: &str = "*";
+pub(super) const STAGE_PLACEHOLDER: &str = "latest";
 pub(super) const STAGE_PLACEHOLDER_LOWEST_DIRECT: &str = "latest";
 
 fn read_manifest_text(path: &Path) -> Result<String, LpmError> {
@@ -363,7 +361,7 @@ fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) -> Resu
     }
 }
 
-fn stage_packages_with_catalog_policy(
+pub(super) fn stage_packages_with_catalog_policy(
     pkg_json_path: &Path,
     package_specs: &[crate::save_spec::PreparedPackageSpec],
     save_dev: bool,
@@ -558,10 +556,23 @@ fn stage_packages_with_catalog_policy(
 
         // Tier 3: bare install without an existing entry, OR an existing
         // entry that the user explicitly opted to rewrite via a flag.
-        // Stage a placeholder; finalize will replace it after the resolver
-        // returns the concrete version.
+        // When `--catalog` or `catalogMode` (`strict`/`prefer`) already has an
+        // entry for this package, stage that catalog range so resolution stays
+        // inside the catalog's version bounds instead of jumping to `latest`.
+        let catalog_stage_range =
+            if let Some(catalog_name) = catalog_policy.forced_catalog.as_deref() {
+                catalog_policy.optional_catalog_entry(catalog_name, &name)
+            } else if matches!(
+                catalog_policy.mode,
+                lpm_workspace::CatalogMode::Strict | lpm_workspace::CatalogMode::Prefer
+            ) {
+                catalog_policy.optional_catalog_entry("default", &name)
+            } else {
+                None
+            };
+        let staged_spec = catalog_stage_range.map_or(bare_placeholder, String::as_str);
         ensure_dep_section_object(&mut doc, dep_key)?;
-        doc[dep_key][&name] = serde_json::Value::String(bare_placeholder.to_string());
+        doc[dep_key][&name] = serde_json::Value::String(staged_spec.to_string());
         doc_mutated = true;
         entries.push(StagedEntry {
             name,
@@ -613,7 +624,21 @@ pub(super) fn collect_direct_versions(
     for p in packages.iter().filter(|p| p.is_direct) {
         match lpm_semver::Version::parse(&p.version) {
             Ok(v) => {
-                if map.insert(p.name.clone(), v).is_some() {
+                let slots = p
+                    .root_link_names
+                    .as_deref()
+                    .filter(|names| !names.is_empty());
+                if let Some(slots) = slots {
+                    for slot in slots {
+                        if map.insert(slot.clone(), v.clone()).is_some() {
+                            tracing::warn!(
+                                "dependency slot `{}` appears as a direct dep more than once \
+                                 in resolver output — last entry wins. This indicates a resolver bug.",
+                                slot
+                            );
+                        }
+                    }
+                } else if map.insert(p.name.clone(), v).is_some() {
                     tracing::warn!(
                         "package `{}` appears as a direct dep more than once \
                          in resolver output — last entry wins. This indicates a resolver bug.",
@@ -3547,9 +3572,10 @@ pub fn run_install_filtered_add<'fut>(
                 json_output,
                 crate::install_recovery::with_discard_manifest_conflicts(
                     force,
-                    workspace_lockfile::scope_workspace_mutation(
+                    workspace_lockfile::scope_workspace_mutation_with_json(
                         &workspace_root_for_config,
                         &member_install_roots,
+                        json_output,
                         mutation,
                     ),
                 ),
@@ -3561,9 +3587,10 @@ pub fn run_install_filtered_add<'fut>(
                 json_output,
                 crate::install_recovery::with_discard_manifest_conflicts(
                     force,
-                    workspace_lockfile::scope_workspace_mutation_if_present(
+                    workspace_lockfile::scope_workspace_mutation_if_present_with_json(
                         &workspace_root_for_config,
                         &member_install_roots,
+                        json_output,
                         mutation,
                     ),
                 ),

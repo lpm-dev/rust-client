@@ -440,6 +440,10 @@ pub struct ResolveResult {
     /// when none of them matched any resolved package. Sorted by
     /// `(package, raw_key)` for deterministic output.
     pub applied_overrides: Vec<OverrideHit>,
+    /// Overrides that matched a dependency edge but could not select their
+    /// target (e.g. unpublished target version) and fell back to the natural
+    /// dependency range.
+    pub override_warnings: Vec<crate::overrides::OverrideWarning>,
     /// Count of optional deps skipped because no platform-compatible
     /// version satisfies the declared range on the current OS/CPU.
     /// Surfaced in install `--json` output as

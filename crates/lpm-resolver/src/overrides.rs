@@ -348,6 +348,10 @@ pub struct NpmRangeMatcher {
 }
 
 impl NpmRangeMatcher {
+    pub fn overlaps_range(&self, other: &NpmRange) -> bool {
+        self.inner.ranges_overlap(other)
+    }
+
     pub fn parse(input: &str) -> Result<Self, OverrideError> {
         let inner = NpmRange::parse(input).map_err(|e| OverrideError::InvalidRange {
             key: None,
@@ -663,12 +667,39 @@ struct OverrideSetInner {
 static EMPTY_OVERRIDE_SET_INNER: std::sync::OnceLock<std::sync::Arc<OverrideSetInner>> =
     std::sync::OnceLock::new();
 
+/// One override that matched a dependency edge during resolution but could not
+/// select its configured target (e.g. unpublished target version) and fell back
+/// to the natural dependency range.
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+pub struct OverrideWarning {
+    pub raw_key: String,
+    pub source: OverrideSource,
+    pub package: String,
+    pub target: String,
+    pub reason: String,
+    #[serde(skip, default)]
+    pub via_root_slots: Vec<String>,
+    #[serde(skip, default)]
+    pub parent_resolution_ids: Vec<lpm_common::ResolutionNodeId>,
+}
+
+impl PartialEq for OverrideWarning {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_key == other.raw_key
+            && self.source == other.source
+            && self.package == other.package
+            && self.target == other.target
+            && self.reason == other.reason
+    }
+}
+
 #[derive(Debug)]
 pub struct OverrideSet {
     inner: std::sync::Arc<OverrideSetInner>,
     /// Apply trace buffer. Populated by `record_hit` during resolution
     /// and drained by `take_hits` after.
     hits: Mutex<Vec<OverrideHit>>,
+    warnings: Mutex<Vec<OverrideWarning>>,
 }
 
 impl OverrideSet {
@@ -693,6 +724,7 @@ impl OverrideSet {
         OverrideSet {
             inner: std::sync::Arc::clone(inner),
             hits: Mutex::new(Vec::new()),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -875,6 +907,7 @@ impl OverrideSet {
                 fingerprint,
             }),
             hits: Mutex::new(Vec::new()),
+            warnings: Mutex::new(Vec::new()),
         })
     }
 
@@ -1676,6 +1709,37 @@ impl OverrideSet {
         sort_override_hits(&mut hits);
         hits
     }
+
+    pub fn record_warning(&self, warning: OverrideWarning) {
+        let mut warnings = self.warnings.lock();
+        if let Some(existing) = warnings.iter_mut().find(|existing| **existing == warning) {
+            for slot in warning.via_root_slots {
+                if !existing.via_root_slots.contains(&slot) {
+                    existing.via_root_slots.push(slot);
+                }
+            }
+            for parent_id in warning.parent_resolution_ids {
+                if !existing.parent_resolution_ids.contains(&parent_id) {
+                    existing.parent_resolution_ids.push(parent_id);
+                }
+            }
+        } else {
+            warnings.push(warning);
+        }
+    }
+
+    pub fn take_warnings(&self) -> Vec<OverrideWarning> {
+        let mut warnings = std::mem::take(&mut *self.warnings.lock());
+        warnings.sort_by(|a, b| {
+            a.package
+                .cmp(&b.package)
+                .then_with(|| a.raw_key.cmp(&b.raw_key))
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.reason.cmp(&b.reason))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        warnings
+    }
 }
 
 /// Sorts hits by every field, so reports don't depend on the order
@@ -1697,6 +1761,7 @@ impl Clone for OverrideSet {
         OverrideSet {
             inner: std::sync::Arc::clone(&self.inner),
             hits: Mutex::new(self.hits.lock().clone()),
+            warnings: Mutex::new(self.warnings.lock().clone()),
         }
     }
 }

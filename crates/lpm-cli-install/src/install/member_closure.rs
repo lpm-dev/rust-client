@@ -296,6 +296,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             global_auto_install_peers: lpm_cli_config::GlobalConfig::load_checked()
                 .ok()
                 .and_then(|config| config.get_bool("auto-install-peers")),
+            omit_policy: self.omit_policy,
             root_providers: std::cell::OnceCell::new(),
         };
         if !union.has_workspace_projections() {
@@ -410,7 +411,9 @@ impl<'w> WorkspaceLinkGraph<'w> {
                         .workspace_root_peer_providers_fingerprint
                         .as_deref()
                         .is_none_or(|recorded| {
-                            context.root_providers(&self.workspace.root, self.omit_policy)
+                            context
+                                .root_providers(&self.workspace.root, recorded)
+                                .as_deref()
                                 == Some(recorded)
                         });
                 recorded.catalogs.len() != current.catalogs.len()
@@ -717,23 +720,26 @@ pub fn copied_workspace_peer_names(
 struct RecordedLockfile<'u> {
     union: &'u lpm_lockfile::Lockfile,
     global_auto_install_peers: Option<bool>,
+    omit_policy: InstallOmitPolicy,
     /// The workspace root's peer providers now, as a member's importer
     /// records them; found once, when an importer records any.
-    root_providers: std::cell::OnceCell<Option<String>>,
+    root_providers:
+        std::cell::OnceCell<Option<super::workspace_resolution::RootProviderFingerprintSource>>,
 }
 
 impl RecordedLockfile<'_> {
-    fn root_providers(&self, root: &Path, omit_policy: InstallOmitPolicy) -> Option<&str> {
+    fn root_providers(&self, root: &Path, locked_fingerprint: &str) -> Option<Arc<str>> {
         self.root_providers
             .get_or_init(|| {
                 let projection = self.union.project_importer(".").ok()?;
-                super::workspace_resolution::root_provider_fingerprint_from_projection(
+                super::workspace_resolution::root_provider_fingerprint_source_from_projection(
                     root,
                     &projection,
-                    omit_policy,
+                    self.omit_policy,
                 )
             })
-            .as_deref()
+            .as_ref()
+            .map(|source| source.fingerprint_matching(Some(locked_fingerprint)))
     }
 }
 

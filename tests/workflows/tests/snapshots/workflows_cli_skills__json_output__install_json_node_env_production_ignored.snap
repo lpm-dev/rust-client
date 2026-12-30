@@ -1,0 +1,15 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: snapshot_payload
+---
+{
+  "warnings": [
+    "NODE_ENV=production is set, but LPM installs devDependencies by default; pass `--prod` (or `--omit=dev`) to omit them."
+  ],
+  "warning_details": [
+    {
+      "code": "node_env_production_ignored",
+      "message": "NODE_ENV=production is set, but LPM installs devDependencies by default; pass `--prod` (or `--omit=dev`) to omit them."
+    }
+  ]
+}

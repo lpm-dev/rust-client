@@ -909,6 +909,7 @@ mod tests {
             packages,
             cache: Arc::new(HashMap::new()),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::new(),

@@ -259,13 +259,32 @@ pub(super) fn process_edge_with_preferred(
                 );
             }
             Err(rejection) => {
+                let target = crate::spec_without_url_secrets(entry.target.raw()).into_owned();
+                let reason = rejection.to_string();
                 tracing::warn!(
                     "override {} could not select target {} for {}: {}",
                     entry.raw_key,
-                    entry.target.raw(),
+                    target,
                     canonical,
-                    rejection,
+                    reason,
                 );
+                state
+                    .overrides
+                    .record_warning(crate::overrides::OverrideWarning {
+                        raw_key: entry.raw_key.clone(),
+                        source: entry.source,
+                        package: canonical.as_ref().to_owned(),
+                        target,
+                        reason,
+                        via_root_slots: (edge.parent == 0)
+                            .then(|| edge.local_name.clone())
+                            .into_iter()
+                            .collect(),
+                        parent_resolution_ids: (edge.parent != 0)
+                            .then(|| lpm_common::ResolutionNodeId::new(edge.parent))
+                            .into_iter()
+                            .collect(),
+                    });
                 return match rejection {
                     crate::provider::OverrideTargetRejection::ReleaseAge {
                         remaining_secs,
@@ -557,13 +576,32 @@ pub(super) fn process_edge_with_preferred(
                         ),
                     });
                 }
+                let target = crate::spec_without_url_secrets(entry.target.raw()).into_owned();
+                let reason = rejection.to_string();
                 tracing::warn!(
                     "override {} could not select target {} for {}: {}",
                     entry.raw_key,
-                    entry.target.raw(),
+                    target,
                     canonical,
-                    rejection,
+                    reason,
                 );
+                state
+                    .overrides
+                    .record_warning(crate::overrides::OverrideWarning {
+                        raw_key: entry.raw_key.clone(),
+                        source: entry.source,
+                        package: canonical.as_ref().to_owned(),
+                        target,
+                        reason,
+                        via_root_slots: (edge.parent == 0)
+                            .then(|| edge.local_name.clone())
+                            .into_iter()
+                            .collect(),
+                        parent_resolution_ids: (edge.parent != 0)
+                            .then(|| lpm_common::ResolutionNodeId::new(edge.parent))
+                            .into_iter()
+                            .collect(),
+                    });
             }
         }
     }

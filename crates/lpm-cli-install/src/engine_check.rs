@@ -1262,7 +1262,16 @@ pub fn filter_manifest_compat_issues(
 }
 
 fn emit_manifest_compat_warnings(project_dir: &Path, pkg: &PackageJson, json_output: bool) {
+    let issues = filter_manifest_compat_issues(project_dir, pkg);
     if json_output {
+        for issue in issues {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": issue.code,
+                "message": issue.detail,
+                "remediation": issue.remediation,
+                "entries": issue.entries,
+            }));
+        }
         return;
     }
     // Recursive workspace installs run this preflight once per target
@@ -1270,7 +1279,7 @@ fn emit_manifest_compat_warnings(project_dir: &Path, pkg: &PackageJson, json_out
     // is reported once per process instead of once per target.
     static EMITTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
-    for issue in filter_manifest_compat_issues(project_dir, pkg) {
+    for issue in issues {
         let first_emission = EMITTED
             .get_or_init(Default::default)
             .lock()

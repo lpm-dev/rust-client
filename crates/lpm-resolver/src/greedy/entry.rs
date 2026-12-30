@@ -397,6 +397,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         // (package, raw_key), matching the pubgrub arm's contract for
         // `applied_overrides` ordering on `--json` output.
         let mut applied_overrides = state.overrides.take_hits();
+        let override_warnings = state.overrides.take_warnings();
         let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = state
             .local_override_nodes
             .iter()
@@ -433,6 +434,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         packages,
         cache: Arc::new(cache),
         applied_overrides,
+        override_warnings,
         platform_skipped,
         // Root aliases: populated during seed_root_edges when a root dep
         // declares `npm:target@range`. Empty when no root dep uses alias syntax.

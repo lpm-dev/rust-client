@@ -113,6 +113,10 @@ pub struct ConflictedLockfileRepair {
     pub parsed_sides: usize,
     pub dropped_side_note: Option<String>,
     pub omitted_importers: Vec<String>,
+    /// Importers whose snapshots differed between `ours` and `theirs` (or where
+    /// one side failed to parse) and therefore must be covered by the repair
+    /// install before overwriting `lpm.lock`.
+    pub conflicted_importers: Vec<String>,
     pub merged_lockfile: ValidatedLockfile,
 }
 
@@ -600,13 +604,19 @@ where
                     "cannot automatically repair a conflicted migrated lockfile (`resolved-with = \"migrate\"`); resolve the conflict manually or re-run `lpm migrate` to preserve migrated integrity guarantees".to_string(),
                 ));
             }
-            let (merged_lockfile, parsed_sides, dropped_side_note, omitted_importers) =
-                merge_raw_lockfiles(ours, theirs, &conflicted_package_keys, prefer_theirs)?;
+            let (
+                merged_lockfile,
+                parsed_sides,
+                dropped_side_note,
+                omitted_importers,
+                conflicted_importers,
+            ) = merge_raw_lockfiles(ours, theirs, &conflicted_package_keys, prefer_theirs)?;
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides,
                 dropped_side_note,
                 omitted_importers,
+                conflicted_importers,
                 merged_lockfile,
             })
         }
@@ -628,11 +638,14 @@ where
                 }
             }
             omitted_importers.extend(omitted_set);
+            let conflicted_importers: Vec<String> =
+                validated.as_lockfile().importers.keys().cloned().collect();
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides: 1,
                 dropped_side_note: Some(format!("theirs side could not be parsed: {theirs_err}")),
                 omitted_importers,
+                conflicted_importers,
                 merged_lockfile: validated,
             })
         }
@@ -654,11 +667,14 @@ where
                 }
             }
             omitted_importers.extend(omitted_set);
+            let conflicted_importers: Vec<String> =
+                validated.as_lockfile().importers.keys().cloned().collect();
             Ok(ConflictedLockfileRepair {
                 hunk_count,
                 parsed_sides: 1,
                 dropped_side_note: Some(format!("ours side could not be parsed: {ours_err}")),
                 omitted_importers,
+                conflicted_importers,
                 merged_lockfile: validated,
             })
         }
@@ -712,6 +728,7 @@ pub fn repair_clean_merged_lockfile(
         parsed_sides: 1,
         dropped_side_note: None,
         omitted_importers,
+        conflicted_importers: Vec::new(),
         merged_lockfile,
     }))
 }
@@ -1073,12 +1090,413 @@ fn repair_single_workspace_side(
     Ok((ValidatedLockfile(Arc::new(validated)), omitted_importers))
 }
 
+fn collect_reachable_packages_from_standalone<'a>(
+    side: &'a Lockfile,
+    seed_roots: &[&crate::model::LockedRootResolution],
+) -> Vec<&'a LockedPackage> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut by_instance: HashMap<lpm_common::PackageInstanceId, usize> = HashMap::new();
+    let mut by_name_ver: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (idx, pkg) in side.packages.iter().enumerate() {
+        if let Some(id) = pkg.instance_id {
+            by_instance.insert(id, idx);
+        }
+        by_name_ver
+            .entry((pkg.name.as_str(), pkg.version.as_str()))
+            .or_default()
+            .push(idx);
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for root in seed_roots {
+        if let Some(id) = root.instance_id
+            && let Some(&idx) = by_instance.get(&id)
+        {
+            if visited.insert(idx) {
+                queue.push_back(idx);
+            }
+        } else if let Some(indices) =
+            by_name_ver.get(&(root.package.as_str(), root.version.as_str()))
+        {
+            for &idx in indices {
+                if side.packages[idx].source == root.source && visited.insert(idx) {
+                    queue.push_back(idx);
+                }
+            }
+        }
+    }
+
+    while let Some(idx) = queue.pop_front() {
+        let pkg = &side.packages[idx];
+        for target_id in pkg
+            .dependency_targets
+            .values()
+            .chain(pkg.peer_targets.values())
+        {
+            if let Some(&child_idx) = by_instance.get(target_id)
+                && visited.insert(child_idx)
+            {
+                queue.push_back(child_idx);
+            }
+        }
+        for dep_entry in &pkg.dependencies {
+            let (local, target_spec) = dep_entry
+                .split_once('=')
+                .map_or((None, dep_entry.as_str()), |(l, r)| (Some(l), r));
+            if let Some((target_name, ver)) = target_spec.rsplit_once('@') {
+                let local_key = local.unwrap_or(target_name);
+                if pkg.dependency_targets.contains_key(local_key) {
+                    continue;
+                }
+                if let Some(indices) = by_name_ver.get(&(target_name, ver)) {
+                    for &child_idx in indices {
+                        if visited.insert(child_idx) {
+                            queue.push_back(child_idx);
+                        }
+                    }
+                }
+            }
+        }
+        for peer in &pkg.peer_edges {
+            if pkg.peer_targets.contains_key(&peer.local_name) {
+                continue;
+            }
+            if let Some(indices) =
+                by_name_ver.get(&(peer.target_name.as_str(), peer.target_version.as_str()))
+            {
+                for &child_idx in indices {
+                    if visited.insert(child_idx) {
+                        queue.push_back(child_idx);
+                    }
+                }
+            }
+        }
+        for peer_entry in &pkg.peers {
+            if let Some((target_name, ver)) = peer_entry.rsplit_once('@') {
+                if pkg.peer_targets.contains_key(target_name) {
+                    continue;
+                }
+                if let Some(indices) = by_name_ver.get(&(target_name, ver)) {
+                    for &child_idx in indices {
+                        if visited.insert(child_idx) {
+                            queue.push_back(child_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<&LockedPackage> = visited.into_iter().map(|i| &side.packages[i]).collect();
+    out.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+    out
+}
+
+fn try_merge_standalone_non_conflicting_pins(
+    primary: &Lockfile,
+    secondary: &Lockfile,
+) -> Option<ValidatedLockfile> {
+    if primary.metadata.lockfile_version != secondary.metadata.lockfile_version {
+        return None;
+    }
+    let added_roots: Vec<(&String, &crate::model::LockedRootResolution)> = secondary
+        .root_resolutions
+        .iter()
+        .filter(|(local, _)| !primary.root_resolutions.contains_key(*local))
+        .collect();
+    if added_roots.is_empty() {
+        return None;
+    }
+
+    let mut merged = primary.clone();
+    let seed_roots: Vec<&crate::model::LockedRootResolution> =
+        added_roots.iter().map(|(_, res)| *res).collect();
+    for (local, res) in &added_roots {
+        merged
+            .root_resolutions
+            .insert((*local).clone(), (*res).clone());
+        if let Some(alias) = secondary.root_aliases.get(*local) {
+            merged
+                .root_aliases
+                .entry((*local).clone())
+                .or_insert_with(|| alias.clone());
+        }
+    }
+    if let (Some(merged_imp), Some(sec_imp)) =
+        (merged.importers.get_mut("."), secondary.importers.get("."))
+    {
+        for (local, _) in &added_roots {
+            if let Some(spec) = sec_imp.dependencies.get(*local) {
+                merged_imp
+                    .dependencies
+                    .entry((*local).clone())
+                    .or_insert_with(|| spec.clone());
+            }
+            if let Some(spec) = sec_imp.dev_dependencies.get(*local) {
+                merged_imp
+                    .dev_dependencies
+                    .entry((*local).clone())
+                    .or_insert_with(|| spec.clone());
+            }
+            if let Some(spec) = sec_imp.optional_dependencies.get(*local) {
+                merged_imp
+                    .optional_dependencies
+                    .entry((*local).clone())
+                    .or_insert_with(|| spec.clone());
+            }
+            if let Some(spec) = sec_imp.peer_dependencies.get(*local) {
+                merged_imp
+                    .peer_dependencies
+                    .entry((*local).clone())
+                    .or_insert_with(|| spec.clone());
+            }
+        }
+    }
+    for (cat_name, sec_entries) in &secondary.catalogs {
+        for (pkg, entry) in sec_entries {
+            if added_roots
+                .iter()
+                .any(|(local, res)| *local == pkg || res.package == *pkg)
+            {
+                merged
+                    .catalogs
+                    .entry(cat_name.clone())
+                    .or_default()
+                    .entry(pkg.clone())
+                    .or_insert_with(|| entry.clone());
+            }
+        }
+    }
+
+    let reachable = collect_reachable_packages_from_standalone(secondary, &seed_roots);
+    let mut existing_instance_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+        merged
+            .packages
+            .iter()
+            .filter_map(|p| p.instance_id)
+            .collect();
+    let mut existing_legacy_coords: std::collections::HashSet<(String, String, Option<String>)> =
+        merged
+            .packages
+            .iter()
+            .filter(|p| p.instance_id.is_none())
+            .map(|p| (p.name.clone(), p.version.clone(), p.source.clone()))
+            .collect();
+    for pkg in reachable {
+        let inserted = if let Some(id) = pkg.instance_id {
+            existing_instance_ids.insert(id)
+        } else {
+            existing_legacy_coords.insert((
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.source.clone(),
+            ))
+        };
+        if inserted {
+            merged.packages.push(pkg.clone());
+        }
+    }
+    merged.packages.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+    validate_single_side(merged).ok()
+}
+
+fn try_merge_workspace_importer_snapshots(
+    primary: &ImporterSnapshot,
+    secondary: &ImporterSnapshot,
+    combined_packages: &BTreeMap<String, LockedPackage>,
+    target_version: u32,
+    resolver: &str,
+) -> Option<ImporterSnapshot> {
+    let added_roots: Vec<(&String, &crate::model::LockedRootResolution)> = secondary
+        .root_resolutions
+        .iter()
+        .filter(|(local, _)| !primary.root_resolutions.contains_key(*local))
+        .collect();
+    if added_roots.is_empty() {
+        return None;
+    }
+
+    let mut merged = primary.clone();
+    let mut existing_ids: BTreeSet<String> = merged.locked_packages.iter().cloned().collect();
+    let mut by_instance: std::collections::HashMap<lpm_common::PackageInstanceId, &String> =
+        std::collections::HashMap::new();
+    let mut by_name_ver: std::collections::HashMap<(&str, &str), Vec<&String>> =
+        std::collections::HashMap::new();
+    for id in &secondary.locked_packages {
+        if let Some(pkg) = combined_packages.get(id) {
+            if let Some(inst) = pkg.instance_id {
+                by_instance.insert(inst, id);
+            }
+            by_name_ver
+                .entry((pkg.name.as_str(), pkg.version.as_str()))
+                .or_default()
+                .push(id);
+        }
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    for (local, res) in &added_roots {
+        merged
+            .root_resolutions
+            .insert((*local).clone(), (*res).clone());
+        if let Some(alias) = secondary.root_aliases.get(*local) {
+            merged
+                .root_aliases
+                .entry((*local).clone())
+                .or_insert_with(|| alias.clone());
+        }
+        if let Some(spec) = secondary.dependencies.get(*local) {
+            merged
+                .dependencies
+                .entry((*local).clone())
+                .or_insert_with(|| spec.clone());
+        }
+        if let Some(spec) = secondary.dev_dependencies.get(*local) {
+            merged
+                .dev_dependencies
+                .entry((*local).clone())
+                .or_insert_with(|| spec.clone());
+        }
+        if let Some(spec) = secondary.optional_dependencies.get(*local) {
+            merged
+                .optional_dependencies
+                .entry((*local).clone())
+                .or_insert_with(|| spec.clone());
+        }
+        if let Some(spec) = secondary.peer_dependencies.get(*local) {
+            merged
+                .peer_dependencies
+                .entry((*local).clone())
+                .or_insert_with(|| spec.clone());
+        }
+        if let Some(inst) = res.instance_id
+            && let Some(&pkg_id) = by_instance.get(&inst)
+        {
+            if existing_ids.insert(pkg_id.clone()) {
+                queue.push_back(pkg_id.clone());
+            }
+        } else if let Some(ids) = by_name_ver.get(&(res.package.as_str(), res.version.as_str())) {
+            for &pkg_id in ids {
+                if combined_packages
+                    .get(pkg_id)
+                    .is_some_and(|p| p.source == res.source)
+                    && existing_ids.insert(pkg_id.clone())
+                {
+                    queue.push_back(pkg_id.clone());
+                }
+            }
+        }
+    }
+    for (cat_name, sec_entries) in &secondary.catalog_resolutions {
+        for (pkg, entry) in sec_entries {
+            if added_roots
+                .iter()
+                .any(|(local, res)| *local == pkg || res.package == *pkg)
+            {
+                merged
+                    .catalog_resolutions
+                    .entry(cat_name.clone())
+                    .or_default()
+                    .entry(pkg.clone())
+                    .or_insert_with(|| entry.clone());
+            }
+        }
+    }
+
+    while let Some(pkg_id) = queue.pop_front() {
+        let Some(pkg) = combined_packages.get(&pkg_id) else {
+            continue;
+        };
+        for target_id in pkg
+            .dependency_targets
+            .values()
+            .chain(pkg.peer_targets.values())
+        {
+            if let Some(&child_id) = by_instance.get(target_id)
+                && existing_ids.insert(child_id.clone())
+            {
+                queue.push_back(child_id.clone());
+            }
+        }
+        for dep_entry in &pkg.dependencies {
+            let (local, target_spec) = dep_entry
+                .split_once('=')
+                .map_or((None, dep_entry.as_str()), |(l, r)| (Some(l), r));
+            if let Some((target_name, ver)) = target_spec.rsplit_once('@') {
+                let local_key = local.unwrap_or(target_name);
+                if pkg.dependency_targets.contains_key(local_key) {
+                    continue;
+                }
+                if let Some(ids) = by_name_ver.get(&(target_name, ver)) {
+                    for &child_id in ids {
+                        if existing_ids.insert(child_id.clone()) {
+                            queue.push_back(child_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for peer in &pkg.peer_edges {
+            if pkg.peer_targets.contains_key(&peer.local_name) {
+                continue;
+            }
+            if let Some(ids) =
+                by_name_ver.get(&(peer.target_name.as_str(), peer.target_version.as_str()))
+            {
+                for &child_id in ids {
+                    if existing_ids.insert(child_id.clone()) {
+                        queue.push_back(child_id.clone());
+                    }
+                }
+            }
+        }
+        for peer_entry in &pkg.peers {
+            if let Some((target_name, ver)) = peer_entry.rsplit_once('@') {
+                if pkg.peer_targets.contains_key(target_name) {
+                    continue;
+                }
+                if let Some(ids) = by_name_ver.get(&(target_name, ver)) {
+                    for &child_id in ids {
+                        if existing_ids.insert(child_id.clone()) {
+                            queue.push_back(child_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    merged.locked_packages = existing_ids.into_iter().collect();
+    candidate_snapshot_is_valid(&merged, combined_packages, target_version, resolver)
+        .then_some(merged)
+}
+
+type MergedRawLockfile = (
+    ValidatedLockfile,
+    usize,
+    Option<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
 fn merge_raw_lockfiles<F>(
     ours: Lockfile,
     theirs: Lockfile,
     conflicted_package_keys: &std::collections::HashSet<String>,
     prefer_theirs: F,
-) -> Result<(ValidatedLockfile, usize, Option<String>, Vec<String>), LockfileError>
+) -> Result<MergedRawLockfile, LockfileError>
 where
     F: Fn(&str, &ImporterSnapshot, &ImporterSnapshot) -> bool,
 {
@@ -1118,12 +1536,29 @@ where
         let first_clone_for_merge = first.clone();
         let second_clone_for_merge = second.clone();
         return match validate_single_side(first) {
-            Ok(valid) => Ok((
-                valid,
-                1,
-                Some(format!("kept {first_label} side for standalone lockfile")),
-                Vec::new(),
-            )),
+            Ok(valid) => {
+                if let Some(merged_both) = try_merge_standalone_non_conflicting_pins(
+                    valid.as_lockfile(),
+                    &second_clone_for_merge,
+                ) {
+                    return Ok((
+                        merged_both,
+                        2,
+                        Some(format!(
+                            "merged non-conflicting pins from both sides (preferred {first_label} on conflicts)"
+                        )),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+                Ok((
+                    valid,
+                    1,
+                    Some(format!("kept {first_label} side for standalone lockfile")),
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
             Err(first_err) => match validate_single_side(second) {
                 Ok(valid) => Ok((
                     valid,
@@ -1131,6 +1566,7 @@ where
                     Some(format!(
                         "kept {second_label} side ({first_label} failed validation: {first_err})"
                     )),
+                    Vec::new(),
                     Vec::new(),
                 )),
                 Err(second_err) => {
@@ -1145,6 +1581,7 @@ where
                                 "recombined {first_label} roots with package rows from both sides"
                             )),
                             Vec::new(),
+                            Vec::new(),
                         ));
                     }
                     if let Some(recombined) = try_merge_standalone_by_instance_reachability(
@@ -1157,6 +1594,7 @@ where
                             Some(format!(
                                 "recombined {second_label} roots with package rows from both sides"
                             )),
+                            Vec::new(),
                             Vec::new(),
                         ));
                     }
@@ -1246,6 +1684,7 @@ where
     }
 
     let mut omitted_importers = Vec::new();
+    let mut conflicted_importers = Vec::new();
     for importer in all_importers {
         validate_importer_path(&importer)?;
         let ours_remapped = ours
@@ -1270,11 +1709,36 @@ where
                 candidate_snapshot_is_valid(snap, &combined_packages, target_version, resolver)
             });
             match (ours_candidate, theirs_candidate) {
-                (Some(o), None) => Some(o),
-                (None, Some(t)) => Some(t),
+                (Some(o), None) => {
+                    if theirs.importers.contains_key(&importer) {
+                        conflicted_importers.push(importer.clone());
+                    }
+                    Some(o)
+                }
+                (None, Some(t)) => {
+                    if ours.importers.contains_key(&importer) {
+                        conflicted_importers.push(importer.clone());
+                    }
+                    Some(t)
+                }
                 (Some(o), Some(t)) => {
-                    if o != t && prefer_theirs(&importer, &o, &t) {
-                        Some(t)
+                    if o != t {
+                        conflicted_importers.push(importer.clone());
+                        let (primary, secondary) = if prefer_theirs(&importer, &o, &t) {
+                            (t, o)
+                        } else {
+                            (o, t)
+                        };
+                        Some(
+                            try_merge_workspace_importer_snapshots(
+                                &primary,
+                                &secondary,
+                                &combined_packages,
+                                target_version,
+                                resolver,
+                            )
+                            .unwrap_or(primary),
+                        )
                     } else {
                         Some(o)
                     }
@@ -1316,6 +1780,7 @@ where
         2,
         None,
         omitted_importers,
+        conflicted_importers,
     ))
 }
 
@@ -2039,5 +2504,77 @@ mod tests {
     fn clean_repair_refuses_inputs_exceeding_lockfile_size_cap() {
         let oversized = " ".repeat(crate::TOML_LOCKFILE_SIZE_CAP_BYTES as usize + 1);
         assert!(repair_clean_merged_lockfile(&oversized).unwrap().is_none());
+    }
+
+    #[test]
+    fn standalone_conflict_repair_preserves_non_conflicting_pins_from_both_sides() {
+        let ours = standalone_with(&[("ms", "2.1.3", 'A'), ("is-number", "7.0.0", 'B')]);
+        let theirs = standalone_with(&[("ms", "2.1.3", 'A'), ("debug", "4.3.4", 'C')]);
+        let conflicted = format!(
+            "<<<<<<< HEAD\n{}=======\n{}>>>>>>> origin/main\n",
+            ours.to_toml().unwrap(),
+            theirs.to_toml().unwrap()
+        );
+        let repaired = repair_conflicted_lockfile(&conflicted)
+            .expect("standalone conflict repair must succeed");
+        let lf = repaired.merged_lockfile.as_lockfile();
+        assert!(
+            lf.packages
+                .iter()
+                .any(|p| p.name == "is-number" && p.version == "7.0.0"),
+            "ours pin is-number@7.0.0 must be preserved"
+        );
+        assert!(
+            lf.packages
+                .iter()
+                .any(|p| p.name == "debug" && p.version == "4.3.4"),
+            "theirs pin debug@4.3.4 must be preserved instead of dropped"
+        );
+        assert_eq!(
+            lf.root_resolutions.get("debug").map(|r| r.version.as_str()),
+            Some("4.3.4")
+        );
+    }
+
+    #[test]
+    fn workspace_conflict_repair_preserves_theirs_pins_in_same_importer_and_tracks_conflicted() {
+        let mut ours = Lockfile::new();
+        ours.absorb_importer(
+            "packages/a",
+            standalone_with(&[("ms", "2.1.3", 'A'), ("is-number", "7.0.0", 'B')]),
+        )
+        .unwrap();
+        let mut theirs = Lockfile::new();
+        theirs
+            .absorb_importer(
+                "packages/a",
+                standalone_with(&[("ms", "2.1.3", 'A'), ("debug", "4.3.4", 'C')]),
+            )
+            .unwrap();
+        let conflicted = format!(
+            "<<<<<<< HEAD\n{}=======\n{}>>>>>>> origin/main\n",
+            ours.to_toml().unwrap(),
+            theirs.to_toml().unwrap()
+        );
+        let repaired = repair_conflicted_lockfile(&conflicted)
+            .expect("workspace conflict repair must succeed");
+        let projected = repaired
+            .merged_lockfile
+            .project_importer("packages/a")
+            .unwrap();
+        assert!(
+            projected
+                .packages
+                .iter()
+                .any(|p| p.name == "is-number" && p.version == "7.0.0"),
+            "ours pin is-number@7.0.0 must be preserved"
+        );
+        assert!(
+            projected
+                .packages
+                .iter()
+                .any(|p| p.name == "debug" && p.version == "4.3.4"),
+            "theirs pin debug@4.3.4 must be preserved"
+        );
     }
 }

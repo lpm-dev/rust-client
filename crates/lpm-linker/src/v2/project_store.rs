@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use lpm_common::LpmError;
 #[cfg(windows)]
@@ -64,6 +64,165 @@ pub(super) const STORE_INTERNAL_MARKERS: &[&str] = &[
 ];
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+static SHARED_STORE_PUBLISH_EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SHARED_STORE_PUBLISH_EPOCHS: AtomicUsize = AtomicUsize::new(0);
+
+struct SharedStorePublishEpochState {
+    epoch: u64,
+    ref_count: usize,
+    published: HashMap<String, LinkMeta>,
+}
+
+type SharedStoreEntryLockMap = HashMap<(PathBuf, String), Arc<std::sync::Mutex<()>>>;
+
+struct SharedStorePublishCoordinator {
+    epochs: std::sync::Mutex<HashMap<PathBuf, SharedStorePublishEpochState>>,
+    entry_locks: std::sync::Mutex<SharedStoreEntryLockMap>,
+}
+
+impl SharedStorePublishCoordinator {
+    fn global() -> &'static Self {
+        static COORDINATOR: std::sync::OnceLock<SharedStorePublishCoordinator> =
+            std::sync::OnceLock::new();
+        COORDINATOR.get_or_init(|| Self {
+            epochs: std::sync::Mutex::new(HashMap::new()),
+            entry_locks: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn canonical_store_root(store_root: &Path) -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(store_root) {
+            return canon;
+        }
+        let mut tail = Vec::new();
+        let mut cursor = store_root;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut resolved = canon_parent;
+                for segment in tail.into_iter().rev() {
+                    resolved.push(segment);
+                }
+                return resolved;
+            }
+            cursor = parent;
+        }
+        store_root.to_path_buf()
+    }
+
+    fn enter_epoch(&self, store_root: &Path) -> (PathBuf, u64) {
+        let canonical = Self::canonical_store_root(store_root);
+        let mut epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry =
+            epochs
+                .entry(canonical.clone())
+                .or_insert_with(|| SharedStorePublishEpochState {
+                    epoch: SHARED_STORE_PUBLISH_EPOCH_SEQ.fetch_add(1, Ordering::Relaxed),
+                    ref_count: 0,
+                    published: HashMap::new(),
+                });
+        entry.ref_count += 1;
+        ACTIVE_SHARED_STORE_PUBLISH_EPOCHS.fetch_add(1, Ordering::AcqRel);
+        (canonical, entry.epoch)
+    }
+
+    fn leave_epoch(&self, canonical: &Path) {
+        let mut epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decremented = false;
+        let remove = if let Some(state) = epochs.get_mut(canonical) {
+            if state.ref_count > 0 {
+                state.ref_count -= 1;
+                decremented = true;
+            }
+            state.ref_count == 0
+        } else {
+            false
+        };
+        if decremented {
+            ACTIVE_SHARED_STORE_PUBLISH_EPOCHS.fetch_sub(1, Ordering::AcqRel);
+        }
+        if remove {
+            epochs.remove(canonical);
+            let mut locks = self
+                .entry_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|(root, _), _| root != canonical);
+        }
+    }
+
+    fn active_epoch(&self, canonical: &Path) -> Option<u64> {
+        let epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        epochs.get(canonical).map(|state| state.epoch)
+    }
+
+    fn entry_lock(&self, canonical: &Path, key_dir: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut locks = self
+            .entry_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry((canonical.to_path_buf(), key_dir.to_owned()))
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
+        )
+    }
+
+    fn lookup_published(&self, canonical: &Path, epoch: u64, key_dir: &str) -> Option<LinkMeta> {
+        let epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        epochs
+            .get(canonical)
+            .filter(|state| state.epoch == epoch)
+            .and_then(|state| state.published.get(key_dir).cloned())
+    }
+
+    fn record_published(&self, canonical: &Path, epoch: u64, key_dir: String, meta: LinkMeta) {
+        let mut epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = epochs.get_mut(canonical)
+            && state.epoch == epoch
+        {
+            state.published.insert(key_dir, meta);
+        }
+    }
+}
+
+/// RAII scope coordinating concurrent sibling workers linking into the same
+/// shared workspace virtual store (`<workspace_root>/node_modules/.lpm`) so
+/// once a graph key is published in this run, sibling workers reuse it instead
+/// of renaming the live directory out from under active readers.
+pub struct SharedStorePublishEpochGuard {
+    canonical_store_root: PathBuf,
+}
+
+impl Drop for SharedStorePublishEpochGuard {
+    fn drop(&mut self) {
+        SharedStorePublishCoordinator::global().leave_epoch(&self.canonical_store_root);
+    }
+}
+
+pub fn enter_shared_store_publish_epoch(store_root: &Path) -> SharedStorePublishEpochGuard {
+    let (canonical_store_root, _) = SharedStorePublishCoordinator::global().enter_epoch(store_root);
+    SharedStorePublishEpochGuard {
+        canonical_store_root,
+    }
+}
 
 /// `<project>/node_modules/.lpm`
 #[inline]
@@ -339,11 +498,34 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
 }
 
 #[derive(Clone)]
+pub(super) struct ActiveSharedStoreEpoch {
+    canonical_store_root: Arc<PathBuf>,
+    epoch: u64,
+}
+
+impl ActiveSharedStoreEpoch {
+    fn resolve(store_root: &Path) -> Option<Self> {
+        if ACTIVE_SHARED_STORE_PUBLISH_EPOCHS.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let coordinator = SharedStorePublishCoordinator::global();
+        let canonical_store_root = SharedStorePublishCoordinator::canonical_store_root(store_root);
+        coordinator
+            .active_epoch(&canonical_store_root)
+            .map(|epoch| Self {
+                canonical_store_root: Arc::new(canonical_store_root),
+                epoch,
+            })
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct VirtualStoreReadyState {
     pub(super) created_fresh: bool,
     pub(super) import_method_allows_hardlinks: bool,
     pub(super) needs_volume_populate_cap: bool,
     pub(super) store_index: Option<Arc<ProjectStoreIndex>>,
+    pub(super) active_shared_store_epoch: Option<ActiveSharedStoreEpoch>,
     #[cfg(target_os = "linux")]
     pub(super) linux_dst_dev: Option<u64>,
     #[cfg(target_os = "linux")]
@@ -387,6 +569,7 @@ impl VirtualStoreReadyState {
                 lpm_store::v2::windows_pair_refs_support(&objects_root, virtual_store_root)
             })
         };
+        let active_shared_store_epoch = ActiveSharedStoreEpoch::resolve(virtual_store_root);
         #[cfg(not(windows))]
         let _ = store;
         Self {
@@ -394,6 +577,7 @@ impl VirtualStoreReadyState {
             import_method_allows_hardlinks,
             needs_volume_populate_cap,
             store_index,
+            active_shared_store_epoch,
             #[cfg(target_os = "linux")]
             linux_dst_dev,
             #[cfg(target_os = "linux")]
@@ -935,6 +1119,44 @@ pub(super) fn populate_project_link_entry(
     let final_dir = link_dir_in(store_root, &key);
     let deps = super::collect_dep_links(v2t, key_map)?;
 
+    let active_epoch = ready_state
+        .active_shared_store_epoch
+        .as_ref()
+        .map(|resolved| {
+            (
+                SharedStorePublishCoordinator::global(),
+                resolved.canonical_store_root.as_path(),
+                resolved.epoch,
+            )
+        });
+    let _entry_publish_guard = active_epoch
+        .as_ref()
+        .map(|(coordinator, canonical, _)| coordinator.entry_lock(canonical, key.dir_name()));
+    let _entry_publish_lock = _entry_publish_guard.as_ref().map(|lock| {
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+
+    if !force_restage
+        && let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
+        && let Some(published_meta) =
+            publish_coordinator.lookup_published(canonical_store_root, epoch, key.dir_name())
+        && final_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+            crate::platform::detach_package_hardlinks(&pkg_dir)?;
+        }
+        pending_store_index.insert(key.dir_name().to_owned(), published_meta);
+        return Ok(PopulatedEntry {
+            key,
+            freshly_populated: false,
+            timings: LinkEntryTimings::default(),
+        });
+    }
+
     // Enforce deep verification on `--offline --force` before restaging.
     if store.force_reverify()
         && v2t.fresh_object.is_none()
@@ -965,6 +1187,24 @@ pub(super) fn populate_project_link_entry(
         if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
             let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
             crate::platform::detach_package_hardlinks(&pkg_dir)?;
+        }
+        if let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
+            && let Some(meta) = pending_store_index
+                .get_cloned(key.dir_name())
+                .or_else(|| {
+                    ready_state
+                        .store_index
+                        .as_deref()
+                        .and_then(|idx| idx.get(key.dir_name()).cloned())
+                })
+                .or_else(|| LinkMeta::read_from(&final_dir).ok())
+        {
+            publish_coordinator.record_published(
+                canonical_store_root,
+                epoch,
+                key.dir_name().to_owned(),
+                meta,
+            );
         }
         return Ok(PopulatedEntry {
             key,
@@ -1360,6 +1600,14 @@ pub(super) fn populate_project_link_entry(
     drop(_volume_permit);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = _volume_permit;
+    if let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch {
+        publish_coordinator.record_published(
+            canonical_store_root,
+            epoch,
+            key.dir_name().to_owned(),
+            meta.clone(),
+        );
+    }
     pending_store_index.insert(key.dir_name().to_owned(), meta);
 
     let elapsed = started.elapsed();
@@ -4837,5 +5085,167 @@ mod tests {
         assert!(!project_scope_allows_hardlinks(&prisma, true));
         shared.project_scope = Some(Arc::from("owner-1"));
         assert!(!project_scope_allows_hardlinks(&shared, true));
+    }
+
+    #[test]
+    fn shared_store_publish_epoch_reuses_published_entry_without_enoent_under_concurrent_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_home = tmp.path().join("home");
+        let lpm_root = lpm_common::LpmRoot::from_dir(lpm_home);
+        let store = Store::from_lpm_root(&lpm_root);
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let obj_dir = store.paths().object_dir(sri).unwrap();
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(
+            obj_dir.join("package.json"),
+            r#"{"name":"shared-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let store_root = tmp.path().join("workspace/node_modules/.lpm");
+        std::fs::create_dir_all(&store_root).unwrap();
+
+        let mut v2t = make_test_v2_target("shared-pkg", "1.0.0", true);
+        v2t.source_sri = sri.to_string();
+        Arc::make_mut(&mut v2t.target).store_path = obj_dir;
+        let platform = lpm_store::v2::PlatformTuple::current();
+        let key_map = crate::v2::keymap::derive_graph_keys(
+            &[Arc::new(v2t.clone())],
+            &platform,
+            lpm_store::v2::LinkerModeTag::Isolated,
+            None,
+        )
+        .unwrap();
+        let key = key_map.get_for(&v2t).unwrap().clone();
+        let final_pkg_json = link_dir_in(&store_root, &key)
+            .join("node_modules")
+            .join("shared-pkg")
+            .join("package.json");
+        let meta_platform = Arc::new(LinkMetaPlatform {
+            os: platform.os.to_string(),
+            cpu: platform.cpu.to_string(),
+            libc: platform.libc,
+        });
+        let pending = lpm_store::v2::PendingStoreIndex::new();
+
+        // Pre-populate so readers can read continuously from the very start of the epoch
+        // while multiple concurrent workers call `populate_project_link_entry` with
+        // `trust_existing_local_store = false` (matching concurrent `lpm ci` members).
+        let _epoch = enter_shared_store_publish_epoch(&store_root);
+        let ready = VirtualStoreReadyState::probe(&store_root, &store, true);
+        let first = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            false,
+            true,
+            ready,
+            false,
+            &pending,
+        )
+        .expect("initial publish succeeds");
+        assert!(first.freshly_populated);
+        assert!(final_pkg_json.is_file());
+
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for _ in 0..6 {
+                let b = &barrier;
+                let sr = &store_root;
+                let t = &v2t;
+                let st = &store;
+                let km = &key_map;
+                let mp = &meta_platform;
+                let pd = &pending;
+                writers.push(scope.spawn(move || {
+                    b.wait();
+                    let ready = VirtualStoreReadyState::probe(sr, st, false);
+                    let res = populate_project_link_entry(
+                        sr,
+                        t,
+                        st,
+                        km,
+                        mp,
+                        None,
+                        false,
+                        false,
+                        true,
+                        ready,
+                        false,
+                        pd,
+                    )
+                    .expect("concurrent worker must reuse published entry");
+                    assert!(
+                        !res.freshly_populated,
+                        "sibling workers in the same epoch must reuse the published entry without swapping final_dir"
+                    );
+                }));
+            }
+            let mut readers = Vec::new();
+            for _ in 0..2 {
+                let b = &barrier;
+                let pj = &final_pkg_json;
+                readers.push(scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..200 {
+                        let content = std::fs::read_to_string(pj)
+                            .expect("final_dir must never disappear with ENOENT during epoch");
+                        assert!(content.contains("shared-pkg"));
+                    }
+                }));
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+            for r in readers {
+                r.join().unwrap();
+            }
+        });
+
+        // `force_restage = true` must bypass epoch reuse and re-publish cleanly.
+        let forced_ready = VirtualStoreReadyState::probe(&store_root, &store, false);
+        let forced = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            true,
+            false,
+            true,
+            forced_ready,
+            false,
+            &pending,
+        )
+        .expect("forced restage succeeds");
+        assert!(forced.freshly_populated);
+    }
+
+    #[test]
+    fn enter_shared_store_publish_epoch_does_not_create_store_directory_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_root = tmp.path().join("workspace/node_modules/.lpm");
+        std::fs::create_dir_all(tmp.path().join("workspace")).unwrap();
+
+        let guard = enter_shared_store_publish_epoch(&store_root);
+        assert!(
+            !store_root.exists() && !tmp.path().join("workspace/node_modules").exists(),
+            "entering a publish epoch must not eagerly create node_modules/.lpm"
+        );
+        std::fs::create_dir_all(&store_root).unwrap();
+        let canonical = SharedStorePublishCoordinator::canonical_store_root(&store_root);
+        assert!(
+            SharedStorePublishCoordinator::global()
+                .active_epoch(&canonical)
+                .is_some(),
+            "ancestor-normalized epoch key must match once store_root is created"
+        );
+        drop(guard);
     }
 }

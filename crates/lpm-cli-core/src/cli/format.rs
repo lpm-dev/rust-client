@@ -1,4 +1,6 @@
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
+#[cfg(test)]
+use clap::Parser;
 use miette::Diagnostic as _;
 
 use crate::install_ui;
@@ -8,11 +10,25 @@ use super::helpers::{
     args_for_cli_parse, argv_requests_json, argv_runs_json_only_helper, clap_help_hint_from_argv,
 };
 
+pub(super) fn parse_cli_from_args<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::FromArgMatches as _;
+    let matches = Cli::command().try_get_matches_from(args)?;
+    let registry_from_cli =
+        matches.value_source("registry") == Some(clap::parser::ValueSource::CommandLine);
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    cli.registry_from_cli = registry_from_cli;
+    Ok(cli)
+}
+
 pub(super) fn parse_cli_or_exit() -> Cli {
     let args = args_for_cli_parse(std::env::args_os());
     let json_output = argv_requests_json(&args) || argv_runs_json_only_helper(&args);
     let help_hint = || clap_help_hint_from_argv(&args);
-    match Cli::try_parse_from(&args) {
+    match parse_cli_from_args(&args) {
         Ok(mut cli) => {
             if let Some(Commands::Env(args)) = &mut cli.command {
                 let mut options = true;
@@ -4156,5 +4172,76 @@ mod tests {
                 "third-party login guidance must not be hijacked to plain `lpm login`: {third_party}"
             );
         }
+    }
+
+    #[test]
+    fn parse_cli_from_args_distinguishes_cli_registry_from_env_and_passthrough_args() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_REGISTRY_URL", None)]);
+
+        let run_passthrough =
+            parse_cli_from_args(["lpm", "run", "script", "--", "--registry", "foo"])
+                .expect("run script passthrough should parse");
+        assert!(
+            !run_passthrough.registry_from_cli,
+            "passthrough args after `lpm run <script> --` must not set registry_from_cli"
+        );
+
+        let external_script = parse_cli_from_args(["lpm", "my-script", "--registry", "foo"])
+            .expect("external script shortcut should parse");
+        assert!(
+            !external_script.registry_from_cli,
+            "external script args must not set registry_from_cli"
+        );
+
+        let dlx_passthrough =
+            parse_cli_from_args(["lpm", "dlx", "cowsay", "--", "--registry", "foo"])
+                .expect("dlx passthrough args should parse");
+        assert!(
+            !dlx_passthrough.registry_from_cli,
+            "passthrough args after `lpm dlx <pkg> --` must not set registry_from_cli"
+        );
+
+        let exec_passthrough =
+            parse_cli_from_args(["lpm", "exec", "tool", "--", "--registry", "foo"])
+                .expect("exec passthrough args should parse");
+        assert!(
+            !exec_passthrough.registry_from_cli,
+            "passthrough args after `lpm exec <cmd> --` must not set registry_from_cli"
+        );
+
+        let before_subcmd = parse_cli_from_args([
+            "lpm",
+            "--registry",
+            "https://lpm.dev",
+            "install",
+            "ms@2.1.3",
+        ])
+        .expect("global --registry before subcommand should parse");
+        assert!(before_subcmd.registry_from_cli);
+        assert_eq!(before_subcmd.registry.as_deref(), Some("https://lpm.dev"));
+
+        let after_subcmd = parse_cli_from_args([
+            "lpm",
+            "install",
+            "ms@2.1.3",
+            "--registry",
+            "http://localhost:9",
+        ])
+        .expect("global --registry after subcommand should parse");
+        assert!(after_subcmd.registry_from_cli);
+        assert_eq!(after_subcmd.registry.as_deref(), Some("http://localhost:9"));
+
+        drop(_env);
+        let _env_set = crate::test_env::ScopedEnv::update([(
+            "LPM_REGISTRY_URL",
+            Some(std::ffi::OsString::from("https://lpm.dev")),
+        )]);
+        let from_env = parse_cli_from_args(["lpm", "install", "ms@2.1.3"])
+            .expect("env-backed LPM_REGISTRY_URL should parse");
+        assert!(
+            !from_env.registry_from_cli,
+            "LPM_REGISTRY_URL env var must not be treated as an explicit CLI --registry flag"
+        );
+        assert_eq!(from_env.registry.as_deref(), Some("https://lpm.dev"));
     }
 }

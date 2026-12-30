@@ -3326,6 +3326,121 @@ fn current_lockfile_rejects_missing_exact_root_selection() {
 }
 
 #[test]
+fn select_locked_root_package_accepts_override_outside_npm_alias_range() {
+    let source = "registry+https://registry.npmjs.org";
+    let instance_id = lpm_common::PackageInstanceId::derive("x", "2.0.0", source, "root/my-x");
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(instance_id),
+        name: "x".to_string(),
+        version: "2.0.0".to_string(),
+        source: Some(source.to_string()),
+        ..Default::default()
+    });
+    lockfile
+        .root_aliases
+        .insert("my-x".to_string(), "x".to_string());
+    lockfile.root_resolutions.insert(
+        "my-x".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(instance_id),
+            package: "x".to_string(),
+            version: "2.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    let mut importer = lpm_lockfile::ImporterSnapshot::default();
+    importer
+        .dependencies
+        .insert("my-x".to_string(), "npm:x@^1.0.0".to_string());
+    importer
+        .overrides
+        .insert("x".to_string(), "2.0.0".to_string());
+    lockfile.importers.insert(".".to_string(), importer);
+
+    let selected = select_locked_root_package(&lockfile, "my-x", "x", "npm:x@^1.0.0")
+        .expect("override targeting canonical aliased package must satisfy frozen lockfile lookup");
+    assert_eq!(selected.name, "x");
+    assert_eq!(selected.version, "2.0.0");
+
+    // Path-scoped override (`some-parent>react`) must NOT allow a stale root alias selection.
+    let react_id = lpm_common::PackageInstanceId::derive("react", "19.0.0", source, "root/compat");
+    let mut path_lockfile = lpm_lockfile::Lockfile::new();
+    path_lockfile.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(react_id),
+        name: "react".to_string(),
+        version: "19.0.0".to_string(),
+        source: Some(source.to_string()),
+        ..Default::default()
+    });
+    path_lockfile
+        .root_aliases
+        .insert("compat".to_string(), "react".to_string());
+    path_lockfile.root_resolutions.insert(
+        "compat".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(react_id),
+            package: "react".to_string(),
+            version: "19.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    let mut path_importer = lpm_lockfile::ImporterSnapshot::default();
+    path_importer
+        .dependencies
+        .insert("compat".to_string(), "npm:react@18.1.0".to_string());
+    path_importer
+        .overrides
+        .insert("some-parent>react".to_string(), "19.0.0".to_string());
+    path_lockfile
+        .importers
+        .insert(".".to_string(), path_importer);
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@18.1.0").is_none(),
+        "path-scoped override must not satisfy a root alias outside its declared range"
+    );
+
+    // Mismatched NameRange override (`react@17.0.0`) must also be rejected for `npm:react@18.1.0`.
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@17.0.0".to_string(), "19.0.0".to_string());
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@18.1.0").is_none(),
+        "mismatched NameRange override must not satisfy a root alias"
+    );
+
+    // Disjoint NameRange overrides (`react@17.0.0` and `react@^17`) must also be rejected
+    // when the manifest requests a non-exact range like `npm:react@^18.1.0`.
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .is_none(),
+        "disjoint exact NameRange override must not satisfy a caret root alias"
+    );
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@^17".to_string(), "19.0.0".to_string());
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .is_none(),
+        "disjoint caret NameRange override must not satisfy a caret root alias"
+    );
+
+    // Overlapping NameRange override (`react@^18`) must still be accepted for `npm:react@^18.1.0`.
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@^18".to_string(), "19.0.0".to_string());
+    assert_eq!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .map(|p| p.version.as_str()),
+        Some("19.0.0"),
+        "overlapping NameRange override should satisfy a caret root alias"
+    );
+}
+
+#[test]
 fn ambient_root_selection_accepts_exact_workspace_source() {
     let source = "directory+../packages/workspace-lib";
     let instance_id = lpm_common::PackageInstanceId::derive(

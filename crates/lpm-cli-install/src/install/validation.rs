@@ -416,8 +416,12 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         first_importer_snapshot_diff_with_legacy(&current, locked, tolerate_legacy_pre_scoped_peers)
     {
         return Err(LpmError::Lockfile(format!(
-            "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
-            diff.kind, diff.name, diff.manifest, diff.lockfile,
+            "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        {}",
+            diff.kind,
+            diff.name,
+            diff.manifest,
+            diff.lockfile,
+            super::frozen_mismatch_hint(),
         )));
     }
     Ok(())
@@ -559,20 +563,30 @@ pub(super) fn validate_install_lockfile_state(
                                 input.lockfile_path,
                                 Arc::clone(&repaired_arc),
                             );
-                            if !input.json_output {
-                                if let Some(note) = &repaired.dropped_side_note {
-                                    crate::output::warn(&format!(
-                                        "Detected {} git merge conflict hunk(s) in {}; repaired ({note}) and continuing.",
-                                        repaired.hunk_count,
-                                        input.lockfile_path.display()
-                                    ));
-                                } else {
-                                    crate::output::info(&format!(
-                                        "Detected {} git merge conflict hunk(s) in {}; repaired from both sides and continuing.",
-                                        repaired.hunk_count,
-                                        input.lockfile_path.display()
-                                    ));
-                                }
+                            let message = if let Some(note) = &repaired.dropped_side_note {
+                                format!(
+                                    "Detected {} git merge conflict hunk(s) in {}; repaired ({note}) and continuing.",
+                                    repaired.hunk_count,
+                                    input.lockfile_path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Detected {} git merge conflict hunk(s) in {}; repaired from both sides and continuing.",
+                                    repaired.hunk_count,
+                                    input.lockfile_path.display()
+                                )
+                            };
+                            if input.json_output {
+                                super::report_capture::push_structured_warning(serde_json::json!({
+                                    "code": "lockfile_conflict_repaired",
+                                    "hunk_count": repaired.hunk_count,
+                                    "lockfile": input.lockfile_path.display().to_string(),
+                                    "message": message,
+                                }));
+                            } else if repaired.dropped_side_note.is_some() {
+                                crate::output::warn(&message);
+                            } else {
+                                crate::output::info(&message);
                             }
                             Some(repaired_arc)
                         }
@@ -590,11 +604,18 @@ pub(super) fn validate_install_lockfile_state(
                                     repair_err,
                                 )));
                             }
-                            if !input.json_output {
-                                crate::output::warn(&format!(
-                                    "Detected git merge conflict markers in {} that could not be merged cleanly ({repair_err}); resolving freshly from package.json.",
-                                    input.lockfile_path.display()
-                                ));
+                            let message = format!(
+                                "Detected git merge conflict markers in {} that could not be merged cleanly ({repair_err}); resolving freshly from package.json.",
+                                input.lockfile_path.display()
+                            );
+                            if input.json_output {
+                                super::report_capture::push_structured_warning(serde_json::json!({
+                                    "code": "lockfile_conflict_repaired",
+                                    "lockfile": input.lockfile_path.display().to_string(),
+                                    "message": message,
+                                }));
+                            } else {
+                                crate::output::warn(&message);
                             }
                             None
                         }
@@ -737,8 +758,12 @@ fn validate_frozen_importer_snapshot(
         first_importer_snapshot_diff_with_legacy(current, locked, tolerate_legacy_pre_scoped_peers)
     {
         return Err(LpmError::Lockfile(format!(
-            "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
-            diff.kind, diff.name, diff.manifest, diff.lockfile,
+            "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        {}",
+            diff.kind,
+            diff.name,
+            diff.manifest,
+            diff.lockfile,
+            super::frozen_mismatch_hint(),
         )));
     }
 
@@ -1152,5 +1177,20 @@ mod tests {
             .is_some(),
             "adding explicit dedupePeerDependents = false to a peerless project must be caught by frozen lockfile validation"
         );
+    }
+
+    #[tokio::test]
+    async fn frozen_mismatch_hint_omits_no_frozen_lockfile_flag_inside_ci_subcommand() {
+        assert!(
+            super::super::frozen_mismatch_hint().contains("--no-frozen-lockfile"),
+            "non-ci frozen installs should keep mentioning --no-frozen-lockfile"
+        );
+        let ci_hint =
+            super::super::scope_ci_subcommand(async { super::super::frozen_mismatch_hint() }).await;
+        assert!(
+            !ci_hint.contains("--no-frozen-lockfile"),
+            "lpm ci mismatch hint must not recommend rejected --no-frozen-lockfile flag: {ci_hint}"
+        );
+        assert!(ci_hint.contains("lpm install"));
     }
 }

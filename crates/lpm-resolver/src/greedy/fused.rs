@@ -5541,6 +5541,7 @@ pub(super) async fn resolve_fused_pass(
     // Drain the override apply trace before `state` is moved by
     // `into_resolved_packages`. Same shape + order contract as the walker arm.
     let mut applied_overrides = state.overrides.take_hits();
+    let override_warnings = state.overrides.take_warnings();
     let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = state
         .local_override_nodes
         .iter()
@@ -5582,6 +5583,7 @@ pub(super) async fn resolve_fused_pass(
         packages,
         cache: Arc::new(cache),
         applied_overrides,
+        override_warnings,
         platform_skipped,
         root_aliases,
         root_resolutions,

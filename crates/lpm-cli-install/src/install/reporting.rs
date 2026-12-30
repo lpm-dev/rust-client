@@ -813,15 +813,23 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // peer-rule auto-installs collide with their declared positions.
         // Surfacing that warning on every bare install of a typical
         // project would look broken. Silent last-wins instead.
-        let post_direct_versions: HashMap<String, lpm_semver::Version> = packages
-            .iter()
-            .filter(|p| p.is_direct)
-            .filter_map(|p| {
-                lpm_semver::Version::parse(&p.version)
-                    .ok()
-                    .map(|v| (p.name.clone(), v))
-            })
-            .collect();
+        let mut post_direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
+        for p in packages.iter().filter(|p| p.is_direct) {
+            let Ok(v) = lpm_semver::Version::parse(&p.version) else {
+                continue;
+            };
+            if let Some(slots) = p
+                .root_link_names
+                .as_deref()
+                .filter(|names| !names.is_empty())
+            {
+                for slot in slots {
+                    post_direct_versions.insert(slot.clone(), v.clone());
+                }
+            } else {
+                post_direct_versions.insert(p.name.clone(), v);
+            }
+        }
         let mut changed_direct: Vec<(String, String)> = Vec::new();
         for (name, post_v) in &post_direct_versions {
             let post_str = post_v.to_string();

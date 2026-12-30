@@ -937,3 +937,258 @@ async fn ci_treats_empty_workspaces_and_unlisted_pnpm_subdir_as_single_project()
     );
     assert!(demo_dir.join("node_modules/leaf-pkg/package.json").exists());
 }
+
+#[tokio::test]
+async fn ci_mismatch_hint_omits_rejected_no_frozen_lockfile_flag() {
+    let mock = MockRegistry::start().await;
+    let ms = support::mock_registry::make_tarball("ms", "2.1.3");
+    let chalk = support::mock_registry::make_tarball("chalk", "5.3.0");
+    mock.with_package("ms", "2.1.3", &ms).await;
+    mock.with_package("chalk", "5.3.0", &chalk).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ci-hint-check",
+            "version": "1.0.0",
+            "dependencies": { "ms": "2.1.3" }
+        }"#,
+    );
+    let seed = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("seed lockfile");
+    assert!(seed.status.success());
+
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "ci-hint-check",
+            "version": "1.0.0",
+            "dependencies": { "ms": "2.1.3", "chalk": "5.3.0" }
+        }"#,
+    );
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run lpm ci on drifted manifest");
+    assert!(!ci.status.success(), "lpm ci must fail on manifest drift");
+    let stderr = String::from_utf8_lossy(&ci.stderr);
+    assert!(
+        stderr.contains("lpm install"),
+        "lpm ci mismatch hint should point to lpm install:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("--no-frozen-lockfile"),
+        "lpm ci mismatch hint must not recommend rejected --no-frozen-lockfile flag:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_peer_provider_passes_ci_prod_and_unrelated_root_dep_addition() {
+    let mock = MockRegistry::start().await;
+    let react_tarball = support::mock_registry::make_tarball("react", "18.2.0");
+    let chalk_tarball = support::mock_registry::make_tarball("chalk", "5.3.0");
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    let plugin_tarball = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "ui-plugin",
+            "version": "1.0.0",
+            "peerDependencies": { "react": "^18.0.0" }
+        }),
+        &[],
+    );
+    let plugin_metadata = serde_json::json!({
+        "name": "ui-plugin",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "ui-plugin",
+                "version": "1.0.0",
+                "peerDependencies": { "react": "^18.0.0" },
+                "dist": {
+                    "tarball": mock.tarball_url("ui-plugin", "1.0.0"),
+                    "integrity": support::mock_registry::compute_integrity(&plugin_tarball)
+                }
+            }
+        }
+    });
+    mock.with_package("react", "18.2.0", &react_tarball).await;
+    mock.with_package("chalk", "5.3.0", &chalk_tarball).await;
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+    mock.with_package_metadata_and_tarballs(
+        "ui-plugin",
+        plugin_metadata,
+        &[("1.0.0", plugin_tarball)],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "peer-ws",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "react": "^18.0.0" },
+            "devDependencies": { "chalk": "^5.0.0" }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@peer-ws/app",
+            "version": "1.0.0",
+            "dependencies": { "ui-plugin": "1.0.0" }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let ci_prod = lpm_with_registry(&project, &mock.url())
+        .args(["ci", "--prod", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("workspace lpm ci --prod");
+    assert!(
+        ci_prod.status.success(),
+        "lpm ci --prod must succeed when workspace members consume root peer providers:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_prod.stdout),
+        String::from_utf8_lossy(&ci_prod.stderr)
+    );
+
+    let add_root = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "ms@2.1.3",
+            "-w",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("add unrelated dep to workspace root");
+    assert!(
+        add_root.status.success(),
+        "adding unrelated dep to root failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add_root.stdout),
+        String::from_utf8_lossy(&add_root.stderr)
+    );
+
+    let ci_after_root_add = lpm_with_registry(&project, &mock.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("workspace lpm ci after adding unrelated root dep");
+    assert!(
+        ci_after_root_add.status.success(),
+        "lpm ci must succeed after adding an unrelated root dep:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_after_root_add.stdout),
+        String::from_utf8_lossy(&ci_after_root_add.stderr)
+    );
+}
+
+#[tokio::test]
+async fn install_exact_latest_is_idempotent_and_cli_registry_flag_warns_for_npm_packages() {
+    let mock = MockRegistry::start().await;
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"exact-latest-test","version":"1.0.0"}"#);
+    for attempt in 1..=2 {
+        let out = lpm_with_registry(&project, &mock.url())
+            .args([
+                "install",
+                "ms@latest",
+                "--exact",
+                "--no-skills",
+                "--no-security-summary",
+            ])
+            .output()
+            .expect("run lpm install ms@latest --exact");
+        assert!(
+            out.status.success(),
+            "attempt {attempt} of `lpm install ms@latest --exact` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // (a) `lpm --registry https://lpm.dev install ms@2.1.3` must still resolve npm packages
+    // via .npmrc / npm registry (never 404 against https://lpm.dev) and print a clear notice
+    // naming https://lpm.dev.
+    let lpm_reg_project = TempProject::empty(r#"{"name":"lpm-reg-test","version":"1.0.0"}"#);
+    lpm_reg_project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let lpm_reg_out = lpm(&lpm_reg_project)
+        .args([
+            "--registry",
+            "https://lpm.dev",
+            "install",
+            "ms@2.1.3",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run lpm --registry https://lpm.dev install ms@2.1.3");
+    assert!(
+        lpm_reg_out.status.success(),
+        "lpm --registry https://lpm.dev install ms@2.1.3 must succeed via npm registry:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lpm_reg_out.stdout),
+        String::from_utf8_lossy(&lpm_reg_out.stderr)
+    );
+    assert!(
+        lpm_reg_project
+            .path()
+            .join("node_modules/ms/package.json")
+            .exists()
+    );
+    let lpm_reg_stderr = String::from_utf8_lossy(&lpm_reg_out.stderr);
+    assert!(
+        lpm_reg_stderr.contains("https://lpm.dev")
+            && lpm_reg_stderr.contains("NPM_CONFIG_REGISTRY"),
+        "expected stderr notice naming https://lpm.dev and NPM_CONFIG_REGISTRY:\n{lpm_reg_stderr}"
+    );
+
+    // (b) `lpm install ms@2.1.3 --registry http://localhost:9` prints the notice naming
+    // http://localhost:9 and `--help` clearly documents LPM.dev registry vs NPM_CONFIG_REGISTRY.
+    let localhost_project =
+        TempProject::empty(r#"{"name":"localhost-reg-test","version":"1.0.0"}"#);
+    localhost_project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let localhost_out = lpm(&localhost_project)
+        .args([
+            "install",
+            "ms@2.1.3",
+            "--registry",
+            "http://localhost:9",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run lpm install ms@2.1.3 --registry http://localhost:9");
+    assert!(
+        localhost_out.status.success(),
+        "install with .npmrc mock should succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&localhost_out.stdout),
+        String::from_utf8_lossy(&localhost_out.stderr)
+    );
+    let localhost_stderr = String::from_utf8_lossy(&localhost_out.stderr);
+    assert!(
+        localhost_stderr.contains("http://localhost:9")
+            && localhost_stderr.contains("NPM_CONFIG_REGISTRY"),
+        "expected stderr notice naming http://localhost:9 and NPM_CONFIG_REGISTRY:\n{localhost_stderr}"
+    );
+
+    let help_out = lpm(&localhost_project)
+        .args(["install", "--help"])
+        .output()
+        .expect("run lpm install --help");
+    assert!(help_out.status.success());
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_stdout.contains("LPM.dev registry") && help_stdout.contains("NPM_CONFIG_REGISTRY"),
+        "--help for --registry must explain LPM.dev registry vs NPM_CONFIG_REGISTRY:\n{help_stdout}"
+    );
+}

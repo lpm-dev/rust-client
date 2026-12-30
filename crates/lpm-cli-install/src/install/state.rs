@@ -627,6 +627,9 @@ pub(super) struct InstallFreshnessResult {
     pub(super) cleanup_catalogs_in_pipeline: bool,
     /// The install the up-to-date path finished, when it did.
     pub(super) completed: Option<InstallCompletion>,
+    /// Direct dependency versions from the up-to-date fast path so staged
+    /// dist-tag / placeholder installs can still finalize without re-resolving.
+    pub(super) direct_versions: HashMap<String, lpm_semver::Version>,
 }
 
 fn validated_lockfile_deps_for_freshness<'a>(
@@ -670,6 +673,7 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
             completed: None,
+            direct_versions: HashMap::new(),
         });
     }
     let cached_state = lpm_common::read_text_file_capped(
@@ -688,6 +692,7 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
             completed: None,
+            direct_versions: HashMap::new(),
         });
     }
     let stored_security_key = cached_state
@@ -701,6 +706,7 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
             completed: None,
+            direct_versions: HashMap::new(),
         });
     }
     let pkg_content_for_state = lpm_common::read_text_file_capped(
@@ -1209,6 +1215,7 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms,
             cleanup_catalogs_in_pipeline,
             completed: Some(attribution.completion),
+            direct_versions: collect_direct_versions(fast_path_packages),
         });
     }
 
@@ -1216,6 +1223,7 @@ pub(super) async fn run_install_freshness_phase(
         setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
         completed: None,
+        direct_versions: HashMap::new(),
     })
 }
 

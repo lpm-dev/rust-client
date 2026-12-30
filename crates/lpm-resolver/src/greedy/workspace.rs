@@ -2072,10 +2072,69 @@ fn project_importer(
                 .collect()
         };
 
+    let override_warnings = if union.override_warnings.is_empty() {
+        Vec::new()
+    } else {
+        let resolved_names: HashSet<String> = packages
+            .iter()
+            .map(|pkg| pkg.package.canonical_name())
+            .collect();
+        let resolved_ids: HashSet<lpm_common::ResolutionNodeId> =
+            packages.iter().map(|pkg| pkg.resolution_id).collect();
+        let slot_names: HashSet<&str> = slots.iter().map(|slot| slot.synthetic.as_str()).collect();
+        let mut filtered: Vec<crate::overrides::OverrideWarning> = Vec::new();
+        for warning in &union.override_warnings {
+            let has_package = resolved_names.contains(warning.package.as_str());
+            let applies =
+                if warning.via_root_slots.is_empty() && warning.parent_resolution_ids.is_empty() {
+                    has_package
+                } else {
+                    warning
+                        .via_root_slots
+                        .iter()
+                        .any(|slot| slot_names.contains(slot.as_str()))
+                        || (has_package
+                            && warning
+                                .parent_resolution_ids
+                                .iter()
+                                .any(|parent_id| resolved_ids.contains(parent_id)))
+                };
+            if applies && !filtered.contains(warning) {
+                let via_root_slots = warning
+                    .via_root_slots
+                    .iter()
+                    .filter(|slot| slot_names.contains(slot.as_str()))
+                    .cloned()
+                    .collect();
+                let parent_resolution_ids = if has_package {
+                    warning
+                        .parent_resolution_ids
+                        .iter()
+                        .filter(|parent_id| resolved_ids.contains(parent_id))
+                        .copied()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                filtered.push(crate::overrides::OverrideWarning {
+                    raw_key: warning.raw_key.clone(),
+                    source: warning.source,
+                    package: warning.package.clone(),
+                    target: warning.target.clone(),
+                    reason: warning.reason.clone(),
+                    via_root_slots,
+                    parent_resolution_ids,
+                });
+            }
+        }
+        filtered
+    };
+
     Ok(ImporterProjection::Projected(Box::new(ResolveResult {
         packages,
         cache: Arc::clone(&union.cache),
         applied_overrides,
+        override_warnings,
         platform_skipped: union.platform_skipped,
         root_aliases,
         root_resolutions,
@@ -6503,6 +6562,7 @@ mod tests {
             packages,
             cache,
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::from([
                 ("slot-0-debug".to_string(), "debug".to_string()),
@@ -6729,6 +6789,7 @@ mod tests {
             packages,
             cache,
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -6862,6 +6923,7 @@ mod tests {
             packages,
             cache,
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -6938,6 +7000,7 @@ mod tests {
                 cached_package(&[("1.0.0", &[], &[])]),
             )])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7082,6 +7145,7 @@ mod tests {
                 cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
             )])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7148,6 +7212,7 @@ mod tests {
                 ),
             ])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7212,6 +7277,7 @@ mod tests {
                 cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
             )])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7295,6 +7361,7 @@ mod tests {
                 ),
             ])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7359,6 +7426,7 @@ mod tests {
                 cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
             )])),
             applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             root_resolutions: HashMap::from([
@@ -7512,6 +7580,277 @@ mod tests {
             peer_target_version(&results[3], "ts-estree", "@typescript/native"),
             None,
             "workspace importer must NOT bind aliased optional peer @typescript/native to incompatible typescript@6.0.3"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn project_importer_filters_override_warnings_to_importers_resolving_the_target_package()
+    {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([("ms".to_string(), "^1.0.0".to_string())])),
+            RootDependencies::required(HashMap::from([(
+                "chalk".to_string(),
+                "^1.0.0".to_string(),
+            )])),
+        ];
+        let policies = vec![ResolverPolicy::default(); roots.len()];
+        let overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::from([("ms@^1".to_string(), "99.0.0".to_string())]),
+            &HashMap::new(),
+        )
+        .expect("override should parse");
+        let outcome = resolve_roots_with_policies_and_overrides(
+            roots,
+            vec![
+                ("ms", cached_package(&[("1.0.0", &[], &[])])),
+                ("chalk", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+            policies,
+            overrides,
+        )
+        .await;
+
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("independent members should project from union")
+        };
+        let first = results[0].as_ref().expect("first member projected");
+        let other = results[1].as_ref().expect("other member projected");
+        assert_eq!(
+            first.override_warnings.len(),
+            1,
+            "member resolving `ms` must receive the unapplied override warning"
+        );
+        assert_eq!(first.override_warnings[0].package, "ms");
+        assert!(
+            other.override_warnings.is_empty(),
+            "independent member must not receive `ms` override warnings: {:?}",
+            other.override_warnings
+        );
+
+        // When member A requests `ms@^1` and member B requests `ms@^2`, a failed
+        // ranged override `ms@^1 -> 99.0.0` must warn ONLY member A.
+        let ranged_roots = vec![
+            RootDependencies::required(HashMap::from([("ms".to_string(), "^1.0.0".to_string())])),
+            RootDependencies::required(HashMap::from([("ms".to_string(), "^2.0.0".to_string())])),
+        ];
+        let ranged_policies = vec![ResolverPolicy::default(); ranged_roots.len()];
+        let ranged_overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::from([("ms@^1".to_string(), "99.0.0".to_string())]),
+            &HashMap::new(),
+        )
+        .expect("ranged override should parse");
+        let ranged_outcome = resolve_roots_with_policies_and_overrides(
+            ranged_roots,
+            vec![(
+                "ms",
+                cached_package(&[("2.0.0", &[], &[]), ("1.0.0", &[], &[])]),
+            )],
+            ranged_policies,
+            ranged_overrides,
+        )
+        .await;
+        let WorkspaceResolveOutcome::Projected {
+            results: ranged_results,
+            ..
+        } = ranged_outcome
+        else {
+            panic!("distinct major versions should project from union")
+        };
+        let member_v1 = ranged_results[0].as_ref().expect("v1 member projected");
+        let member_v2 = ranged_results[1].as_ref().expect("v2 member projected");
+        assert_eq!(
+            member_v1.override_warnings.len(),
+            1,
+            "member requesting ms@^1 must receive the failed ms@^1 override warning"
+        );
+        assert_eq!(member_v1.override_warnings[0].raw_key, "ms@^1");
+        assert!(
+            member_v2.override_warnings.is_empty(),
+            "member requesting ms@^2 must not receive ms@^1 override warning: {:?}",
+            member_v2.override_warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_parent_unapplied_override_aggregates_into_single_warning_with_both_parents() {
+        let dup_roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("debug".to_string(), "^1.0.0".to_string()),
+                ("send".to_string(), "^1.0.0".to_string()),
+            ])),
+            RootDependencies::required(HashMap::from([(
+                "chalk".to_string(),
+                "^1.0.0".to_string(),
+            )])),
+        ];
+        let dup_overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::from([("ms".to_string(), "99.0.0".to_string())]),
+            &HashMap::new(),
+        )
+        .expect("ms override should parse");
+        let dup_outcome = resolve_roots_with_policies_and_overrides(
+            dup_roots,
+            vec![
+                (
+                    "debug",
+                    cached_package(&[("1.0.0", &[("ms", "^1.0.0")], &[])]),
+                ),
+                (
+                    "send",
+                    cached_package(&[("1.0.0", &[("ms", "^1.0.0")], &[])]),
+                ),
+                ("ms", cached_package(&[("1.0.0", &[], &[])])),
+                ("chalk", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+            vec![ResolverPolicy::default(), ResolverPolicy::default()],
+            dup_overrides,
+        )
+        .await;
+        let WorkspaceResolveOutcome::Projected {
+            results: dup_results,
+            ..
+        } = dup_outcome
+        else {
+            panic!("importers should project cleanly")
+        };
+        let multi_parent = dup_results[0]
+            .as_ref()
+            .expect("multi-parent importer projected");
+        let unrelated = dup_results[1]
+            .as_ref()
+            .expect("unrelated importer projected");
+        assert_eq!(
+            multi_parent.override_warnings.len(),
+            1,
+            "two parents hitting the same unapplied override must emit exactly 1 deduplicated warning: {:?}",
+            multi_parent.override_warnings
+        );
+        assert_eq!(
+            multi_parent.override_warnings[0]
+                .parent_resolution_ids
+                .len(),
+            2,
+            "merged warning should retain both parent provenance IDs"
+        );
+        assert!(
+            unrelated.override_warnings.is_empty(),
+            "unrelated importer must not receive warning from debug/send"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_importer_trims_override_warning_provenance_to_each_importer() {
+        let roots = vec![
+            RootDependencies::required(HashMap::from([("ms".to_string(), "^1.0.0".to_string())])),
+            RootDependencies::required(HashMap::from([("ms".to_string(), "^1.0.0".to_string())])),
+            RootDependencies::required(HashMap::from([(
+                "debug".to_string(),
+                "^1.0.0".to_string(),
+            )])),
+            RootDependencies::required(HashMap::from([("send".to_string(), "^1.0.0".to_string())])),
+        ];
+        let overrides = OverrideSet::parse(
+            &HashMap::new(),
+            &HashMap::from([("ms".to_string(), "99.0.0".to_string())]),
+            &HashMap::new(),
+        )
+        .expect("ms override should parse");
+        let outcome = resolve_roots_with_policies_and_overrides(
+            roots,
+            vec![
+                (
+                    "debug",
+                    cached_package(&[("1.0.0", &[("ms", "^1.0.0")], &[])]),
+                ),
+                (
+                    "send",
+                    cached_package(&[("1.0.0", &[("ms", "^1.0.0")], &[])]),
+                ),
+                ("ms", cached_package(&[("1.0.0", &[], &[])])),
+            ],
+            vec![ResolverPolicy::default(); 4],
+            overrides,
+        )
+        .await;
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("importers should project cleanly")
+        };
+
+        let direct_a = results[0].as_ref().expect("direct_a projected");
+        let direct_b = results[1].as_ref().expect("direct_b projected");
+        let via_debug = results[2].as_ref().expect("via_debug projected");
+        let via_send = results[3].as_ref().expect("via_send projected");
+
+        assert_eq!(direct_a.override_warnings.len(), 1);
+        assert_eq!(direct_b.override_warnings.len(), 1);
+        assert_eq!(via_debug.override_warnings.len(), 1);
+        assert_eq!(via_send.override_warnings.len(), 1);
+
+        assert_eq!(
+            direct_a.override_warnings[0].via_root_slots.len(),
+            1,
+            "direct importer A must retain only its own root slot: {:?}",
+            direct_a.override_warnings[0].via_root_slots
+        );
+        assert!(
+            direct_a.override_warnings[0]
+                .parent_resolution_ids
+                .is_empty(),
+            "direct importer A must not retain transitive parent IDs from sibling importers: {:?}",
+            direct_a.override_warnings[0].parent_resolution_ids
+        );
+        assert_eq!(
+            direct_b.override_warnings[0].via_root_slots.len(),
+            1,
+            "direct importer B must retain only its own root slot: {:?}",
+            direct_b.override_warnings[0].via_root_slots
+        );
+        assert_ne!(
+            direct_a.override_warnings[0].via_root_slots,
+            direct_b.override_warnings[0].via_root_slots,
+            "each direct importer must retain its distinct synthetic root slot"
+        );
+        assert!(
+            direct_b.override_warnings[0]
+                .parent_resolution_ids
+                .is_empty(),
+            "direct importer B must not retain transitive parent IDs from sibling importers"
+        );
+
+        let debug_id = via_debug
+            .packages
+            .iter()
+            .find(|pkg| pkg.package.canonical_name() == "debug")
+            .expect("debug resolved in via_debug")
+            .resolution_id;
+        let send_id = via_send
+            .packages
+            .iter()
+            .find(|pkg| pkg.package.canonical_name() == "send")
+            .expect("send resolved in via_send")
+            .resolution_id;
+
+        assert!(
+            via_debug.override_warnings[0].via_root_slots.is_empty(),
+            "transitive importer via_debug must not retain other importers' root slots: {:?}",
+            via_debug.override_warnings[0].via_root_slots
+        );
+        assert_eq!(
+            via_debug.override_warnings[0].parent_resolution_ids,
+            vec![debug_id],
+            "via_debug must retain only debug's resolution ID"
+        );
+        assert!(
+            via_send.override_warnings[0].via_root_slots.is_empty(),
+            "transitive importer via_send must not retain other importers' root slots"
+        );
+        assert_eq!(
+            via_send.override_warnings[0].parent_resolution_ids,
+            vec![send_id],
+            "via_send must retain only send's resolution ID"
         );
     }
 }

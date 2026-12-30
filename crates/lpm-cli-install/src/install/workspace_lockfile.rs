@@ -15,6 +15,14 @@ struct CachedProjectionContent {
     content: Option<Arc<String>>,
 }
 
+struct PendingConflictNotice {
+    json_output: bool,
+    is_warn: bool,
+    hunk_count: usize,
+    lockfile: String,
+    message: String,
+}
+
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     initial_lockfile_fingerprint: Mutex<Option<crate::manifest_tx::PathFingerprint>>,
@@ -23,6 +31,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// atomic write replaces the symlink with a regular file.
     initial_root_symlink_target: Option<PathBuf>,
     repaired_conflict: bool,
+    pending_conflict_notice: Mutex<Option<PendingConflictNotice>>,
     existing: Option<lpm_lockfile::ValidatedLockfile>,
     /// The union as the root lockfile held it, before members' own older
     /// lockfiles joined `existing` at their versions. A migration projects
@@ -40,6 +49,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
         std::sync::OnceLock<Result<Option<Arc<super::LockedIntegrities>>, String>>,
     valid_importers: BTreeSet<String>,
     conflict_omitted_importers: BTreeSet<String>,
+    conflict_diverged_importers: BTreeSet<String>,
     existing_projection_metadata: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
     projection_content: Mutex<BTreeMap<String, CachedProjectionContent>>,
     staged: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
@@ -257,7 +267,9 @@ impl WorkspaceLockfileCoordinator {
             .filter(lpm_common::is_symlink_or_junction)
             .and_then(|_| std::fs::canonicalize(&path).ok());
         let mut repaired_conflict = false;
+        let mut pending_conflict_notice: Option<PendingConflictNotice> = None;
         let mut conflict_omitted_importers = BTreeSet::new();
+        let mut conflict_diverged_importers = BTreeSet::new();
         let root_lockfile = if path.exists() {
             match lpm_lockfile::ValidatedLockfile::read_fast(&path) {
                 Ok(lockfile) => Some(lockfile),
@@ -302,37 +314,61 @@ impl WorkspaceLockfileCoordinator {
                         repaired_conflict = true;
                         conflict_omitted_importers
                             .extend(repaired.omitted_importers.iter().cloned());
-                        if !json_output {
-                            if let Some(note) = &repaired.dropped_side_note {
-                                if repaired.omitted_importers.is_empty() {
-                                    crate::output::warn(&format!(
-                                        "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving.",
+                        conflict_diverged_importers
+                            .extend(repaired.conflicted_importers.iter().cloned());
+                        let (is_warn, message) = if let Some(note) = &repaired.dropped_side_note {
+                            let side_prefix = if repaired.parsed_sides >= 2 {
+                                "repaired"
+                            } else {
+                                "repaired from one surviving side"
+                            };
+                            if repaired.omitted_importers.is_empty() {
+                                (
+                                    true,
+                                    format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; {side_prefix} ({note}) and re-resolving.",
                                         repaired.hunk_count,
                                         path.display()
-                                    ));
-                                } else {
-                                    crate::output::warn(&format!(
-                                        "Detected {} git merge conflict hunk(s) in {}; repaired from one surviving side ({note}) and re-resolving omitted importer(s): {}.",
+                                    ),
+                                )
+                            } else {
+                                (
+                                    true,
+                                    format!(
+                                        "Detected {} git merge conflict hunk(s) in {}; {side_prefix} ({note}) and re-resolving omitted importer(s): {}.",
                                         repaired.hunk_count,
                                         path.display(),
                                         repaired.omitted_importers.join(", ")
-                                    ));
-                                }
-                            } else if !repaired.omitted_importers.is_empty() {
-                                crate::output::warn(&format!(
+                                    ),
+                                )
+                            }
+                        } else if !repaired.omitted_importers.is_empty() {
+                            (
+                                true,
+                                format!(
                                     "Detected {} git merge conflict hunk(s) in {}; repaired surviving importers and re-resolving damaged importer(s): {}.",
                                     repaired.hunk_count,
                                     path.display(),
                                     repaired.omitted_importers.join(", ")
-                                ));
-                            } else {
-                                crate::output::info(&format!(
+                                ),
+                            )
+                        } else {
+                            (
+                                false,
+                                format!(
                                     "Detected {} git merge conflict hunk(s) in {}; repairing from both sides and re-resolving.",
                                     repaired.hunk_count,
                                     path.display()
-                                ));
-                            }
-                        }
+                                ),
+                            )
+                        };
+                        pending_conflict_notice = Some(PendingConflictNotice {
+                            json_output,
+                            is_warn,
+                            hunk_count: repaired.hunk_count,
+                            lockfile: path.display().to_string(),
+                            message,
+                        });
                         Some(repaired.merged_lockfile)
                     } else if allow_conflict_repair
                         && let Some(raw) = raw_text.as_deref()
@@ -347,20 +383,31 @@ impl WorkspaceLockfileCoordinator {
                         repaired_conflict = true;
                         conflict_omitted_importers
                             .extend(repaired.omitted_importers.iter().cloned());
-                        if !json_output {
-                            if !repaired.omitted_importers.is_empty() {
-                                crate::output::warn(&format!(
+                        let (is_warn, message) = if !repaired.omitted_importers.is_empty() {
+                            (
+                                true,
+                                format!(
                                     "Detected post-merge lockfile inconsistencies in {}; repaired surviving importers and re-resolving damaged importer(s): {}.",
                                     path.display(),
                                     repaired.omitted_importers.join(", ")
-                                ));
-                            } else {
-                                crate::output::info(&format!(
+                                ),
+                            )
+                        } else {
+                            (
+                                false,
+                                format!(
                                     "Detected cross-version or post-merge references in {}; normalized workspace lockfile.",
                                     path.display()
-                                ));
-                            }
-                        }
+                                ),
+                            )
+                        };
+                        pending_conflict_notice = Some(PendingConflictNotice {
+                            json_output,
+                            is_warn,
+                            hunk_count: repaired.hunk_count,
+                            lockfile: path.display().to_string(),
+                            message,
+                        });
                         Some(repaired.merged_lockfile)
                     } else if matches!(
                         error,
@@ -517,6 +564,7 @@ impl WorkspaceLockfileCoordinator {
             initial_lockfile_fingerprint: Mutex::new(initial_lockfile_fingerprint),
             initial_root_symlink_target,
             repaired_conflict,
+            pending_conflict_notice: Mutex::new(pending_conflict_notice),
             existing,
             union_before_legacy_importers,
             migration_pending,
@@ -526,6 +574,7 @@ impl WorkspaceLockfileCoordinator {
             recorded_locked_integrities: std::sync::OnceLock::new(),
             valid_importers,
             conflict_omitted_importers,
+            conflict_diverged_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
             projection_content: Mutex::new(BTreeMap::new()),
             staged: Mutex::new(BTreeMap::new()),
@@ -563,6 +612,59 @@ impl WorkspaceLockfileCoordinator {
         }
         let selected: std::collections::HashSet<_> = targets.collect();
         self.validate_migration_coverage(|importer| selected.contains(importer))
+    }
+
+    pub(super) fn validate_conflict_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Result<(), LpmError> {
+        if self.conflict_omitted_importers.is_empty() && self.conflict_diverged_importers.is_empty()
+        {
+            return Ok(());
+        }
+        let selected: std::collections::HashSet<&str> = targets.collect();
+        let unresolved: Vec<&str> = self
+            .conflict_omitted_importers
+            .iter()
+            .chain(self.conflict_diverged_importers.iter())
+            .filter(|importer| {
+                self.valid_importers.contains(*importer) && !selected.contains(importer.as_str())
+            })
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(LpmError::Lockfile(format!(
+                "git merge conflicts in {} affect workspace importer(s) [{}] that were not covered by this targeted install; run `lpm install` from the workspace root to repair and re-resolve them without dropping pins.",
+                self.root.join(lpm_lockfile::LOCKFILE_NAME).display(),
+                unresolved.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_pending_conflict_notice(&self) {
+        let Some(notice) = self
+            .pending_conflict_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if notice.json_output {
+            super::report_capture::push_structured_warning(serde_json::json!({
+                "code": "lockfile_conflict_repaired",
+                "hunk_count": notice.hunk_count,
+                "lockfile": notice.lockfile,
+                "message": notice.message,
+            }));
+        } else if notice.is_warn {
+            crate::output::warn(&notice.message);
+        } else {
+            crate::output::info(&notice.message);
+        }
     }
 
     fn validate_migration_coverage(&self, covered: impl Fn(&str) -> bool) -> Result<(), LpmError> {
@@ -1672,8 +1774,11 @@ impl WorkspaceLockfileCoordinator {
                 captured: capture.then(|| existing.as_arc()),
             });
         }
-        if write_to_disk && !self.conflict_omitted_importers.is_empty() {
-            let unresolved: Vec<&str> = self
+        if write_to_disk
+            && (!self.conflict_omitted_importers.is_empty()
+                || !self.conflict_diverged_importers.is_empty())
+        {
+            let mut unresolved: BTreeSet<&str> = self
                 .conflict_omitted_importers
                 .iter()
                 .filter(|importer| {
@@ -1683,9 +1788,20 @@ impl WorkspaceLockfileCoordinator {
                 })
                 .map(String::as_str)
                 .collect();
+            for importer in &self.conflict_diverged_importers {
+                if self.valid_importers.contains(importer)
+                    && !staged.contains_key(importer)
+                    && !non_persisting_importers.contains(importer)
+                    && !required_importers.iter().any(|req| req == importer)
+                {
+                    unresolved.insert(importer.as_str());
+                }
+            }
             if !unresolved.is_empty() {
+                let unresolved: Vec<&str> = unresolved.into_iter().collect();
                 return Err(LpmError::Lockfile(format!(
-                    "conflict repair omitted damaged workspace importer(s) [{}] that were not resolved by this targeted install; run `lpm install` from the workspace root to re-resolve them without dropping pins.",
+                    "git merge conflicts in {} affect workspace importer(s) [{}] that were not covered by this targeted install; run `lpm install` from the workspace root to repair and re-resolve them without dropping pins.",
+                    self.root.join(lpm_lockfile::LOCKFILE_NAME).display(),
                     unresolved.join(", ")
                 )));
             }
@@ -2697,6 +2813,10 @@ where
                 initial_lockfile_fingerprint,
             )?,
         );
+        if !member_frozen && allow_conflict_repair {
+            coordinator.validate_conflict_targets(std::iter::once(importer.as_str()))?;
+            coordinator.emit_pending_conflict_notice();
+        }
         let transaction_root = workspace.root.clone();
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
@@ -2783,7 +2903,19 @@ pub async fn scope_workspace_mutation<F, T>(
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_workspace_transaction(cwd, project_dirs, true, future).await
+    scope_workspace_transaction(cwd, project_dirs, true, false, future).await
+}
+
+pub async fn scope_workspace_mutation_with_json<F, T>(
+    cwd: &Path,
+    project_dirs: &[PathBuf],
+    json_output: bool,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_workspace_transaction(cwd, project_dirs, true, json_output, future).await
 }
 
 pub async fn scope_workspace_mutation_if_present<F, T>(
@@ -2794,13 +2926,26 @@ pub async fn scope_workspace_mutation_if_present<F, T>(
 where
     F: Future<Output = Result<T, LpmError>>,
 {
-    scope_workspace_transaction(cwd, project_dirs, false, future).await
+    scope_workspace_transaction(cwd, project_dirs, false, false, future).await
+}
+
+pub async fn scope_workspace_mutation_if_present_with_json<F, T>(
+    cwd: &Path,
+    project_dirs: &[PathBuf],
+    json_output: bool,
+    future: F,
+) -> Result<T, LpmError>
+where
+    F: Future<Output = Result<T, LpmError>>,
+{
+    scope_workspace_transaction(cwd, project_dirs, false, json_output, future).await
 }
 
 async fn scope_workspace_transaction<F, T>(
     cwd: &Path,
     project_dirs: &[PathBuf],
     require_projections: bool,
+    json_output: bool,
     future: F,
 ) -> Result<T, LpmError>
 where
@@ -2836,11 +2981,12 @@ where
                 Some(&workspace.root),
             ));
         }
+        let target_importers = project_dirs
+            .iter()
+            .map(|project_dir| importer_key(&workspace.root, project_dir))
+            .collect::<Result<Vec<_>, _>>()?;
         let required_importers = if require_projections {
-            project_dirs
-                .iter()
-                .map(|project_dir| importer_key(&workspace.root, project_dir))
-                .collect::<Result<Vec<_>, _>>()?
+            target_importers.clone()
         } else {
             Vec::new()
         };
@@ -2862,10 +3008,12 @@ where
                 &workspace.root,
                 &legacy_importers,
                 true,
-                false,
+                json_output,
                 initial_lockfile_fingerprint,
             )?,
         );
+        coordinator.validate_conflict_targets(target_importers.iter().map(String::as_str))?;
+        coordinator.emit_pending_conflict_notice();
         let (result, remove_legacy_importers) = ACTIVE_TRANSACTION
             .scope(
                 WorkspaceLockfileTransaction {
@@ -5474,6 +5622,240 @@ mod tests {
         assert!(
             lockb.exists(),
             "lpm.lockb targeted by root lpm.lock symlink must not be deleted"
+        );
+    }
+
+    #[test]
+    fn targeted_install_refuses_to_strip_conflict_markers_for_uncovered_diverged_importer() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_a = dir.path().join("packages/a");
+        let app_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&app_a).unwrap();
+        std::fs::create_dir_all(&app_b).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_a.join("package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_b.join("package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"lodash":"^4.17.21"}}"#,
+        )
+        .unwrap();
+
+        let mut a_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut a_lock,
+            "ms",
+            "^2.1.3",
+            exact_package("ms", "2.1.3", "id-ms"),
+        );
+        let mut b_ours_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut b_ours_lock,
+            "lodash",
+            "^4.17.20",
+            exact_package("lodash", "4.17.20", "id-lodash-20"),
+        );
+        let mut b_theirs_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut b_theirs_lock,
+            "lodash",
+            "^4.17.21",
+            exact_package("lodash", "4.17.21", "id-lodash-21"),
+        );
+
+        let mut ours = lpm_lockfile::Lockfile::new();
+        ours.absorb_importer("packages/a", a_lock.clone()).unwrap();
+        ours.absorb_importer("packages/b", b_ours_lock).unwrap();
+
+        let mut theirs = lpm_lockfile::Lockfile::new();
+        theirs.absorb_importer("packages/a", a_lock).unwrap();
+        theirs.absorb_importer("packages/b", b_theirs_lock).unwrap();
+
+        let conflicted_lock = format!(
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> feature\n",
+            ours.to_toml().unwrap(),
+            theirs.to_toml().unwrap(),
+        );
+        let root_lock = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        std::fs::write(&root_lock, conflicted_lock).unwrap();
+
+        let legacy_importers = vec![
+            ("packages/a".to_string(), app_a),
+            ("packages/b".to_string(), app_b),
+        ];
+        let coordinator = WorkspaceLockfileCoordinator::new_with_conflict_repair_and_guard(
+            dir.path(),
+            &legacy_importers,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        let preflight_err = coordinator
+            .validate_conflict_targets(std::iter::once("packages/a"))
+            .expect_err(
+                "targeted preflight omitting conflicted packages/b must fail before install",
+            );
+        assert!(
+            preflight_err.to_string().contains("packages/b"),
+            "preflight error should name packages/b, got: {preflight_err}"
+        );
+        let mut staged_a = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut staged_a,
+            "ms",
+            "2.1.3",
+            exact_package("ms", "2.1.3", "id-ms"),
+        );
+        coordinator.stage("packages/a", staged_a);
+
+        let err = coordinator
+            .commit(&["packages/a".to_string()])
+            .expect_err("targeted commit omitting conflicted importer packages/b must fail");
+        assert!(
+            err.to_string().contains("packages/b"),
+            "error should name uncovered conflicted importer packages/b, got: {err}"
+        );
+        let on_disk = std::fs::read_to_string(&root_lock).unwrap();
+        assert!(
+            lpm_lockfile::has_git_conflict_markers(&on_disk),
+            "refused targeted install must preserve git conflict markers in lpm.lock"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scope_workspace_mutation_preflights_conflicts_before_running_inner_install_and_emits_json_notice_when_covered()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let app_a = dir.path().join("packages/a");
+        let app_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&app_a).unwrap();
+        std::fs::create_dir_all(&app_b).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_a.join("package.json"),
+            r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_b.join("package.json"),
+            r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"chalk":"4.1.2"}}"#,
+        )
+        .unwrap();
+
+        let mut a_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut a_lock,
+            "ms",
+            "2.1.3",
+            exact_package("ms", "2.1.3", "id-ms"),
+        );
+        let mut b_ours = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut b_ours,
+            "chalk",
+            "4.1.2",
+            exact_package("chalk", "4.1.2", "id-chalk-4"),
+        );
+        let mut b_theirs = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut b_theirs,
+            "chalk",
+            "5.0.0",
+            exact_package("chalk", "5.0.0", "id-chalk-5"),
+        );
+
+        let mut ours = lpm_lockfile::Lockfile::new();
+        ours.absorb_importer("packages/a", a_lock.clone()).unwrap();
+        ours.absorb_importer("packages/b", b_ours).unwrap();
+
+        let mut theirs = lpm_lockfile::Lockfile::new();
+        theirs
+            .absorb_importer("packages/a", a_lock.clone())
+            .unwrap();
+        theirs.absorb_importer("packages/b", b_theirs).unwrap();
+
+        let conflicted = format!(
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> feature\n",
+            ours.to_toml().unwrap(),
+            theirs.to_toml().unwrap(),
+        );
+        let root_lock = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        std::fs::write(&root_lock, &conflicted).unwrap();
+
+        // Targeting only `packages/a` must refuse BEFORE running the inner future and emit no warning.
+        super::super::report_capture::clear_pending_structured_warnings();
+        let inner_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner_ran_flag = Arc::clone(&inner_ran);
+        let err = scope_workspace_mutation_with_json(
+            &app_a,
+            std::slice::from_ref(&app_a),
+            true,
+            async move {
+                inner_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<(), LpmError>(())
+            },
+        )
+        .await
+        .expect_err("targeted workspace mutation omitting conflicted packages/b must fail");
+        assert!(
+            err.to_string().contains("packages/b"),
+            "error should name uncovered conflicted importer packages/b: {err}"
+        );
+        assert!(
+            !inner_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "inner install future must not execute when conflict preflight refuses"
+        );
+        let mut refused_report = serde_json::json!({});
+        super::super::report_capture::attach_security_warnings(&mut refused_report);
+        super::super::report_capture::attach_pending_structured_warnings(&mut refused_report);
+        assert!(
+            refused_report.get("warning_details").is_none(),
+            "refused conflict preflight must not emit lockfile_conflict_repaired warning: {refused_report:#}"
+        );
+
+        // When conflicted `packages/b` IS covered in JSON mode, `lockfile_conflict_repaired` is emitted.
+        super::super::report_capture::clear_pending_structured_warnings();
+        let mut b_resolved = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut b_resolved,
+            "chalk",
+            "5.0.0",
+            exact_package("chalk", "5.0.0", "id-chalk-5"),
+        );
+        scope_workspace_mutation_if_present_with_json(
+            dir.path(),
+            &[app_a.clone(), app_b.clone()],
+            true,
+            async move {
+                ACTIVE_TRANSACTION.with(|tx| tx.coordinator.stage("packages/b", b_resolved));
+                Ok::<(), LpmError>(())
+            },
+        )
+        .await
+        .expect("covered workspace mutation should pass conflict preflight and commit");
+        let mut covered_report = serde_json::json!({});
+        super::super::report_capture::attach_security_warnings(&mut covered_report);
+        super::super::report_capture::attach_pending_structured_warnings(&mut covered_report);
+        assert!(
+            covered_report["warning_details"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|item| item["code"].as_str() == Some("lockfile_conflict_repaired"))
+                }),
+            "covered JSON workspace mutation must emit lockfile_conflict_repaired: {covered_report:#}"
         );
     }
 }

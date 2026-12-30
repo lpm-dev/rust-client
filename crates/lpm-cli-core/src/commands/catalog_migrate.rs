@@ -150,9 +150,10 @@ pub(super) fn run_migrate(
     json_output: bool,
 ) -> Result<(), LpmError> {
     if args.min_workspaces == 0 {
-        return Err(LpmError::Config(
-            "`--min-workspaces` must be at least 1".to_string(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "`--min-workspaces` must be at least 1".to_string(),
+        });
     }
 
     let target_catalog = normalize_and_validate_catalog_name(&args.catalog)?;
@@ -418,9 +419,17 @@ fn run_migrate_inner(
                         (winner, true, prev)
                     }
                     None => {
+                        let reason = if existing_catalog_spec.is_some()
+                            && (peer_backed_by_existing_catalog
+                                || !scan.existing_catalog_workspaces.is_empty())
+                        {
+                            "existing_catalog_conflict"
+                        } else {
+                            "non_comparable_specifiers"
+                        };
                         conflicts.push(CatalogConflictReport {
                             package: pkg_name,
-                            reason: "non_comparable_specifiers",
+                            reason,
                             specifiers: redact_conflict_specifiers(specifier_map),
                         });
                         continue;
@@ -442,6 +451,11 @@ fn run_migrate_inner(
 
             let mut occs = scan.raw_occurrences;
             let mut ws_set = scan.distinct_raw_workspaces;
+            if existing_catalog_spec.is_some()
+                && existing_catalog_spec.as_deref() != Some(chosen.as_str())
+            {
+                ws_set.extend(scan.existing_catalog_workspaces.iter().cloned());
+            }
             for peer_occ in scan.peer_occurrences {
                 if peer_occ.specifier == chosen {
                     ws_set.insert(peer_occ.importer.clone());
@@ -604,9 +618,36 @@ fn run_migrate_inner(
         }
 
         let mut owned_paths: Vec<(Vec<&str>, &str)> = Vec::new();
+        let raw_json_root: Option<serde_json::Value> = if is_root && has_catalog_writes {
+            serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw_content)).ok()
+        } else {
+            None
+        };
         if has_catalog_writes {
+            let singular_catalog = raw_json_root
+                .as_ref()
+                .and_then(|v| v.get("catalog"))
+                .and_then(serde_json::Value::as_object);
+            let has_catalogs_default = raw_json_root
+                .as_ref()
+                .and_then(|v| v.get("catalogs"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|c| c.get("default"))
+                .is_some_and(serde_json::Value::is_object);
             for (pkg_name, spec) in &planned_catalog_writes {
-                owned_paths.push((vec!["catalogs", target_catalog, pkg_name.as_str()], spec));
+                if target_catalog == "default"
+                    && singular_catalog.is_some()
+                    && !has_catalogs_default
+                {
+                    owned_paths.push((vec!["catalog", pkg_name.as_str()], spec));
+                } else {
+                    owned_paths.push((vec!["catalogs", target_catalog, pkg_name.as_str()], spec));
+                    if target_catalog == "default"
+                        && singular_catalog.is_some_and(|map| map.contains_key(pkg_name.as_str()))
+                    {
+                        owned_paths.push((vec!["catalog", pkg_name.as_str()], spec));
+                    }
+                }
             }
         }
         if let Some(rewrites) = rewrites {
@@ -1000,8 +1041,13 @@ fn select_latest_semver_spec(specs: &[String]) -> Option<String> {
     parsed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
     let winner = parsed.last()?;
     // Reject if the highest-lower-bound candidate narrows the upper bound of any
-    // other candidate (e.g. `^1.2.0` vs `~1.2.3` or `^1.2.0` vs `1.2.5`).
-    if parsed.iter().any(|entry| winner.1 < entry.1) {
+    // other candidate (e.g. `^1.2.0` vs `~1.2.3` or `^1.2.0` vs `1.2.5`), or jumps
+    // across a disjoint/breaking semver boundary (e.g. `^4.0.0` vs `^5.0.0`,
+    // `^0.2.0` vs `^0.3.0`, or `^0.0.1` vs `^0.0.2`).
+    if parsed
+        .iter()
+        .any(|entry| winner.1 < entry.1 || winner.0 >= entry.1)
+    {
         return None;
     }
     Some(winner.2.clone())
@@ -1758,5 +1804,109 @@ mod tests {
         );
         assert!(normalize_and_validate_catalog_name(" testing").is_err());
         assert!(normalize_and_validate_catalog_name("catalog:testing").is_err());
+    }
+
+    #[test]
+    fn conflict_latest_rejects_cross_major_and_zero_x_breaking_jumps() {
+        assert_eq!(
+            select_latest_semver_spec(&["^4.0.0".into(), "^5.0.0".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^0.2.0".into(), "^0.3.0".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^0.0.1".into(), "^0.0.2".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["~1.2.0".into(), "^1.3.0".into()]),
+            None
+        );
+        assert_eq!(
+            select_latest_semver_spec(&["^4.17.15".into(), "^4.17.20".into()]),
+            Some("^4.17.20".into())
+        );
+    }
+
+    #[test]
+    fn min_workspaces_zero_returns_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_migrate(
+            dir.path(),
+            CatalogMigrateArgs {
+                dry_run: true,
+                check: false,
+                min_workspaces: 0,
+                catalog: "default".to_string(),
+                allow_conflict_latest: false,
+                skip_conflicts: false,
+                include_peer: false,
+                to: None,
+            },
+            true,
+        )
+        .expect_err("min_workspaces = 0 must fail");
+        assert_eq!(err.error_code(), "usage");
+    }
+
+    #[test]
+    fn migrate_updates_singular_catalog_in_place_and_includes_existing_catalog_consumers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/b")).unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/c")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{
+  "name": "ws-root",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "lodash": "^4.17.15"
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"lodash":"catalog:"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"lodash":"^4.17.20"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/c/package.json"),
+            r#"{"name":"c","version":"1.0.0","dependencies":{"lodash":"^4.17.21"}}"#,
+        )
+        .unwrap();
+
+        run_migrate(
+            dir.path(),
+            CatalogMigrateArgs {
+                dry_run: false,
+                check: false,
+                min_workspaces: 2,
+                catalog: "default".to_string(),
+                allow_conflict_latest: true,
+                skip_conflicts: false,
+                include_peer: false,
+                to: None,
+            },
+            true,
+        )
+        .expect("compatible --allow-conflict-latest migration should succeed");
+
+        let root_raw = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+        let root_json: serde_json::Value = serde_json::from_str(&root_raw).unwrap();
+        assert_eq!(root_json["catalog"]["lodash"], "^4.17.21");
+        assert!(
+            root_json.get("catalogs").is_none(),
+            "singular `catalog` must be updated in place without creating duplicate `catalogs.default`: {root_raw}"
+        );
     }
 }

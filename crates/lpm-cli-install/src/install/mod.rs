@@ -63,7 +63,7 @@ mod ready_file_admission;
 mod recursive;
 pub use recursive::explicit_workspace_install_concurrency;
 mod replay;
-mod report_capture;
+pub mod report_capture;
 mod reporting;
 mod resolve;
 pub mod root_versions;
@@ -86,7 +86,7 @@ pub(crate) use workspace::in_recursive_install;
 pub mod workspace_lockfile;
 pub mod workspace_materialization;
 mod workspace_project_state;
-mod workspace_resolution;
+pub(crate) mod workspace_resolution;
 pub use workspace_resolution::register_allocator_trimmer;
 
 use accounting::*;
@@ -151,7 +151,10 @@ use policy_extensions::{
     policy_extensions_disable_tarball_prefetch,
     reject_remote_tarball_url_deps_with_policy_extensions, run_policy_extensions,
 };
-pub use recursive::{RecursiveInstallOptions, run_recursive_workspace_install};
+pub use recursive::{
+    RecursiveInstallOptions, run_recursive_workspace_install,
+    select_filtered_workspace_project_mask,
+};
 pub use replay::{ReplayStop, running_install_options};
 use reporting::*;
 use resolve::experimental as experimental_resolver;
@@ -593,6 +596,108 @@ impl InstallOutcome<()> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CliRegistryLpmOnlyNotice {
+    pub registry: String,
+    pub npm_registry: String,
+    pub message: String,
+}
+
+tokio::task_local! {
+    static CI_SUBCOMMAND_ACTIVE: bool;
+    static CLI_REGISTRY_LPM_ONLY_NOTICE: Option<CliRegistryLpmOnlyNotice>;
+}
+
+pub async fn scope_ci_subcommand<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CI_SUBCOMMAND_ACTIVE.scope(true, future).await
+}
+
+pub async fn scope_cli_registry_notice<F>(
+    notice: Option<CliRegistryLpmOnlyNotice>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    CLI_REGISTRY_LPM_ONLY_NOTICE.scope(notice, future).await
+}
+
+pub(crate) fn maybe_warn_cli_registry_lpm_only(json_output: bool) {
+    let notice = CLI_REGISTRY_LPM_ONLY_NOTICE
+        .try_with(Option::clone)
+        .ok()
+        .flatten();
+    let Some(notice) = notice else {
+        return;
+    };
+    if json_output {
+        report_capture::push_structured_warning(serde_json::json!({
+            "code": "cli_registry_lpm_only",
+            "registry": notice.registry,
+            "npm_registry": notice.npm_registry,
+            "message": notice.message,
+        }));
+    } else {
+        output::warn(&notice.message);
+    }
+}
+
+pub(crate) fn is_ci_subcommand() -> bool {
+    CI_SUBCOMMAND_ACTIVE
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+pub(crate) fn frozen_mismatch_hint() -> &'static str {
+    if is_ci_subcommand() {
+        "run `lpm install` locally and commit lpm.lock"
+    } else {
+        "run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile"
+    }
+}
+
+pub fn is_node_env_production() -> bool {
+    std::env::var_os("NODE_ENV").as_deref() == Some(std::ffi::OsStr::new("production"))
+}
+
+pub fn manifest_content_has_dev_dependencies(content: &str) -> bool {
+    let stripped = lpm_common::strip_utf8_bom_str(content);
+    if !stripped.contains("\"devDependencies\"") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(stripped)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("devDependencies")?
+                .as_object()
+                .map(|m| !m.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+pub fn maybe_warn_node_env_production_ignored(
+    omit_policy: InstallOmitPolicy,
+    has_dev_dependencies: bool,
+    json_output: bool,
+) {
+    if omit_policy.dev || !has_dev_dependencies || !is_node_env_production() {
+        return;
+    }
+    let message = "NODE_ENV=production is set, but LPM installs devDependencies by default; pass `--prod` (or `--omit=dev`) to omit them.";
+    if json_output {
+        report_capture::push_structured_warning(serde_json::json!({
+            "code": "node_env_production_ignored",
+            "message": message,
+        }));
+    } else {
+        output::warn(message);
+    }
+}
+
 fn run_silent_audit_fix_install<'fut>(
     client: &'fut RegistryClient,
     project_dir: &'fut Path,
@@ -600,6 +705,70 @@ fn run_silent_audit_fix_install<'fut>(
     frozen_mode: FrozenLockfileMode,
 ) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
     Box::pin(async move {
+        let is_workspace_root = match lpm_workspace::find_workspace_root(project_dir) {
+            Ok(Some(root)) => lpm_workspace::is_same_directory(&root, project_dir),
+            Ok(None) => false,
+            Err(error) => {
+                return InstallOutcome {
+                    result: Err(LpmError::Workspace(format!(
+                        "failed to inspect workspace layout: {error}"
+                    ))),
+                    firewall_bypassed: FirewallBypassRecord::default(),
+                };
+            }
+        };
+        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
+        if is_workspace_root {
+            let result = recursive::run_recursive_workspace_install(
+                client,
+                project_dir,
+                &[],
+                &[],
+                &[],
+                &[],
+                false,
+                RecursiveInstallOptions {
+                    json_output: true,
+                    emit_summary: false,
+                    offline,
+                    frozen_lockfile: frozen_mode,
+                    force: false,
+                    allow_new: false,
+                    strict_integrity: false,
+                    no_engine_strict: false,
+                    strict_peer_dependencies_override: None,
+                    linker_override: None,
+                    lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Config,
+                    no_security_summary: true,
+                    auto_build: false,
+                    script_policy_override: None,
+                    advisor_override: None,
+                    min_release_age_override: None,
+                    min_release_age_exclude: Vec::new(),
+                    resolution_mode_override: None,
+                    drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
+                    verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                    omit_policy: InstallOmitPolicy::default(),
+                    strict_sandbox: false,
+                    no_sandbox: false,
+                    verbose: false,
+                    audit_after_install: false,
+                    timing: false,
+                    workspace_concurrency: None,
+                    firewall_bypass_report: Some(Arc::clone(&firewall_bypass_report)),
+                    skip_root_lifecycle: false,
+                    dedupe_options: None,
+                    before_cutoff_nanos: None,
+                    respect_focus: false,
+                },
+            )
+            .await;
+            report_capture::clear_pending_structured_warnings();
+            return InstallOutcome {
+                result,
+                firewall_bypassed: firewall_bypass_report.take(),
+            };
+        }
         let lpm_root = match lpm_common::LpmRoot::from_env() {
             Ok(lpm_root) => lpm_root,
             Err(error) => {
@@ -609,7 +778,6 @@ fn run_silent_audit_fix_install<'fut>(
                 };
             }
         };
-        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
         let result = run_with_options_with_lpm_root(
             client,
             project_dir,
@@ -649,6 +817,7 @@ fn run_silent_audit_fix_install<'fut>(
             lpm_root,
         )
         .await;
+        report_capture::clear_pending_structured_warnings();
         InstallOutcome {
             result,
             firewall_bypassed: firewall_bypass_report.take(),
@@ -2611,6 +2780,17 @@ async fn run_with_options_under_store_lock_inner(
     if frozen_lockfile_active {
         workspace_lockfile::mark_active_install_frozen();
     }
+    if !workspace::in_recursive_install() {
+        if !workspace_lockfile::active() {
+            report_capture::clear_pending_structured_warnings();
+        }
+        maybe_warn_node_env_production_ignored(
+            omit_policy,
+            !pkg.dev_dependencies.is_empty(),
+            json_output,
+        );
+        maybe_warn_cli_registry_lpm_only(json_output);
+    }
     let caller_policy_package = if policy_project_dir != project_dir
         && policy_project_dir.join("package.json").is_file()
     {
@@ -2702,6 +2882,7 @@ async fn run_with_options_under_store_lock_inner(
         setup_install_state_ms: wf_setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
         completed: freshness_completion,
+        direct_versions: freshness_direct_versions,
     } = run_install_freshness_phase(InstallFreshnessInput {
         client,
         lpm_root,
@@ -2744,6 +2925,9 @@ async fn run_with_options_under_store_lock_inner(
     })
     .await?;
     if let Some(completion) = freshness_completion {
+        if let Some(out) = direct_versions_out {
+            out.extend(freshness_direct_versions);
+        }
         return Ok(completion);
     }
     if !skip_node_modules_mutation {
@@ -3599,6 +3783,16 @@ async fn run_with_options_under_store_lock_inner(
             },
         )?
     {
+        let is_update = expectations
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.is_update);
+        if resolve::online::should_pin_unchanged_locked_git_roots(force, is_update)
+            && let Some(pinned) =
+                resolve::online::pin_unchanged_locked_git_roots_from_lockfile(&lockfile_path, &deps)
+        {
+            deps = pinned;
+        }
         let NonRegistryPreResolveResult {
             install_pkgs: mut spike_pre_resolved_install_pkgs,
             source_deps: mut spike_pre_resolved_source_deps,
@@ -3815,6 +4009,10 @@ async fn run_with_options_under_store_lock_inner(
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.pin_unchanged_locked_roots),
+        is_update: expectations
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.is_update),
         skip_tarball_prefetch: skip_node_modules_mutation,
         offline,
         omit_policy,

@@ -5760,3 +5760,687 @@ async fn install_json_reports_auto_installed_peer_conflict_and_own_missing_peer_
     }
     "###);
 }
+
+#[tokio::test]
+async fn install_json_emits_node_env_production_ignored_warning_only_when_dev_deps_present_without_prod()
+ {
+    let mock = MockRegistry::start().await;
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    let chalk_tarball = support::mock_registry::make_tarball("chalk", "5.3.0");
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+    mock.with_package("chalk", "5.3.0", &chalk_tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "node-env-prod-json",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.0" },
+            "devDependencies": { "chalk": "^5.0.0" }
+        }"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("NODE_ENV", "production")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run NODE_ENV=production lpm install --json");
+    assert!(
+        output.status.success(),
+        "install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/chalk/package.json")
+            .exists(),
+        "devDependencies must still be installed when NODE_ENV=production without --prod"
+    );
+
+    let json = parse_json_output(&output.stdout);
+    let warning_codes: Vec<&str> = json["warning_details"]
+        .as_array()
+        .expect("warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert_eq!(warning_codes, vec!["node_env_production_ignored"]);
+    assert!(
+        json["warnings"]
+            .as_array()
+            .expect("warnings array")
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("--prod"))),
+        "warnings must mention --prod: {json:#}"
+    );
+    let snapshot_payload = serde_json::json!({
+        "warnings": json["warnings"],
+        "warning_details": json["warning_details"],
+    });
+    insta::assert_json_snapshot!("install_json_node_env_production_ignored", snapshot_payload);
+
+    // Repeat install with node_modules intact (normally eligible for the sync fast lane)
+    // must STILL emit node_env_production_ignored.
+    let repeat = lpm_with_registry(&project, &mock.url())
+        .env("NODE_ENV", "production")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run repeat NODE_ENV=production lpm install --json");
+    assert!(repeat.status.success());
+    let repeat_json = parse_json_output(&repeat.stdout);
+    let repeat_codes: Vec<&str> = repeat_json["warning_details"]
+        .as_array()
+        .expect("repeat warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert_eq!(
+        repeat_codes,
+        vec!["node_env_production_ignored"],
+        "repeat install with node_modules intact must still emit node_env_production_ignored: {repeat_json:#}"
+    );
+
+    // Human mode emits one concise stderr notice pointing to --prod.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let human = lpm_with_registry(&project, &mock.url())
+        .env("NODE_ENV", "production")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run NODE_ENV=production lpm install");
+    assert!(human.status.success());
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human_stderr.contains("NODE_ENV=production") && human_stderr.contains("--prod"),
+        "human install stderr must explain NODE_ENV=production and point to --prod:\n{human_stderr}"
+    );
+
+    // With --prod, the notice must NOT be emitted.
+    let with_prod = lpm_with_registry(&project, &mock.url())
+        .env("NODE_ENV", "production")
+        .args([
+            "install",
+            "--prod",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run NODE_ENV=production lpm install --prod --json");
+    assert!(with_prod.status.success());
+    let prod_json = parse_json_output(&with_prod.stdout);
+    let prod_has_code = prod_json
+        .get("warning_details")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|w| w["code"] == "node_env_production_ignored")
+        });
+    assert!(
+        !prod_has_code,
+        "node_env_production_ignored must not fire when --prod is set: {prod_json:#}"
+    );
+
+    // When a project has no devDependencies, the notice must NOT be emitted.
+    let no_dev = TempProject::empty(
+        r#"{
+            "name": "node-env-prod-no-dev",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.0" }
+        }"#,
+    );
+    let no_dev_out = lpm_with_registry(&no_dev, &mock.url())
+        .env("NODE_ENV", "production")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run NODE_ENV=production lpm install --json without devDependencies");
+    assert!(no_dev_out.status.success());
+    let no_dev_json = parse_json_output(&no_dev_out.stdout);
+    let no_dev_has_code = no_dev_json
+        .get("warning_details")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|w| w["code"] == "node_env_production_ignored")
+        });
+    assert!(
+        !no_dev_has_code,
+        "node_env_production_ignored must not fire when devDependencies are empty: {no_dev_json:#}"
+    );
+
+    // In a workspace, `--filter b` must not emit the notice when only unselected member `a` has devDependencies.
+    let ws = TempProject::empty(
+        r#"{
+            "name": "node-env-filter-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{
+            "name": "a",
+            "version": "1.0.0",
+            "devDependencies": { "chalk": "^5.0.0" }
+        }"#,
+    );
+    ws.write_file(
+        "packages/b/package.json",
+        r#"{
+            "name": "b",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.0" }
+        }"#,
+    );
+    let filtered_b = lpm_with_registry(&ws, &mock.url())
+        .env("NODE_ENV", "production")
+        .args([
+            "install",
+            "--filter",
+            "b",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run filtered NODE_ENV=production lpm install --filter b --json");
+    assert!(
+        filtered_b.status.success(),
+        "filtered workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&filtered_b.stdout),
+        String::from_utf8_lossy(&filtered_b.stderr)
+    );
+    let filtered_b_json = parse_json_output(&filtered_b.stdout);
+    let filtered_b_has_code = filtered_b_json
+        .get("warning_details")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|w| w["code"] == "node_env_production_ignored")
+        });
+    assert!(
+        !filtered_b_has_code,
+        "node_env_production_ignored must not fire for `--filter b` when only unselected member `a` has devDependencies: {filtered_b_json:#}"
+    );
+
+    // Direct sync fast lane: repeat `lpm install` / `lpm install --json` WITHOUT `--registry`
+    // (using `.npmrc` so argv qualifies for the sync fast lane) must still emit
+    // `node_env_production_ignored` in both human and JSON modes.
+    let fast_lane_project = TempProject::empty(
+        r#"{
+            "name": "node-env-fast-lane",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.0" },
+            "devDependencies": { "chalk": "^5.0.0" }
+        }"#,
+    );
+    fast_lane_project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let seed = lpm(&fast_lane_project)
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("seed fast-lane project");
+    assert!(
+        seed.status.success(),
+        "seed install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&seed.stdout),
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let fl_json_out = lpm(&fast_lane_project)
+        .env("NODE_ENV", "production")
+        .args(["install", "--json", "--no-skills"])
+        .output()
+        .expect("run fast-lane NODE_ENV=production lpm install --json");
+    assert!(
+        fl_json_out.status.success(),
+        "fast-lane JSON install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fl_json_out.stdout),
+        String::from_utf8_lossy(&fl_json_out.stderr)
+    );
+    let fl_json = parse_json_output(&fl_json_out.stdout);
+    assert_eq!(
+        fl_json["up_to_date"], true,
+        "expected fast-lane up_to_date: {fl_json:#}"
+    );
+    let fl_codes: Vec<&str> = fl_json["warning_details"]
+        .as_array()
+        .expect("fast-lane warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert_eq!(
+        fl_codes,
+        vec!["node_env_production_ignored"],
+        "sync fast lane JSON must emit node_env_production_ignored: {fl_json:#}"
+    );
+    let fl_human_out = lpm(&fast_lane_project)
+        .env("NODE_ENV", "production")
+        .args(["install", "--no-skills"])
+        .output()
+        .expect("run fast-lane NODE_ENV=production lpm install");
+    assert!(fl_human_out.status.success());
+    let fl_human_stderr = String::from_utf8_lossy(&fl_human_out.stderr);
+    assert!(
+        fl_human_stderr.contains("NODE_ENV=production") && fl_human_stderr.contains("--prod"),
+        "sync fast lane human mode must emit NODE_ENV=production notice:\n{fl_human_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn install_json_emits_unapplied_and_unsupported_override_warnings() {
+    let mock = MockRegistry::start().await;
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "override-warnings-json",
+            "version": "1.0.0",
+            "dependencies": { "ms": "^2.1.0" },
+            "overrides": {
+                "debug": { "ms": "2.1.2" },
+                "ms@^2": "99.0.0"
+            }
+        }"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run lpm install --json with overrides");
+    assert!(
+        output.status.success(),
+        "install with unapplied override should still succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json = parse_json_output(&output.stdout);
+    let warning_codes: Vec<&str> = json["warning_details"]
+        .as_array()
+        .expect("warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert!(
+        warning_codes.contains(&"unsupported_override_values"),
+        "expected unsupported_override_values warning: {json:#}"
+    );
+    assert!(
+        warning_codes.contains(&"override_not_applied"),
+        "expected override_not_applied warning: {json:#}"
+    );
+    let snapshot_payload = serde_json::json!({
+        "warnings": json["warnings"],
+        "warning_details": json["warning_details"],
+    });
+    insta::assert_json_snapshot!("install_json_unapplied_override_warnings", snapshot_payload);
+}
+
+#[tokio::test]
+async fn install_json_emits_lockfile_conflict_repaired_warning() {
+    let mock = MockRegistry::start().await;
+    let ms_212 = support::mock_registry::make_tarball("ms", "2.1.2");
+    let ms_213 = support::mock_registry::make_tarball("ms", "2.1.3");
+    let metadata = serde_json::json!({
+        "name": "ms",
+        "dist-tags": { "latest": "2.1.3" },
+        "versions": {
+            "2.1.2": {
+                "name": "ms",
+                "version": "2.1.2",
+                "dist": {
+                    "tarball": mock.tarball_url("ms", "2.1.2"),
+                    "integrity": support::mock_registry::compute_integrity(&ms_212)
+                }
+            },
+            "2.1.3": {
+                "name": "ms",
+                "version": "2.1.3",
+                "dist": {
+                    "tarball": mock.tarball_url("ms", "2.1.3"),
+                    "integrity": support::mock_registry::compute_integrity(&ms_213)
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "ms",
+        metadata,
+        &[("2.1.2", ms_212), ("2.1.3", ms_213)],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "conflict-repair-json",
+            "version": "1.0.0",
+            "dependencies": { "ms": "2.1.2" }
+        }"#,
+    );
+    let seed_ours = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("seed ours lockfile");
+    assert!(seed_ours.status.success());
+    let ours_lock = project.read_file("lpm.lock");
+
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "conflict-repair-json",
+            "version": "1.0.0",
+            "dependencies": { "ms": "2.1.3" }
+        }"#,
+    );
+    let seed_theirs = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("seed theirs lockfile");
+    assert!(seed_theirs.status.success());
+    let theirs_lock = project.read_file("lpm.lock");
+
+    project.write_file(
+        "lpm.lock",
+        &format!("<<<<<<< HEAD\n{ours_lock}\n=======\n{theirs_lock}\n>>>>>>> feature\n"),
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run lpm install --json on conflicted lockfile");
+    assert!(
+        output.status.success(),
+        "conflict repair install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !project.read_file("lpm.lock").contains("<<<<<<<"),
+        "repaired lpm.lock must not retain conflict markers"
+    );
+
+    let json = parse_json_output(&output.stdout);
+    assert!(
+        json["warning_details"]
+            .as_array()
+            .expect("warning_details array")
+            .iter()
+            .any(|entry| entry["code"].as_str() == Some("lockfile_conflict_repaired")),
+        "expected lockfile_conflict_repaired warning: {json:#}"
+    );
+
+    let lockfile_path_str = project.path().join("lpm.lock").display().to_string();
+    let canonical_lock_str = project.path().canonicalize().map_or_else(
+        |_| lockfile_path_str.clone(),
+        |p| p.join("lpm.lock").display().to_string(),
+    );
+    let canonical_stripped = canonical_lock_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical_lock_str)
+        .to_string();
+    let mut candidates = vec![canonical_lock_str, canonical_stripped, lockfile_path_str];
+    let normalized_candidates: Vec<String> =
+        candidates.iter().map(|p| p.replace('\\', "/")).collect();
+    candidates.extend(normalized_candidates);
+    fn redact_value(value: &mut serde_json::Value, candidates: &[String]) {
+        match value {
+            serde_json::Value::String(text) => {
+                let mut normalized = text.replace('\\', "/");
+                for candidate in candidates {
+                    if !candidate.is_empty() {
+                        *text = text.replace(candidate, "[LOCKFILE_PATH]");
+                        let norm_cand = candidate.replace('\\', "/");
+                        normalized = normalized.replace(&norm_cand, "[LOCKFILE_PATH]");
+                    }
+                }
+                if !text.contains("[LOCKFILE_PATH]") && normalized.contains("[LOCKFILE_PATH]") {
+                    *text = normalized;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    redact_value(item, candidates);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for val in map.values_mut() {
+                    redact_value(val, candidates);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut snapshot_payload = serde_json::json!({
+        "warnings": json["warnings"],
+        "warning_details": json["warning_details"],
+    });
+    redact_value(&mut snapshot_payload, &candidates);
+    insta::assert_json_snapshot!("install_json_lockfile_conflict_repaired", snapshot_payload);
+}
+
+#[tokio::test]
+async fn install_json_emits_cli_registry_lpm_only_warning() {
+    let mock = MockRegistry::start().await;
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+
+    // Empty package.json with bare `lpm install --registry ... --json` must NOT emit notice.
+    let empty_project = TempProject::empty(r#"{"name":"empty-reg-json","version":"1.0.0"}"#);
+    empty_project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let empty_out = lpm(&empty_project)
+        .args([
+            "install",
+            "--registry",
+            "https://lpm.dev",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run empty install --registry --json");
+    assert!(
+        empty_out.status.success(),
+        "empty install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&empty_out.stdout),
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    let empty_json = parse_json_output(&empty_out.stdout);
+    let empty_has_notice = empty_json["warning_details"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|entry| entry["code"].as_str() == Some("cli_registry_lpm_only"))
+    });
+    assert!(
+        !empty_has_notice,
+        "empty package.json must not emit cli_registry_lpm_only: {empty_json:#}"
+    );
+
+    // Installing an npm package with explicit `--registry` emits structured `cli_registry_lpm_only`
+    // warning in JSON and redacts query/fragment secrets.
+    let project = TempProject::empty(r#"{"name":"reg-json-test","version":"1.0.0"}"#);
+    project.write_file(".npmrc", &format!("registry={}/\n", mock.url()));
+    let out = lpm(&project)
+        .args([
+            "install",
+            "ms@2.1.3",
+            "--registry",
+            "https://lpm.dev?token=SECRET#FRAG",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run install ms@2.1.3 --registry --json");
+    assert!(
+        out.status.success(),
+        "install ms@2.1.3 --registry --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_json_output(&out.stdout);
+    let details = json["warning_details"]
+        .as_array()
+        .expect("warning_details array");
+    let detail = details
+        .iter()
+        .find(|entry| entry["code"].as_str() == Some("cli_registry_lpm_only"))
+        .unwrap_or_else(|| panic!("expected cli_registry_lpm_only warning: {json:#}"));
+    assert_eq!(detail["registry"].as_str(), Some("https://lpm.dev"));
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout_text.contains("SECRET") && !stdout_text.contains("FRAG"),
+        "query/fragment secrets must be redacted from JSON output:\n{stdout_text}"
+    );
+
+    let mock_url = mock.url();
+    let mock_url_trimmed = mock_url.trim_end_matches('/').to_string();
+    let mut snapshot_payload = serde_json::json!({
+        "warnings": json["warnings"],
+        "warning_details": json["warning_details"],
+    });
+    fn redact_mock_url(value: &mut serde_json::Value, mock_url: &str) {
+        match value {
+            serde_json::Value::String(text) => {
+                *text = text.replace(mock_url, "[MOCK_NPM_REGISTRY]");
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    redact_mock_url(item, mock_url);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for val in map.values_mut() {
+                    redact_mock_url(val, mock_url);
+                }
+            }
+            _ => {}
+        }
+    }
+    redact_mock_url(&mut snapshot_payload, &mock_url_trimmed);
+    insta::assert_json_snapshot!("install_json_cli_registry_lpm_only", snapshot_payload);
+}
+
+#[tokio::test]
+async fn workspace_member_add_on_conflicted_lockfile_fails_cleanly_before_linking_with_single_json_error()
+ {
+    let mock = MockRegistry::start().await;
+    let ms_tarball = support::mock_registry::make_tarball("ms", "2.1.3");
+    let chalk_4 = support::mock_registry::make_tarball("chalk", "4.1.2");
+    let chalk_5 = support::mock_registry::make_tarball("chalk", "5.0.0");
+    let is_even = support::mock_registry::make_tarball("is-even", "1.0.0");
+    mock.with_package("ms", "2.1.3", &ms_tarball).await;
+    mock.with_package("is-even", "1.0.0", &is_even).await;
+    let chalk_meta = serde_json::json!({
+        "name": "chalk",
+        "dist-tags": { "latest": "5.0.0" },
+        "versions": {
+            "4.1.2": {
+                "name": "chalk",
+                "version": "4.1.2",
+                "dist": {
+                    "tarball": mock.tarball_url("chalk", "4.1.2"),
+                    "integrity": support::mock_registry::compute_integrity(&chalk_4)
+                }
+            },
+            "5.0.0": {
+                "name": "chalk",
+                "version": "5.0.0",
+                "dist": {
+                    "tarball": mock.tarball_url("chalk", "5.0.0"),
+                    "integrity": support::mock_registry::compute_integrity(&chalk_5)
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "chalk",
+        chalk_meta,
+        &[("4.1.2", chalk_4), ("5.0.0", chalk_5)],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-conflict-add",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"chalk":"4.1.2"}}"#,
+    );
+
+    let seed_ours = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("seed ours workspace lockfile");
+    assert!(seed_ours.status.success());
+    let ours_lock = project.read_file("lpm.lock");
+
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"chalk":"5.0.0"}}"#,
+    );
+    let seed_theirs = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("seed theirs workspace lockfile");
+    assert!(seed_theirs.status.success());
+    let theirs_lock = project.read_file("lpm.lock");
+
+    project.write_file(
+        "lpm.lock",
+        &format!("<<<<<<< HEAD\n{ours_lock}\n=======\n{theirs_lock}\n>>>>>>> feature\n"),
+    );
+
+    // Running `lpm install is-even@1.0.0 --json` inside `packages/a` must refuse before
+    // linking `is-even`, emit a single valid JSON error envelope, and keep conflict markers.
+    let add_out = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/a"))
+        .args([
+            "install",
+            "is-even@1.0.0",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .expect("run member add on conflicted workspace lockfile");
+    assert!(
+        !add_out.status.success(),
+        "member add on conflicted workspace lockfile must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let err_json = parse_json_output(&add_out.stdout);
+    assert_eq!(
+        err_json["success"], false,
+        "expected error JSON: {err_json:#}"
+    );
+    assert!(
+        err_json["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("packages/b")),
+        "error must name uncovered conflicted importer packages/b: {err_json:#}"
+    );
+    assert!(
+        !project
+            .path()
+            .join("packages/a/node_modules/is-even")
+            .exists(),
+        "refused member add must not link is-even"
+    );
+    assert!(
+        project.read_file("lpm.lock").contains("<<<<<<<"),
+        "refused member add must preserve conflict markers in lpm.lock"
+    );
+    let member_a_pkg = project.read_file("packages/a/package.json");
+    assert!(
+        !member_a_pkg.contains("is-even"),
+        "refused member add must not mutate packages/a/package.json: {member_a_pkg}"
+    );
+}

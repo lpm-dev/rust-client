@@ -575,6 +575,99 @@ fn finalize_prefer_catalog_policy_rewrites_matching_dep_to_catalog_reference() {
 }
 
 #[test]
+fn collect_direct_versions_keys_by_manifest_slot_for_aliases_and_local_forks() {
+    let mut primary = fake_pkg("typescript", "7.1.2", true);
+    primary.root_link_names = Some(vec!["typescript".to_string()]);
+
+    let mut aliased_next = fake_pkg("typescript", "7.2.0-dev.20261217.1", true);
+    aliased_next.root_link_names = Some(vec!["typescript-next".to_string()]);
+
+    let versions = collect_direct_versions(&[primary, aliased_next]);
+    assert_eq!(
+        versions
+            .get("typescript")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("7.1.2"),
+        "primary slot must keep its own resolved version"
+    );
+    assert_eq!(
+        versions
+            .get("typescript-next")
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("7.2.0-dev.20261217.1"),
+        "alias slot must be keyed under its manifest slot name"
+    );
+}
+
+#[test]
+fn stage_packages_with_catalog_policy_stages_existing_catalog_range_for_bare_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(&pkg_path, &serde_json::json!({"name": "web"}));
+
+    let forced_policy = CatalogSavePolicy {
+        mode: lpm_workspace::CatalogMode::Manual,
+        catalogs: HashMap::from([(
+            "default".to_string(),
+            HashMap::from([("react".to_string(), "^18.2.0".to_string())]),
+        )]),
+        forced_catalog: Some("default".to_string()),
+    };
+    let prepared =
+        vec![crate::save_spec::PreparedPackageSpec::from_registry_spec("react").unwrap()];
+    stage_packages_with_catalog_policy(
+        &pkg_path,
+        &prepared,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        &forced_policy,
+        STAGE_PLACEHOLDER,
+        InstallOmitPolicy::default(),
+    )
+    .unwrap();
+    let after = read_manifest(&pkg_path);
+    assert_eq!(
+        after["dependencies"]["react"], "^18.2.0",
+        "bare --catalog install must stage the existing catalog range instead of latest"
+    );
+
+    // Same for catalogMode: prefer and strict.
+    for mode in [
+        lpm_workspace::CatalogMode::Strict,
+        lpm_workspace::CatalogMode::Prefer,
+    ] {
+        write_manifest(&pkg_path, &serde_json::json!({"name": "web"}));
+        let mode_policy = CatalogSavePolicy {
+            mode,
+            catalogs: HashMap::from([(
+                "default".to_string(),
+                HashMap::from([("lodash".to_string(), "4.17.20".to_string())]),
+            )]),
+            forced_catalog: None,
+        };
+        let prepared =
+            vec![crate::save_spec::PreparedPackageSpec::from_registry_spec("lodash").unwrap()];
+        stage_packages_with_catalog_policy(
+            &pkg_path,
+            &prepared,
+            false,
+            crate::save_spec::SaveFlags::default(),
+            &mode_policy,
+            STAGE_PLACEHOLDER,
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+        let after = read_manifest(&pkg_path);
+        assert_eq!(
+            after["dependencies"]["lodash"], "4.17.20",
+            "bare install under catalogMode {mode:?} must stage the catalog range"
+        );
+    }
+}
+
+#[test]
 fn finalize_forced_named_catalog_policy_rewrites_matching_dep_to_named_catalog_reference() {
     let dir = tempfile::tempdir().unwrap();
     let pkg_path = dir.path().join("package.json");

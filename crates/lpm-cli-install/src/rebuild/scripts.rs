@@ -325,12 +325,7 @@ pub(super) fn read_lifecycle_scripts(
         ))
     })?;
     let mut lifecycle = match manifest.scripts {
-        Some(ParsedScriptsField::NotAnObject) => {
-            return Err(lpm_common::LpmError::Store(format!(
-                "installed manifest {} is malformed: scripts must be an object",
-                pkg_json_path.display()
-            )));
-        }
+        Some(ParsedScriptsField::NotAnObject) | None => HashMap::new(),
         Some(ParsedScriptsField::NonStringPhase(phase)) => {
             return Err(lpm_common::LpmError::Store(format!(
                 "installed manifest {} has a non-string {phase} script",
@@ -338,7 +333,6 @@ pub(super) fn read_lifecycle_scripts(
             )));
         }
         Some(ParsedScriptsField::Phases(phases)) => phases,
-        None => HashMap::new(),
     };
 
     if lpm_security::native_build::scripts_leave_install_to_binding_gyp(
@@ -1226,14 +1220,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_lifecycle_scripts_rejects_null_scripts_and_uses_last_duplicate_key() {
+    fn read_lifecycle_scripts_treats_non_object_scripts_as_empty_and_uses_last_duplicate_key() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path().join("package.json");
 
         std::fs::write(&pkg, r#"{"name":"a","scripts":null}"#).unwrap();
-        let err = read_lifecycle_scripts(&pkg)
-            .expect_err("explicit scripts: null must be rejected as malformed");
-        assert!(err.to_string().contains("scripts must be an object"));
+        assert_eq!(read_lifecycle_scripts(&pkg).unwrap(), None);
+
+        std::fs::write(&pkg, r#"{"name":"a","scripts":["index.js"]}"#).unwrap();
+        assert_eq!(read_lifecycle_scripts(&pkg).unwrap(), None);
+
+        std::fs::write(&pkg, "[]").unwrap();
+        assert!(read_lifecycle_scripts(&pkg).is_err());
 
         std::fs::write(
             &pkg,

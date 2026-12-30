@@ -765,6 +765,16 @@ pub fn approve_project_runtime_override(
         UnlockTargetKind::Project
     };
 
+    let required_min_release_age = (scope == ApprovalScope::CooldownBypass).then_some(0);
+    if has_active_project_unlock_readonly(
+        scope,
+        Some(project_dir),
+        required_min_release_age,
+        packages,
+    )? {
+        return Ok(());
+    }
+
     if !matches!(source, ApprovalSource::CliFlag | ApprovalSource::EnvVar)
         || is_automation(json_output)
     {

@@ -795,14 +795,194 @@ fn collect_manifest_section(doc: &Value, section: &str) -> BTreeMap<String, Stri
         .collect()
 }
 
-fn reconcile_importer_dependencies(lockfile: &mut lpm_lockfile::Lockfile, manifest: &Value) {
-    let Some(importer) = lockfile.importers.get_mut(".") else {
+fn catalog_name_from_spec(spec: &str) -> Option<&str> {
+    let suffix = spec.trim().strip_prefix("catalog:")?;
+    let name = suffix.trim();
+    Some(if name.is_empty() { "default" } else { name })
+}
+
+fn record_catalog_ref_from_override(
+    retained: &mut HashSet<(String, String)>,
+    key: &str,
+    val: &str,
+) {
+    if let Some(catalog) = catalog_name_from_spec(val)
+        && let Ok(target) = lpm_resolver::override_selector_target_name(key)
+    {
+        retained.insert((catalog.to_string(), target));
+    } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(val)
+        && let Some(catalog) = catalog_name_from_spec(&alias.range)
+    {
+        retained.insert((catalog.to_string(), alias.target));
+    }
+}
+
+fn record_catalog_refs_from_package_extensions(
+    retained: &mut HashSet<(String, String)>,
+    ext_root: Option<&Value>,
+) {
+    let Some(ext_map) = ext_root.and_then(Value::as_object) else {
         return;
     };
-    importer.dependencies = collect_manifest_section(manifest, "dependencies");
-    importer.dev_dependencies = collect_manifest_section(manifest, "devDependencies");
-    importer.optional_dependencies = collect_manifest_section(manifest, "optionalDependencies");
-    importer.peer_dependencies = collect_manifest_section(manifest, "peerDependencies");
+    for ext_val in ext_map.values() {
+        for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let Some(deps) = ext_val.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for (pkg, spec) in deps {
+                if let Some(spec_str) = spec.as_str() {
+                    if let Some(catalog) = catalog_name_from_spec(spec_str) {
+                        retained.insert((catalog.to_string(), pkg.clone()));
+                    } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec_str)
+                        && let Some(catalog) = catalog_name_from_spec(&alias.range)
+                    {
+                        retained.insert((catalog.to_string(), alias.target));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_override_and_extension_catalog_refs_from_manifest(
+    retained: &mut HashSet<(String, String)>,
+    manifest: &Value,
+) {
+    for override_map in [
+        manifest.get("overrides"),
+        manifest.get("resolutions"),
+        manifest.get("lpm").and_then(|l| l.get("overrides")),
+        manifest.get("pnpm").and_then(|p| p.get("overrides")),
+    ] {
+        let Some(map) = override_map.and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, val) in map {
+            if let Some(val_str) = val.as_str() {
+                record_catalog_ref_from_override(retained, key, val_str);
+            }
+        }
+    }
+    record_catalog_refs_from_package_extensions(
+        retained,
+        manifest.get("lpm").and_then(|l| l.get("packageExtensions")),
+    );
+    record_catalog_refs_from_package_extensions(
+        retained,
+        manifest
+            .get("pnpm")
+            .and_then(|p| p.get("packageExtensions")),
+    );
+}
+
+fn collect_override_and_extension_catalog_refs_from_workspace_root(
+    retained: &mut HashSet<(String, String)>,
+    root_pkg: &lpm_workspace::PackageJson,
+) {
+    for (key, val) in root_pkg
+        .overrides
+        .iter()
+        .chain(root_pkg.resolutions.iter())
+        .chain(
+            root_pkg
+                .lpm
+                .as_ref()
+                .into_iter()
+                .flat_map(|lpm| lpm.overrides.iter()),
+        )
+        .chain(root_pkg.pnpm_overrides_map().iter())
+    {
+        record_catalog_ref_from_override(retained, key, val);
+    }
+    record_catalog_refs_from_package_extensions(retained, root_pkg.pnpm_package_extensions_value());
+    if let Some(lpm) = root_pkg.lpm.as_ref() {
+        record_catalog_refs_from_package_extensions(retained, lpm.package_extensions.as_ref());
+        record_catalog_refs_from_package_extensions(
+            retained,
+            lpm.workspace_yaml_package_extensions.as_ref(),
+        );
+    }
+}
+
+fn collect_retained_catalog_references(
+    importer: &lpm_lockfile::ImporterSnapshot,
+    manifest: &Value,
+    project_dir: Option<&Path>,
+) -> HashSet<(String, String)> {
+    let mut retained = HashSet::new();
+    for (pkg, spec) in importer
+        .dependencies
+        .iter()
+        .chain(importer.dev_dependencies.iter())
+        .chain(importer.optional_dependencies.iter())
+        .chain(importer.peer_dependencies.iter())
+    {
+        if let Some(catalog) = catalog_name_from_spec(spec) {
+            retained.insert((catalog.to_string(), pkg.clone()));
+        } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec)
+            && let Some(catalog) = catalog_name_from_spec(&alias.range)
+        {
+            retained.insert((catalog.to_string(), alias.target));
+        }
+    }
+    collect_override_and_extension_catalog_refs_from_manifest(&mut retained, manifest);
+
+    if let Some(dir) = project_dir {
+        if let Ok(Some(ws)) = lpm_workspace::discover_workspace(dir) {
+            collect_override_and_extension_catalog_refs_from_workspace_root(
+                &mut retained,
+                &ws.root_package,
+            );
+        } else if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
+            let mut standalone_pkg = lpm_workspace::PackageJson::default();
+            if lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+                dir,
+                &mut standalone_pkg,
+            )
+            .is_ok()
+            {
+                collect_override_and_extension_catalog_refs_from_workspace_root(
+                    &mut retained,
+                    &standalone_pkg,
+                );
+            }
+        }
+    }
+    retained
+}
+
+fn prune_catalog_snapshots(
+    catalogs: &mut lpm_lockfile::CatalogSnapshots,
+    retained: &HashSet<(String, String)>,
+) {
+    catalogs.retain(|catalog_name, entries| {
+        entries.retain(|pkg_name, _| retained.contains(&(catalog_name.clone(), pkg_name.clone())));
+        !entries.is_empty()
+    });
+}
+
+fn reconcile_importer_dependencies(
+    lockfile: &mut lpm_lockfile::Lockfile,
+    manifest: &Value,
+    project_dir: Option<&Path>,
+) {
+    let lockfile_has_catalogs = !lockfile.catalogs.is_empty();
+    let retained = {
+        let Some(importer) = lockfile.importers.get_mut(".") else {
+            return;
+        };
+        importer.dependencies = collect_manifest_section(manifest, "dependencies");
+        importer.dev_dependencies = collect_manifest_section(manifest, "devDependencies");
+        importer.optional_dependencies = collect_manifest_section(manifest, "optionalDependencies");
+        importer.peer_dependencies = collect_manifest_section(manifest, "peerDependencies");
+        if importer.catalog_resolutions.is_empty() && !lockfile_has_catalogs {
+            return;
+        }
+        let retained = collect_retained_catalog_references(importer, manifest, project_dir);
+        prune_catalog_snapshots(&mut importer.catalog_resolutions, &retained);
+        retained
+    };
+    prune_catalog_snapshots(&mut lockfile.catalogs, &retained);
 }
 
 fn requested_range_for_locked_lookup(requested_spec: &str) -> Option<String> {
@@ -1007,7 +1187,7 @@ fn prune_lockfile_with_state(
             ..LockfilePruneReport::default()
         });
     };
-    reconcile_importer_dependencies(&mut lockfile, manifest);
+    reconcile_importer_dependencies(&mut lockfile, manifest, Some(project_dir));
 
     if direct_specs.is_empty() {
         let removed_packages: Vec<PackageVersion> = lockfile
@@ -3663,6 +3843,160 @@ mod tests {
                     arg: None,
                 },
             })
+        );
+    }
+
+    #[test]
+    fn reconcile_importer_dependencies_prunes_removed_catalog_resolutions() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let mut default_catalog = BTreeMap::new();
+        default_catalog.insert(
+            "x".to_string(),
+            lpm_lockfile::CatalogSnapshotEntry {
+                specifier: "^1.0.0".to_string(),
+                version: "1.0.0".to_string(),
+                reference: "catalog:".to_string(),
+            },
+        );
+        default_catalog.insert(
+            "y".to_string(),
+            lpm_lockfile::CatalogSnapshotEntry {
+                specifier: "^2.0.0".to_string(),
+                version: "2.0.0".to_string(),
+                reference: "catalog:".to_string(),
+            },
+        );
+        lockfile
+            .catalogs
+            .insert("default".to_string(), default_catalog.clone());
+        let mut importer = lpm_lockfile::ImporterSnapshot::default();
+        importer
+            .dependencies
+            .insert("x".to_string(), "catalog:".to_string());
+        importer
+            .dependencies
+            .insert("y".to_string(), "catalog:".to_string());
+        importer
+            .catalog_resolutions
+            .insert("default".to_string(), default_catalog);
+        lockfile.importers.insert(".".to_string(), importer);
+
+        // Manifest after uninstalling `x` (only `y: catalog:` remains).
+        let manifest = serde_json::json!({
+            "name": "web",
+            "version": "1.0.0",
+            "dependencies": {
+                "y": "catalog:"
+            }
+        });
+        reconcile_importer_dependencies(&mut lockfile, &manifest, None);
+
+        assert!(
+            lockfile
+                .catalogs
+                .get("default")
+                .is_some_and(|entries| !entries.contains_key("x") && entries.contains_key("y")),
+            "lockfile.catalogs must drop uninstalled `x` and keep `y`, got: {:?}",
+            lockfile.catalogs
+        );
+        let imp = lockfile.importers.get(".").unwrap();
+        assert!(
+            imp.catalog_resolutions
+                .get("default")
+                .is_some_and(|entries| !entries.contains_key("x") && entries.contains_key("y")),
+            "importer.catalog_resolutions must drop uninstalled `x` and keep `y`, got: {:?}",
+            imp.catalog_resolutions
+        );
+    }
+
+    #[test]
+    fn reconcile_importer_dependencies_retains_raw_override_and_workspace_root_catalog_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let member_dir = tmp.path().join("packages/web");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{
+  "name": "ws-root",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "ov-pkg": "^1.0.0",
+    "ext-pkg": "^2.0.0",
+    "removed-pkg": "^3.0.0"
+  },
+  "overrides": {
+    "ov-pkg": "catalog:"
+  },
+  "lpm": {
+    "packageExtensions": {
+      "some-lib@*": {
+        "dependencies": {
+          "ext-pkg": "catalog:"
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"@ws/web","version":"1.0.0","dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let mut default_catalog = BTreeMap::new();
+        for (name, spec, ver) in [
+            ("ov-pkg", "^1.0.0", "1.0.0"),
+            ("ext-pkg", "^2.0.0", "2.0.0"),
+            ("removed-pkg", "^3.0.0", "3.0.0"),
+        ] {
+            default_catalog.insert(
+                name.to_string(),
+                lpm_lockfile::CatalogSnapshotEntry {
+                    specifier: spec.to_string(),
+                    version: ver.to_string(),
+                    reference: "catalog:".to_string(),
+                },
+            );
+        }
+        lockfile
+            .catalogs
+            .insert("default".to_string(), default_catalog.clone());
+        let mut importer = lpm_lockfile::ImporterSnapshot::default();
+        importer
+            .overrides
+            .insert("ov-pkg".to_string(), "^1.0.0".to_string());
+        importer
+            .catalog_resolutions
+            .insert("default".to_string(), default_catalog);
+        lockfile.importers.insert(".".to_string(), importer);
+
+        let member_manifest = serde_json::json!({
+            "name": "@ws/web",
+            "version": "1.0.0",
+            "dependencies": {}
+        });
+        reconcile_importer_dependencies(&mut lockfile, &member_manifest, Some(&member_dir));
+
+        let remaining = lockfile
+            .importers
+            .get(".")
+            .and_then(|imp| imp.catalog_resolutions.get("default"))
+            .expect("default catalog resolutions should remain");
+        assert!(
+            remaining.contains_key("ov-pkg"),
+            "root override catalog ref must be retained"
+        );
+        assert!(
+            remaining.contains_key("ext-pkg"),
+            "root packageExtensions catalog ref must be retained"
+        );
+        assert!(
+            !remaining.contains_key("removed-pkg"),
+            "unreferenced catalog entry must be pruned"
         );
     }
 }

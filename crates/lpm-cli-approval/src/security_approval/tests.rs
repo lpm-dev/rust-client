@@ -5667,3 +5667,79 @@ fn security_status_surfaces_trust_policy_across_default_user_approved_and_manage
         assert_eq!(status_managed.trust_policy.source, "managed");
     });
 }
+
+#[test]
+fn runtime_cli_approval_honors_unrestricted_cooldown_unlock_and_rejects_narrowed_or_managed() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // 1. Narrowed cooldown unlock (min_release_age_secs = 3600) must NOT satisfy unrestricted --allow-new.
+    with_test_env(temp.path(), || {
+        unlock_scopes_command(
+            "cooldown-bypass",
+            &[ApprovalScope::CooldownBypass],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            true,
+            Some(3600),
+            &[],
+        )
+        .unwrap();
+    });
+    {
+        let _unattended = test_support::test_env_answering(temp.path(), None);
+        let err = approve_project_runtime_override(
+            ApprovalScope::CooldownBypass,
+            &project,
+            true,
+            ApprovalSource::CliFlag,
+            "This install bypasses the minimum release age for this project.",
+            &[],
+        )
+        .expect_err("narrowed cooldown unlock must not satisfy unrestricted --allow-new");
+        assert_eq!(err.error_code(), "security_approval_required");
+    }
+
+    // 2. Unrestricted cooldown unlock (min_release_age_secs = None) satisfies headless --allow-new.
+    with_test_env(temp.path(), || {
+        unlock_scopes_command(
+            "cooldown-bypass",
+            &[ApprovalScope::CooldownBypass],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            true,
+            None,
+            &[],
+        )
+        .unwrap();
+    });
+    {
+        let _unattended = test_support::test_env_answering(temp.path(), None);
+        approve_project_runtime_override(
+            ApprovalScope::CooldownBypass,
+            &project,
+            true,
+            ApprovalSource::CliFlag,
+            "This install bypasses the minimum release age for this project.",
+            &[],
+        )
+        .expect("active unrestricted cooldown-bypass unlock must satisfy headless --allow-new");
+    }
+
+    // 3. Managed policy must still win even when an active unlock exists.
+    {
+        let _unattended = test_support::test_env_answering(temp.path(), None);
+        write_managed_policy(temp.path(), "minimum-release-age-secs = 86400\n");
+        let err = approve_project_runtime_override(
+            ApprovalScope::CooldownBypass,
+            &project,
+            true,
+            ApprovalSource::CliFlag,
+            "This install bypasses the minimum release age for this project.",
+            &[],
+        )
+        .expect_err("managed policy must still deny even with active cooldown-bypass unlock");
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+}

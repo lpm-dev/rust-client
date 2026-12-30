@@ -276,12 +276,14 @@ struct ActiveWorkspaceContext {
 
 tokio::task_local! {
     static ACTIVE_WORKSPACE: ActiveWorkspaceContext;
-    static ACTIVE_ROOT_PROVIDER_FINGERPRINT: Option<Arc<str>>;
+    static ACTIVE_ROOT_PROVIDER_FINGERPRINT: Option<Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>>;
 }
 
-pub async fn scope<F>(
+pub(crate) async fn scope<F>(
     workspace: Arc<Workspace>,
-    root_provider_fingerprint: Option<Arc<str>>,
+    root_provider_fingerprint: Option<
+        Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>,
+    >,
     freshness_cache: Arc<WorkspaceFreshnessCache>,
     future: F,
 ) -> F::Output
@@ -614,7 +616,9 @@ pub fn read_workspace_root_package(
     lpm_workspace::read_workspace_root_package(root)
 }
 
-pub fn root_provider_fingerprint_for_member(start_dir: &Path) -> Option<Arc<str>> {
+pub(crate) fn root_provider_fingerprint_source_for_member(
+    start_dir: &Path,
+) -> Option<Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>> {
     let workspace = active_workspace(start_dir)?;
     if start_dir == workspace.root {
         return None;
@@ -629,8 +633,8 @@ pub fn root_provider_fingerprint_for_locked_member(
     start_dir: &Path,
     locked_fingerprint: Option<&str>,
 ) -> Option<Arc<str>> {
-    locked_fingerprint?;
-    root_provider_fingerprint_for_member(start_dir)
+    let locked = locked_fingerprint?;
+    Some(root_provider_fingerprint_source_for_member(start_dir)?.fingerprint_matching(Some(locked)))
 }
 
 pub fn refresh_target(workspace: &mut Workspace, target_dir: &Path) -> Result<(), WorkspaceError> {

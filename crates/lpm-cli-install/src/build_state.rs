@@ -2361,7 +2361,6 @@ mod tests {
             Some("{"),
             Some("null"),
             Some("[]"),
-            Some(r#"{"scripts":[]}"#),
             Some(r#"{"scripts":{"postinstall":42}}"#),
         ] {
             let project = tempdir().unwrap();
@@ -2388,6 +2387,19 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&state_path).unwrap(), "previous-state");
         }
+
+        // Legacy packages with a non-object `scripts` field (e.g. an array) are scriptless.
+        let project = tempdir().unwrap();
+        let store_root = tempdir().unwrap();
+        let store = fake_store_at(store_root.path());
+        let package_dir = store.package_dir("legacy-array-scripts", "1.0.0");
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write(package_dir.join("package.json"), r#"{"scripts":[]}"#).unwrap();
+        let installed = vec![("legacy-array-scripts".into(), "1.0.0".into(), None)];
+        let captured =
+            capture_blocked_set_after_install(project.path(), &store, &installed, &empty_policy())
+                .expect("non-object scripts field must be treated as scriptless");
+        assert!(captured.state.blocked_packages.is_empty());
     }
 
     #[test]

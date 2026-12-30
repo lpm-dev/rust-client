@@ -54,9 +54,14 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) token: Option<String>,
 
-    /// Override the registry URL.
+    /// Override the LPM.dev registry URL (use NPM_CONFIG_REGISTRY or .npmrc for npm packages).
     #[arg(long, global = true, env = "LPM_REGISTRY_URL", hide_env_values = true)]
     pub(crate) registry: Option<String>,
+
+    /// Set during argument parsing when `--registry` came from the command line
+    /// rather than `LPM_REGISTRY_URL`.
+    #[arg(skip)]
+    pub(crate) registry_from_cli: bool,
 
     /// Output as JSON (for CI/scripting).
     #[arg(long, global = true)]

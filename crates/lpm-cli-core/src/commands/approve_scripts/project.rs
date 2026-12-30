@@ -1167,27 +1167,25 @@ pub async fn run_sync_committed(
             "`lpm approve-scripts --sync-committed` requires a valid `lpm.lock` to verify package SRI integrity: {err}"
         ))
     })?;
-    let locked_integrities: std::collections::HashSet<(String, String, String)> = lockfile
+    let mut locked_packages = std::collections::HashSet::new();
+    let mut locked_integrities = std::collections::HashSet::new();
+    for pkg in lockfile
         .packages
         .iter()
         .chain(lockfile.workspace_packages.values())
-        .filter_map(|pkg| {
-            pkg.integrity
-                .as_ref()
-                .map(|integrity| (pkg.name.clone(), pkg.version.clone(), integrity.clone()))
-        })
-        .collect();
-    for entry in &summary.entries {
-        if !locked_integrities.contains(&(
-            entry.name.clone(),
-            entry.version.clone(),
-            entry.integrity.clone(),
-        )) {
-            return Err(LpmError::Config(format!(
-                "committed script approval `{}` (integrity `{}`) does not match any locked package in `lpm.lock`",
-                entry.key, entry.integrity
-            )));
+    {
+        locked_packages.insert((pkg.name.clone(), pkg.version.clone()));
+        if let Some(integrity) = pkg.integrity.as_ref() {
+            locked_integrities.insert((pkg.name.clone(), pkg.version.clone(), integrity.clone()));
         }
+    }
+    for entry in &summary.entries {
+        crate::security_approval::validate_committed_entry_against_locked_packages(
+            entry,
+            Some(&locked_packages),
+            &locked_integrities,
+            None,
+        )?;
     }
 
     if dry_run {

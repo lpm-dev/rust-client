@@ -1788,14 +1788,14 @@ mod tests {
     }
 
     #[test]
-    fn a_latest_range_installs_the_newest_stable_version_up_to_the_tag() {
+    fn a_latest_range_selects_the_tagged_version_even_when_prerelease() {
         let dep = dependency(
             "2.0.0-beta.1",
             &["1.0.0", "2.0.0-beta.1"],
             &[("next", "2.0.0-beta.1")],
         );
         let picks = |range| version_an_install_picks(&dep, range, &[]);
-        assert_eq!(picks("latest").as_deref(), Some("1.0.0"));
+        assert_eq!(picks("latest").as_deref(), Some("2.0.0-beta.1"));
         assert_eq!(picks("*").as_deref(), Some("1.0.0"));
         assert_eq!(picks("next").as_deref(), Some("2.0.0-beta.1"));
         assert_eq!(

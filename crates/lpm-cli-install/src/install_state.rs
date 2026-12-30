@@ -7734,6 +7734,31 @@ mod tests {
             fast_lane_mode_from_args(&["ci", "--no-frozen-lockfile"]),
             None
         );
+
+        let _env = crate::test_env::ScopedEnv::update([(
+            "NODE_ENV",
+            Some(std::ffi::OsString::from("production")),
+        )]);
+        assert!(
+            fast_lane_mode_from_argv(&[
+                std::ffi::OsString::from("lpm"),
+                std::ffi::OsString::from("install"),
+            ])
+            .is_some(),
+            "NODE_ENV=production must keep qualifying bare installs on the sync fast lane"
+        );
+        assert!(
+            crate::commands::install::manifest_content_has_dev_dependencies(
+                "\u{feff}{\"name\":\"bom-app\",\"devDependencies\":{\"chalk\":\"^5.0.0\"}}",
+            ),
+            "UTF-8 BOM prefixed package.json with devDependencies must be detected"
+        );
+        assert!(
+            !crate::commands::install::manifest_content_has_dev_dependencies(
+                "\u{feff}{\"name\":\"bom-app\",\"devDependencies\":{}}",
+            ),
+            "UTF-8 BOM prefixed package.json with empty devDependencies must return false"
+        );
     }
 
     #[test]

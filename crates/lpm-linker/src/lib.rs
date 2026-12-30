@@ -28,6 +28,7 @@ pub use v1_isolated::{
     cleanup_stale_entries, create_bin_links, link_finalize, link_one_package, link_packages,
     link_workspace_member,
 };
+pub use v2::project_store::{SharedStorePublishEpochGuard, enter_shared_store_publish_epoch};
 pub use validation::{
     cleanup_stale_self_link, ensure_project_node_modules, is_safe_node_modules_entry_name,
     is_valid_hoisted_rel_path, validate_bin_name, validate_project_node_modules,
