@@ -161,6 +161,10 @@ pub struct V2Target {
     /// SRI of the source tarball. Required to locate the object dir
     /// at `<HOME>/.lpm/store/v2/objects/<sri>/`.
     pub source_sri: String,
+    /// Optional runtime ABI scope for scriptable/native packages when a
+    /// workspace's members declare heterogeneous Node.js selectors. `None`
+    /// on single projects, uniform workspaces, and pure-JS packages.
+    pub runtime_abi: Option<Arc<str>>,
     /// The project that owns the package's link entry, when the project's
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
@@ -942,6 +946,86 @@ enum PeerContextMode {
     TrustTargets,
 }
 
+/// Keep `runtime_abi` only on scriptable/native targets so pure-JS packages
+/// continue sharing a single virtual-store entry even in heterogeneous-Node
+/// workspaces. Runs only when at least one target carries `runtime_abi`, so
+/// single projects and uniform workspaces perform zero extra checks.
+fn filter_runtime_abi_to_scriptable_targets(targets: &mut [V2Target], store: &Store) {
+    if !targets.iter().any(|t| t.runtime_abi.is_some()) {
+        return;
+    }
+    for target in targets {
+        if target.runtime_abi.is_none() {
+            continue;
+        }
+        let known_scriptless = target
+            .warm_object_hints
+            .as_ref()
+            .is_some_and(|h| h.no_lifecycle_scripts)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_lifecycle_scripts());
+        if known_scriptless {
+            target.runtime_abi = None;
+            continue;
+        }
+        if target.target.materialization == Materialization::CasBacked {
+            let source_dir = target
+                .warm_object_hints
+                .as_ref()
+                .and_then(|h| h.source_dir.clone())
+                .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok());
+            if let Some(dir) = source_dir
+                && dir.is_dir()
+                && !v2_target_has_lifecycle_scripts(&dir)
+            {
+                target.runtime_abi = None;
+            }
+        } else if target.target.store_path.is_dir()
+            && !v2_target_has_lifecycle_scripts(&target.target.store_path)
+        {
+            target.runtime_abi = None;
+        }
+    }
+}
+
+fn v2_target_has_lifecycle_scripts(source_dir: &Path) -> bool {
+    match source_dir.join("binding.gyp").symlink_metadata() {
+        Ok(_) => return true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    let raw = match lpm_common::read_text_file_capped_nofollow(
+        &source_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(raw) => raw,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
+        Err(_) => return true,
+    };
+    #[derive(serde::Deserialize)]
+    struct LifecycleScriptsOnly {
+        #[serde(default)]
+        scripts: Option<LifecycleScriptFields>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LifecycleScriptFields {
+        preinstall: Option<String>,
+        install: Option<String>,
+        postinstall: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<LifecycleScriptsOnly>(&raw) else {
+        return true;
+    };
+    parsed.scripts.is_some_and(|s| {
+        [s.preinstall, s.install, s.postinstall]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.trim().is_empty())
+    })
+}
+
 fn link_v2_prepare_inner(
     project_dir: &Path,
     targets: Vec<V2Target>,
@@ -960,6 +1044,7 @@ fn link_v2_prepare_inner(
         ensure_peer_context(&mut augmented_targets, store)?;
     }
     ensure_exact_edge_targets(&mut augmented_targets)?;
+    filter_runtime_abi_to_scriptable_targets(&mut augmented_targets, store);
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
         LinkerMode::Isolated => LinkerModeTag::Isolated,

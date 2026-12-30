@@ -2057,3 +2057,99 @@ async fn single_non_root_importer_union_lockfile_query_matches_relative_local_de
         "rebuild --query must match relative local dep in single non-root importer lockfile: {rebuild_json:#}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn named_rebuild_rebuilds_even_when_build_marker_is_current() {
+    if !node_available() {
+        return;
+    }
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tarball = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "native-echo",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').appendFileSync('build-count.txt', 'x')\""
+            }
+        }),
+        &[],
+    );
+    mock.with_package("native-echo", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "named-rebuild-always-runs",
+  "version": "1.0.0",
+  "dependencies": { "native-echo": "1.0.0" }
+}"#,
+    );
+    write_signed_unlock_for(&project, project.path(), &["scripts-allow"]);
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install native-echo");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // First rebuild builds the package and writes the v2 .lpm-built marker.
+    let first = lpm(&project)
+        .args(["rebuild", "--all", "--json"])
+        .output()
+        .expect("first rebuild");
+    assert!(
+        first.status.success(),
+        "first rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json = assertions::parse_json_output(&first.stdout);
+    assert_eq!(
+        first_json["built"], 1,
+        "first rebuild must build: {first_json}"
+    );
+
+    // Second unnamed rebuild is a no-op because the v2 marker matches.
+    let second = lpm(&project)
+        .args(["rebuild", "--all", "--json"])
+        .output()
+        .expect("second unnamed rebuild");
+    assert!(
+        second.status.success(),
+        "second rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_json = assertions::parse_json_output(&second.stdout);
+    assert_eq!(
+        second_json["built"], 0,
+        "unnamed rebuild with matching marker must be a no-op: {second_json}"
+    );
+
+    // Explicitly named `lpm rebuild native-echo` must rebuild even without --force.
+    let named = lpm(&project)
+        .args(["rebuild", "native-echo", "--json"])
+        .output()
+        .expect("named rebuild");
+    assert!(
+        named.status.success(),
+        "named rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&named.stdout),
+        String::from_utf8_lossy(&named.stderr)
+    );
+    let named_json = assertions::parse_json_output(&named.stdout);
+    assert_eq!(
+        named_json["built"], 1,
+        "explicitly named `lpm rebuild native-echo` must rebuild even when marker matches: {named_json}"
+    );
+}

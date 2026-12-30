@@ -1926,6 +1926,18 @@ pub static SANDBOX_KERNEL_TOO_OLD: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static SANDBOX_LANDLOCK_UNAVAILABLE: CheckEntry = CheckEntry {
+    code: "sandbox_landlock_unavailable",
+    name: "Sandbox",
+    category: Category::Sandbox,
+    tier: Tier::Extended,
+    description: "Linux kernel meets the version floor, but the Landlock LSM is unavailable to this process.",
+    when_fires: "The running Linux kernel version is at or above the required floor, yet the Landlock syscall probe failed (for example, CONFIG_SECURITY_LANDLOCK is disabled, Landlock is unavailable under emulation, or a container/LSM restricts it).",
+    remediation: "Run on a native host with Landlock enabled (`CONFIG_SECURITY_LANDLOCK=y`), switch to `lpm config sandbox --set default` if strict mode requires ABI V4, or pass `--no-sandbox` for a one-shot escape.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static SANDBOX_UNSUPPORTED_PLATFORM: CheckEntry = CheckEntry {
     code: "sandbox_unsupported_platform",
     name: "Sandbox",
@@ -2432,6 +2444,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &SANDBOX_DISABLED_BY_USER,
     &SANDBOX_CONFIG_APPROVAL_REQUIRED,
     &SANDBOX_KERNEL_TOO_OLD,
+    &SANDBOX_LANDLOCK_UNAVAILABLE,
     &SANDBOX_UNSUPPORTED_PLATFORM,
     &SANDBOX_LPM_HOME_REACHABLE,
     &SANDBOX_PROBE_FAILED,

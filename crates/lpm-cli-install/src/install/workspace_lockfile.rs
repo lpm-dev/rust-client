@@ -1269,6 +1269,8 @@ impl WorkspaceLockfileCoordinator {
                 let linked_member_dirs =
                     super::workspace::linked_member_dirs_for_packages(target_path, &packages);
                 let scopes = super::linking::ProjectScopes::new(target_path, &packages);
+                let member_runtime_abi =
+                    super::linking::workspace_member_runtime_abi_scope(target_path);
                 let mut v2_targets = Vec::with_capacity(packages.len());
                 let mut unclaimed_unshared: std::collections::HashSet<
                     lpm_common::PackageInstanceId,
@@ -1333,6 +1335,7 @@ impl WorkspaceLockfileCoordinator {
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri,
+                        runtime_abi: member_runtime_abi.clone(),
                         project_scope,
                         project_scope_writes_beside_only,
                         verified_object_integrity: None,

@@ -65,6 +65,162 @@ pub fn refresh_install_hash_node_runtime_fingerprint(
     Ok(true)
 }
 
+/// Refresh `.lpm/install-hash` after a metadata-only `[runtimes]` update to
+/// `lpm.lock` when the recorded hash matches `pre_lock_content`. Leaves stale
+/// or missing install-hash files untouched so a stale install is never falsely
+/// marked fresh.
+pub fn refresh_install_hash_after_lockfile_runtimes_sync(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    pre_lock_content: &str,
+    post_lock_content: &str,
+) -> std::io::Result<bool> {
+    let hash_path = project_dir.join(".lpm").join("install-hash");
+    let original = match lpm_common::read_text_file_capped(
+        &hash_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(_) => return Ok(false),
+    };
+    let mut lines = original.lines();
+    let Some(recorded_hash) = lines.next().map(str::trim) else {
+        return Ok(false);
+    };
+    let mut linker_str = None;
+    let mut integrity_str = None;
+    let mut platform_str = None;
+    let mut security_analysis_str = None;
+    let mut dependency_engine_key = None;
+    for line in lines {
+        if let Some(v) = line.strip_prefix("l:") {
+            linker_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("i:") {
+            integrity_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("p:") {
+            platform_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("a:") {
+            security_analysis_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("e:") {
+            dependency_engine_key = Some(v);
+        }
+    }
+    let Some(linker_mode) = linker_str.and_then(|s| lpm_linker::LinkerMode::parse_str(s).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(integrity_policy) = integrity_str.and_then(ObjectIntegrityPolicy::parse) else {
+        return Ok(false);
+    };
+    let Some(platform_raw) = platform_str else {
+        return Ok(false);
+    };
+    let mut platform_parts = platform_raw.split('/');
+    let (Some(os), Some(cpu), Some(libc), None) = (
+        platform_parts.next(),
+        platform_parts.next(),
+        platform_parts.next(),
+        platform_parts.next(),
+    ) else {
+        return Ok(false);
+    };
+    let platform = PlatformTuple {
+        os: os.to_string(),
+        cpu: cpu.to_string(),
+        libc: (libc != "none").then(|| libc.to_string()),
+    };
+    let security_analysis_policy = match security_analysis_str {
+        Some("enabled") => SecurityAnalysisPolicy::Enabled,
+        Some("disabled") | None => SecurityAnalysisPolicy::Disabled,
+        Some(_) => return Ok(false),
+    };
+    let Some(dependency_engine_key) = dependency_engine_key else {
+        return Ok(false);
+    };
+    let Ok(pkg_content) = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return Ok(false);
+    };
+    let file_link_bytes = collect_file_link_manifest_bytes_shared(
+        project_dir,
+        &pkg_content,
+        lpm_store::StoreVersion::from_env(),
+    );
+    let context = InstallHashContext {
+        dependency_engine_key,
+        security_analysis_policy,
+    };
+    let expected_old_hash = compute_install_hash_v10(
+        &pkg_content,
+        pre_lock_content,
+        file_link_bytes.as_ref(),
+        linker_mode,
+        integrity_policy,
+        &platform,
+        context,
+    );
+    if recorded_hash != expected_old_hash {
+        return Ok(false);
+    }
+    let new_hash = compute_install_hash_v10(
+        &pkg_content,
+        post_lock_content,
+        file_link_bytes.as_ref(),
+        linker_mode,
+        integrity_policy,
+        &platform,
+        context,
+    );
+    let (post_lock_ns, _) = mtime_ns_and_len(lockfile_path).unwrap_or((0, 0));
+    let post_lock_compact = SyncNoopFileStamp::from_path(lockfile_path)
+        .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
+
+    let mut updated = String::with_capacity(original.len() + 64);
+    for (idx, line) in original.lines().enumerate() {
+        if idx == 0 {
+            updated.push_str(&new_hash);
+            updated.push('\n');
+            continue;
+        }
+        // Drop the stale sync-noop lockfile proof (`f:`) so the next install
+        // refreshes it against the rewritten lockfile bytes, while preserving
+        // security verification metadata (`q:`).
+        if line.starts_with("f:") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("m:")
+            && let Some((pkg_ns, _)) = rest.split_once(':')
+            && pkg_ns != "stale"
+        {
+            updated.push_str("m:");
+            updated.push_str(pkg_ns);
+            updated.push(':');
+            updated.push_str(&post_lock_ns.to_string());
+            updated.push('\n');
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("t:")
+            && let Some((pkg_compact, _)) = rest.split_once(':')
+        {
+            updated.push_str("t:");
+            updated.push_str(pkg_compact);
+            updated.push(':');
+            updated.push_str(&post_lock_compact);
+            updated.push('\n');
+            continue;
+        }
+        updated.push_str(line);
+        updated.push('\n');
+    }
+    if updated == original {
+        return Ok(false);
+    }
+    write_state_file_owner_only(&hash_path, updated.as_bytes())?;
+    Ok(true)
+}
+
 fn replace_node_runtime_fingerprint(
     content: &str,
     expected_dependency_engine_key: &str,
@@ -2432,9 +2588,11 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
         lpm_common::STATE_FILE_SIZE_CAP_BYTES,
     )
     .ok();
-    let Ok(engine_key) =
-        crate::commands::install::dev_dependency_engine_key(project_dir, state.as_deref())
-    else {
+    let Ok(engine_key) = crate::commands::install::dev_dependency_engine_key_with_workspace_hint(
+        project_dir,
+        state.as_deref(),
+        workspace_detected,
+    ) else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
     let Ok(resolved_import_method) =

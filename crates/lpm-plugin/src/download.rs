@@ -70,7 +70,7 @@ pub fn download_plugin<'fut>(
     platform: &'fut Platform,
 ) -> lpm_common::BoxFuture<'fut, Result<DownloadReport, LpmError>> {
     Box::pin(async move {
-        let platform_str = platform.to_string();
+        let platform_str = crate::plugin_platform_key(platform);
         let asset_name = registry::resolve_platform_asset(def, &platform_str).ok_or_else(|| {
             LpmError::Plugin(format!(
                 "plugin '{}' has no binary for platform {}",
@@ -86,37 +86,61 @@ pub fn download_plugin<'fut>(
             .build()
             .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))?;
 
-        let resp = client
-            .get(&url)
-            .header("User-Agent", "lpm-cli")
-            .send()
-            .await
-            .map_err(|e| {
-                LpmError::Network(format!(
-                    "failed to download {}: {}",
-                    def.name,
-                    lpm_http::display_error(&e)
-                ))
-            })?;
+        let bytes = lpm_http::retry_transient_http(|| async {
+            let resp = match client
+                .get(&url)
+                .header("User-Agent", "lpm-cli")
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let err = LpmError::Network(format!(
+                        "failed to download {}: {}",
+                        def.name,
+                        lpm_http::display_error(&e)
+                    ));
+                    return if lpm_http::is_transient_reqwest_error(&e) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            };
 
-        if !resp.status().is_success() {
-            return Err(LpmError::Http {
-                status: resp.status().as_u16(),
-                message: format!("failed to download {} from {}", def.name, url),
-            });
-        }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let err = LpmError::Http {
+                    status: status.as_u16(),
+                    message: format!("failed to download {} from {}", def.name, url),
+                };
+                return if lpm_http::is_transient_http_status(status, &headers) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: lpm_http::bounded_retry_after(&headers),
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
 
-        if let Some(content_length) = resp.content_length()
-            && content_length as usize > MAX_PLUGIN_DOWNLOAD_SIZE
-        {
-            return Err(LpmError::Plugin(format!(
-                "plugin '{}' download size ({} bytes) exceeds maximum allowed size ({} bytes)",
-                def.name, content_length, MAX_PLUGIN_DOWNLOAD_SIZE
-            )));
-        }
+            if let Some(content_length) = resp.content_length()
+                && content_length as usize > MAX_PLUGIN_DOWNLOAD_SIZE
+            {
+                return lpm_http::TransientHttpOutcome::Permanent(LpmError::Plugin(format!(
+                    "plugin '{}' download size ({} bytes) exceeds maximum allowed size ({} bytes)",
+                    def.name, content_length, MAX_PLUGIN_DOWNLOAD_SIZE
+                )));
+            }
 
-        let bytes =
-            crate::io::read_response(resp, MAX_PLUGIN_DOWNLOAD_SIZE, "plugin download").await?;
+            crate::io::read_response_outcome(resp, MAX_PLUGIN_DOWNLOAD_SIZE, "plugin download")
+                .await
+        })
+        .await?;
 
         validate_download_size(def.name, bytes.len())?;
 
@@ -307,7 +331,19 @@ async fn resolve_verification(
             verify_checksum(def.name, actual_sha256, &expected)?;
             return Ok(VerificationSource::Upstream);
         }
-        Err(error) => tracing::debug!(
+        Err(crate::versions::ReleaseChecksumError::RateLimited(message)) => {
+            if !allow_override {
+                return Err(LpmError::Plugin(format!(
+                    "cannot verify {} {} for {}: {message}",
+                    def.name, version, platform_str
+                )));
+            }
+            tracing::debug!(
+                "release asset checksum rate-limited for {}@{version} (continuing due to {ALLOW_UNVERIFIED_ENV}): {message}",
+                def.name
+            );
+        }
+        Err(crate::versions::ReleaseChecksumError::Unavailable(error)) => tracing::debug!(
             "no release asset checksum for {}@{version}: {error}",
             def.name
         ),
@@ -334,37 +370,66 @@ async fn fetch_upstream_checksum(
     client: &reqwest::Client,
     sidecar_url: &str,
 ) -> Result<String, LpmError> {
-    let resp = client
-        .get(sidecar_url)
-        .header("User-Agent", "lpm-cli")
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
+    let bytes = lpm_http::retry_transient_http_bounded(
+        lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+        || async {
+            let resp = match client
+                .get(sidecar_url)
+            .header("User-Agent", "lpm-cli")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = LpmError::Network(format!(
+                    "failed to fetch upstream checksum: {}",
+                    lpm_http::display_error(&e)
+                ));
+                return if lpm_http::is_transient_reqwest_error(&e) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: None,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let err = LpmError::Http {
+                status: status.as_u16(),
+                message: format!("upstream checksum {sidecar_url} returned {status}"),
+            };
+            return if lpm_http::is_transient_http_status(status, &headers) {
+                lpm_http::TransientHttpOutcome::Retry {
+                    error: err,
+                    retry_after: lpm_http::bounded_retry_after(&headers),
+                }
+            } else {
+                lpm_http::TransientHttpOutcome::Permanent(err)
+            };
+        }
+
+        if let Some(len) = resp.content_length()
+            && len > MAX_CHECKSUM_BODY_SIZE
+        {
+            return lpm_http::TransientHttpOutcome::Permanent(LpmError::Plugin(format!(
+                "upstream checksum body at {sidecar_url} is {len} bytes, max {MAX_CHECKSUM_BODY_SIZE}"
+            )));
+        }
+
+        crate::io::read_response_outcome(
+            resp,
+            MAX_CHECKSUM_BODY_SIZE as usize,
+            "upstream checksum",
+        )
         .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to fetch upstream checksum: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!("upstream checksum {sidecar_url} returned {}", resp.status()),
-        });
-    }
-
-    if let Some(len) = resp.content_length()
-        && len > MAX_CHECKSUM_BODY_SIZE
-    {
-        return Err(LpmError::Plugin(format!(
-            "upstream checksum body at {sidecar_url} is {len} bytes, max {MAX_CHECKSUM_BODY_SIZE}"
-        )));
-    }
-
-    let bytes =
-        crate::io::read_response(resp, MAX_CHECKSUM_BODY_SIZE as usize, "upstream checksum")
-            .await?;
+    })
+    .await?;
     let body = std::str::from_utf8(&bytes)
         .map_err(|error| LpmError::Plugin(format!("invalid checksum text: {error}")))?;
 

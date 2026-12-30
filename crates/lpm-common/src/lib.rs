@@ -87,14 +87,15 @@ pub use bounded_read::current_uid;
 pub use bounded_read::permissions_are_owner_only;
 pub use bounded_read::{
     BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, FileIdentity, NPMRC_FILE_SIZE_CAP_BYTES,
-    TLS_MATERIAL_AGGREGATE_CAP_BYTES, TLS_MATERIAL_FILE_SIZE_CAP_BYTES, link_count, open_nofollow,
-    open_regular_file_nonblocking, read_file_capped, read_file_capped_from_open_file,
-    read_file_capped_nofollow, read_file_capped_unlinked, read_file_prefix,
-    read_opened_file_capped, read_regular_file_capped_with_metadata, read_stream_capped,
-    read_stream_prefix, read_text_file_capped, read_text_file_capped_from_open_file,
-    read_text_file_capped_from_open_file_with_known_size, read_text_file_capped_nofollow,
-    read_text_file_capped_nofollow_with_metadata, read_text_file_capped_with_metadata,
-    read_text_regular_file_capped_with_metadata, rename_entry_with_retry,
+    TLS_MATERIAL_AGGREGATE_CAP_BYTES, TLS_MATERIAL_FILE_SIZE_CAP_BYTES, is_same_open_file,
+    link_count, open_nofollow, open_regular_file_nonblocking, read_file_capped,
+    read_file_capped_from_open_file, read_file_capped_nofollow, read_file_capped_unlinked,
+    read_file_prefix, read_opened_file_capped, read_regular_file_capped_with_metadata,
+    read_stream_capped, read_stream_prefix, read_text_file_capped,
+    read_text_file_capped_from_open_file, read_text_file_capped_from_open_file_with_known_size,
+    read_text_file_capped_nofollow, read_text_file_capped_nofollow_with_metadata,
+    read_text_file_capped_with_metadata, read_text_regular_file_capped_with_metadata,
+    rename_entry_with_retry,
 };
 #[cfg(windows)]
 pub use bounded_read::{
@@ -180,8 +181,9 @@ pub use json_edit::{JsonDocument, JsonEditError};
 pub use local_target::{LocalScheme, LocalTarget};
 pub use lpm_json::{
     LpmJsonAndLocalState, LpmJsonFileState, LpmJsonMutation, LpmJsonTransactionError,
-    LpmJsonWithLocalState, read_lpm_json_with_local_state, read_project_local_state,
-    update_lpm_json, update_lpm_json_with_local_state,
+    LpmJsonUpdateSnapshot, LpmJsonWithLocalState, read_lpm_json_with_local_state,
+    read_project_local_state, restore_lpm_json_if_unchanged, update_lpm_json,
+    update_lpm_json_with_local_state, update_lpm_json_with_snapshot,
 };
 #[cfg(unix)]
 pub use npmrc::npmrc_is_private_user_group;

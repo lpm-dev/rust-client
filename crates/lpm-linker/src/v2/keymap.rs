@@ -70,6 +70,7 @@ struct LeafDigestKey {
     version: String,
     source_sri: String,
     project_scope: Option<Arc<str>>,
+    runtime_abi: Option<Arc<str>>,
     wrapper_id: Option<String>,
     patch_fingerprint: Option<String>,
     platform: PlatformTuple,
@@ -96,6 +97,7 @@ impl LeafDigestKey {
             version: lt.version.clone(),
             source_sri: target.source_sri.clone(),
             project_scope: target.project_scope.clone(),
+            runtime_abi: target.runtime_abi.clone(),
             wrapper_id: lt.wrapper_id.clone(),
             patch_fingerprint: lt.patch_fingerprint.clone(),
             platform: platform.clone(),
@@ -231,7 +233,7 @@ fn own_digest_with_scratch<'a>(
     // and peer target identities are folded structurally by slot and target
     // GraphKey digest inside `closure_digest`, so content-identical link trees
     // across workspace targets share one store entry.
-    let own = GraphKey::own_digest_raw_borrowed(
+    let mut own = GraphKey::own_digest_raw_borrowed(
         &link_target.name,
         &link_target.version,
         platform,
@@ -245,6 +247,9 @@ fn own_digest_with_scratch<'a>(
         link_target.wrapper_id.as_deref(),
         link_target.patch_fingerprint.as_deref(),
     );
+    if let Some(abi) = target.runtime_abi.as_deref() {
+        own = GraphKey::runtime_abi_digest(&own, abi);
+    }
     match target.project_scope.as_deref() {
         Some(scope) => GraphKey::project_digest(&own, scope),
         None => own,
@@ -828,6 +833,7 @@ mod tests {
             dependency_targets: HashMap::from([("child".to_string(), child_id)]),
             peer_targets: HashMap::from([("peer".to_string(), peer_id)]),
             source_sri: "sha512-shared".to_string(),
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -1378,6 +1384,60 @@ mod tests {
             second.get_for(&leaf_b),
             uncached.get_for(&leaf_b),
             "memoized leaf GraphKey must match uncached derivation bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn runtime_abi_on_native_dependency_isolates_both_leaf_and_parent_closure() {
+        let mut addon_22 = graph_node("better-sqlite3");
+        addon_22.instance_id =
+            PackageInstanceId::derive("better-sqlite3", "12.4.1", "registry+npm", "m-22");
+        addon_22.runtime_abi = Some(Arc::from("node-abi-127-arm64"));
+
+        let mut addon_24 = graph_node("better-sqlite3");
+        addon_24.instance_id =
+            PackageInstanceId::derive("better-sqlite3", "12.4.1", "registry+npm", "m-24");
+        addon_24.runtime_abi = Some(Arc::from("node-abi-137-arm64"));
+
+        let mut parent_22 = graph_node("db-wrapper");
+        parent_22.instance_id =
+            PackageInstanceId::derive("db-wrapper", "1.0.0", "registry+npm", "p-22");
+        Arc::make_mut(&mut parent_22.target)
+            .dependencies
+            .push(LinkDependency::registry("better-sqlite3", "12.4.1"));
+        parent_22
+            .dependency_targets
+            .insert("better-sqlite3".into(), addon_22.instance_id);
+
+        let mut parent_24 = graph_node("db-wrapper");
+        parent_24.instance_id =
+            PackageInstanceId::derive("db-wrapper", "1.0.0", "registry+npm", "p-24");
+        Arc::make_mut(&mut parent_24.target)
+            .dependencies
+            .push(LinkDependency::registry("better-sqlite3", "12.4.1"));
+        parent_24
+            .dependency_targets
+            .insert("better-sqlite3".into(), addon_24.instance_id);
+
+        let cache = GraphKeyCache::default();
+        let map_22 = keys_of(
+            &[Arc::new(addon_22.clone()), Arc::new(parent_22.clone())],
+            Some(&cache),
+        );
+        let map_24 = keys_of(
+            &[Arc::new(addon_24.clone()), Arc::new(parent_24.clone())],
+            Some(&cache),
+        );
+
+        assert_ne!(
+            map_22.get_for(&addon_22),
+            map_24.get_for(&addon_24),
+            "different Node ABIs must isolate native leaf link entries"
+        );
+        assert_ne!(
+            map_22.get_for(&parent_22),
+            map_24.get_for(&parent_24),
+            "parent closure depending on ABI-isolated native addon must also split"
         );
     }
 }

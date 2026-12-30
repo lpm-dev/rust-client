@@ -223,12 +223,14 @@ pub(crate) fn verify_installed_sidecar_against_expected_sha256(
     verify_locked_expected_sha256(Some(expected), &sidecar.sha256, &sidecar.filename)
 }
 
-pub(crate) fn is_locked_checksum_or_sidecar_error(error: &LpmError) -> bool {
+pub fn is_locked_checksum_or_sidecar_error(error: &LpmError) -> bool {
     if matches!(error, LpmError::IntegrityMismatch { .. }) {
         return true;
     }
     let msg = error.to_string();
-    msg.contains("checksum mismatch")
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("checksum mismatch")
+        || lower.contains("integrity mismatch")
         || msg.contains(".lpm-archive.json")
         || msg.contains("lpm.lock pins")
 }
@@ -383,22 +385,49 @@ pub fn install_node_with_expected_sha256<'fut>(
         let url = release.download_url(platform)?;
         tracing::debug!("downloading node {version} from {url}");
 
-        // Download
-        let resp = client.get(url.clone()).send().await.map_err(|e| {
-            LpmError::Network(format!(
-                "failed to download node {version}: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
+        // Download with transient retry (covers connect/transport drops, 5xx, and mid-stream EOF).
+        let (bytes, total_size) = lpm_http::retry_transient_http(|| {
+            let url = url.clone();
+            async move {
+                let resp = match client.get(url.clone()).send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let err = LpmError::Network(format!(
+                            "failed to download node {version}: {}",
+                            lpm_http::display_error(&e)
+                        ));
+                        return if lpm_http::is_transient_reqwest_error(&e) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
 
-        if !resp.status().is_success() {
-            return Err(LpmError::Http {
-                status: resp.status().as_u16(),
-                message: format!("failed to download node {version} from {url}"),
-            });
-        }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let err = LpmError::Http {
+                        status: status.as_u16(),
+                        message: format!("failed to download node {version} from {url}"),
+                    };
+                    return if lpm_http::is_transient_http_status(status, &headers) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: lpm_http::bounded_retry_after(&headers),
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
 
-        let (bytes, total_size) = read_download_body(resp, "node", version).await?;
+                read_download_body_outcome(resp, "node", version).await
+            }
+        })
+        .await?;
 
         tracing::debug!(
             "downloaded {} bytes (expected {:?})",
@@ -527,29 +556,58 @@ pub fn install_bun_with_expected_sha256<'fut>(
             "downloading bun {version} from {}",
             asset.browser_download_url
         );
-        let resp = client
-            .get(&asset.browser_download_url)
-            .header(reqwest::header::USER_AGENT, "lpm-runtime")
-            .send()
-            .await
-            .map_err(|e| {
-                LpmError::Network(format!(
-                    "failed to download bun {version}: {}",
-                    lpm_http::display_error(&e)
-                ))
-            })?;
+        let (bytes, total_size) = lpm_http::retry_transient_http(|| async {
+            let resp = match client
+                .get(&asset.browser_download_url)
+                .header(reqwest::header::USER_AGENT, "lpm-runtime")
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let err = LpmError::Network(format!(
+                        "failed to download bun {version}: {}",
+                        lpm_http::display_error(&e)
+                    ));
+                    return if lpm_http::is_transient_reqwest_error(&e) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            };
 
-        if !resp.status().is_success() {
-            return Err(LpmError::Http {
-                status: resp.status().as_u16(),
-                message: format!(
-                    "failed to download bun {version} from {}",
-                    asset.browser_download_url
-                ),
-            });
-        }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return lpm_http::TransientHttpOutcome::Permanent(LpmError::NotFound(format!(
+                        "no Bun release found matching '{version}'"
+                    )));
+                }
+                let err = LpmError::Http {
+                    status: status.as_u16(),
+                    message: format!(
+                        "failed to download bun {version} from {}",
+                        asset.browser_download_url
+                    ),
+                };
+                return if lpm_http::is_transient_http_status(status, &headers) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: lpm_http::bounded_retry_after(&headers),
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
 
-        let (bytes, total_size) = read_download_body(resp, "bun", version).await?;
+            read_download_body_outcome(resp, "bun", version).await
+        })
+        .await?;
 
         let (sha256, platform_checksums) =
             verify_bun_checksum_with_shasums(client, release, asset, &bytes).await?;
@@ -599,31 +657,48 @@ pub fn install_bun_with_expected_sha256<'fut>(
     })
 }
 
-async fn read_download_body(
+async fn read_download_body_outcome(
     mut resp: reqwest::Response,
     runtime: &str,
     version: &str,
-) -> Result<(Vec<u8>, Option<u64>), LpmError> {
+) -> lpm_http::TransientHttpOutcome<(Vec<u8>, Option<u64>), LpmError> {
     let total_size = resp.content_length();
     let capacity = match total_size {
-        Some(content_length) => checked_download_size(content_length)?,
+        Some(content_length) => match checked_download_size(content_length) {
+            Ok(size) => size,
+            Err(err) => return lpm_http::TransientHttpOutcome::Permanent(err),
+        },
         None => 0,
     };
 
     let mut bytes = Vec::with_capacity(capacity);
     let mut downloaded = 0u64;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| LpmError::Network(format!("failed to read {runtime} download: {e}")))?
-    {
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        checked_download_size(downloaded)?;
-        bytes.extend_from_slice(&chunk);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if let Err(err) = checked_download_size(downloaded) {
+                    return lpm_http::TransientHttpOutcome::Permanent(err);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let err = LpmError::Network(format!("failed to read {runtime} download: {e}"));
+                return if lpm_http::is_transient_reqwest_error(&e) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: None,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
+        }
     }
 
     tracing::debug!("read {runtime} {version} download ({} bytes)", bytes.len());
-    Ok((bytes, total_size))
+    lpm_http::TransientHttpOutcome::Done((bytes, total_size))
 }
 
 fn checked_download_size(size: u64) -> Result<usize, LpmError> {
@@ -1228,28 +1303,67 @@ async fn verify_checksum_with_shasums(
 ) -> Result<(String, std::collections::BTreeMap<String, String>), LpmError> {
     let shasums_url = release.shasums_url()?;
 
-    let resp = client
-        .get(shasums_url.clone())
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to fetch SHASUMS256: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
+    let body = lpm_http::retry_transient_http_bounded(
+        lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+        || {
+            let shasums_url = shasums_url.clone();
+            async move {
+                let resp = match client
+                    .get(shasums_url)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let err = LpmError::Network(format!(
+                            "failed to fetch SHASUMS256: {}",
+                            lpm_http::display_error(&e)
+                        ));
+                        return if lpm_http::is_transient_reqwest_error(&e) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
 
-    if !resp.status().is_success() {
-        return Err(LpmError::Network(format!(
-            "SHASUMS256 returned {}",
-            resp.status()
-        )));
-    }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let err = LpmError::Network(format!("SHASUMS256 returned {status}"));
+                    return if lpm_http::is_transient_http_status(status, &headers) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: lpm_http::bounded_retry_after(&headers),
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
 
-    let body = lpm_http::read_body_capped(resp, 1024 * 1024)
-        .await
-        .map_err(|e| LpmError::Network(format!("failed to read SHASUMS256: {e}")))?;
+                match lpm_http::read_body_capped(resp, 1024 * 1024).await {
+                    Ok(body) => lpm_http::TransientHttpOutcome::Done(body),
+                    Err(e) => {
+                        let retryable = e.is_transient();
+                        let err = LpmError::Network(format!("failed to read SHASUMS256: {e}"));
+                        if retryable {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await?;
     let body = std::str::from_utf8(&body)
         .map_err(|e| LpmError::Network(format!("SHASUMS256 is not valid UTF-8: {e}")))?;
 
@@ -1298,29 +1412,65 @@ async fn verify_bun_checksum_with_shasums(
     }
 
     if let Some(shasums_url) = release.shasums_url() {
-        let resp = client
-            .get(shasums_url)
-            .header(reqwest::header::USER_AGENT, "lpm-runtime")
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| {
-                LpmError::Network(format!(
-                    "failed to fetch Bun SHASUMS256: {}",
-                    lpm_http::display_error(&e)
-                ))
-            })?;
+        let body = lpm_http::retry_transient_http_bounded(
+            lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+            || async {
+                let resp = match client
+                    .get(shasums_url)
+                    .header(reqwest::header::USER_AGENT, "lpm-runtime")
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let err = LpmError::Network(format!(
+                            "failed to fetch Bun SHASUMS256: {}",
+                            lpm_http::display_error(&e)
+                        ));
+                        return if lpm_http::is_transient_reqwest_error(&e) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
 
-        if !resp.status().is_success() {
-            return Err(LpmError::Network(format!(
-                "Bun SHASUMS256 returned {}",
-                resp.status()
-            )));
-        }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let err = LpmError::Network(format!("Bun SHASUMS256 returned {status}"));
+                    return if lpm_http::is_transient_http_status(status, &headers) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: lpm_http::bounded_retry_after(&headers),
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
 
-        let body = lpm_http::read_body_capped(resp, 1024 * 1024)
-            .await
-            .map_err(|e| LpmError::Network(format!("failed to read Bun SHASUMS256: {e}")))?;
+                match lpm_http::read_body_capped(resp, 1024 * 1024).await {
+                    Ok(body) => lpm_http::TransientHttpOutcome::Done(body),
+                    Err(e) => {
+                        let retryable = e.is_transient();
+                        let err = LpmError::Network(format!("failed to read Bun SHASUMS256: {e}"));
+                        if retryable {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
         let body = std::str::from_utf8(&body)
             .map_err(|e| LpmError::Network(format!("Bun SHASUMS256 is not valid UTF-8: {e}")))?;
         let expected_hash = checksum_from_shasums(body, &asset.name).ok_or_else(|| {

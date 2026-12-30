@@ -705,7 +705,7 @@ fn bundle_workspace_processes_can_reach_a_shared_barrier_concurrently() {
 fn bundle_uses_installed_node_ranges_without_selecting_an_older_prefix() {
     let project = TempProject::empty(r#"{"name":"bundle-runtime"}"#);
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
-    for version in ["22.5.0", "22.5.1", "22.8.0", "24.0.0"] {
+    for version in ["22.12.0", "22.12.1", "22.15.0", "24.0.0"] {
         write_unix_executable(
             &project
                 .home()
@@ -718,11 +718,11 @@ fn bundle_uses_installed_node_ranges_without_selecting_an_older_prefix() {
     let mut selections = Vec::new();
     let mut expected_selections = Vec::new();
     for (spec, expected) in [
-        ("^22.5.0", "22.8.0"),
-        ("~22.5.0", "22.5.1"),
-        (">=22.5.0 <24", "22.8.0"),
-        ("22.x", "22.8.0"),
-        ("=22.5.0", "22.5.0"),
+        ("^22.12.0", "22.15.0"),
+        ("~22.12.0", "22.12.1"),
+        (">=22.12.0 <24", "22.15.0"),
+        ("22.x", "22.15.0"),
+        ("=22.12.0", "22.12.0"),
     ] {
         project.write_file(
             "lpm.json",
@@ -769,7 +769,7 @@ fn bundle_does_not_run_node_from_an_unrelated_ancestor_project() {
 #[test]
 fn bundle_workspace_inherits_node_but_keeps_member_overrides() {
     let project = TempProject::empty(r#"{"name":"root","workspaces":["packages/*"]}"#);
-    project.write_file("lpm.json", r#"{"runtime":{"node":"22.0.0"}}"#);
+    project.write_file("lpm.json", r#"{"runtime":{"node":"22.14.0"}}"#);
     for name in ["a", "b"] {
         project.write_file(
             &format!("packages/{name}/package.json"),
@@ -778,7 +778,7 @@ fn bundle_workspace_inherits_node_but_keeps_member_overrides() {
     }
     project.write_file("packages/b/lpm.json", r#"{"runtime":{"node":"24.0.0"}}"#);
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
-    for version in ["22.0.0", "24.0.0"] {
+    for version in ["22.14.0", "24.0.0"] {
         write_unix_executable(
             &project
                 .home()
@@ -790,7 +790,7 @@ fn bundle_workspace_inherits_node_but_keeps_member_overrides() {
     }
     let output = lpm(&project).args(["bundle", "--all"]).output().unwrap();
     assert!(output.status.success());
-    assert_eq!(project.read_file("packages/a/runtime-version"), "22.0.0");
+    assert_eq!(project.read_file("packages/a/runtime-version"), "22.14.0");
     assert_eq!(project.read_file("packages/b/runtime-version"), "24.0.0");
 }
 
@@ -811,7 +811,7 @@ fn bundle_starts_ready_members_without_waiting_for_a_full_chunk() {
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
     write_unix_executable(
         &project.path().join("node_modules/.bin/node"),
-        "#!/bin/sh\nname=${PWD##*/}\nif [ \"$name\" = p0000 ]; then\n count=0\n while [ ! -f \"$BUNDLE_GATE\" ]; do\n  count=$((count + 1))\n  if [ \"$count\" -gt 300 ]; then exit 7; fi\n  sleep 0.01\n done\nfi\nif [ \"$name\" = \"$BUNDLE_LAST\" ]; then printf x > \"$BUNDLE_GATE\"; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-v\" ] || [ \"$1\" = \"--version\" ]; then echo v22.14.0; exit 0; fi\nname=${PWD##*/}\nif [ \"$name\" = p0000 ]; then\n count=0\n while [ ! -f \"$BUNDLE_GATE\" ]; do\n  count=$((count + 1))\n  if [ \"$count\" -gt 300 ]; then exit 7; fi\n  sleep 0.01\n done\nfi\nif [ \"$name\" = \"$BUNDLE_LAST\" ]; then printf x > \"$BUNDLE_GATE\"; fi\n",
     );
     let output = lpm(&project)
         .env("BUNDLE_GATE", project.path().join("ready"))
@@ -934,7 +934,7 @@ fn assert_bundle_stop(args: &[&str], workspace: bool, json: bool) {
 #[test]
 fn bundle_member_bun_selection_keeps_root_node_and_unavailable_node_masks_it() {
     let project = TempProject::empty(r#"{"name":"root","workspaces":["packages/*"]}"#);
-    project.write_file("lpm.json", r#"{"runtime":{"node":"22.0.0"}}"#);
+    project.write_file("lpm.json", r#"{"runtime":{"node":"22.14.0"}}"#);
     for name in ["bun-only", "unavailable"] {
         project.write_file(
             &format!("packages/{name}/package.json"),
@@ -951,13 +951,13 @@ fn bundle_member_bun_selection_keeps_root_node_and_unavailable_node_masks_it() {
     );
     seed_fake_rolldown_engine(&project, &project.home().join("unused"));
     write_unix_executable(
-        &project.home().join(".lpm/runtimes/node/22.0.0/bin/node"),
+        &project.home().join(".lpm/runtimes/node/22.14.0/bin/node"),
         "#!/bin/sh\nprintf managed > selected-node\n",
     );
     let fallback = project.home().join("fallback");
     write_unix_executable(
         &fallback.join("node"),
-        "#!/bin/sh\nprintf fallback > selected-node\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-v\" ] || [ \"$1\" = \"--version\" ]; then echo v22.14.0; exit 0; fi\nprintf fallback > selected-node\n",
     );
     let path = std::env::join_paths(
         std::iter::once(fallback).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -1126,4 +1126,50 @@ fn bundle_workspace_members_sharing_an_unapproved_pin_each_report_the_engine_cod
             "{value}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_json_rejects_node_below_rolldown_minimum_with_runtime_error_contract() {
+    let project = TempProject::empty(r#"{"name":"old-node-bundle","version":"1.0.0"}"#);
+    let marker = project.path().join("marker.log");
+    seed_fake_rolldown_engine(&project, &marker);
+
+    let fake_bin = tempfile::tempdir().unwrap();
+    write_unix_executable(&fake_bin.path().join("node"), "#!/bin/sh\necho v18.20.4\n");
+
+    let output = lpm(&project)
+        .env("PATH", fake_bin.path())
+        .args(["bundle", "--json"])
+        .output()
+        .expect("run lpm bundle --json with old node");
+    assert!(!output.status.success());
+    assert!(
+        !marker.exists(),
+        "Rolldown must not spawn when Node does not satisfy ^20.19.0 || >=22.12.0"
+    );
+
+    let envelope = parse_json_output(&output.stdout);
+    assert_eq!(envelope["success"], false, "{envelope}");
+    assert_eq!(envelope["error_code"], "runtime", "{envelope}");
+    let msg = envelope["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("^20.19.0 || >=22.12.0")
+            && msg.contains("18.20.4")
+            && msg.contains("lpm use node@22"),
+        "expected Rolldown Node range message: {envelope}"
+    );
+    let fake_bin_str = fake_bin.path().to_string_lossy().into_owned();
+    let redacted_msg = msg.replace(&fake_bin_str, "<FAKE_BIN>");
+    insta::assert_json_snapshot!(serde_json::json!({
+        "success": envelope["success"],
+        "error_code": envelope["error_code"],
+        "error": redacted_msg,
+    }), @r#"
+    {
+      "success": false,
+      "error_code": "runtime",
+      "error": "runtime error: lpm bundle (Rolldown) requires Node.js ^20.19.0 || >=22.12.0, but found v18.20.4 at <FAKE_BIN>/node. Install Node via `lpm use node@22` or ensure Node.js ^20.19.0 || >=22.12.0 is on PATH."
+    }
+    "#);
 }

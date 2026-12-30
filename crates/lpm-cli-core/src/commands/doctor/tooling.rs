@@ -75,9 +75,9 @@ fn pinned_plugin_binary(
     definition: &lpm_plugin::registry::PluginDef,
     version: &str,
 ) -> Result<Option<PathBuf>, lpm_common::LpmError> {
-    let platform = lpm_runtime::platform::Platform::detect()
-        .map_err(|unsupported| lpm_common::LpmError::Plugin(unsupported.to_string()))?
-        .to_string();
+    let detected = lpm_runtime::platform::Platform::detect()
+        .map_err(|unsupported| lpm_common::LpmError::Plugin(unsupported.to_string()))?;
+    let platform = lpm_plugin::plugin_platform_key(&detected);
     let binary = lpm_plugin::store::plugin_binary_path(
         definition.name,
         version,

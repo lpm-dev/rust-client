@@ -900,6 +900,22 @@ pub enum SandboxError {
         remediation: String,
     },
 
+    /// Linux kernel version meets the minimum floor, but the Landlock LSM
+    /// probe failed (disabled in the kernel, unavailable under emulation,
+    /// or restricted by the runtime environment).
+    #[error(
+        "Linux Landlock sandbox is unavailable on kernel {detected} (requires Landlock ABI for {required}+) — \
+         {remediation}"
+    )]
+    LandlockUnavailable {
+        /// `uname -r` output or parsed equivalent.
+        detected: String,
+        /// Minimum kernel version corresponding to the probed Landlock ABI, e.g. `"5.13"` or `"6.7"`.
+        required: String,
+        /// User-facing next-step.
+        remediation: String,
+    },
+
     /// The backend for this platform exists, but the requested
     /// [`SandboxMode`] has no implementation on this platform.
     /// Linux LogOnly hits this — landlock has no native observe-only
@@ -2987,8 +3003,11 @@ mod tests {
                 // V1 with filesystem rules only, no AccessNet.
                 assert_eq!(sb.posture(), SandboxPosture::Default);
             }
-            Err(SandboxError::KernelTooOld { required, .. }) => {
-                // Landlock LSM disabled entirely; V1 probe failed.
+            Err(
+                SandboxError::KernelTooOld { required, .. }
+                | SandboxError::LandlockUnavailable { required, .. },
+            ) => {
+                // Landlock LSM disabled or kernel below V1 floor; V1 probe failed.
                 assert_eq!(required, "5.13");
             }
             Err(other) => panic!("unexpected factory error: {other:?}"),

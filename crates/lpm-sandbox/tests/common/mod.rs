@@ -106,6 +106,7 @@ pub fn try_build_sandbox(spec: SandboxSpec, mode: SandboxMode) -> Option<Box<dyn
         Ok(sb) => Some(sb),
         Err(
             SandboxError::KernelTooOld { .. }
+            | SandboxError::LandlockUnavailable { .. }
             | SandboxError::UnsupportedPlatform { .. }
             | SandboxError::ModeNotSupportedOnPlatform { .. },
         ) => None,

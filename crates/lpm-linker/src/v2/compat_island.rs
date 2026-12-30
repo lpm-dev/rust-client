@@ -2065,6 +2065,7 @@ mod tests {
             dependency_targets: std::collections::HashMap::new(),
             peer_targets: std::collections::HashMap::new(),
             source_sri: sri.clone(),
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,

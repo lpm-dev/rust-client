@@ -128,7 +128,77 @@ impl<R: Read> BoundedTarEntry<'_, R> {
                 "bounded tar link entries require explicit extraction",
             ));
         }
-        self.inner.unpack(destination).map(|_| ())
+        if entry_type.is_dir() {
+            match std::fs::symlink_metadata(destination) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "tar directory destination is not a directory: {}",
+                            destination.display()
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(destination)?;
+                }
+                Err(error) => return Err(error),
+            }
+            #[cfg(unix)]
+            if let Ok(mode) = self.inner.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let safe_mode = (mode & 0o755) | 0o700;
+                std::fs::set_permissions(destination, std::fs::Permissions::from_mode(safe_mode))?;
+            }
+            return Ok(());
+        }
+        if entry_type.is_file() {
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(destination) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    std::fs::remove_file(destination)?;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "tar file destination is an existing directory: {}",
+                            destination.display()
+                        ),
+                    ));
+                }
+            }
+            let expected_size = self.inner.size();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)?;
+            let copied = std::io::copy(&mut self.inner, &mut file)?;
+            if copied != expected_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "tar entry byte count mismatch for {}: expected {expected_size}, copied {copied}",
+                        destination.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            if let Ok(mode) = self.inner.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let safe_mode = mode & 0o755;
+                file.set_permissions(std::fs::Permissions::from_mode(safe_mode))?;
+            }
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("unsupported bounded tar entry type: {entry_type:?}"),
+        ))
     }
 }
 
@@ -7568,5 +7638,99 @@ mod tests {
             "non-owner-only root must disable private_staging fast path and retain stamps"
         );
         assert!(tree.files.iter().all(|f| f.source_stamp.is_some()));
+    }
+
+    #[test]
+    fn gnu_longname_regular_file_whose_100_byte_prefix_ends_in_slash_unpacks_as_file() {
+        // Craft a GNU LongName entry whose first 100 bytes end exactly on `/`:
+        // 99 chars + '/' = 100 bytes in the raw tar header, followed by `index.js`.
+        let dir_prefix = format!("{}/{}/", "a".repeat(50), "b".repeat(48));
+        assert_eq!(dir_prefix.len(), 100);
+        assert!(dir_prefix.ends_with('/'));
+        let full_path = format!("{dir_prefix}index.js");
+        let payload = b"module.exports = 42;\n";
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            // Emit GNU LongName metadata record containing the full path + NUL.
+            let mut longname_bytes = full_path.as_bytes().to_vec();
+            longname_bytes.push(0);
+            let mut longname_hdr = tar::Header::new_gnu();
+            longname_hdr.set_entry_type(tar::EntryType::GNULongName);
+            longname_hdr.set_size(longname_bytes.len() as u64);
+            longname_hdr.set_mode(0o644);
+            longname_hdr.set_cksum();
+            builder
+                .append_data(&mut longname_hdr, "././@LongLink", &longname_bytes[..])
+                .unwrap();
+
+            // Emit the regular file header with its raw 100-byte name field ending in '/'.
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.as_mut_bytes()[..100].copy_from_slice(dir_prefix.as_bytes());
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder.append(&file_hdr, &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let limits = TarArchiveLimits::new(16);
+        visit_tar_archive(&tar_bytes[..], limits, |mut entry| {
+            let rel = entry.path().to_path_buf();
+            assert_eq!(rel, Path::new(&full_path));
+            let target = dest.path().join(&rel);
+            entry.unpack(&target).map_err(LpmError::Io)?;
+            Ok(ControlFlow::<()>::Continue(()))
+        })
+        .unwrap();
+
+        let unpacked = dest.path().join(&full_path);
+        let meta = std::fs::symlink_metadata(&unpacked).unwrap();
+        assert!(
+            meta.is_file(),
+            "GNU LongName regular file must unpack as a regular file, not a directory"
+        );
+        assert_eq!(std::fs::read(&unpacked).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tar_unpack_masks_group_and_world_write_bits_on_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o777);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "pkg/dir/", std::io::empty())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let limits = TarArchiveLimits::new(16);
+        visit_tar_archive(&tar_bytes[..], limits, |mut entry| {
+            let target = dest.path().join(entry.path());
+            entry.unpack(&target).map_err(LpmError::Io)?;
+            Ok(ControlFlow::<()>::Continue(()))
+        })
+        .unwrap();
+
+        let dir_meta = std::fs::symlink_metadata(dest.path().join("pkg/dir")).unwrap();
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o022, 0);
     }
 }

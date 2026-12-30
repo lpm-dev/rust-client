@@ -1024,12 +1024,52 @@ async fn run_inner(
     if let Some(ref det) = detected {
         let spec = &det.spec;
         let matched_managed = matched_managed_node;
+        let node_unavailable = lpm_runtime::platform::Platform::current()
+            .ok()
+            .and_then(|platform| platform.node_unavailable_reason());
+        let spec_validation_err = lpm_runtime::node::validate_version_spec(spec).err();
 
         if let Some(ver) = matched_managed {
             checks.push(Check::pass(
                 &doctor_catalog::NODE_MANAGED_MATCH,
                 &format!("v{ver} (managed, from {})", det.source_label()),
             ));
+        } else if let Some(err) = spec_validation_err {
+            if let Some(sys) = &effective_version {
+                checks.push(Check::warn(
+                    &doctor_catalog::NODE_PINNED_UNMET,
+                    &format!(
+                        "{sys} (system PATH) — pinned {spec} from {} is not a valid Node.js selector ({err}); update it to a valid version or channel such as `22` or `lts/*`",
+                        det.source_label()
+                    ),
+                ));
+            } else {
+                checks.push(Check::fail(
+                    &doctor_catalog::NODE_MISSING_PINNED,
+                    &format!(
+                        "not found — pinned {spec} from {} is not a valid Node.js selector ({err}); update it to a valid version or channel such as `22` or `lts/*`",
+                        det.source_label()
+                    ),
+                ));
+            }
+        } else if let Some(reason) = node_unavailable {
+            if let Some(sys) = &effective_version {
+                checks.push(Check::warn(
+                    &doctor_catalog::NODE_PINNED_UNMET,
+                    &format!(
+                        "{sys} (system PATH) — pinned {spec} from {} cannot be managed on this platform ({reason})",
+                        det.source_label()
+                    ),
+                ));
+            } else {
+                checks.push(Check::fail(
+                    &doctor_catalog::NODE_MISSING_PINNED,
+                    &format!(
+                        "not found — pinned {spec} from {} cannot be managed on this platform ({reason})",
+                        det.source_label()
+                    ),
+                ));
+            }
         } else if let Some(sys) = &effective_version {
             checks.push(Check::warn_with_fix_target(
                 &doctor_catalog::NODE_PINNED_UNMET,

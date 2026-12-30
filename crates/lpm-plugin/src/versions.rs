@@ -219,27 +219,70 @@ fn trusted_github_api_url(url: &str) -> bool {
     })
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    match host {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => h
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
 fn github_api_base() -> String {
     std::env::var(GITHUB_API_BASE_ENV)
         .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(
-            || "https://api.github.com".to_string(),
-            |value| value.trim_end_matches('/').to_string(),
-        )
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| {
+            reqwest::Url::parse(value).is_ok_and(|url| {
+                url.scheme() == "https"
+                    || (url.scheme() == "http" && is_loopback_host(url.host_str()))
+            })
+        })
+        .unwrap_or_else(|| "https://api.github.com".to_string())
 }
 
-/// Check GitHub API response for rate limiting and return a specific error.
-fn check_rate_limit(resp: &reqwest::Response) -> Option<String> {
-    if resp.status().as_u16() == 403
-        && let Some(remaining) = resp.headers().get("x-ratelimit-remaining")
-        && remaining.to_str().unwrap_or("") == "0"
-    {
-        return Some(
-            "GitHub API rate limit exceeded. Set GITHUB_TOKEN or GH_TOKEN env var \
-            for 5000 req/hr (vs 60 unauthenticated)."
-                .to_string(),
-        );
+/// Format a GitHub API rate-limit error message (for 403 with remaining=0 or 429).
+fn format_rate_limit_message(resp: &reqwest::Response) -> String {
+    let reset_hint = resp
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|reset_epoch| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if reset_epoch > now {
+                let mins = (reset_epoch - now).div_ceil(60);
+                format!(" (resets in ~{mins} min)")
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    format!(
+        "GitHub API rate limit exceeded{reset_hint}. Set GITHUB_TOKEN or GH_TOKEN env var \
+         for 5000 req/hr (vs 60 unauthenticated)."
+    )
+}
+
+/// Check GitHub API response for rate limiting. Returns `(message, is_permanent)`
+/// where temporary HTTP 429 without `x-ratelimit-remaining: 0` is retryable and
+/// exhausted quota (403/429 with `x-ratelimit-remaining: 0`) fails immediately.
+fn check_rate_limit(resp: &reqwest::Response) -> Option<(String, bool)> {
+    let code = resp.status().as_u16();
+    let remaining_zero = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == "0");
+    if (code == 403 || code == 429) && remaining_zero {
+        return Some((format_rate_limit_message(resp), true));
+    }
+    if code == 429 {
+        return Some((format_rate_limit_message(resp), false));
     }
     None
 }
@@ -323,24 +366,71 @@ async fn stream_latest_releases_for_repo_at(
         if page > 1 {
             write!(url, "&page={page}").expect("writing to a String cannot fail");
         }
-        let response = build_github_request(client, &url)
-            .send()
-            .await
-            .map_err(|error| {
-                format!("github request failed: {}", lpm_http::display_error(&error))
-            })?;
-        if let Some(error) = check_rate_limit(&response) {
-            return Err(error);
-        }
-        if !response.status().is_success() {
-            return Err(format!("github API returned {}", response.status()));
-        }
-        let more = response
-            .headers()
-            .get("link")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("rel=\"next\""));
-        let releases = read_capped_github_json::<Vec<GithubRelease>>(response).await?;
+        let (more, releases) = lpm_http::retry_transient_http_bounded(
+            lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+            || {
+                let url = url.clone();
+                async move {
+                    let response = match build_github_request(client, &url).send().await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let msg = format!(
+                                "github request failed: {}",
+                                lpm_http::display_error(&error)
+                            );
+                            return if lpm_http::is_transient_reqwest_error(&error) {
+                                lpm_http::TransientHttpOutcome::Retry {
+                                    error: msg,
+                                    retry_after: None,
+                                }
+                            } else {
+                                lpm_http::TransientHttpOutcome::Permanent(msg)
+                            };
+                        }
+                    };
+                    if let Some((error, is_permanent)) = check_rate_limit(&response) {
+                        return if is_permanent {
+                            lpm_http::TransientHttpOutcome::Permanent(error)
+                        } else {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error,
+                                retry_after: lpm_http::bounded_retry_after(response.headers()),
+                            }
+                        };
+                    }
+                    if !response.status().is_success() {
+                        let status = response.status();
+                        let headers = response.headers().clone();
+                        let msg = format!("github API returned {status}");
+                        return if lpm_http::is_transient_http_status(status, &headers) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: msg,
+                                retry_after: lpm_http::bounded_retry_after(&headers),
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(msg)
+                        };
+                    }
+                    let more = response
+                        .headers()
+                        .get("link")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.contains("rel=\"next\""));
+                    match read_capped_github_json_outcome::<Vec<GithubRelease>>(response).await {
+                        lpm_http::TransientHttpOutcome::Done(releases) => {
+                            lpm_http::TransientHttpOutcome::Done((more, releases))
+                        }
+                        lpm_http::TransientHttpOutcome::Permanent(error) => {
+                            lpm_http::TransientHttpOutcome::Permanent(error)
+                        }
+                        lpm_http::TransientHttpOutcome::Retry { error, retry_after } => {
+                            lpm_http::TransientHttpOutcome::Retry { error, retry_after }
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
         for release in &releases {
             if release.draft || release.prerelease {
                 continue;
@@ -492,13 +582,27 @@ struct ReleaseAsset {
     digest: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReleaseChecksumError {
+    RateLimited(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for ReleaseChecksumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited(msg) | Self::Unavailable(msg) => f.write_str(msg),
+        }
+    }
+}
+
 pub(crate) async fn release_asset_checksum(
     def: &PluginDef,
     version: &str,
     platform: &str,
     asset_url: &str,
     client: &reqwest::Client,
-) -> Result<String, String> {
+) -> Result<String, ReleaseChecksumError> {
     release_asset_checksum_at(
         def,
         version,
@@ -517,59 +621,146 @@ async fn release_asset_checksum_at(
     asset_url: &str,
     client: &reqwest::Client,
     api_base: &str,
-) -> Result<String, String> {
-    let (owner, repo) = parse_github_owner_repo(def)?;
+) -> Result<String, ReleaseChecksumError> {
+    let (owner, repo) = parse_github_owner_repo(def).map_err(ReleaseChecksumError::Unavailable)?;
     let name = crate::registry::resolve_platform_asset(def, platform)
-        .ok_or("unsupported plugin platform")?;
+        .ok_or_else(|| ReleaseChecksumError::Unavailable("unsupported plugin platform".into()))?;
     if asset_url != def.asset_url(version, name) {
-        return Err("release asset download URL does not match the plugin definition".into());
+        return Err(ReleaseChecksumError::Unavailable(
+            "release asset download URL does not match the plugin definition".into(),
+        ));
     }
     let tag = def.release_tag(version);
-    let mut url = reqwest::Url::parse(api_base).map_err(|error| error.to_string())?;
+    let mut url = reqwest::Url::parse(api_base)
+        .map_err(|error| ReleaseChecksumError::Unavailable(error.to_string()))?;
     url.path_segments_mut()
-        .map_err(|()| "invalid GitHub API base")?
+        .map_err(|()| ReleaseChecksumError::Unavailable("invalid GitHub API base".into()))?
         .pop_if_empty()
         .extend(["repos", &owner, &repo, "releases", "tags", &tag]);
-    let response = build_github_request(client, url.as_str())
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|error| format!("github request failed: {}", lpm_http::display_error(&error)))?;
-    if let Some(error) = check_rate_limit(&response) {
-        return Err(error);
-    }
-    if !response.status().is_success() {
-        return Err(format!("github API returned {}", response.status()));
-    }
-    if response.url().origin() != url.origin() {
-        return Err("release digest response redirected outside the trusted API origin".into());
-    }
-    let release: ReleaseWithAssets = read_capped_github_json(response).await?;
+    let release = lpm_http::retry_transient_http_bounded(
+        lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+        || {
+            let url = url.clone();
+            async move {
+                let response = match build_github_request(client, url.as_str())
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let err = ReleaseChecksumError::Unavailable(format!(
+                            "github request failed: {}",
+                            lpm_http::display_error(&error)
+                        ));
+                        return if lpm_http::is_transient_reqwest_error(&error) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
+                if let Some((error, is_permanent)) = check_rate_limit(&response) {
+                    return if is_permanent {
+                        lpm_http::TransientHttpOutcome::Permanent(
+                            ReleaseChecksumError::RateLimited(error),
+                        )
+                    } else {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: ReleaseChecksumError::RateLimited(error),
+                            retry_after: lpm_http::bounded_retry_after(response.headers()),
+                        }
+                    };
+                }
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let headers = response.headers().clone();
+                    let err =
+                        ReleaseChecksumError::Unavailable(format!("github API returned {status}"));
+                    return if lpm_http::is_transient_http_status(status, &headers) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: lpm_http::bounded_retry_after(&headers),
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+                if response.url().origin() != url.origin() {
+                    return lpm_http::TransientHttpOutcome::Permanent(
+                        ReleaseChecksumError::Unavailable(
+                            "release digest response redirected outside the trusted API origin"
+                                .into(),
+                        ),
+                    );
+                }
+                match read_capped_github_json_outcome::<ReleaseWithAssets>(response).await {
+                    lpm_http::TransientHttpOutcome::Done(release) => {
+                        lpm_http::TransientHttpOutcome::Done(release)
+                    }
+                    lpm_http::TransientHttpOutcome::Permanent(error) => {
+                        lpm_http::TransientHttpOutcome::Permanent(
+                            ReleaseChecksumError::Unavailable(error),
+                        )
+                    }
+                    lpm_http::TransientHttpOutcome::Retry { error, retry_after } => {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: ReleaseChecksumError::Unavailable(error),
+                            retry_after,
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await?;
     if release.draft || release.tag_name != tag {
-        return Err("release metadata does not match the requested published tag".into());
+        return Err(ReleaseChecksumError::Unavailable(
+            "release metadata does not match the requested published tag".into(),
+        ));
     }
     let mut matching = release.assets.iter().filter(|asset| asset.name == name);
-    let asset = matching.next().ok_or("release asset is missing")?;
+    let asset = matching
+        .next()
+        .ok_or_else(|| ReleaseChecksumError::Unavailable("release asset is missing".into()))?;
     if matching.next().is_some() || asset.browser_download_url != asset_url {
-        return Err("release asset identity is ambiguous or mismatched".into());
+        return Err(ReleaseChecksumError::Unavailable(
+            "release asset identity is ambiguous or mismatched".into(),
+        ));
     }
     let digest = asset
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
         .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or("release asset has no valid SHA-256 digest")?;
+        .ok_or_else(|| {
+            ReleaseChecksumError::Unavailable("release asset has no valid SHA-256 digest".into())
+        })?;
     Ok(digest.to_ascii_lowercase())
 }
 
+#[cfg(test)]
 async fn read_capped_github_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> Result<T, String> {
+    match read_capped_github_json_outcome(response).await {
+        lpm_http::TransientHttpOutcome::Done(value) => Ok(value),
+        lpm_http::TransientHttpOutcome::Permanent(error)
+        | lpm_http::TransientHttpOutcome::Retry { error, .. } => Err(error),
+    }
+}
+
+async fn read_capped_github_json_outcome<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> lpm_http::TransientHttpOutcome<T, String> {
     if response
         .content_length()
         .is_some_and(|length| length > GITHUB_API_RESPONSE_CAP_BYTES as u64)
     {
-        return Err(format!(
+        return lpm_http::TransientHttpOutcome::Permanent(format!(
             "github response exceeds {GITHUB_API_RESPONSE_CAP_BYTES} byte limit"
         ));
     }
@@ -579,20 +770,36 @@ async fn read_capped_github_json<T: serde::de::DeserializeOwned>(
         .unwrap_or(0)
         .min(GITHUB_API_RESPONSE_CAP_BYTES);
     let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("failed to read github response: {error}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > GITHUB_API_RESPONSE_CAP_BYTES {
-            return Err(format!(
-                "github response exceeds {GITHUB_API_RESPONSE_CAP_BYTES} byte limit"
-            ));
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > GITHUB_API_RESPONSE_CAP_BYTES {
+                    return lpm_http::TransientHttpOutcome::Permanent(format!(
+                        "github response exceeds {GITHUB_API_RESPONSE_CAP_BYTES} byte limit"
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let msg = format!("failed to read github response: {error}");
+                return if lpm_http::is_transient_reqwest_error(&error) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: msg,
+                        retry_after: None,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(msg)
+                };
+            }
         }
-        body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body)
-        .map_err(|error| format!("failed to parse github response: {error}"))
+    match serde_json::from_slice(&body) {
+        Ok(value) => lpm_http::TransientHttpOutcome::Done(value),
+        Err(error) => lpm_http::TransientHttpOutcome::Permanent(format!(
+            "failed to parse github response: {error}"
+        )),
+    }
 }
 
 /// Parse owner/repo from a plugin's URL template.
@@ -1155,5 +1362,85 @@ mod tests {
         assert_eq!(results[0].as_deref(), Ok("0.84.0"));
         assert!(results[1].is_err());
         assert_eq!(results[2].as_deref(), Ok("1.99.0"));
+    }
+
+    #[tokio::test]
+    async fn release_asset_checksum_returns_structured_rate_limited_error_on_github_403() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let def = crate::registry::get_plugin("oxlint").unwrap();
+        let asset_name = crate::registry::resolve_platform_asset(def, "darwin-arm64").unwrap();
+        let asset_url = def.asset_url("1.97.0", asset_name);
+        let err = release_asset_checksum_at(
+            def,
+            "1.97.0",
+            "darwin-arm64",
+            &asset_url,
+            &github_client().unwrap(),
+            &server.uri(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            ReleaseChecksumError::RateLimited(msg) => {
+                assert!(
+                    msg.contains("GITHUB_TOKEN"),
+                    "expected GITHUB_TOKEN in: {msg}"
+                );
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn release_asset_checksum_retries_temporary_429_before_succeeding() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let def = crate::registry::get_plugin("oxlint").unwrap();
+        let asset_name = crate::registry::resolve_platform_asset(def, "darwin-arm64").unwrap();
+        let asset_url = def.asset_url("1.97.0", asset_name);
+        let expected_sha = "a".repeat(64);
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": def.release_tag("1.97.0"),
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": asset_url,
+                    "digest": format!("sha256:{expected_sha}"),
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let sha = release_asset_checksum_at(
+            def,
+            "1.97.0",
+            "darwin-arm64",
+            &asset_url,
+            &github_client().unwrap(),
+            &server.uri(),
+        )
+        .await
+        .expect("temporary 429 without remaining=0 should retry and succeed");
+        assert_eq!(sha, expected_sha);
     }
 }

@@ -45,7 +45,8 @@ mod locked_integrity;
 mod lockfile;
 pub use lockfile::{
     RootOverrideSnapshots, compile_package_extensions, compute_importer_override_snapshots,
-    compute_root_override_snapshots,
+    compute_root_override_snapshots, is_runtime_checksum_conflict_error,
+    sync_locked_runtimes_in_existing_lockfile,
 };
 mod lockfile_libc;
 mod manifest;
@@ -175,7 +176,9 @@ pub use socket_firewall::SocketMaterialization;
 pub use source_resolution::registry_source_url_for;
 use source_resolution::*;
 use state::*;
-pub use state::{UnrepeatableInstall, dev_dependency_engine_key};
+pub use state::{
+    UnrepeatableInstall, dev_dependency_engine_key, dev_dependency_engine_key_with_workspace_hint,
+};
 use test_support::{
     maybe_test_audit_after_install_should_fail, maybe_test_panic,
     maybe_test_pause_before_local_materialization,
@@ -2360,7 +2363,7 @@ async fn run_install_pipeline(
         crate::install_state::forget_copied_local_folders(project_dir);
     }
     // `--force` probes Node again, so a reinstall can always refresh the version.
-    let node_versions = if force {
+    let mut node_versions = if force {
         crate::engine_check::NodeVersionReuse::refreshing()
     } else {
         crate::engine_check::NodeVersionReuse::recorded(state::observed_node_from_install_state(
@@ -2368,6 +2371,58 @@ async fn run_install_pipeline(
         ))
     };
     let mut refreshed_target_platform = None;
+    let effective_frozen = match frozen_lockfile {
+        FrozenLockfileMode::Always => true,
+        FrozenLockfileMode::Never => false,
+        FrozenLockfileMode::Auto => install_running_in_ci(),
+    };
+    // Rosetta / cross-arch PATH alignment: when the project explicitly pins a
+    // Node version that is not yet installed locally and the ambient PATH Node
+    // runs under a different CPU architecture than the host (for example x64
+    // Node under Rosetta on Apple Silicon), prepare the pinned managed Node up
+    // front so platform-specific optional dependencies match the runtime that
+    // `lpm run` will execute.
+    if !offline
+        && expectations
+            .dedupe_options
+            .as_ref()
+            .is_none_or(|opts| opts.output_mode != InstallOutputMode::CaptureOnly)
+        && lpm_common::platform::detect_libc() != Some("musl")
+        && crate::commands::run::has_explicit_node_runtime_selector(policy_project_dir)
+    {
+        let current_effective =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir);
+        if current_effective.target.cpu != lpm_common::platform::host_npm_cpu() {
+            match crate::commands::run::prepare_node_runtime_for_engine_fallback(
+                policy_project_dir,
+                effective_frozen,
+            )
+            .await
+            {
+                Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
+                    if !bins.is_empty() =>
+                {
+                    lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                    refreshed_target_platform = Some(
+                        lpm_runtime::effective_runtime::detect_effective_runtime_for_project_fresh(
+                            project_dir,
+                        )
+                        .target,
+                    );
+                    node_versions = crate::engine_check::NodeVersionReuse::refreshing();
+                }
+                Ok(_) => {}
+                Err(runtime_err) if should_propagate_cross_arch_runtime_error(&runtime_err) => {
+                    return Err(runtime_err);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "could not prepare pinned Node for cross-arch PATH alignment: {error}"
+                    );
+                }
+            }
+        }
+    }
     let dependency_engine_policy = Arc::new(
         match crate::engine_check::prepare_dependency_policy_in_context(
             project_dir,
@@ -2388,11 +2443,6 @@ async fn run_install_pipeline(
                         policy_project_dir,
                     ) =>
             {
-                let effective_frozen = match frozen_lockfile {
-                    FrozenLockfileMode::Always => true,
-                    FrozenLockfileMode::Never => false,
-                    FrozenLockfileMode::Auto => install_running_in_ci(),
-                };
                 match crate::commands::run::prepare_node_runtime_for_engine_fallback(
                     policy_project_dir,
                     effective_frozen,
@@ -2418,7 +2468,7 @@ async fn run_install_pipeline(
                         )?
                     }
                     Ok(_) => return Err(err),
-                    Err(runtime_err @ (LpmError::Lockfile(_) | LpmError::InstallPolicy(_))) => {
+                    Err(runtime_err) if should_propagate_cross_arch_runtime_error(&runtime_err) => {
                         return Err(runtime_err);
                     }
                     Err(runtime_err) if lpm_common::platform::detect_libc() == Some("musl") => {
@@ -6472,6 +6522,13 @@ fn collect_own_required_registry_peers(
     out
 }
 
+fn should_propagate_cross_arch_runtime_error(error: &LpmError) -> bool {
+    matches!(
+        error,
+        LpmError::Lockfile(_) | LpmError::InstallPolicy(_) | LpmError::IntegrityMismatch { .. }
+    ) || lpm_runtime::download::is_locked_checksum_or_sidecar_error(error)
+}
+
 #[cfg(test)]
 mod lowest_direct_range_warning_tests {
     use super::is_unbounded_lowest_direct_range;
@@ -6548,5 +6605,33 @@ mod lowest_direct_range_warning_tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn cross_arch_runtime_alignment_propagates_security_and_integrity_errors() {
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Runtime(
+                ".nvmrc requires Node 22: failed to install Node.js 22.14.0: integrity mismatch: expected aaa, got bbb"
+                    .to_string(),
+            )
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Runtime(
+                "lpm.lock pins node@22.14.0 with checksums, but checksum mismatch".to_string(),
+            )
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::IntegrityMismatch {
+                subject: None,
+                expected: "a".to_string(),
+                actual: "b".to_string(),
+            }
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Lockfile("corrupt lockfile".to_string())
+        ));
+        assert!(!super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Network("temporary offline failure".to_string())
+        ));
     }
 }

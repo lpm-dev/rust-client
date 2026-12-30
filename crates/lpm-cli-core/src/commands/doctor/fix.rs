@@ -342,9 +342,15 @@ async fn install_bun(context: &mut RuntimeInstallContext, spec: &str) -> Result<
     lpm_runtime::bun::validate_version_spec(spec)?;
     let client = context.http_client()?;
     let platform = context.platform()?;
-    let releases = lpm_runtime::bun::fetch_releases(&client).await?;
-    let release = lpm_runtime::bun::resolve_version(&releases, spec)?
-        .ok_or_else(|| LpmError::NotFound(format!("no Bun release found matching '{spec}'")))?;
+    let release = if let Some(direct) =
+        lpm_runtime::bun::cached_or_exact_release_for_spec(spec, &platform)?
+    {
+        direct
+    } else {
+        let releases = lpm_runtime::bun::fetch_releases(&client).await?;
+        lpm_runtime::bun::resolve_version(&releases, spec)?
+            .ok_or_else(|| LpmError::NotFound(format!("no Bun release found matching '{spec}'")))?
+    };
     let asset = release.asset_for_platform(&platform).ok_or_else(|| {
         LpmError::Runtime(format!(
             "no Bun asset found for platform {platform} in {}",

@@ -23,9 +23,11 @@ pub fn is_up_to_date(
     else {
         return Ok(false);
     };
-    if cached_engine.key != "none"
-        && cached_engine.key != "0:disabled"
-        && crate::engine_check::constrained_freshness_key_version(cached_engine.key).is_none()
+    let (cached_engine_base_key, cached_engine_abi) =
+        super::state::split_member_runtime_abi_from_engine_key(cached_engine.key);
+    if cached_engine_base_key != "none"
+        && cached_engine_base_key != "0:disabled"
+        && crate::engine_check::constrained_freshness_key_version(cached_engine_base_key).is_none()
     {
         return Ok(false);
     }
@@ -416,10 +418,8 @@ pub fn is_up_to_date(
             json_output,
             crate::engine_check::NodeVersionReuse::recorded(cached_engine.observed_node()),
         )?;
-    if cached_engine.key != "none"
-        && !cached_engine
-            .key
-            .starts_with(engine_policy.freshness_prefix())
+    if cached_engine_base_key != "none"
+        && !cached_engine_base_key.starts_with(engine_policy.freshness_prefix())
     {
         return Ok(false);
     }
@@ -434,11 +434,19 @@ pub fn is_up_to_date(
                 .content,
         ),
     };
+    let current_engine_key = if cached_engine_abi.is_some()
+        || package.workspaces.is_some()
+        || project_dir.join("pnpm-workspace.yaml").exists()
+    {
+        super::state::fold_member_runtime_abi_into_engine_key(project_dir, current_engine_key)
+    } else {
+        current_engine_key
+    };
     if current_engine_key != cached_engine.key {
         return Ok(false);
     }
     let mut node_fp_refreshed = false;
-    if !matches!(cached_engine.key, "none" | "0:disabled") {
+    if !matches!(cached_engine_base_key, "none" | "0:disabled") {
         let runtime_fingerprint = engine_policy.resolved_node_runtime_fingerprint();
         if runtime_fingerprint != cached_engine.runtime_fingerprint
             && let Ok(Some(_install_lock)) = lpm_common::try_acquire_exclusive_lock(
@@ -545,6 +553,14 @@ pub fn is_up_to_date(
             lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit_from(project_dir);
             lpm_cli_approval::project_state_ignore::keep_state_ignored_at_exit();
         }
+    }
+    let allow_lockfile_sync = !frozen && !super::install_running_in_ci();
+    if allow_lockfile_sync
+        && let Err(err) =
+            super::lockfile::sync_locked_runtimes_in_existing_lockfile(project_dir, true)
+        && super::lockfile::is_runtime_checksum_conflict_error(&err)
+    {
+        return Err(err);
     }
     crate::install_state::cleanup_stale_self_link_on_up_to_date(project_dir, &package);
     suppression_warnings.flush(json_output);
@@ -784,7 +800,7 @@ const WORKSPACE_SYNC_NOOP_FILENAME: &str = "workspace-sync-noop.json";
 use lpm_runner::lpm_json::WORKSPACE_SYNC_NOOP_SCHEMA;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     size: u64,
     mtime_sec: i64,
     mtime_nsec: u32,
@@ -1130,6 +1146,12 @@ pub struct WorkspaceSyncNoopTarget {
     lpm_toml_stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pnpm_yaml_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lpm_json_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nvmrc_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_version_stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     manifest_name_absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1385,8 @@ struct WorkspaceSyncNoopState {
     no_engine_strict: bool,
     has_node_engines: bool,
     dependency_engine_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_runtime_abi_fingerprint: Option<String>,
     lockfile_stamp: FileStamp,
     pnpm_workspace_yaml: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1936,6 +1960,22 @@ fn check_workspace_fresh_fast_inner(
             let pkg_stamp = FileStamp::from_path(&dir_buf)?;
             dir_buf.pop();
 
+            dir_buf.push("lpm.json");
+            let lpm_json_stamp = FileStamp::from_optional_path(&dir_buf)?;
+            dir_buf.pop();
+            dir_buf.push(".nvmrc");
+            let nvmrc_stamp = FileStamp::from_optional_path(&dir_buf)?;
+            dir_buf.pop();
+            dir_buf.push(".node-version");
+            let node_version_stamp = FileStamp::from_optional_path(&dir_buf)?;
+            dir_buf.pop();
+            if lpm_json_stamp != target.lpm_json_stamp
+                || nvmrc_stamp != target.nvmrc_stamp
+                || node_version_stamp != target.node_version_stamp
+            {
+                return None;
+            }
+
             if target.rel_path != "." {
                 dir_buf.push("lpm.toml");
                 let lpm_toml_stamp = FileStamp::from_optional_path(&dir_buf)?;
@@ -1996,6 +2036,29 @@ fn check_workspace_fresh_fast_inner(
     }
     if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
         return WorkspaceFastFreshness::Stale;
+    }
+    // Uniform workspaces with unchanged `package.json` / `lpm.json` / `.nvmrc`
+    // / `.node-version` stamps stay uniform without re-reading every member's
+    // manifests. Recompute only when heterogeneity was recorded or a manifest
+    // changed (e.g. a `devEngines.runtime` edit), using `state.targets` directly
+    // so the fast lane never runs an unscoped workspace discovery walk.
+    if state.member_runtime_abi_fingerprint.is_some()
+        || !changed_targets.is_empty()
+        || super::linking::any_member_abi_override_env_is_set()
+    {
+        let member_dirs: Vec<std::path::PathBuf> = state
+            .targets
+            .iter()
+            .filter(|t| t.rel_path != ".")
+            .map(|t| workspace_root.join(&t.rel_path))
+            .collect();
+        if super::linking::workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            workspace_root,
+            &member_dirs,
+        ) != state.member_runtime_abi_fingerprint
+        {
+            return WorkspaceFastFreshness::Stale;
+        }
     }
 
     let Ok(env_resolution_mode) = crate::resolution_mode_config::read_resolution_mode_env() else {
@@ -2256,6 +2319,58 @@ pub fn restamp_workspace_sync_noop(workspace_root: &Path, verified: &VerifiedWor
             lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
         );
     }
+}
+
+pub(super) fn lockfile_stamp_for_path(path: &Path) -> Option<FileStamp> {
+    FileStamp::from_path(path)
+}
+
+/// Update the recorded `lockfile_stamp` in `.lpm/workspace-sync-noop.json`
+/// after a metadata-only `[runtimes]` rewrite of the workspace `lpm.lock`
+/// (caller must already hold the workspace install lock). Returns the member
+/// directories listed in the state file so callers can refresh matching
+/// `.lpm/install-hash` files as well.
+pub(super) fn refresh_workspace_sync_noop_lockfile_stamp(
+    workspace_root: &Path,
+    pre_lock_stamp: Option<FileStamp>,
+    post_lock_stamp: Option<FileStamp>,
+) -> Vec<std::path::PathBuf> {
+    let state_path = workspace_sync_noop_state_path(workspace_root);
+    let Ok(raw_state) =
+        lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(mut state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
+        remove_workspace_sync_noop_state(workspace_root);
+        return Vec::new();
+    };
+    let target_dirs: Vec<std::path::PathBuf> = state
+        .targets
+        .iter()
+        .map(|target| {
+            if target.rel_path == "." {
+                workspace_root.to_path_buf()
+            } else {
+                workspace_root.join(&target.rel_path)
+            }
+        })
+        .collect();
+    if let (Some(pre), Some(post)) = (pre_lock_stamp, post_lock_stamp)
+        && state.lockfile_stamp == pre
+    {
+        state.lockfile_stamp = post;
+        if let Ok(bytes) = serde_json::to_vec(&state) {
+            let _ = lpm_common::write_file_atomic_with_options(
+                &state_path,
+                &bytes,
+                lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+            );
+        }
+    } else {
+        remove_workspace_sync_noop_state(workspace_root);
+    }
+    target_dirs
 }
 
 pub(crate) fn remove_workspace_sync_noop_state(workspace_root: &Path) {
@@ -2915,6 +3030,14 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                         })?;
                 (lpm_toml, pnpm_yaml)
             };
+            let lpm_json_stamp = FileStamp::from_optional_path(&input.path.join("lpm.json"))
+                .ok_or_else(|| format!("lpm.json stamp error in {}", input.path.display()))?;
+            let nvmrc_stamp = FileStamp::from_optional_path(&input.path.join(".nvmrc"))
+                .ok_or_else(|| format!(".nvmrc stamp error in {}", input.path.display()))?;
+            let node_version_stamp = FileStamp::from_optional_path(
+                &input.path.join(".node-version"),
+            )
+            .ok_or_else(|| format!(".node-version stamp error in {}", input.path.display()))?;
             if !is_root && lpm_toml_stamp.is_some() {
                 lpm_cli_config::project_config::validate_project_toml_dir(input.path)
                     .map_err(|e| format!("invalid lpm.toml in {}: {e}", input.path.display()))?;
@@ -3023,6 +3146,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .map(str::to_string),
                 lpm_toml_stamp,
                 pnpm_yaml_stamp,
+                lpm_json_stamp,
+                nvmrc_stamp,
+                node_version_stamp,
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
                 local_virtual_store_id,
                 linker: target_linker.as_str().to_string(),
@@ -3093,6 +3219,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             no_engine_strict: options.no_engine_strict,
             has_node_engines,
             dependency_engine_key,
+            member_runtime_abi_fingerprint:
+                super::linking::workspace_heterogeneous_runtime_abi_fingerprint(root),
             lockfile_stamp,
             pnpm_workspace_yaml,
             yarnrc_yml,
@@ -3426,6 +3554,24 @@ pub fn try_workspace_up_to_date(
             {
                 return Ok(None);
             }
+        }
+        let Some(lpm_json_stamp) = FileStamp::from_optional_path(&target_dir.join("lpm.json"))
+        else {
+            return Ok(None);
+        };
+        let Some(nvmrc_stamp) = FileStamp::from_optional_path(&target_dir.join(".nvmrc")) else {
+            return Ok(None);
+        };
+        let Some(node_version_stamp) =
+            FileStamp::from_optional_path(&target_dir.join(".node-version"))
+        else {
+            return Ok(None);
+        };
+        if lpm_json_stamp != target.lpm_json_stamp
+            || nvmrc_stamp != target.nvmrc_stamp
+            || node_version_stamp != target.node_version_stamp
+        {
+            return Ok(None);
         }
         if target.rel_path != "." {
             let Some(lpm_toml_stamp) = FileStamp::from_optional_path(&target_dir.join("lpm.toml"))
@@ -3792,6 +3938,23 @@ pub fn try_workspace_up_to_date(
     if current_engine_key != state.dependency_engine_key {
         return Ok(None);
     }
+    if state.member_runtime_abi_fingerprint.is_some()
+        || super::linking::any_member_abi_override_env_is_set()
+    {
+        let member_dirs: Vec<std::path::PathBuf> = state
+            .targets
+            .iter()
+            .filter(|t| t.rel_path != ".")
+            .map(|t| workspace_root.join(&t.rel_path))
+            .collect();
+        if super::linking::workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            workspace_root,
+            &member_dirs,
+        ) != state.member_runtime_abi_fingerprint
+        {
+            return Ok(None);
+        }
+    }
 
     if root_lifecycle.has_scripts() {
         let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(
@@ -3897,6 +4060,14 @@ pub fn try_workspace_up_to_date(
                 );
             }
         }
+    }
+    let allow_lockfile_sync = !frozen && !super::install_running_in_ci();
+    if allow_lockfile_sync
+        && let Err(err) =
+            super::lockfile::sync_locked_runtimes_in_existing_lockfile(workspace_root, true)
+        && super::lockfile::is_runtime_checksum_conflict_error(&err)
+    {
+        return Err(err);
     }
     Ok(Some(WorkspaceSyncNoopHit {
         targets: state.targets,
@@ -6606,6 +6777,7 @@ mod tests {
                 no_engine_strict: false,
                 has_node_engines: false,
                 dependency_engine_key: "none".to_string(),
+                member_runtime_abi_fingerprint: None,
                 lockfile_stamp: stamp,
                 pnpm_workspace_yaml: None,
                 yarnrc_yml: None,
@@ -6626,6 +6798,9 @@ mod tests {
                         resolution_mode: None,
                         lpm_toml_stamp: None,
                         pnpm_yaml_stamp: None,
+                        lpm_json_stamp: None,
+                        nvmrc_stamp: None,
+                        node_version_stamp: None,
                         manifest_name_absent: false,
                         local_virtual_store_id: None,
                         linker: "linked".to_string(),
@@ -6651,6 +6826,9 @@ mod tests {
                         resolution_mode: None,
                         lpm_toml_stamp: None,
                         pnpm_yaml_stamp: None,
+                        lpm_json_stamp: None,
+                        nvmrc_stamp: None,
+                        node_version_stamp: None,
                         manifest_name_absent: false,
                         local_virtual_store_id: None,
                         linker: member_linker.to_string(),
@@ -6757,6 +6935,7 @@ mod tests {
             no_engine_strict: false,
             has_node_engines: false,
             dependency_engine_key: "none".to_string(),
+            member_runtime_abi_fingerprint: None,
             lockfile_stamp: stamp,
             pnpm_workspace_yaml: None,
             yarnrc_yml: None,
@@ -6776,6 +6955,9 @@ mod tests {
                 resolution_mode: None,
                 lpm_toml_stamp: None,
                 pnpm_yaml_stamp: None,
+                lpm_json_stamp: None,
+                nvmrc_stamp: None,
+                node_version_stamp: None,
                 manifest_name_absent: false,
                 local_virtual_store_id: None,
                 linker: "linked".to_string(),

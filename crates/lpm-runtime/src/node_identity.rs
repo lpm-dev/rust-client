@@ -570,8 +570,14 @@ fn classify_runtime_binary(
         return RuntimeBinaryMatch::NotBinary;
     };
     // Version managers hard-link one shim binary under several tool names,
-    // as mise does on Windows in its `hardlink` shim mode.
-    if !lpm_common::link_count(&file).is_ok_and(|links| links == 1) {
+    // as mise does on Windows in its `hardlink` shim mode. Accept hard links
+    // only when every link to this file is a known sibling alias of the same
+    // runtime inside the same directory (e.g. `npm i -g bun` hard-linking
+    // `bun` / `bun.exe` with `bunx` / `bunx.exe`).
+    let Ok(links) = lpm_common::link_count(&file) else {
+        return RuntimeBinaryMatch::NotBinary;
+    };
+    if links != 1 && !all_hard_links_are_known_runtime_aliases(canonical, &file, links, runtime) {
         return RuntimeBinaryMatch::NotBinary;
     }
     if metadata.len() >= MIN_NODE_BINARY_BYTES {
@@ -589,6 +595,64 @@ fn classify_runtime_binary(
         return RuntimeBinaryMatch::DynamicLibnode(resolved);
     }
     RuntimeBinaryMatch::NotBinary
+}
+
+/// Accept a hard-linked runtime binary only when every hard link to the
+/// underlying inode is a known sibling alias of the same runtime inside the
+/// same directory (for example, `npm i -g bun` hard-linking `bun`/`bun.exe`
+/// and `bunx`/`bunx.exe`). Any link outside the directory or under an
+/// unrelated tool name (such as a multi-tool version-manager shim) causes the
+/// count check to fail closed.
+fn all_hard_links_are_known_runtime_aliases(
+    canonical: &Path,
+    file: &std::fs::File,
+    links: u64,
+    runtime: RuntimeKind,
+) -> bool {
+    if links <= 1 {
+        return links == 1;
+    }
+    let allowed_aliases: &[&str] = match runtime {
+        RuntimeKind::Bun => &["bun", "bun.exe", "bunx", "bunx.exe"],
+        RuntimeKind::Node => return false,
+    };
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let mut matched: u64 = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_known_alias = if cfg!(windows) {
+            allowed_aliases
+                .iter()
+                .any(|alias| name_str.eq_ignore_ascii_case(alias))
+        } else {
+            allowed_aliases.contains(&name_str)
+        };
+        if !is_known_alias {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+            continue;
+        }
+        let Ok(candidate) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if lpm_common::is_same_open_file(file, &candidate).unwrap_or(false) {
+            matched = matched.saturating_add(1);
+        }
+    }
+    matched == links
 }
 
 /// Loader variables that can preempt or alter `libnode` resolution even when
@@ -3419,6 +3483,49 @@ mod tests {
         assert!(
             resolved.is_none(),
             "musl loader must fail closed instead of falling back to defaults when path file read fails"
+        );
+    }
+
+    #[test]
+    fn hardlinked_bun_and_bunx_in_same_directory_are_accepted_as_bun_runtime_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bun_path = dir.path().join("bun.exe");
+        let bunx_path = dir.path().join("bunx.exe");
+
+        // Write a minimal native-header binary meeting MIN_NODE_BINARY_BYTES.
+        let mut content = vec![0u8; MIN_NODE_BINARY_BYTES as usize + 64];
+        #[cfg(target_os = "macos")]
+        {
+            content[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            content[..4].copy_from_slice(b"\x7fELF");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            content[..2].copy_from_slice(b"MZ");
+            let pe_off: u32 = 0x40;
+            content[0x3c..0x40].copy_from_slice(&pe_off.to_le_bytes());
+            content[0x40..0x44].copy_from_slice(b"PE\0\0");
+        }
+        std::fs::write(&bun_path, &content).unwrap();
+        std::fs::hard_link(&bun_path, &bunx_path).unwrap();
+
+        let canonical = bun_path.canonicalize().unwrap();
+        let meta = std::fs::metadata(&canonical).unwrap();
+        assert!(
+            is_runtime_binary(&canonical, &meta, RuntimeKind::Bun),
+            "bun.exe hard-linked only to bunx.exe in the same directory must be accepted"
+        );
+
+        // Adding a third unrelated hard link must reject it as a shared shim.
+        let unrelated = dir.path().join("mise-shim");
+        std::fs::hard_link(&bun_path, &unrelated).unwrap();
+        let meta3 = std::fs::metadata(&canonical).unwrap();
+        assert!(
+            !is_runtime_binary(&canonical, &meta3, RuntimeKind::Bun),
+            "bun.exe with an extra unrelated hard link must be rejected"
         );
     }
 }

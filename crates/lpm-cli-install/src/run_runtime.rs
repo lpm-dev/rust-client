@@ -717,6 +717,8 @@ fn finalize_rebuild_runtime_statuses(
                 )));
             }
             lpm_runtime::RuntimeStatus::NotInstalled { .. }
+            | lpm_runtime::RuntimeStatus::UnsupportedPlatform { .. }
+            | lpm_runtime::RuntimeStatus::InvalidSpec { .. }
             | lpm_runtime::RuntimeStatus::Failed {
                 is_security_error: false,
                 ..
@@ -895,7 +897,8 @@ pub fn try_prepare_runtime_sync_with_context(
     {
         return Ok(None);
     }
-    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
+    let (hint, _) =
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?;
     validate_runtime_with_constraints_and_caches_with_override_and_context(
         project_dir,
         &hint,
@@ -975,7 +978,8 @@ pub fn try_prepare_root_lifecycle_runtime_sync(
     {
         return Ok(None);
     }
-    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
+    let (hint, _) =
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?;
     if dev_engine_constraints_require_probe(&constraints) {
         validate_runtime_with_constraints_and_caches_with_override(
             project_dir,
@@ -1049,6 +1053,7 @@ pub fn prepare_root_lifecycle_runtime_sync(
             Vec::new()
         };
         let (mut hint, skipped) = finalize_runtime_statuses_with_warn_fallback_inner(
+            project_dir,
             statuses,
             dev_engine_constraints_warn_only(&constraints),
         )?;
@@ -1080,8 +1085,11 @@ pub fn prepare_root_lifecycle_runtime_sync(
                                 .into(),
                         )
                     })?;
-                let (inherited_hint, _) =
-                    finalize_runtime_statuses_with_warn_fallback_inner(inherited_statuses, false)?;
+                let (inherited_hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(
+                    project_dir,
+                    inherited_statuses,
+                    false,
+                )?;
                 hint = hint.inherit_unselected_from(&inherited_hint, &surviving_runtimes);
             }
         }
@@ -1771,14 +1779,14 @@ async fn ensure_detected_runtimes_inner(
     let (mut hint, skipped) = if let Some(statuses) =
         lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &warm_options)
     {
-        finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?
     } else {
         let options = lpm_runtime::RuntimeEnsureOptions {
             allow_auto_download: load_allow_auto_download()?,
             locked_runtimes: warm_options.locked_runtimes.clone(),
         };
         let statuses = lpm_runtime::ensure_detected_runtimes_with_options(detected, &options).await;
-        finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?
     };
     surviving_runtimes.retain(|rt| !skipped.contains(rt));
     // On direct member runs where a warn-only `devEngines.runtime` download
@@ -1815,15 +1823,67 @@ async fn ensure_detected_runtimes_inner(
                 lpm_runtime::ensure_detected_runtimes_with_options(fallback_selectors, &options)
                     .await
             };
-            let (inherited_hint, _) =
-                finalize_runtime_statuses_with_warn_fallback_inner(inherited_statuses, false)?;
+            let (inherited_hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(
+                project_dir,
+                inherited_statuses,
+                false,
+            )?;
             hint = hint.inherit_unselected_from(&inherited_hint, &surviving_runtimes);
         }
     }
     Ok((hint, surviving_runtimes))
 }
 
+fn install_hash_platform_matches_host(
+    recorded_platform: &str,
+    host_os: &str,
+    host_cpu: &str,
+) -> bool {
+    let slash_prefix = format!("{host_os}/{host_cpu}");
+    if recorded_platform == slash_prefix
+        || recorded_platform
+            .strip_prefix(&slash_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    let dash_prefix = format!("{host_os}-{host_cpu}");
+    recorded_platform == dash_prefix
+        || recorded_platform
+            .strip_prefix(&dash_prefix)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn warn_if_installed_node_platform_differs_from_install_hash(project_dir: &Path, version: &str) {
+    let Ok(cached_state) = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    let Some(recorded_platform) = cached_state
+        .lines()
+        .find_map(|line| line.strip_prefix("p:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let host_os = lpm_common::platform::host_npm_os();
+    let host_cpu = lpm_common::platform::host_npm_cpu();
+    if !install_hash_platform_matches_host(recorded_platform, host_os, host_cpu) {
+        install_ui::warn_line(crate::install_ui::terminal_line!(
+            "Auto-installed Node {} targets {}/{}, but node_modules was installed for {}. Run `lpm install` to reinstall platform-specific dependencies.",
+            version,
+            host_os,
+            host_cpu,
+            recorded_platform,
+        ));
+    }
+}
+
 fn finalize_runtime_statuses_with_warn_fallback_inner(
+    project_dir: &Path,
     statuses: Vec<lpm_runtime::RuntimeStatus>,
     dev_engines_warn_only: bool,
 ) -> Result<(ManagedRuntimeHint, Vec<lpm_runtime::detect::RuntimeKind>), LpmError> {
@@ -1861,6 +1921,10 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
             } => {
                 if runtime == lpm_runtime::detect::RuntimeKind::Node {
                     lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                    warn_if_installed_node_platform_differs_from_install_hash(
+                        project_dir,
+                        &version,
+                    );
                 }
                 install_ui::done_line(crate::install_ui::terminal_line!(
                     "Auto-installed {} {} (from {})",
@@ -1890,6 +1954,36 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
                     "    {} {}",
                     install_ui::dim("Run:"),
                     install_ui::yellow(&format!("lpm use {}@{spec}", runtime.as_str())),
+                ));
+            }
+            lpm_runtime::RuntimeStatus::UnsupportedPlatform {
+                runtime,
+                spec,
+                source,
+                reason,
+            } => {
+                install_ui::warn_line(crate::install_ui::terminal_line!(
+                    "{} requires {} {}, but managed downloads are unavailable on this platform ({}). Using the first {} on script PATH.",
+                    source,
+                    runtime_display_name(runtime.as_str()),
+                    install_ui::yellow(&spec),
+                    reason,
+                    runtime_display_name(runtime.as_str()),
+                ));
+            }
+            lpm_runtime::RuntimeStatus::InvalidSpec {
+                runtime,
+                spec,
+                source,
+                reason,
+            } => {
+                install_ui::warn_line(crate::install_ui::terminal_line!(
+                    "{} specifies {} {} ({}). Using the first {} on script PATH.",
+                    source,
+                    runtime_display_name(runtime.as_str()),
+                    install_ui::yellow(&spec),
+                    reason,
+                    runtime_display_name(runtime.as_str()),
                 ));
             }
             lpm_runtime::RuntimeStatus::Failed {
@@ -2243,5 +2337,29 @@ mod tests {
             locked.is_empty(),
             "authoritative empty member lockfile must not fall back to parent workspace lockfile: {locked:?}"
         );
+    }
+
+    #[test]
+    fn install_hash_platform_matches_host_distinguishes_rosetta_x64_from_arm64() {
+        assert!(install_hash_platform_matches_host(
+            "darwin/arm64/none",
+            "darwin",
+            "arm64"
+        ));
+        assert!(install_hash_platform_matches_host(
+            "linux/x64/glibc",
+            "linux",
+            "x64"
+        ));
+        assert!(!install_hash_platform_matches_host(
+            "darwin/x64/none",
+            "darwin",
+            "arm64"
+        ));
+        assert!(!install_hash_platform_matches_host(
+            "linux/arm64/musl",
+            "linux",
+            "x64"
+        ));
     }
 }

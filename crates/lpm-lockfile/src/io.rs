@@ -141,25 +141,28 @@ impl Lockfile {
         })
     }
 
-    /// Read only the locked `[runtimes]` pins for `project_dir` without parsing
-    /// `[packages]` or reading unrelated ancestor lockfiles.
-    pub fn read_project_runtimes(
+    /// Read only the locked `[runtimes]` pins for `project_dir` along with the
+    /// exact owning lockfile path on disk, without parsing `[packages]` or
+    /// reading unrelated ancestor lockfiles.
+    pub fn read_project_runtimes_with_path(
         project_dir: &Path,
-    ) -> Result<crate::LockfileRuntimes, LockfileError> {
+    ) -> Result<(PathBuf, crate::LockfileRuntimes), LockfileError> {
         let project_root = project_view_root(project_dir);
         let local_lock = project_root.join(LOCKFILE_NAME);
-        let content = if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_root)
+        let (path, content) = if let Ok(Some(ws_root)) =
+            lpm_workspace::find_workspace_root(project_root)
             && ws_root.join(LOCKFILE_NAME).is_file()
         {
+            let ws_path = ws_root.join(LOCKFILE_NAME);
             if lpm_workspace::is_same_directory(&ws_root, project_root) {
-                read_authoritative_toml(&ws_root.join(LOCKFILE_NAME))?
+                let ws_content = read_authoritative_toml(&ws_path)?;
+                (ws_path, ws_content)
             } else {
-                let ws_path = ws_root.join(LOCKFILE_NAME);
                 let ws_content = read_authoritative_toml(&ws_path)?;
                 if !local_lock.is_file() {
                     // Member has no local lockfile, so inherit workspace-level `[runtimes]`
                     // directly without scanning `[importers]`.
-                    ws_content
+                    (ws_path, ws_content)
                 } else {
                     let relative = project_root.strip_prefix(&ws_root).ok();
                     let importer = relative.and_then(importer_path);
@@ -258,21 +261,32 @@ impl Lockfile {
                         false
                     };
                     if ws_declares_importer {
-                        ws_content
+                        (ws_path, ws_content)
                     } else {
-                        read_authoritative_toml(&local_lock)?
+                        let local_content = read_authoritative_toml(&local_lock)?;
+                        (local_lock, local_content)
                     }
                 }
             }
         } else if local_lock.is_file() {
-            read_authoritative_toml(&local_lock)?
+            let local_content = read_authoritative_toml(&local_lock)?;
+            (local_lock, local_content)
         } else {
             return Err(LockfileError::NotFound(format!(
                 "no {LOCKFILE_NAME} found for {}",
                 project_root.display()
             )));
         };
-        extract_runtimes_from_lockfile_content(&content)
+        let runtimes = extract_runtimes_from_lockfile_content(&content)?;
+        Ok((path, runtimes))
+    }
+
+    /// Read only the locked `[runtimes]` pins for `project_dir` without parsing
+    /// `[packages]` or reading unrelated ancestor lockfiles.
+    pub fn read_project_runtimes(
+        project_dir: &Path,
+    ) -> Result<crate::LockfileRuntimes, LockfileError> {
+        Self::read_project_runtimes_with_path(project_dir).map(|(_, runtimes)| runtimes)
     }
 
     /// Read only the target project's lockfile view along with its owning
@@ -317,10 +331,12 @@ impl Lockfile {
             .project_importer_metadata(&selected.importer)
     }
 
-    /// Read the complete owning lockfile, including all workspace importers.
-    /// A lockfile-only directory takes precedence over an unrelated ancestor
-    /// manifest; an ancestor union that records this project remains authoritative.
-    pub fn read_full_for_project(project_dir: &Path) -> Result<Self, LockfileError> {
+    /// Read the complete owning lockfile along with the exact path on disk it
+    /// was loaded from, so callers that rewrite it always write back to the
+    /// exact file that was read.
+    pub fn read_full_for_project_with_path(
+        project_dir: &Path,
+    ) -> Result<(PathBuf, Self), LockfileError> {
         let project_root = project_dir
             .ancestors()
             .find(|ancestor| {
@@ -328,7 +344,14 @@ impl Lockfile {
             })
             .unwrap_or(project_dir);
         read_project_document_shared(project_root)
-            .map(|selected| Arc::unwrap_or_clone(selected.lockfile.0))
+            .map(|selected| (selected.path, Arc::unwrap_or_clone(selected.lockfile.0)))
+    }
+
+    /// Read the complete owning lockfile, including all workspace importers.
+    /// A lockfile-only directory takes precedence over an unrelated ancestor
+    /// manifest; an ancestor union that records this project remains authoritative.
+    pub fn read_full_for_project(project_dir: &Path) -> Result<Self, LockfileError> {
+        Self::read_full_for_project_with_path(project_dir).map(|(_, lockfile)| lockfile)
     }
 
     /// Atomically write a standalone project view back to its owning

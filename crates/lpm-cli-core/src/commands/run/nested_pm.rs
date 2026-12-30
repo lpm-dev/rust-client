@@ -2068,6 +2068,24 @@ pub(crate) fn run_local_tool(
         no_env_check,
         bin_hint,
     )?;
+    if crate::commands::tool_runtime::executable_requires_node_runtime(Path::new(
+        command.get_program(),
+    )) {
+        let effective_path = command
+            .get_envs()
+            .find_map(|(k, v)| {
+                k.eq_ignore_ascii_case("PATH")
+                    .then(|| v.map(|val| val.to_string_lossy().into_owned()))
+                    .flatten()
+            })
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        crate::commands::tool_runtime::ensure_node_available_on_path(
+            &effective_path,
+            None,
+            &format!("lpm exec {command_name}"),
+        )?;
+    }
     let compat_project =
         tool_command_needs_ephemeral_npm_lock(command_name, extra_args).then_some(project_dir);
     let tool = ToolRun::attach_in_project(&mut command, compat_project);

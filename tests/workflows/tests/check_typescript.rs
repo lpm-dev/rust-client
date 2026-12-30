@@ -1316,3 +1316,56 @@ exit 0
         "expected clear TS < 5.6 error, got:\n{old_stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn check_and_exec_without_node_on_path_report_actionable_runtime_error() {
+    let project = TempProject::empty(
+        r#"{"name": "no-node-check", "version": "1.0.0", "devDependencies": {"typescript": "^5"}}"#,
+    );
+    project.write_file("tsconfig.json", r#"{"compilerOptions": {}}"#);
+    make_local_tool(
+        &project,
+        "",
+        "tsc",
+        "#!/usr/bin/env node\nconsole.log('ok')\n",
+    );
+
+    let empty_path = tempfile::tempdir().unwrap();
+    let check_json = lpm(&project)
+        .env("PATH", empty_path.path())
+        .args(["check", "--json"])
+        .output()
+        .expect("run lpm check --json without node");
+    assert!(!check_json.status.success());
+    let envelope = parse_json_output(&check_json.stdout);
+    assert_eq!(envelope["success"], false, "{envelope}");
+    assert_eq!(envelope["error_code"], "runtime", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lpm use node@22"),
+        "expected lpm use node@22 hint in JSON error: {envelope}"
+    );
+    insta::assert_json_snapshot!(envelope, @r#"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "runtime error: `node` is required to run lpm check (tsc), but no Node.js binary was found on PATH. Install Node via `lpm use node@22` or ensure `node` is on PATH.",
+      "error_code": "runtime"
+    }
+    "#);
+
+    let exec_out = lpm(&project)
+        .env("PATH", empty_path.path())
+        .args(["exec", "tsc"])
+        .output()
+        .expect("run lpm exec tsc without node");
+    assert!(!exec_out.status.success());
+    let exec_stderr = String::from_utf8_lossy(&exec_out.stderr);
+    assert!(
+        exec_stderr.contains("lpm use node@22"),
+        "lpm exec without node must report actionable hint, got:\n{exec_stderr}"
+    );
+}

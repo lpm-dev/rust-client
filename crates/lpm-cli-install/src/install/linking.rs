@@ -350,6 +350,446 @@ impl<'a> ProjectScopes<'a> {
     }
 }
 
+struct WorkspaceRuntimeAbiMemo {
+    heterogeneous: bool,
+    member_abi_tags: HashMap<PathBuf, Arc<str>>,
+    fingerprint: Option<String>,
+}
+
+fn workspace_runtime_abi_memo(
+    workspace: &Arc<lpm_workspace::Workspace>,
+) -> Arc<WorkspaceRuntimeAbiMemo> {
+    crate::workspace_discovery_cache::memoized(workspace, || {
+        Ok::<_, std::convert::Infallible>(compute_workspace_runtime_abi_memo(workspace))
+    })
+    .expect("infallible workspace runtime ABI memo")
+}
+
+fn compute_workspace_runtime_abi_memo(
+    workspace: &lpm_workspace::Workspace,
+) -> WorkspaceRuntimeAbiMemo {
+    if workspace.members.is_empty() {
+        return WorkspaceRuntimeAbiMemo {
+            heterogeneous: false,
+            member_abi_tags: HashMap::new(),
+            fingerprint: None,
+        };
+    }
+    let root_spec = normalized_node_selector_for_dir_with_manifest(
+        &workspace.root,
+        Some(&workspace.root_package),
+    );
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let root_override = effective_member_abi_override_key_with_env(
+        &workspace.root,
+        Some(&workspace.root_package),
+        abi_env_snapshot.as_deref(),
+    );
+    let mut distinct: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    distinct.insert((
+        root_spec.clone().unwrap_or_else(|| "<ambient>".to_string()),
+        root_override.clone(),
+    ));
+    let mut member_specs: Vec<(&Path, Option<String>, Option<String>)> =
+        Vec::with_capacity(workspace.members.len());
+    for member in &workspace.members {
+        let member_spec =
+            normalized_node_selector_for_dir_with_manifest(&member.path, Some(&member.package))
+                .or_else(|| root_spec.clone());
+        let member_override = effective_member_abi_override_key_with_env(
+            &member.path,
+            Some(&member.package),
+            abi_env_snapshot.as_deref(),
+        );
+        distinct.insert((
+            member_spec
+                .clone()
+                .unwrap_or_else(|| "<ambient>".to_string()),
+            member_override.clone(),
+        ));
+        member_specs.push((member.path.as_path(), member_spec, member_override));
+    }
+    if distinct.len() <= 1 {
+        return WorkspaceRuntimeAbiMemo {
+            heterogeneous: false,
+            member_abi_tags: HashMap::new(),
+            fingerprint: None,
+        };
+    }
+
+    // Heterogeneous workspace: list installed Node versions once and resolve
+    // each distinct `(effective_spec, approved_abi_override_key)` at most once.
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    let mut tag_by_key: HashMap<(Option<String>, Option<String>), Arc<str>> = HashMap::new();
+    let mut resolve_tag =
+        |dir: &Path, effective_spec: Option<String>, override_key: Option<String>| -> Arc<str> {
+            let cache_key = (effective_spec, override_key);
+            if let Some(tag) = tag_by_key.get(&cache_key) {
+                return Arc::clone(tag);
+            }
+            let tag_str = resolve_member_runtime_abi_tag_with_installed(
+                dir,
+                cache_key.0.as_deref(),
+                cache_key.1.as_deref(),
+                &installed_nodes,
+            );
+            let arc: Arc<str> = Arc::from(tag_str);
+            tag_by_key.insert(cache_key, Arc::clone(&arc));
+            arc
+        };
+
+    let mut member_abi_tags: HashMap<PathBuf, Arc<str>> =
+        HashMap::with_capacity((workspace.members.len() + 1) * 2);
+    let mut parts: Vec<String> = Vec::with_capacity(workspace.members.len() + 1);
+
+    let root_tag = resolve_tag(&workspace.root, root_spec, root_override);
+    parts.push(format!(".={root_tag}"));
+    member_abi_tags.insert(workspace.root.clone(), Arc::clone(&root_tag));
+    let canonical_root =
+        crate::workspace_discovery_cache::canonicalize_or_original(&workspace.root);
+    member_abi_tags.insert(canonical_root, root_tag);
+
+    for (member_path, effective_spec, override_key) in member_specs {
+        let tag = resolve_tag(member_path, effective_spec, override_key);
+        let rel = member_path
+            .strip_prefix(&workspace.root)
+            .unwrap_or(member_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        parts.push(format!("{rel}={tag}"));
+        member_abi_tags.insert(member_path.to_path_buf(), Arc::clone(&tag));
+        let canonical_member =
+            crate::workspace_discovery_cache::canonicalize_or_original(member_path);
+        member_abi_tags.insert(canonical_member, tag);
+    }
+    parts.sort_unstable();
+
+    WorkspaceRuntimeAbiMemo {
+        heterogeneous: true,
+        member_abi_tags,
+        fingerprint: Some(parts.join(";")),
+    }
+}
+
+/// Return a member-scoped runtime ABI tag ONLY when `project_dir` belongs to a
+/// workspace whose members (or root) declare heterogeneous Node.js selectors
+/// (for example root pins Node 22 while member B pins Node 24).
+///
+/// Single-package projects and uniform workspaces return `None` immediately
+/// without probing Node, guaranteeing zero graph-key churn and O(1) lookup
+/// across workspace members via [`crate::workspace_discovery_cache::memoized`].
+pub(super) fn workspace_member_runtime_abi_scope(project_dir: &Path) -> Option<Arc<str>> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()?;
+    let memo = workspace_runtime_abi_memo(&workspace);
+    if !memo.heterogeneous {
+        return None;
+    }
+    if let Some(tag) = memo.member_abi_tags.get(project_dir) {
+        return Some(Arc::clone(tag));
+    }
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if let Some(tag) = memo.member_abi_tags.get(&canonical) {
+        return Some(Arc::clone(tag));
+    }
+    let effective_spec = normalized_node_selector_for_dir(project_dir)
+        .or_else(|| normalized_node_selector_for_dir(&workspace.root));
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let override_key =
+        effective_member_abi_override_key_with_env(project_dir, None, abi_env_snapshot.as_deref());
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    Some(Arc::from(resolve_member_runtime_abi_tag_with_installed(
+        project_dir,
+        effective_spec.as_deref(),
+        override_key.as_deref(),
+        &installed_nodes,
+    )))
+}
+
+/// Deterministic fingerprint of every member's Node ABI scope across a
+/// heterogeneous-Node workspace, or `None` for uniform workspaces.
+pub(super) fn workspace_heterogeneous_runtime_abi_fingerprint(
+    workspace_root: &Path,
+) -> Option<String> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(workspace_root)
+        .ok()
+        .flatten()?;
+    workspace_runtime_abi_memo(&workspace).fingerprint.clone()
+}
+
+/// Fast-lane variant of [`workspace_heterogeneous_runtime_abi_fingerprint`]
+/// that computes the fingerprint directly from known workspace target
+/// directories (e.g. `state.targets` in `workspace-sync-noop.json`) without
+/// triggering an unscoped `discover_workspace` walk.
+pub(super) fn workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+) -> Option<String> {
+    if member_dirs.is_empty() {
+        return None;
+    }
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let root_spec = normalized_node_selector_for_dir(workspace_root);
+    let root_override = effective_member_abi_override_key_with_env(
+        workspace_root,
+        None,
+        abi_env_snapshot.as_deref(),
+    );
+    let mut distinct: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    distinct.insert((
+        root_spec.clone().unwrap_or_else(|| "<ambient>".to_string()),
+        root_override.clone(),
+    ));
+    let mut member_specs: Vec<(&Path, Option<String>, Option<String>)> =
+        Vec::with_capacity(member_dirs.len());
+    for member_path in member_dirs {
+        let member_spec =
+            normalized_node_selector_for_dir(member_path).or_else(|| root_spec.clone());
+        let member_override = effective_member_abi_override_key_with_env(
+            member_path,
+            None,
+            abi_env_snapshot.as_deref(),
+        );
+        distinct.insert((
+            member_spec
+                .clone()
+                .unwrap_or_else(|| "<ambient>".to_string()),
+            member_override.clone(),
+        ));
+        member_specs.push((member_path.as_path(), member_spec, member_override));
+    }
+    if distinct.len() <= 1 {
+        return None;
+    }
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    let mut tag_by_key: HashMap<(Option<String>, Option<String>), String> = HashMap::new();
+    let mut resolve_tag =
+        |dir: &Path, effective_spec: Option<String>, override_key: Option<String>| -> String {
+            let cache_key = (effective_spec, override_key);
+            if let Some(tag) = tag_by_key.get(&cache_key) {
+                return tag.clone();
+            }
+            let tag = resolve_member_runtime_abi_tag_with_installed(
+                dir,
+                cache_key.0.as_deref(),
+                cache_key.1.as_deref(),
+                &installed_nodes,
+            );
+            tag_by_key.insert(cache_key, tag.clone());
+            tag
+        };
+    let mut parts: Vec<String> = Vec::with_capacity(member_specs.len() + 1);
+    let root_tag = resolve_tag(workspace_root, root_spec, root_override);
+    parts.push(format!(".={root_tag}"));
+    for (member_path, effective_spec, override_key) in member_specs {
+        let tag = resolve_tag(member_path, effective_spec, override_key);
+        let rel = member_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(member_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        parts.push(format!("{rel}={tag}"));
+    }
+    parts.sort_unstable();
+    Some(parts.join(";"))
+}
+
+/// Fast zero-syscall check: returns `true` iff any ABI override environment
+/// variable (matched case-insensitively on every platform) is set to a
+/// non-empty value in the current process environment.
+pub(super) fn any_member_abi_override_env_is_set() -> bool {
+    std::env::vars_os().any(|(key, val)| {
+        !val.to_string_lossy().trim().is_empty()
+            && crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS
+                .iter()
+                .any(|abi_var| key.eq_ignore_ascii_case(abi_var))
+    })
+}
+
+fn collect_active_abi_override_env() -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, val)| {
+            !val.to_string_lossy().trim().is_empty()
+                && crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS
+                    .iter()
+                    .any(|abi_var| key.eq_ignore_ascii_case(abi_var))
+        })
+        .collect();
+    (!vars.is_empty()).then_some(vars)
+}
+
+fn validated_pass_env_from_preparsed_manifest(
+    pkg: &lpm_workspace::PackageJson,
+) -> Option<Vec<String>> {
+    let scripts = pkg.lpm.as_ref()?.scripts.as_ref()?;
+    let pass_env = scripts.get("passEnv")?;
+    let arr = pass_env.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let s = entry.as_str()?;
+        if s.is_empty() || s.contains(['=', '\0']) || crate::capability::reserved_env_name(s) {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn effective_member_abi_override_key_with_env(
+    dir: &Path,
+    preparsed_manifest: Option<&lpm_workspace::PackageJson>,
+    active_abi_env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+) -> Option<String> {
+    let active_env = active_abi_env?;
+    let pass_env: Vec<String> = match preparsed_manifest {
+        Some(pkg) => validated_pass_env_from_preparsed_manifest(pkg).unwrap_or_default(),
+        None => crate::capability::CapabilitySet::from_package_json(&dir.join("package.json"))
+            .ok()
+            .map(|caps| caps.pass_env.into_iter().collect())
+            .unwrap_or_default(),
+    };
+    if pass_env.is_empty() {
+        return None;
+    }
+    let filtered_env: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = active_env
+        .iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key_str| {
+                pass_env.iter().any(|approved| {
+                    #[cfg(windows)]
+                    {
+                        approved.eq_ignore_ascii_case(key_str)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        approved == key_str
+                    }
+                })
+            })
+        })
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    if filtered_env.is_empty() {
+        return None;
+    }
+    let mut records = Vec::new();
+    for &abi_var in crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS {
+        if let Some(val) =
+            crate::rebuild::build_cache::lookup_abi_env_var(filtered_env.iter().copied(), abi_var)
+        {
+            records.push(format!("{abi_var}={val}"));
+        }
+    }
+    if records.is_empty() {
+        None
+    } else {
+        Some(records.join("&"))
+    }
+}
+
+fn dev_engine_node_download_selector_from_manifest(
+    dir: &Path,
+    pkg: &lpm_workspace::PackageJson,
+) -> Option<String> {
+    let dev_engines = pkg.dev_engines.as_deref()?;
+    if !dev_engines.invalid_fields.is_empty() {
+        // Fall back to `detect_node_version` when `devEngines` carries any
+        // validation error (such as an unrelated `devEngines.packageManager`
+        // entry) so preparsed and fast-lane readers always match.
+        return normalized_node_selector_for_dir(dir);
+    }
+    dev_engines
+        .runtime
+        .iter()
+        .find(|entry| {
+            entry.name.eq_ignore_ascii_case("node")
+                && entry.on_fail == lpm_workspace::DevEngineOnFail::Download
+        })
+        .map(|entry| {
+            entry
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_string()
+        })
+}
+
+fn normalized_node_selector_for_dir_with_manifest(
+    dir: &Path,
+    preparsed_manifest: Option<&lpm_workspace::PackageJson>,
+) -> Option<String> {
+    if let Some(pkg) = preparsed_manifest {
+        // Check `lpm.json`, `.nvmrc`, and `.node-version` first without
+        // re-reading or re-parsing `package.json`. Match `detect_node_version`
+        // semantics: on read/parse error (e.g. malformed `lpm.json`), do NOT
+        // fall through to `devEngines.runtime`.
+        match lpm_runtime::detect::detect_node_selector_without_package_json(dir) {
+            Ok(Some(det)) => {
+                return det
+                    .is_runtime_selector()
+                    .then(|| det.spec.trim().to_string())
+                    .filter(|spec| !spec.is_empty());
+            }
+            Ok(None) => return dev_engine_node_download_selector_from_manifest(dir, pkg),
+            Err(_) => return None,
+        }
+    }
+    normalized_node_selector_for_dir(dir)
+}
+
+fn normalized_node_selector_for_dir(dir: &Path) -> Option<String> {
+    lpm_runtime::detect::detect_node_version(dir)
+        .ok()
+        .flatten()
+        .filter(|det| det.is_runtime_selector())
+        .map(|det| det.spec.trim().to_string())
+        .filter(|spec| !spec.is_empty())
+}
+
+fn append_override_digest_suffix(base: String, override_key: Option<&str>) -> String {
+    let Some(ovr) = override_key.filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-abi-ovr-v1\0");
+    hasher.update(ovr.as_bytes());
+    let hex_digest = hex::encode(hasher.finalize());
+    format!("{base}+ovr:{}", &hex_digest[..12])
+}
+
+fn resolve_member_runtime_abi_tag_with_installed(
+    project_dir: &Path,
+    effective_spec: Option<&str>,
+    override_key: Option<&str>,
+    installed_nodes: &[String],
+) -> String {
+    if let Some(spec) = effective_spec
+        && lpm_runtime::find_matching_installed(
+            lpm_runtime::detect::RuntimeKind::Node,
+            spec,
+            installed_nodes,
+        )
+        .is_none()
+    {
+        // Pinned Node is not yet installed locally; still isolate this
+        // member's link entries by its selector + active override so siblings
+        // never collide.
+        return append_override_digest_suffix(format!("node-spec:{spec}"), override_key);
+    }
+    let base =
+        crate::rebuild::compute_runtime_abi_tag_for_project(project_dir).unwrap_or_else(|| {
+            effective_spec.map_or_else(
+                || "node-ambient".to_string(),
+                |spec| format!("node-spec:{spec}"),
+            )
+        });
+    append_override_digest_suffix(base, override_key)
+}
+
 pub(super) fn build_v2_targets(
     project_dir: &Path,
     packages: &[InstallPackage],
@@ -364,6 +804,7 @@ pub(super) fn build_v2_targets(
     }
 
     let scopes = ProjectScopes::new(project_dir, packages);
+    let member_runtime_abi = workspace_member_runtime_abi_scope(project_dir);
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
@@ -397,6 +838,7 @@ pub(super) fn build_v2_targets(
             dependency_targets: package.dependency_targets.clone(),
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
+            runtime_abi: member_runtime_abi.clone(),
             project_scope: scopes.scope(&instance_id, target)?,
             project_scope_writes_beside_only: scopes.writes_beside_only(&instance_id, target),
             verified_object_integrity: None,
@@ -3258,5 +3700,230 @@ mod optional_cleanup_tests {
             });
         assert!(required_on_disk.omitted_indices.contains(&0));
         assert!(required_on_disk.omitted_indices.contains(&1));
+    }
+}
+
+#[cfg(test)]
+mod runtime_abi_scope_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_with_root_selector_and_different_member_selector_is_heterogeneous() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(member.join(".nvmrc"), "24\n").unwrap();
+
+        let ws = Arc::new(
+            lpm_workspace::discover_workspace(dir.path())
+                .unwrap()
+                .expect("workspace"),
+        );
+        assert!(
+            workspace_runtime_abi_memo(&ws).heterogeneous,
+            "root=Node 22 + member=Node 24 must be classified as heterogeneous"
+        );
+        let root_scope = workspace_member_runtime_abi_scope(dir.path());
+        let member_scope = workspace_member_runtime_abi_scope(&member);
+        assert!(root_scope.is_some());
+        assert!(member_scope.is_some());
+        assert_ne!(root_scope, member_scope);
+    }
+
+    #[test]
+    fn uniform_workspace_returns_none_runtime_abi_scope_and_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_a = dir.path().join("packages/a");
+        let member_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        std::fs::write(member_a.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(member_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+
+        assert_eq!(workspace_member_runtime_abi_scope(dir.path()), None);
+        assert_eq!(workspace_member_runtime_abi_scope(&member_a), None);
+        assert_eq!(
+            workspace_heterogeneous_runtime_abi_fingerprint(dir.path()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn single_package_under_active_none_workspace_scope_skips_parent_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+        let nested = dir.path().join("packages/standalone");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("package.json"), r#"{"name":"standalone"}"#).unwrap();
+        std::fs::write(nested.join(".nvmrc"), "24\n").unwrap();
+
+        // When the caller's workspace discovery scope has already recorded
+        // "no workspace" for this directory, `workspace_member_runtime_abi_scope`
+        // must honor it without walking ancestor directories.
+        let scope_result =
+            crate::workspace_discovery_cache::scope_discovery(&nested, None, async {
+                workspace_member_runtime_abi_scope(&nested)
+            })
+            .await;
+        assert_eq!(scope_result, None);
+    }
+
+    #[test]
+    fn preparsed_and_fast_lane_runtime_abi_fingerprints_match_for_versionless_dev_engines() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", home.path().into())]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_a = dir.path().join("packages/a");
+        let member_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        std::fs::write(
+            member_a.join("package.json"),
+            r#"{"name":"a","devEngines":{"runtime":{"name":"node","onFail":"download"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(member_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        std::fs::write(member_b.join(".nvmrc"), "24\n").unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let writer_fp = compute_workspace_runtime_abi_memo(&ws).fingerprint;
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[member_a, member_b],
+        );
+        assert!(writer_fp.is_some());
+        assert_eq!(
+            writer_fp, reader_fp,
+            "writer memo and fast-lane reader must agree on versionless devEngines.runtime download entries"
+        );
+    }
+
+    #[test]
+    fn uppercase_abi_override_env_and_uninstalled_node_produce_distinct_member_tags() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().into()),
+            ("NPM_CONFIG_TARGET", "30.0.0".into()),
+            ("npm_config_runtime", "electron".into()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let electron_member = dir.path().join("packages/electron-app");
+        let plain_member = dir.path().join("packages/plain-app");
+        std::fs::create_dir_all(&electron_member).unwrap();
+        std::fs::create_dir_all(&plain_member).unwrap();
+        std::fs::write(
+            electron_member.join("package.json"),
+            r#"{"name":"electron-app","lpm":{"scripts":{"passEnv":["npm_config_runtime","NPM_CONFIG_TARGET"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(plain_member.join("package.json"), r#"{"name":"plain-app"}"#).unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let memo = compute_workspace_runtime_abi_memo(&ws);
+        assert!(memo.heterogeneous);
+        let electron_tag = memo.member_abi_tags.get(&electron_member).unwrap();
+        let plain_tag = memo.member_abi_tags.get(&plain_member).unwrap();
+        assert_ne!(
+            electron_tag, plain_tag,
+            "approved Electron ABI overrides must isolate fallback tags even when Node 22 is not installed"
+        );
+        assert!(
+            electron_tag.contains("+ovr:"),
+            "fallback tag should encode override digest: {electron_tag}"
+        );
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[electron_member, plain_member],
+        );
+        assert_eq!(memo.fingerprint, reader_fp);
+    }
+
+    #[test]
+    fn invalid_package_manager_dev_engines_and_invalid_pass_env_match_between_writer_and_reader() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().into()),
+            ("npm_config_runtime", "electron".into()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_pm = dir.path().join("packages/pm-invalid");
+        let member_bad_pass_env = dir.path().join("packages/bad-pass-env");
+        std::fs::create_dir_all(&member_pm).unwrap();
+        std::fs::create_dir_all(&member_bad_pass_env).unwrap();
+        // Valid `devEngines.runtime` alongside an invalid `devEngines.packageManager`.
+        std::fs::write(
+            member_pm.join("package.json"),
+            r#"{"name":"pm-invalid","devEngines":{"packageManager":{"name":"","onFail":"error"},"runtime":{"name":"node","version":"24","onFail":"download"}}}"#,
+        )
+        .unwrap();
+        // Invalid `passEnv` entry (contains reserved env name) must fail closed on both paths.
+        std::fs::write(
+            member_bad_pass_env.join("package.json"),
+            r#"{"name":"bad-pass-env","lpm":{"scripts":{"passEnv":["npm_config_runtime","LD_PRELOAD"]}}}"#,
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let memo = compute_workspace_runtime_abi_memo(&ws);
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[member_pm, member_bad_pass_env.clone()],
+        );
+        assert!(memo.heterogeneous);
+        assert_eq!(memo.fingerprint, reader_fp);
+        assert_eq!(
+            memo.member_abi_tags
+                .get(&member_bad_pass_env)
+                .map(|s| s.as_ref()),
+            memo.member_abi_tags.get(dir.path()).map(|s| s.as_ref()),
+            "invalid passEnv must fail closed identically to CapabilitySet::from_package_json"
+        );
     }
 }

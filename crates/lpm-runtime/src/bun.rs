@@ -8,8 +8,119 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const BUN_RELEASES_URL: &str = "https://api.github.com/repos/oven-sh/bun/releases?per_page=100";
+const BUN_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/oven-sh/bun/releases/download";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const USER_AGENT: &str = "lpm-runtime";
+
+fn github_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|token| !token.trim().is_empty())
+    })
+}
+
+fn trusted_github_api_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("api.github.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn format_github_rate_limit_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<LpmError> {
+    let code = status.as_u16();
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0");
+    if !(code == 429 || (code == 403 && remaining_zero)) {
+        return None;
+    }
+    let reset_hint = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|reset_epoch| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if reset_epoch > now {
+                let mins = (reset_epoch - now).div_ceil(60);
+                format!(" (resets in ~{mins} min)")
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    Some(LpmError::Http {
+        status: code,
+        message: format!(
+            "GitHub API rate limit exceeded while fetching Bun releases{reset_hint}. \
+             Set GITHUB_TOKEN or GH_TOKEN for 5000 req/hr (vs 60 unauthenticated), \
+             or pin an exact Bun version such as `lpm use bun@1.3.0` to download directly without the GitHub API."
+        ),
+    })
+}
+
+/// Build a direct [`BunRelease`] for an exact stable `MAJOR.MINOR.PATCH`
+/// selector (e.g. `"1.3.0"`, `"v1.3.0"`, `"=1.3.0"`, `"bun-v1.3.0"`), allowing
+/// download + `SHASUMS256.txt` verification without calling the GitHub
+/// `/releases` API.
+pub fn exact_release_for_spec(spec: &str, platform: &Platform) -> Option<BunRelease> {
+    let trimmed = spec.trim();
+    let stripped = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+    let bare = normalize_bun_version_label(stripped);
+    if node::validate_exact_version(bare).is_err() {
+        return None;
+    }
+    let parsed = lpm_semver::Version::parse(bare).ok()?;
+    if !parsed.pre_release().is_empty() {
+        return None;
+    }
+    let tag = format!("bun-v{bare}");
+    let zip_name = format!("bun-{}.zip", platform.bun_suffix());
+    Some(BunRelease {
+        tag_name: tag.clone(),
+        name: Some(format!("Bun {bare}")),
+        draft: false,
+        prerelease: false,
+        assets: vec![
+            BunAsset {
+                name: zip_name.clone(),
+                browser_download_url: format!("{BUN_RELEASE_DOWNLOAD_BASE}/{tag}/{zip_name}"),
+                digest: None,
+            },
+            BunAsset {
+                name: "SHASUMS256.txt".into(),
+                browser_download_url: format!("{BUN_RELEASE_DOWNLOAD_BASE}/{tag}/SHASUMS256.txt"),
+                digest: None,
+            },
+        ],
+    })
+}
+
+/// Resolve a Bun release without hitting the GitHub `/releases` API: first
+/// consult the fresh local release-index cache (so cached metadata and custom
+/// mirrors/fixtures are honored), and if not found there, build a direct
+/// release descriptor for an exact `MAJOR.MINOR.PATCH` spec.
+pub fn cached_or_exact_release_for_spec(
+    spec: &str,
+    platform: &Platform,
+) -> Result<Option<BunRelease>, LpmError> {
+    if let Ok(runtimes_dir) = node::runtimes_dir() {
+        let cache_path = runtimes_dir.join("bun-index-cache.json");
+        if let Some(cached) = read_fresh_cached_releases(&cache_path)
+            && let Some(release) = resolve_version(&cached, spec)?
+        {
+            return Ok(Some(release));
+        }
+    }
+    Ok(exact_release_for_spec(spec, platform))
+}
 
 /// A single Bun release from GitHub.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -173,22 +284,29 @@ fn cached_releases(bytes: &[u8]) -> Option<Vec<BunRelease>> {
     (releases.len() < 100).then_some(releases)
 }
 
+fn read_fresh_cached_releases(cache_path: &std::path::Path) -> Option<Vec<BunRelease>> {
+    let meta = std::fs::metadata(cache_path).ok()?;
+    let modified = meta.modified().ok()?;
+    if std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default()
+        .as_secs()
+        >= 3600
+    {
+        return None;
+    }
+    let content =
+        lpm_common::read_capped_state_file(cache_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            .ok()??;
+    cached_releases(&content)
+}
+
 async fn fetch_releases_at(
     client: &reqwest::Client,
     cache_path: &std::path::Path,
     endpoint: &str,
 ) -> Result<Vec<BunRelease>, LpmError> {
-    if let Ok(meta) = std::fs::metadata(cache_path)
-        && let Ok(modified) = meta.modified()
-        && std::time::SystemTime::now()
-            .duration_since(modified)
-            .unwrap_or_default()
-            .as_secs()
-            < 3600
-        && let Ok(Some(content)) =
-            lpm_common::read_capped_state_file(cache_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
-        && let Some(releases) = cached_releases(&content)
-    {
+    if let Some(releases) = read_fresh_cached_releases(cache_path) {
         return Ok(releases);
     }
 
@@ -201,28 +319,80 @@ async fn fetch_releases_at(
         url.query_pairs_mut()
             .append_pair("per_page", "100")
             .append_pair("page", &page.to_string());
-        let resp = client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .send()
-            .await
-            .map_err(|e| {
-                LpmError::Network(format!(
-                    "failed to fetch Bun releases: {}",
-                    lpm_http::display_error(&e)
-                ))
-            })?;
-        if !resp.status().is_success() {
-            return Err(LpmError::Http {
-                status: resp.status().as_u16(),
-                message: "failed to fetch Bun releases from GitHub".into(),
-            });
-        }
-        let body = lpm_http::read_body_capped(resp, remaining_bytes)
-            .await
-            .map_err(|e| LpmError::Network(format!("failed to read Bun release index: {e}")))?;
+        let body = lpm_http::retry_transient_http_bounded(
+            lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+            || {
+                let url = url.clone();
+                async move {
+                    let mut req = client
+                        .get(url.clone())
+                        .header(reqwest::header::USER_AGENT, USER_AGENT)
+                        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+                    if trusted_github_api_url(&url)
+                        && let Some(token) = github_token()
+                    {
+                        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+                    }
+                    let resp = match req.send().await {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            let err = LpmError::Network(format!(
+                                "failed to fetch Bun releases: {}",
+                                lpm_http::display_error(&e)
+                            ));
+                            return if lpm_http::is_transient_reqwest_error(&e) {
+                                lpm_http::TransientHttpOutcome::Retry {
+                                    error: err,
+                                    retry_after: None,
+                                }
+                            } else {
+                                lpm_http::TransientHttpOutcome::Permanent(err)
+                            };
+                        }
+                    };
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let headers = resp.headers().clone();
+                        if lpm_http::is_transient_http_status(status, &headers) {
+                            return lpm_http::TransientHttpOutcome::Retry {
+                                error: format_github_rate_limit_error(status, &headers)
+                                    .unwrap_or_else(|| LpmError::Http {
+                                        status: status.as_u16(),
+                                        message: "failed to fetch Bun releases from GitHub".into(),
+                                    }),
+                                retry_after: lpm_http::bounded_retry_after(&headers),
+                            };
+                        }
+                        let err =
+                            format_github_rate_limit_error(status, &headers).unwrap_or_else(|| {
+                                LpmError::Http {
+                                    status: status.as_u16(),
+                                    message: "failed to fetch Bun releases from GitHub".into(),
+                                }
+                            });
+                        return lpm_http::TransientHttpOutcome::Permanent(err);
+                    }
+                    match lpm_http::read_body_capped(resp, remaining_bytes).await {
+                        Ok(body) => lpm_http::TransientHttpOutcome::Done(body),
+                        Err(e) => {
+                            let retryable = e.is_transient();
+                            let err =
+                                LpmError::Network(format!("failed to read Bun release index: {e}"));
+                            if retryable {
+                                lpm_http::TransientHttpOutcome::Retry {
+                                    error: err,
+                                    retry_after: None,
+                                }
+                            } else {
+                                lpm_http::TransientHttpOutcome::Permanent(err)
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
         remaining_bytes = remaining_bytes.saturating_sub(body.len());
         let mut batch: Vec<BunRelease> = serde_json::from_slice(&body)
             .map_err(|e| LpmError::Runtime(format!("failed to parse Bun releases: {e}")))?;
@@ -597,5 +767,59 @@ mod release_index_tests {
                 .is_err()
         );
         assert!(!cache.exists());
+    }
+
+    #[test]
+    fn exact_release_for_spec_builds_direct_download_and_shasums_without_api() {
+        let platform = Platform {
+            os: "darwin",
+            arch: "arm64",
+        };
+        for spec in ["1.3.0", "v1.3.0", "=1.3.0", "bun-v1.3.0"] {
+            let release = exact_release_for_spec(spec, &platform)
+                .unwrap_or_else(|| panic!("expected direct release for {spec}"));
+            assert_eq!(release.tag_name, "bun-v1.3.0");
+            assert_eq!(release.version_bare(), "1.3.0");
+            assert_eq!(
+                release.shasums_url(),
+                Some("https://github.com/oven-sh/bun/releases/download/bun-v1.3.0/SHASUMS256.txt")
+            );
+            let asset = release.asset_for_platform(&platform).unwrap();
+            assert_eq!(asset.name, "bun-darwin-aarch64.zip");
+            assert_eq!(
+                asset.browser_download_url,
+                "https://github.com/oven-sh/bun/releases/download/bun-v1.3.0/bun-darwin-aarch64.zip"
+            );
+        }
+        for non_exact in ["latest", "1.3", "^1.3.0", "1.x", "1.3.0-canary.1"] {
+            assert!(
+                exact_release_for_spec(non_exact, &platform).is_none(),
+                "non-exact spec {non_exact} must not bypass release index"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_rate_limit_on_bun_release_index_reports_actionable_guidance() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", "4102444800"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache.json");
+        let err = fetch_releases_at(&reqwest::Client::new(), &cache, &server.uri())
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("rate limit") && text.contains("GITHUB_TOKEN"),
+            "expected actionable rate-limit message, got: {text}"
+        );
     }
 }

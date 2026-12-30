@@ -383,6 +383,7 @@ fn doctor_all_emits_extended_codes() {
         "sandbox_degraded",
         "sandbox_disabled_by_user",
         "sandbox_kernel_too_old",
+        "sandbox_landlock_unavailable",
         "sandbox_unsupported_platform",
         "sandbox_lpm_home_reachable",
         "sandbox_probe_failed",

@@ -143,8 +143,8 @@ fn denies_udp_socket_under_strict() {
         // Kernel < 6.7 or landlock LSM disabled: no Strict
         // path available, so the seccomp filter wouldn't
         // install either. Skip rather than fail.
-        Err(SandboxError::KernelTooOld { .. }) => {
-            eprintln!("skipping: kernel < 6.7 or landlock LSM disabled");
+        Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+            eprintln!("skipping: kernel < 6.7 or landlock LSM unavailable");
             return;
         }
         Err(e) => panic!("new_for_platform_with_options (Strict) failed: {e:?}"),

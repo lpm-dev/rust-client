@@ -882,6 +882,7 @@ enum ScriptCaptureOutcome {
 }
 
 fn compute_blocked_and_pending_trusted(
+    project_dir: &Path,
     installed: &[BlockedCapturePackage],
     policy: &SecurityPolicy,
     metadata: &BlockedSetMetadata,
@@ -895,6 +896,7 @@ fn compute_blocked_and_pending_trusted(
     // into rayon worker threads where Tokio task-locals are unavailable.
     let workspace_materialization = crate::commands::install::workspace_materialization::current();
     let record_unbuilt_trusted = extras.record_unbuilt_trusted;
+    let runtime_abi = crate::commands::rebuild::ProjectRuntimeAbiCache::new(project_dir);
 
     let per_pkg =
         |package: &BlockedCapturePackage| -> Result<Option<ScriptCaptureOutcome>, LpmError> {
@@ -1030,18 +1032,23 @@ fn compute_blocked_and_pending_trusted(
             };
 
             if !is_blocked {
-                if record_unbuilt_trusted
-                    && !crate::commands::rebuild::package_has_valid_build_marker(
+                if record_unbuilt_trusted {
+                    let scripts_map: std::collections::HashMap<String, String> =
+                        phase_bodies.iter().cloned().collect();
+                    if !crate::commands::rebuild::package_has_valid_build_marker(
                         pkg_dir,
+                        name,
+                        &scripts_map,
                         &script_hash,
-                    )
-                {
-                    return Ok(Some(ScriptCaptureOutcome::TrustedUnbuilt(
-                        PendingTrustedPackage {
-                            name: name.clone(),
-                            version: version.clone(),
-                        },
-                    )));
+                        &runtime_abi,
+                    ) {
+                        return Ok(Some(ScriptCaptureOutcome::TrustedUnbuilt(
+                            PendingTrustedPackage {
+                                name: name.clone(),
+                                version: version.clone(),
+                            },
+                        )));
+                    }
                 }
                 return Ok(None);
             }
@@ -1139,6 +1146,7 @@ fn compute_blocked_packages_with_metadata_and_baseline(
     extras: BlockedSetCaptureOptions<'_>,
 ) -> Result<Vec<BlockedPackage>, LpmError> {
     compute_blocked_and_pending_trusted(
+        Path::new("."),
         installed,
         policy,
         metadata,
@@ -1367,6 +1375,7 @@ pub fn capture_blocked_set_after_install_with_options(
     options: BlockedSetCaptureOptions<'_>,
 ) -> Result<BlockedSetCapture, LpmError> {
     let (blocked, pending_trusted_packages) = compute_blocked_and_pending_trusted(
+        project_dir,
         installed,
         policy,
         metadata,

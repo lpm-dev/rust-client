@@ -237,27 +237,71 @@ pub fn fetch_index<'fut>(
 
         // Fetch fresh index
         tracing::debug!("fetching node.js release index");
-        let resp = client
-            .get("https://nodejs.org/dist/index.json")
-            .send()
-            .await
-            .map_err(|e| {
-                LpmError::Network(format!(
-                    "failed to fetch node index: {}",
-                    lpm_http::display_error(&e)
-                ))
-            })?;
+        let body = lpm_http::retry_transient_http_bounded(
+            lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+            || async {
+                let resp = match client
+                    .get("https://nodejs.org/dist/index.json")
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let err = LpmError::Network(format!(
+                            "failed to fetch node index: {}",
+                            lpm_http::display_error(&e)
+                        ));
+                        return if lpm_http::is_transient_reqwest_error(&e) {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
 
-        if !resp.status().is_success() {
-            return Err(LpmError::Http {
-                status: resp.status().as_u16(),
-                message: "failed to fetch node.js release index".into(),
-            });
-        }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let err = LpmError::Http {
+                        status: status.as_u16(),
+                        message: "failed to fetch node.js release index".into(),
+                    };
+                    return if lpm_http::is_transient_http_status(status, &headers) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: lpm_http::bounded_retry_after(&headers),
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
 
-        let body = lpm_http::read_body_capped(resp, lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize)
-            .await
-            .map_err(|e| LpmError::Network(format!("failed to read node index body: {e}")))?;
+                match lpm_http::read_body_capped(
+                    resp,
+                    lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize,
+                )
+                .await
+                {
+                    Ok(body) => lpm_http::TransientHttpOutcome::Done(body),
+                    Err(e) => {
+                        let retryable = e.is_transient();
+                        let err = LpmError::Network(format!("failed to read node index body: {e}"));
+                        if retryable {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
 
         let releases: Vec<NodeRelease> = serde_json::from_slice(&body)
             .map_err(|e| LpmError::Runtime(format!("failed to parse node index: {e}")))?;
@@ -297,6 +341,14 @@ pub fn has_cached_index() -> bool {
     read_cached_index(true).is_some()
 }
 
+/// Check whether the local cached Node.js release index (if present, even if
+/// stale) contains at least one release matching `spec`.
+/// Returns `None` if no local cached index is available.
+pub fn cached_index_matches_spec(spec: &str) -> Option<bool> {
+    let releases = read_cached_index(true)?;
+    Some(resolve_version(&releases, spec).is_some())
+}
+
 pub(crate) fn find_matching_cached_channel(spec: &str, installed: &[String]) -> Option<String> {
     if spec.trim().eq_ignore_ascii_case("latest") {
         return find_matching_installed("*", installed);
@@ -308,6 +360,83 @@ pub(crate) fn find_matching_cached_channel(spec: &str, installed: &[String]) -> 
     let installed: std::collections::HashSet<_> = installed.iter().map(String::as_str).collect();
     releases.retain(|release| installed.contains(release.version_bare()));
     resolve_version(&releases, spec).map(|release| release.version_bare().to_owned())
+}
+
+/// Result of matching installed Node versions for the lockfile runtime sync
+/// stamp, including whether a channel selector fell back to uncached mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStampInstalledMatches {
+    pub versions: Vec<String>,
+    pub channel_index_uncached: bool,
+}
+
+/// Return every version in `installed` that satisfies `spec`, loading the
+/// cached Node release index at most once for channel selectors (`lts`,
+/// `lts/*`, `lts/<name>`). When `spec` is a channel selector and no cached
+/// index exists, returns all `installed` versions with
+/// `channel_index_uncached = true` so transitioning to a cached index always
+/// invalidates the sync stamp.
+pub fn matching_installed_for_sync_stamp(
+    spec: &str,
+    installed: &[String],
+) -> SyncStampInstalledMatches {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("latest") {
+        let mut all = installed.to_vec();
+        all.sort_unstable();
+        return SyncStampInstalledMatches {
+            versions: all,
+            channel_index_uncached: false,
+        };
+    }
+    if is_channel_spec(trimmed) {
+        let Some(releases) = read_cached_index(true) else {
+            let mut all = installed.to_vec();
+            all.sort_unstable();
+            return SyncStampInstalledMatches {
+                versions: all,
+                channel_index_uncached: true,
+            };
+        };
+        let codename = lts_codename(trimmed);
+        let matching_release_versions: std::collections::HashSet<&str> = releases
+            .iter()
+            .filter(|release| match codename {
+                Some("*") | None => release.lts.is_lts(),
+                Some(name) => release
+                    .lts
+                    .name()
+                    .is_some_and(|lts| lts.eq_ignore_ascii_case(name)),
+            })
+            .map(NodeRelease::version_bare)
+            .collect();
+        let mut out: Vec<String> = installed
+            .iter()
+            .filter(|v| matching_release_versions.contains(v.as_str()))
+            .cloned()
+            .collect();
+        out.sort_unstable();
+        return SyncStampInstalledMatches {
+            versions: out,
+            channel_index_uncached: false,
+        };
+    }
+    let Ok(range) = lpm_semver::StrictVersionReq::parse(trimmed) else {
+        return SyncStampInstalledMatches {
+            versions: Vec::new(),
+            channel_index_uncached: false,
+        };
+    };
+    let mut out: Vec<String> = installed
+        .iter()
+        .filter(|raw| lpm_semver::Version::parse(raw).is_ok_and(|v| range.matches(&v)))
+        .cloned()
+        .collect();
+    out.sort_unstable();
+    SyncStampInstalledMatches {
+        versions: out,
+        channel_index_uncached: false,
+    }
 }
 
 /// Validate an explicit runtime selector before lookup or persistence.

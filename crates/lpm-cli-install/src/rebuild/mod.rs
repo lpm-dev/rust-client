@@ -29,7 +29,7 @@
 //!   entire group (not just the direct child), preventing orphaned subprocesses
 //! - On Windows: `Child::kill()` terminates the process tree via `TerminateProcess`
 
-mod build_cache;
+pub(crate) mod build_cache;
 mod bundled_node_gyp;
 mod hints;
 mod lifecycle_tools;
@@ -59,9 +59,11 @@ pub fn node_with_npm_for_test(prefix: &Path) -> PathBuf {
 }
 
 use self::build_cache::{
-    BuildCacheInvocation, BuildCacheScratch, BuildMarkerState, build_key_for_package,
-    is_cacheable_native_build, marker_matches_scripts, marker_requires_key_validation,
-    read_build_marker, read_v2_graph_key_digest, remove_build_marker_durably, write_build_marker,
+    BuildCacheInvocation, BuildCacheScratch, BuildMarkerState, RuntimeAbiContext,
+    build_key_for_package, collect_native_outputs, compute_runtime_abi_context,
+    compute_runtime_abi_context_for_project, has_any_native_output, is_cacheable_native_build,
+    marker_matches_current_build, marker_requires_key_validation, read_build_marker,
+    read_v2_graph_key_digest, remove_build_marker_durably, write_build_marker_v2,
 };
 #[cfg(test)]
 pub use self::hints::scriptable_package_rows;
@@ -107,17 +109,73 @@ use std::time::Duration;
 const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 300;
 const MAX_CONCURRENT_LIFECYCLE_BUILDS: usize = 4;
 
+/// Compute a compact `"node-abi-<modules>-<arch>"` tag for the effective Node
+/// runtime of `project_dir` (reusing the persistent `native-runtimes/v1` probe
+/// cache). Used to isolate scriptable/native packages in workspaces whose
+/// members pin heterogeneous Node.js versions.
+pub(crate) fn compute_runtime_abi_tag_for_project(project_dir: &Path) -> Option<String> {
+    let ctx = compute_runtime_abi_context_for_project(project_dir)?;
+    Some(format!("node-abi-{}-{}", ctx.node_abi, ctx.arch))
+}
+
+/// Shared lazy RuntimeAbiContext probe cache for a single project directory so
+/// callers checking multiple packages (such as `build_state` capture) probe the
+/// effective Node ABI at most once.
+pub(crate) struct ProjectRuntimeAbiCache {
+    project_dir: PathBuf,
+    abi: std::sync::OnceLock<Option<RuntimeAbiContext>>,
+}
+
+impl ProjectRuntimeAbiCache {
+    pub(crate) fn new(project_dir: &Path) -> Self {
+        Self {
+            project_dir: project_dir.to_path_buf(),
+            abi: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&RuntimeAbiContext> {
+        self.abi
+            .get_or_init(|| compute_runtime_abi_context_for_project(&self.project_dir))
+            .as_ref()
+    }
+}
+
 /// Returns `true` only when `.lpm-built` carries a script-hash marker
-/// (`sha256-...`) matching `script_hash`. Native build cache keys (64-char hex)
-/// depend on runtime/toolchain inputs validated by the rebuild pipeline, so
-/// native-build packages stay pending rather than being suppressed by a stale
-/// marker.
-pub(crate) fn package_has_valid_build_marker(pkg_dir: &Path, script_hash: &str) -> bool {
-    matches!(
-        read_build_marker(&pkg_dir.join(BUILD_MARKER)),
-        Ok(BuildMarkerState::Present { key: Some(key) })
-            if key.starts_with("sha256-") && key == script_hash
-    )
+/// (`sha256-...`) or v2 marker matching `script_hash` (and, for native
+/// packages, the active Node ABI/arch and compiled `.node` outputs). Native
+/// build cache keys (64-char hex) depend on runtime/toolchain inputs validated
+/// by the rebuild pipeline, so native-build packages stay pending rather than
+/// being suppressed by a stale marker.
+pub(crate) fn package_has_valid_build_marker(
+    pkg_dir: &Path,
+    name: &str,
+    scripts: &std::collections::HashMap<String, String>,
+    script_hash: &str,
+    runtime_abi: &ProjectRuntimeAbiCache,
+) -> bool {
+    let Ok(state) = read_build_marker(&pkg_dir.join(BUILD_MARKER)) else {
+        return false;
+    };
+    match &state {
+        BuildMarkerState::Absent => false,
+        BuildMarkerState::Present { key, v2: Some(_) } => {
+            if key.as_deref().is_some_and(|k| !k.starts_with("sha256-")) {
+                return false;
+            }
+            marker_matches_current_build(&state, pkg_dir, name, scripts, Some(script_hash), || {
+                runtime_abi.get()
+            })
+        }
+        BuildMarkerState::Present {
+            key: Some(key),
+            v2: None,
+        } => key.starts_with("sha256-") && key == script_hash && !has_any_native_output(pkg_dir),
+        BuildMarkerState::Present {
+            key: None,
+            v2: None,
+        } => false,
+    }
 }
 
 #[derive(Default)]
@@ -714,6 +772,8 @@ async fn run_workspace_under_store_lock(
 
         let mut scriptable_packages = Vec::new();
         let mut scriptable_query_matched = Vec::new();
+        let member_runtime_abi: std::cell::OnceCell<Option<RuntimeAbiContext>> =
+            std::cell::OnceCell::new();
 
         for lp in &member_lockfile.packages {
             let matches_query = member_query_ref.is_none_or(|set| set.matches_locked_package(lp));
@@ -765,16 +825,25 @@ async fn run_workspace_under_store_lock(
 
                 let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
                 let marker_path = pkg_dir.join(BUILD_MARKER);
-                let (is_built, build_marker_key) = match read_build_marker(&marker_path)? {
+                let marker_state = read_build_marker(&marker_path)?;
+                let (is_built, build_marker_key) = match &marker_state {
                     BuildMarkerState::Absent => (false, None),
-                    BuildMarkerState::Present { key } => {
-                        let current = marker_matches_scripts(
-                            key.as_deref(),
+                    BuildMarkerState::Present { key, .. } => {
+                        let current = marker_matches_current_build(
+                            &marker_state,
+                            &pkg_dir,
                             &lp.name,
                             &scripts,
                             script_hash.as_deref(),
+                            || {
+                                member_runtime_abi
+                                    .get_or_init(|| {
+                                        compute_runtime_abi_context_for_project(&member_dir)
+                                    })
+                                    .as_ref()
+                            },
                         );
-                        (current, key)
+                        (current, key.clone())
                     }
                 };
 
@@ -1017,13 +1086,15 @@ async fn run_workspace_under_store_lock(
                 )
             }));
 
-        let run_reaches_sandbox = run_reaches_the_sandbox(&selected_for_policy, force);
+        let effective_force = force || !specific_packages.is_empty();
+        let run_reaches_sandbox = run_reaches_the_sandbox(&selected_for_policy, effective_force);
 
         let mut to_build_indices = Vec::new();
         for &idx in &selected_indices {
             let pkg = &member.scriptable_packages[idx];
-            let needs_build =
-                force || !pkg.is_built || (!dry_run && marker_requires_key_validation(pkg));
+            let needs_build = effective_force
+                || !pkg.is_built
+                || (!dry_run && marker_requires_key_validation(pkg));
             if needs_build {
                 to_build_indices.push(idx);
             }
@@ -1378,7 +1449,7 @@ async fn run_workspace_under_store_lock(
             &member.requested_capabilities,
             &to_build_layers,
             timeout,
-            force,
+            force || !specific_packages.is_empty(),
             json_output,
             no_sandbox,
             strict_sandbox,
@@ -1727,6 +1798,8 @@ async fn run_under_store_lock(
     let mut skipped_during_named_filter: Vec<&lpm_lockfile::LockedPackage> = Vec::new();
     let mut scriptable_packages: Vec<ScriptablePackage> = Vec::new();
     let mut scriptable_query_matched: Vec<bool> = Vec::new();
+    let project_runtime_abi: std::cell::OnceCell<Option<RuntimeAbiContext>> =
+        std::cell::OnceCell::new();
 
     for lp in &lockfile.packages {
         let matches_query = query_filter.is_none_or(|set| set.matches_locked_package(lp));
@@ -1786,16 +1859,25 @@ async fn run_under_store_lock(
 
             let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
             let marker_path = pkg_dir.join(BUILD_MARKER);
-            let (is_built, build_marker_key) = match read_build_marker(&marker_path)? {
+            let marker_state = read_build_marker(&marker_path)?;
+            let (is_built, build_marker_key) = match &marker_state {
                 BuildMarkerState::Absent => (false, None),
-                BuildMarkerState::Present { key } => {
-                    let current = marker_matches_scripts(
-                        key.as_deref(),
+                BuildMarkerState::Present { key, .. } => {
+                    let current = marker_matches_current_build(
+                        &marker_state,
+                        &pkg_dir,
                         &lp.name,
                         &scripts,
                         script_hash.as_deref(),
+                        || {
+                            project_runtime_abi
+                                .get_or_init(|| {
+                                    compute_runtime_abi_context_for_project(project_dir)
+                                })
+                                .as_ref()
+                        },
                     );
-                    (current, key)
+                    (current, key.clone())
                 }
             };
 
@@ -2004,10 +2086,11 @@ async fn run_under_store_lock(
         })
         .collect::<Vec<_>>();
 
-    let run_reaches_sandbox = run_reaches_the_sandbox(&selected_for_policy, force);
+    let effective_force = force || !specific_packages.is_empty();
+    let run_reaches_sandbox = run_reaches_the_sandbox(&selected_for_policy, effective_force);
 
-    // Filter out already-built (unless --force)
-    let to_build: Vec<&ScriptablePackage> = if force {
+    // Filter out already-built (unless --force or explicitly named packages)
+    let to_build: Vec<&ScriptablePackage> = if effective_force {
         selected_for_policy
     } else {
         selected_for_policy
@@ -2135,15 +2218,18 @@ async fn run_under_store_lock(
                 };
                 total += 1;
                 let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
-                if matches!(
-                    read_build_marker(&pkg_dir.join(BUILD_MARKER))?,
-                    BuildMarkerState::Present { key }
-                        if marker_matches_scripts(
-                            key.as_deref(),
-                            &lp.name,
-                            &scripts,
-                            script_hash.as_deref(),
-                        )
+                let marker_state = read_build_marker(&pkg_dir.join(BUILD_MARKER))?;
+                if marker_matches_current_build(
+                    &marker_state,
+                    &pkg_dir,
+                    &lp.name,
+                    &scripts,
+                    script_hash.as_deref(),
+                    || {
+                        project_runtime_abi
+                            .get_or_init(|| compute_runtime_abi_context_for_project(project_dir))
+                            .as_ref()
+                    },
                 ) {
                     built += 1;
                 }
@@ -2390,7 +2476,7 @@ async fn run_under_store_lock(
         &requested_capabilities,
         &to_build_layers,
         timeout,
-        force,
+        effective_force,
         json_output,
         no_sandbox,
         strict_sandbox,
@@ -2784,6 +2870,7 @@ fn execute_rebuild_packages(
     }
 
     let cache_preparation_start = std::time::Instant::now();
+    let runtime_abi_context = compute_runtime_abi_context(&sanitized_env, project_dir);
     let build_cache_invocation = BuildCacheInvocation::prepare(
         lockfile,
         &sanitized_env,
@@ -3121,35 +3208,63 @@ fn execute_rebuild_packages(
                             }
                         } else if let BuildMarkerState::Present {
                             key: current_marker_key,
-                        } = current_marker
+                            ..
+                        } = &current_marker
                         {
-                            match (current_marker_key.as_deref(), build_key.as_ref()) {
-                                (Some(marker_key), Some(key)) if marker_key == key.as_str() => {
-                                    result.build_cache.local_state_hits += 1;
-                                    result
-                                        .already_built_packages
-                                        .push(SkippedPackage::already_built(pkg));
-                                    return result;
+                            let strict_hit = matches!(
+                                (current_marker_key.as_deref(), build_key.as_ref()),
+                                (Some(marker_key), Some(key)) if marker_key == key.as_str()
+                            ) && marker_matches_current_build(
+                                &current_marker,
+                                &pkg.store_path,
+                                &pkg.name,
+                                &pkg.scripts,
+                                lifecycle_hash.as_deref(),
+                                || runtime_abi_context.as_ref(),
+                            );
+                            if strict_hit {
+                                result.build_cache.local_state_hits += 1;
+                                result
+                                    .already_built_packages
+                                    .push(SkippedPackage::already_built(pkg));
+                                return result;
+                            }
+                            let non_strict_has_script_hash = match &current_marker {
+                                BuildMarkerState::Present { v2: Some(meta), .. } => {
+                                    meta.script_hash.is_some()
+                                        && meta.script_hash.as_deref() == lifecycle_hash.as_deref()
                                 }
-                                (Some(marker_key), None)
-                                    if Some(marker_key) == lifecycle_hash.as_deref() =>
-                                {
-                                    result
-                                        .already_built_packages
-                                        .push(SkippedPackage::already_built(pkg));
-                                    return result;
+                                BuildMarkerState::Present {
+                                    key: Some(marker_key),
+                                    v2: None,
+                                } => {
+                                    marker_key.starts_with("sha256-")
+                                        && Some(marker_key.as_str()) == lifecycle_hash.as_deref()
                                 }
-                                _ => {
-                                    if let Err(error) = remove_build_marker_durably(&marker_path) {
-                                        result.failures.push(failed.package(
-                                            pkg,
-                                            &format_args!(
-                                                "failed to clear stale build marker: {error}"
-                                            ),
-                                        ));
-                                        return result;
-                                    }
-                                }
+                                _ => false,
+                            };
+                            if build_key.is_none()
+                                && non_strict_has_script_hash
+                                && marker_matches_current_build(
+                                    &current_marker,
+                                    &pkg.store_path,
+                                    &pkg.name,
+                                    &pkg.scripts,
+                                    lifecycle_hash.as_deref(),
+                                    || runtime_abi_context.as_ref(),
+                                )
+                            {
+                                result
+                                    .already_built_packages
+                                    .push(SkippedPackage::already_built(pkg));
+                                return result;
+                            }
+                            if let Err(error) = remove_build_marker_durably(&marker_path) {
+                                result.failures.push(failed.package(
+                                    pkg,
+                                    &format_args!("failed to clear stale build marker: {error}"),
+                                ));
+                                return result;
                             }
                         }
                         if !force && let Some(key) = build_key.as_ref() {
@@ -3171,9 +3286,14 @@ fn execute_rebuild_packages(
                                                 artifact.manifest.unpacked_bytes;
                                             result.build_cache.lifecycle_ms_avoided +=
                                                 artifact.manifest.lifecycle_duration_ms;
-                                            if let Err(error) = write_build_marker(
+                                            let native_outputs =
+                                                collect_native_outputs(&pkg.store_path);
+                                            if let Err(error) = write_build_marker_v2(
                                                 &marker_path,
                                                 Some(key.as_str()),
+                                                lifecycle_hash.as_deref(),
+                                                runtime_abi_context.as_ref(),
+                                                &native_outputs,
                                             ) {
                                                 result.failures.push(failed.package(
                                                     pkg,
@@ -3590,12 +3710,13 @@ fn execute_rebuild_packages(
                                 result.build_cache.publish_ms +=
                                     elapsed_millis(publish_start.elapsed());
                             }
-                            if let Err(error) = write_build_marker(
+                            let native_outputs = collect_native_outputs(&pkg.store_path);
+                            if let Err(error) = write_build_marker_v2(
                                 &marker_path,
-                                build_key
-                                    .as_ref()
-                                    .map(|key| key.as_str())
-                                    .or(lifecycle_hash.as_deref()),
+                                build_key.as_ref().map(|key| key.as_str()),
+                                lifecycle_hash.as_deref(),
+                                runtime_abi_context.as_ref(),
+                                &native_outputs,
                             ) {
                                 result.failures.push(failed.package(
                                     pkg,

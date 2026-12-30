@@ -725,6 +725,317 @@ fn normalize_shell_structure(command: &str) -> String {
     normalized
 }
 
+/// Posture-independent Node ABI and architecture context recorded in v2
+/// `.lpm-built` markers so switching Node versions or CPU architectures
+/// invalidates stale native addon builds under every sandbox posture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RuntimeAbiContext {
+    pub(super) node_abi: String,
+    pub(super) arch: String,
+}
+
+/// Probe the effective Node ABI (`process.versions.modules`) and architecture
+/// (`process.arch`, honoring ABI target env overrides) from `environment`.
+/// Reuses the persistent runtime probe cache under `cache_metadata/native-runtimes/v1`.
+pub(super) fn compute_runtime_abi_context(
+    environment: &super::sandbox_env::ChildEnvironment,
+    project_dir: &Path,
+) -> Option<RuntimeAbiContext> {
+    let trusted_env = trusted_toolchain_environment(environment, project_dir);
+    let runtime_cache_dir = lpm_common::LpmRoot::from_env()
+        .ok()
+        .map(|root| root.cache_metadata().join("native-runtimes/v1"));
+    let probed = detect_node_runtime(&trusted_env, project_dir, runtime_cache_dir.as_deref())?;
+    let ProbedNodeRuntime {
+        mut runtime,
+        mut platform,
+    } = probed;
+    apply_abi_target_env_overrides(environment, &mut runtime, &mut platform);
+    let node_abi = if runtime.runtime == "node" {
+        runtime.modules_abi
+    } else {
+        format!("{}:{}", runtime.runtime, runtime.modules_abi)
+    };
+    if node_abi.is_empty() || platform.architecture.is_empty() {
+        return None;
+    }
+    Some(RuntimeAbiContext {
+        node_abi,
+        arch: platform.architecture,
+    })
+}
+
+/// Probe the effective Node ABI context for `project_dir` using its resolved
+/// managed runtime hint (if installed) plus the same sanitized environment
+/// rules (including approved `lpm.scripts.passEnv` ABI overrides such as
+/// `npm_config_runtime` / `ELECTRON_VERSION`, while excluding unapproved
+/// ambient overrides) used during rebuild.
+pub(super) fn compute_runtime_abi_context_for_project(
+    project_dir: &Path,
+) -> Option<RuntimeAbiContext> {
+    let hint = crate::run_runtime::resolve_managed_runtimes_for_rebuild(project_dir)
+        .unwrap_or(lpm_runner::bin_path::ManagedRuntimeHint::Absent);
+    let path = lpm_runner::bin_path::build_path_with_bins_bounded(project_dir, project_dir, &hint)
+        .ok()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let approved_pass_env =
+        crate::capability::CapabilitySet::from_project(&project_dir.join("package.json"))
+            .map(|caps| caps.pass_env)
+            .unwrap_or_default();
+    let mut env = super::sandbox_env::build_env_with_approved_names_report(&approved_pass_env)
+        .map_or_else(
+            |_| super::sandbox_env::build_sanitized_env(),
+            |(env, _)| env,
+        );
+    env.retain(|key, _| !key.eq_ignore_ascii_case("PATH"));
+    env.insert(
+        std::ffi::OsString::from("PATH"),
+        std::ffi::OsString::from(path),
+    );
+    compute_runtime_abi_context(&env, project_dir)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct NativeOutputStamp {
+    pub(super) rel_path: String,
+    pub(super) size: u64,
+    pub(super) mtime_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct BuildMarkerV2 {
+    pub(super) v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) script_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) node_abi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) native_outputs: Vec<NativeOutputStamp>,
+}
+
+const MAX_BUILD_MARKER_BYTES: u64 = 64 * 1024;
+const MAX_NATIVE_OUTPUT_SCAN_DEPTH: usize = 8;
+const MAX_NATIVE_OUTPUT_STAMPS: usize = 128;
+
+fn is_safe_relative_output_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.contains('\0')
+    {
+        return false;
+    }
+    let path = Path::new(rel_path);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir
+            | std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn file_mtime_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64)
+}
+
+/// Short-circuiting existence check for any compiled `*.node` native addon
+/// binary under `pkg_dir` (excluding nested `node_modules` and symlinks).
+/// Returns `true` on the first match without opening or hashing any file.
+pub(super) fn has_any_native_output(pkg_dir: &Path) -> bool {
+    has_any_native_output_recursive(pkg_dir, 0)
+}
+
+fn has_any_native_output_recursive(dir: &Path, depth: usize) -> bool {
+    if depth > MAX_NATIVE_OUTPUT_SCAN_DEPTH {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        #[cfg(not(windows))]
+        let (is_dir, is_file) = {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            (ft.is_dir(), ft.is_file())
+        };
+        #[cfg(windows)]
+        let (is_dir, is_file) = {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if lpm_common::is_symlink_or_junction(&meta) {
+                continue;
+            }
+            (meta.is_dir(), meta.is_file())
+        };
+        if is_dir {
+            if has_any_native_output_recursive(&path, depth + 1) {
+                return true;
+            }
+        } else if is_file
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan `pkg_dir` (excluding nested `node_modules` and symlinks) for compiled
+/// `*.node` native addon binaries and return deterministic stamps.
+pub(super) fn collect_native_outputs(pkg_dir: &Path) -> Vec<NativeOutputStamp> {
+    let mut outputs = Vec::new();
+    collect_native_outputs_recursive(pkg_dir, pkg_dir, 0, &mut outputs);
+    outputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    outputs
+}
+
+fn collect_native_outputs_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<NativeOutputStamp>,
+) {
+    if depth > MAX_NATIVE_OUTPUT_SCAN_DEPTH || out.len() >= MAX_NATIVE_OUTPUT_STAMPS {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_NATIVE_OUTPUT_STAMPS {
+            break;
+        }
+        let name = entry.file_name();
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if lpm_common::is_symlink_or_junction(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_native_outputs_recursive(root, &path, depth + 1, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_path = rel.to_string_lossy().replace('\\', "/");
+            if is_safe_relative_output_path(&rel_path) {
+                out.push(NativeOutputStamp {
+                    rel_path,
+                    size: meta.len(),
+                    mtime_ns: file_mtime_ns(&meta),
+                    sha256: sha256_file_hex(&path),
+                });
+            }
+        }
+    }
+}
+
+fn native_outputs_match_disk(pkg_dir: &Path, outputs: &[NativeOutputStamp]) -> bool {
+    for stamp in outputs {
+        if !is_safe_relative_output_path(&stamp.rel_path) {
+            return false;
+        }
+        // Reject symlinks at EVERY path component (including intermediate
+        // directories such as `build/Release/mod.node` where `build` is a
+        // symlink) so a symlink swap cannot bypass output verification.
+        let rel = Path::new(&stamp.rel_path);
+        let mut current = pkg_dir.to_path_buf();
+        let mut components = rel.components().peekable();
+        let mut leaf_meta = None;
+        while let Some(comp) = components.next() {
+            current.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&current) else {
+                return false;
+            };
+            if lpm_common::is_symlink_or_junction(&meta) {
+                return false;
+            }
+            if components.peek().is_some() {
+                if !meta.is_dir() {
+                    return false;
+                }
+            } else {
+                if !meta.is_file() {
+                    return false;
+                }
+                leaf_meta = Some(meta);
+            }
+        }
+        let Some(meta) = leaf_meta else {
+            return false;
+        };
+        if meta.len() != stamp.size {
+            return false;
+        }
+        if file_mtime_ns(&meta) == stamp.mtime_ns {
+            continue;
+        }
+        // Filesystem or archive mtime truncation can shift nanoseconds without
+        // modifying content; fall back to content SHA-256 when available.
+        let Some(expected_sha) = stamp.sha256.as_deref() else {
+            return false;
+        };
+        if sha256_file_hex(&current).as_deref() != Some(expected_sha) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn marker_matches_scripts(
     key: Option<&str>,
     name: &str,
@@ -738,6 +1049,63 @@ pub(super) fn marker_matches_scripts(
     }
 }
 
+pub(super) fn marker_matches_current_build<'a>(
+    state: &BuildMarkerState,
+    pkg_dir: &Path,
+    name: &str,
+    scripts: &HashMap<String, String>,
+    script_hash: Option<&str>,
+    runtime_abi: impl FnOnce() -> Option<&'a RuntimeAbiContext>,
+) -> bool {
+    let BuildMarkerState::Present { key, v2 } = state else {
+        return false;
+    };
+    if let Some(meta) = v2 {
+        let script_ok = if let Some(strict_key) = meta.key.as_deref() {
+            marker_matches_scripts(Some(strict_key), name, scripts, script_hash)
+                && (meta.script_hash.is_none() || meta.script_hash.as_deref() == script_hash)
+        } else {
+            meta.script_hash.is_some() && meta.script_hash.as_deref() == script_hash
+        };
+        if !script_ok {
+            return false;
+        }
+        if !native_outputs_match_disk(pkg_dir, &meta.native_outputs) {
+            return false;
+        }
+        // Only native packages (compiled `.node` addons recorded at build time,
+        // `binding.gyp`, or recognized native build scripts) invalidate when
+        // Node ABI/arch changes; pure-JS postinstall scripts remain valid
+        // across Node versions without rescanning the entire package tree.
+        let abi_sensitive = !meta.native_outputs.is_empty()
+            || native_build_kind(name, scripts).is_some()
+            || pkg_dir.join("binding.gyp").exists();
+        if abi_sensitive
+            && let Some(current) = runtime_abi()
+            && (meta.node_abi.as_deref() != Some(current.node_abi.as_str())
+                || meta.arch.as_deref() != Some(current.arch.as_str()))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // Legacy v1 marker fallback.
+    if !marker_matches_scripts(key.as_deref(), name, scripts, script_hash) {
+        return false;
+    }
+    // If a legacy v1 script-hash marker sits on a native addon directory
+    // containing `.node` outputs, require a rebuild once so we record the
+    // active Node ABI and detect future Node version switches.
+    if key.as_deref().is_some_and(|k| k.starts_with("sha256-"))
+        && has_any_native_output(pkg_dir)
+        && runtime_abi().is_some()
+    {
+        return false;
+    }
+    true
+}
+
 pub(super) fn marker_requires_key_validation(package: &ScriptablePackage) -> bool {
     package.build_marker_key.is_some() && is_cacheable_native_build(package)
 }
@@ -745,37 +1113,151 @@ pub(super) fn marker_requires_key_validation(package: &ScriptablePackage) -> boo
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum BuildMarkerState {
     Absent,
-    Present { key: Option<String> },
+    Present {
+        key: Option<String>,
+        v2: Option<BuildMarkerV2>,
+    },
+}
+
+fn is_valid_lowercase_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn is_valid_marker_key_or_hash(s: &str) -> bool {
+    let digest = s.strip_prefix("sha256-").unwrap_or(s);
+    is_valid_lowercase_sha256_hex(digest)
 }
 
 pub(super) fn read_build_marker(
     marker_path: &Path,
 ) -> Result<BuildMarkerState, lpm_common::LpmError> {
-    let content = match lpm_common::read_text_file_capped_nofollow(marker_path, 71) {
-        Ok(content) => content,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(BuildMarkerState::Absent),
-        Err(error) => {
+    let content =
+        match lpm_common::read_text_file_capped_nofollow(marker_path, MAX_BUILD_MARKER_BYTES) {
+            Ok(content) => content,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                return Ok(BuildMarkerState::Absent);
+            }
+            Err(error) => {
+                return Err(lpm_common::LpmError::Store(format!(
+                    "invalid build marker {}: {error}",
+                    marker_path.display()
+                )));
+            }
+        };
+    if content.is_empty() {
+        return Ok(BuildMarkerState::Present {
+            key: None,
+            v2: None,
+        });
+    }
+    if content.starts_with('{') {
+        let parsed: BuildMarkerV2 = serde_json::from_str(&content).map_err(|error| {
+            lpm_common::LpmError::Store(format!(
+                "invalid v2 build marker {}: {error}",
+                marker_path.display()
+            ))
+        })?;
+        if parsed.v != 2 {
             return Err(lpm_common::LpmError::Store(format!(
-                "invalid build marker {}: {error}",
+                "unsupported build marker version {} in {}",
+                parsed.v,
                 marker_path.display()
             )));
         }
-    };
-    if content.is_empty() {
-        return Ok(BuildMarkerState::Present { key: None });
+        if let Some(ref k) = parsed.key
+            && !is_valid_marker_key_or_hash(k)
+        {
+            return Err(lpm_common::LpmError::Store(format!(
+                "invalid key in build marker {}",
+                marker_path.display()
+            )));
+        }
+        if let Some(ref h) = parsed.script_hash
+            && !is_valid_marker_key_or_hash(h)
+        {
+            return Err(lpm_common::LpmError::Store(format!(
+                "invalid script_hash in build marker {}",
+                marker_path.display()
+            )));
+        }
+        if parsed.native_outputs.len() > MAX_NATIVE_OUTPUT_STAMPS {
+            return Err(lpm_common::LpmError::Store(format!(
+                "too many native output stamps ({} > {MAX_NATIVE_OUTPUT_STAMPS}) in build marker {}",
+                parsed.native_outputs.len(),
+                marker_path.display()
+            )));
+        }
+        for stamp in &parsed.native_outputs {
+            if !is_safe_relative_output_path(&stamp.rel_path) {
+                return Err(lpm_common::LpmError::Store(format!(
+                    "unsafe native output path {:?} in build marker {}",
+                    stamp.rel_path,
+                    marker_path.display()
+                )));
+            }
+            if let Some(ref sha) = stamp.sha256
+                && !is_valid_lowercase_sha256_hex(sha)
+            {
+                return Err(lpm_common::LpmError::Store(format!(
+                    "invalid native output sha256 in build marker {}",
+                    marker_path.display()
+                )));
+            }
+        }
+        let key = parsed.key.clone().or_else(|| parsed.script_hash.clone());
+        return Ok(BuildMarkerState::Present {
+            key,
+            v2: Some(parsed),
+        });
     }
-    let digest = content.strip_prefix("sha256-").unwrap_or(&content);
-    if digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Ok(BuildMarkerState::Present { key: Some(content) });
+    if is_valid_marker_key_or_hash(&content) {
+        return Ok(BuildMarkerState::Present {
+            key: Some(content),
+            v2: None,
+        });
     }
     Err(lpm_common::LpmError::Store(format!(
-        "invalid build marker {}: expected an empty marker, a lowercase SHA-256 key, or a sha256- script hash",
+        "invalid build marker {}: expected an empty marker, a lowercase SHA-256 key, a sha256- script hash, or a v2 JSON marker",
         marker_path.display()
     )))
+}
+
+pub(super) fn write_build_marker_v2(
+    marker_path: &Path,
+    strict_key: Option<&str>,
+    script_hash: Option<&str>,
+    runtime_abi: Option<&RuntimeAbiContext>,
+    native_outputs: &[NativeOutputStamp],
+) -> std::io::Result<()> {
+    let safe_outputs: Vec<NativeOutputStamp> = native_outputs
+        .iter()
+        .filter(|stamp| is_safe_relative_output_path(&stamp.rel_path))
+        .take(MAX_NATIVE_OUTPUT_STAMPS)
+        .cloned()
+        .collect();
+    let marker = BuildMarkerV2 {
+        v: 2,
+        key: strict_key.map(str::to_owned),
+        script_hash: script_hash.map(str::to_owned),
+        node_abi: runtime_abi.map(|ctx| ctx.node_abi.clone()),
+        arch: runtime_abi.map(|ctx| ctx.arch.clone()),
+        native_outputs: safe_outputs,
+    };
+    let encoded = serde_json::to_string(&marker)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if encoded.len() as u64 > MAX_BUILD_MARKER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "v2 build marker size {} exceeds cap {MAX_BUILD_MARKER_BYTES}",
+                encoded.len()
+            ),
+        ));
+    }
+    write_build_marker(marker_path, Some(&encoded))
 }
 
 pub(super) fn write_build_marker(marker_path: &Path, key: Option<&str>) -> std::io::Result<()> {
@@ -1113,28 +1595,65 @@ fn write_cached_node_runtime(
     }
 }
 
+/// Canonical list of environment variables that override native addon target
+/// ABI/platform selection (shared between build-cache keying and workspace ABI
+/// isolation).
+pub(crate) const ABI_OVERRIDE_ENV_VARS: &[&str] = &[
+    "npm_config_target_platform",
+    "npm_config_platform",
+    "npm_config_target_arch",
+    "npm_config_arch",
+    "npm_config_target_libc",
+    "npm_config_libc",
+    "npm_config_runtime",
+    "npm_config_target",
+    "npm_config_disturl",
+    "npm_config_build_from_source",
+    "ELECTRON_VERSION",
+    "ELECTRON_CUSTOM_VERSION",
+];
+
+/// Exact-then-case-insensitive lookup for an ABI override environment variable
+/// (matching [`apply_abi_target_env_overrides`] on every platform).
+pub(crate) fn lookup_abi_env_var<'a>(
+    vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+    name: &str,
+) -> Option<String> {
+    let mut exact = None;
+    let mut matches: Vec<(&OsStr, &OsStr)> = Vec::new();
+    for (k, v) in vars {
+        if k == OsStr::new(name) {
+            let trimmed = v.to_string_lossy().trim().to_owned();
+            if !trimmed.is_empty() {
+                exact = Some(trimmed);
+                break;
+            }
+        } else if k.eq_ignore_ascii_case(name) {
+            matches.push((k, v));
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    matches.sort_unstable_by_key(|(key, _)| key.as_encoded_bytes());
+    matches
+        .into_iter()
+        .map(|(_, value)| value.to_string_lossy().trim().to_owned())
+        .find(|value| !value.is_empty())
+}
+
 fn apply_abi_target_env_overrides(
     environment: &super::sandbox_env::ChildEnvironment,
     runtime: &mut BuildRuntimeFingerprint,
     platform: &mut BuildPlatformFingerprint,
 ) {
     let lookup = |name: &str| -> Option<String> {
-        if let Some(exact) = environment.get(OsStr::new(name)) {
-            let trimmed = exact.to_string_lossy().trim().to_owned();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-        let mut matches: Vec<(&OsStr, &OsStr)> = environment
-            .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
-            .collect();
-        matches.sort_unstable_by_key(|(key, _)| key.as_encoded_bytes());
-        matches
-            .into_iter()
-            .map(|(_, value)| value.to_string_lossy().trim().to_owned())
-            .find(|value| !value.is_empty())
+        lookup_abi_env_var(
+            environment
+                .iter()
+                .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
+            name,
+        )
     };
     if let Some(target_platform) =
         lookup("npm_config_target_platform").or_else(|| lookup("npm_config_platform"))
@@ -1152,7 +1671,7 @@ fn apply_abi_target_env_overrides(
         platform.libc = target_libc;
     }
 
-    const ABI_OVERRIDE_VARS: &[&str] = &[
+    const ABI_RUNTIME_OVERRIDE_VARS: &[&str] = &[
         "npm_config_runtime",
         "npm_config_target",
         "npm_config_disturl",
@@ -1161,7 +1680,7 @@ fn apply_abi_target_env_overrides(
         "ELECTRON_CUSTOM_VERSION",
     ];
     let mut abi_records = Vec::new();
-    for &name in ABI_OVERRIDE_VARS {
+    for &name in ABI_RUNTIME_OVERRIDE_VARS {
         if let Some(value) = lookup(name) {
             abi_records.push(format!("{name}={value}"));
         }
@@ -2264,9 +2783,24 @@ fn resolve_executable(
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
         .map(|(_, value)| value)?;
-    std::env::split_paths(path)
-        .map(|directory| directory.join(executable))
-        .find(|candidate| candidate.is_file())
+    let has_ext = executable_path.extension().is_some();
+    for directory in std::env::split_paths(path) {
+        #[cfg(windows)]
+        if !has_ext {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = directory.join(format!("{executable}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let _ = has_ext;
+        let candidate = directory.join(executable);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn hash_directory_tree(root: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
@@ -2589,7 +3123,10 @@ mod tests {
 
         assert_eq!(
             read_build_marker(&marker).unwrap(),
-            BuildMarkerState::Present { key: Some(key) }
+            BuildMarkerState::Present {
+                key: Some(key),
+                v2: None,
+            }
         );
     }
 
@@ -2600,8 +3137,183 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(
             read_build_marker(&marker).unwrap(),
-            BuildMarkerState::Present { key: None }
+            BuildMarkerState::Present {
+                key: None,
+                v2: None,
+            }
         );
+    }
+
+    #[test]
+    fn build_marker_v2_invalidates_on_node_abi_arch_or_native_output_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_dir = temp.path().join("pkg");
+        let release_dir = pkg_dir.join("build").join("Release");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        let addon = release_dir.join("addon.node");
+        std::fs::write(&addon, b"native-binary-v1").unwrap();
+
+        let script_hash = format!("sha256-{}", "b".repeat(64));
+        let mut scripts = HashMap::new();
+        scripts.insert("install".to_string(), "node-gyp rebuild".to_string());
+
+        let node24 = RuntimeAbiContext {
+            node_abi: "137".to_string(),
+            arch: "arm64".to_string(),
+        };
+        let node22 = RuntimeAbiContext {
+            node_abi: "127".to_string(),
+            arch: "arm64".to_string(),
+        };
+        let node24_x64 = RuntimeAbiContext {
+            node_abi: "137".to_string(),
+            arch: "x64".to_string(),
+        };
+
+        let outputs = collect_native_outputs(&pkg_dir);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].rel_path, "build/Release/addon.node");
+
+        let marker = pkg_dir.join(".lpm-built");
+        write_build_marker_v2(&marker, None, Some(&script_hash), Some(&node24), &outputs).unwrap();
+        let state = read_build_marker(&marker).unwrap();
+
+        assert!(marker_matches_current_build(
+            &state,
+            &pkg_dir,
+            "better-sqlite3",
+            &scripts,
+            Some(&script_hash),
+            || Some(&node24),
+        ));
+        assert!(
+            !marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                "better-sqlite3",
+                &scripts,
+                Some(&script_hash),
+                || Some(&node22),
+            ),
+            "changing Node ABI from 137 to 127 must invalidate v2 build marker"
+        );
+        assert!(
+            !marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                "better-sqlite3",
+                &scripts,
+                Some(&script_hash),
+                || Some(&node24_x64),
+            ),
+            "changing CPU arch must invalidate v2 build marker"
+        );
+
+        // Overwriting the .node output (e.g. electron-rebuild) must invalidate the marker.
+        std::fs::write(&addon, b"electron-rebuilt-binary-different-size").unwrap();
+        assert!(
+            !marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                "better-sqlite3",
+                &scripts,
+                Some(&script_hash),
+                || Some(&node24),
+            ),
+            "modifying a tracked .node output must invalidate v2 build marker"
+        );
+
+        // Removing the .node output must also invalidate the marker.
+        std::fs::remove_file(&addon).unwrap();
+        assert!(
+            !marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                "better-sqlite3",
+                &scripts,
+                Some(&script_hash),
+                || Some(&node24),
+            ),
+            "deleting a tracked .node output must invalidate v2 build marker"
+        );
+    }
+
+    #[test]
+    fn build_marker_v2_keeps_pure_js_across_abi_switches_tolerates_mtime_shift_and_rejects_traversal()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let js_pkg = temp.path().join("js-pkg");
+        std::fs::create_dir_all(&js_pkg).unwrap();
+        let script_hash = format!("sha256-{}", "c".repeat(64));
+        let mut js_scripts = HashMap::new();
+        js_scripts.insert("postinstall".to_string(), "node setup.js".to_string());
+        let node22 = RuntimeAbiContext {
+            node_abi: "127".to_string(),
+            arch: "arm64".to_string(),
+        };
+        let node24 = RuntimeAbiContext {
+            node_abi: "137".to_string(),
+            arch: "arm64".to_string(),
+        };
+        let js_marker = js_pkg.join(".lpm-built");
+        write_build_marker_v2(&js_marker, None, Some(&script_hash), Some(&node22), &[]).unwrap();
+        let js_state = read_build_marker(&js_marker).unwrap();
+        assert!(
+            marker_matches_current_build(
+                &js_state,
+                &js_pkg,
+                "js-pkg",
+                &js_scripts,
+                Some(&script_hash),
+                || Some(&node24),
+            ),
+            "pure-JS postinstall without native outputs must stay valid across Node ABI changes"
+        );
+
+        // Mtime shift with identical content SHA-256 must stay valid.
+        let native_pkg = temp.path().join("native-pkg");
+        let rel_dir = native_pkg.join("build");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let addon = rel_dir.join("mod.node");
+        std::fs::write(&addon, b"identical-addon-bytes").unwrap();
+        let mut outputs = collect_native_outputs(&native_pkg);
+        assert_eq!(outputs.len(), 1);
+        outputs[0].mtime_ns = outputs[0].mtime_ns.saturating_sub(500);
+        assert!(
+            native_outputs_match_disk(&native_pkg, &outputs),
+            "matching size + sha256 must tolerate nanosecond mtime truncation"
+        );
+
+        // Traversal and oversized native_outputs arrays must fail closed on read.
+        let bad_marker = temp.path().join(".lpm-built-bad");
+        std::fs::write(
+            &bad_marker,
+            format!(
+                r#"{{"v":2,"script_hash":"{script_hash}","native_outputs":[{{"rel_path":"../escape.node","size":1,"mtime_ns":0}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(read_build_marker(&bad_marker).is_err());
+
+        let too_many: Vec<_> = (0..=MAX_NATIVE_OUTPUT_STAMPS)
+            .map(|i| NativeOutputStamp {
+                rel_path: format!("a{i}.node"),
+                size: 1,
+                mtime_ns: 0,
+                sha256: None,
+            })
+            .collect();
+        let raw_too_many = serde_json::to_string(&BuildMarkerV2 {
+            v: 2,
+            key: None,
+            script_hash: Some(script_hash),
+            node_abi: None,
+            arch: None,
+            native_outputs: too_many,
+        })
+        .unwrap();
+        std::fs::write(&bad_marker, raw_too_many).unwrap();
+        assert!(read_build_marker(&bad_marker).is_err());
     }
 
     #[test]
@@ -3586,6 +4298,37 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "timed-out probe must not block waiting on inherited pipe readers (took {elapsed:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_outputs_match_disk_rejects_intermediate_symlink_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("pkg");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(pkg_dir.join("build/Release")).unwrap();
+        std::fs::create_dir_all(outside_dir.join("Release")).unwrap();
+        let real_addon = pkg_dir.join("build/Release/mod.node");
+        std::fs::write(&real_addon, b"addon-bytes").unwrap();
+        let outside_addon = outside_dir.join("Release/mod.node");
+        std::fs::write(&outside_addon, b"addon-bytes").unwrap();
+
+        assert!(has_any_native_output(&pkg_dir));
+        let stamps = collect_native_outputs(&pkg_dir);
+        assert_eq!(stamps.len(), 1);
+        assert!(native_outputs_match_disk(&pkg_dir, &stamps));
+
+        // Replace intermediate directory `build` with a symlink to `outside`.
+        std::fs::remove_dir_all(pkg_dir.join("build")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, pkg_dir.join("build")).unwrap();
+        assert!(
+            !native_outputs_match_disk(&pkg_dir, &stamps),
+            "intermediate symlink directory must be rejected"
+        );
+        assert!(
+            !has_any_native_output(&pkg_dir),
+            "symlinked build directory must not be traversed as a native output"
         );
     }
 }

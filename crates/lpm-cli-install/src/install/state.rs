@@ -16,6 +16,24 @@ fn workspace_has_member_node_engines(project_dir: &Path) -> bool {
     })
 }
 
+pub(super) fn fold_member_runtime_abi_into_engine_key(
+    project_dir: &Path,
+    base_key: String,
+) -> String {
+    if let Some(abi) = super::linking::workspace_member_runtime_abi_scope(project_dir) {
+        format!("{base_key}|abi:{abi}")
+    } else {
+        base_key
+    }
+}
+
+pub(super) fn split_member_runtime_abi_from_engine_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once("|abi:") {
+        Some((base, abi)) => (base, Some(abi)),
+        None => (key, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_post_install_hash_with_proof(
     project_dir: &Path,
@@ -32,16 +50,18 @@ pub(super) fn write_post_install_hash_with_proof(
         return;
     }
     if let Some(projection) = workspace_lockfile::active_workspace_projection_for_hash() {
-        let dependency_engine_key = dependency_engine_policy.freshness_key_from_flags(
+        let base_dependency_engine_key = dependency_engine_policy.freshness_key_from_flags(
             projection.version_ok,
             projection.version_ok
                 && (projection.has_dep_node_engines
                     || workspace_has_member_node_engines(project_dir)),
         );
-        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+        let node_runtime_fingerprint = match base_dependency_engine_key.as_str() {
             "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
+        let dependency_engine_key =
+            fold_member_runtime_abi_into_engine_key(project_dir, base_dependency_engine_key);
         if let Err(e) = write_post_install_hash_for_workspace_projection(
             project_dir,
             linker_mode,
@@ -62,14 +82,16 @@ pub(super) fn write_post_install_hash_with_proof(
         return;
     }
     let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
-    let dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
+    let base_dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
         &lock.content,
         workspace_has_member_node_engines(project_dir),
     );
-    let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+    let node_runtime_fingerprint = match base_dependency_engine_key.as_str() {
         "none" | "legacy" | "0:disabled" => None,
         _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
     };
+    let dependency_engine_key =
+        fold_member_runtime_abi_into_engine_key(project_dir, base_dependency_engine_key);
     if let Err(e) = write_post_install_hash_with_context_and_proof(
         project_dir,
         linker_mode,
@@ -267,11 +289,13 @@ impl RecordedInstall {
             return Ok(());
         }
         let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
-        let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
-        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+        let base_engine_key = dependency_engine_policy.freshness_key(&lock.content);
+        let node_runtime_fingerprint = match base_engine_key.as_str() {
             "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
+        let dependency_engine_key =
+            fold_member_runtime_abi_into_engine_key(project_dir, base_engine_key);
         write_post_install_hash_with_context_and_proof(
             project_dir,
             self.linker_mode,
@@ -1558,47 +1582,96 @@ fn dependency_engine_freshness_key_for_state(
         key,
         runtime_fingerprint_update: RuntimeFingerprintUpdate::Keep,
     };
+    let current_abi = super::linking::workspace_member_runtime_abi_scope(project_dir);
     let state_path = project_dir.join(".lpm").join("install-hash");
     if let Ok(state) =
         lpm_common::read_text_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
         && let Some(cached) = parse_cached_dependency_engine_state(&state)
     {
-        if matches!(cached.key, "none" | "legacy") {
-            return unchanged(cached.key.to_string());
+        let (base_cached_key, cached_abi) = split_member_runtime_abi_from_engine_key(cached.key);
+        let mut decision = if matches!(base_cached_key, "none" | "legacy") {
+            unchanged(base_cached_key.to_string())
+        } else {
+            let mut stripped = cached;
+            stripped.key = base_cached_key;
+            revalidate_dependency_engine_key(stripped, policy)
+        };
+        if cached_abi != current_abi.as_deref() {
+            decision.key = match current_abi.as_deref() {
+                Some(abi) => format!("{}|abi:{abi}", decision.key),
+                None => decision.key,
+            };
+        } else if let Some(abi) = cached_abi {
+            decision.key = format!("{}|abi:{abi}", decision.key);
         }
-
-        return revalidate_dependency_engine_key(cached, policy);
+        return decision;
     }
 
-    if workspace_lockfile::active() {
+    let base = if workspace_lockfile::active() {
         let lockfile = workspace_lockfile::active_lockfile_content(project_dir);
-        unchanged(policy.freshness_key_with_extra_constraints(
+        policy.freshness_key_with_extra_constraints(
             &lockfile,
             workspace_has_member_node_engines(project_dir),
-        ))
+        )
     } else {
         let lockfile = lpm_common::read_text_file_capped(
             lockfile_path,
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
         )
         .unwrap_or_default();
-        unchanged(policy.freshness_key_with_extra_constraints(
+        policy.freshness_key_with_extra_constraints(
             &lockfile,
             workspace_has_member_node_engines(project_dir),
-        ))
-    }
+        )
+    };
+    unchanged(match current_abi.as_deref() {
+        Some(abi) => format!("{base}|abi:{abi}"),
+        None => base,
+    })
 }
 
 pub fn dev_dependency_engine_key(
     project_dir: &Path,
     state: Option<&str>,
 ) -> Result<Cow<'static, str>, LpmError> {
+    dev_dependency_engine_key_with_workspace_hint(project_dir, state, true)
+}
+
+pub fn dev_dependency_engine_key_with_workspace_hint(
+    project_dir: &Path,
+    state: Option<&str>,
+    workspace_detected: bool,
+) -> Result<Cow<'static, str>, LpmError> {
     let Some(cached) = state.and_then(parse_cached_dependency_engine_state) else {
         return Ok(Cow::Borrowed("none"));
     };
-    match cached.key {
-        "none" => return Ok(Cow::Borrowed("none")),
-        "legacy" => return Ok(Cow::Borrowed("legacy")),
+    let (base_key, cached_abi) = split_member_runtime_abi_from_engine_key(cached.key);
+    let current_abi = if !workspace_detected && cached_abi.is_none() {
+        None
+    } else {
+        super::linking::workspace_member_runtime_abi_scope(project_dir)
+    };
+    let fold = |base: String| -> Cow<'static, str> {
+        match current_abi.as_deref() {
+            Some(abi) => Cow::Owned(format!("{base}|abi:{abi}")),
+            None => Cow::Owned(base),
+        }
+    };
+    match base_key {
+        "none" => {
+            return Ok(if current_abi.is_none() {
+                Cow::Borrowed("none")
+            } else {
+                fold("none".to_string())
+            });
+        }
+        "legacy" => {
+            return Ok(if current_abi.is_none() {
+                Cow::Borrowed("legacy")
+            } else {
+                fold("legacy".to_string())
+            });
+        }
         _ => {}
     }
     let policy = crate::engine_check::prepare_dependency_policy_reusing(
@@ -1607,12 +1680,12 @@ pub fn dev_dependency_engine_key(
         true,
         crate::engine_check::NodeVersionReuse::recorded(cached.observed_node()),
     )?;
-    if !cached.key.starts_with(policy.freshness_prefix()) {
-        return Ok(Cow::Owned(format!("{}stale", policy.freshness_prefix())));
+    if !base_key.starts_with(policy.freshness_prefix()) || cached_abi != current_abi.as_deref() {
+        return Ok(fold(format!("{}stale", policy.freshness_prefix())));
     }
     // Dev has already resolved Node for the script. Reuse the command's
     // version cache and leave the install record untouched.
-    Ok(Cow::Owned(policy.constrained_freshness_key()))
+    Ok(fold(policy.constrained_freshness_key()))
 }
 
 fn revalidate_dependency_engine_key(
@@ -1669,7 +1742,8 @@ impl CachedDependencyEngineState<'_> {
     /// The Node version recorded in a constrained key, paired with the
     /// fingerprint it was observed under.
     pub(super) fn observed_node(&self) -> Option<lpm_runtime::effective::ObservedNodeVersion> {
-        let version = crate::engine_check::constrained_freshness_key_version(self.key)?;
+        let (base_key, _) = split_member_runtime_abi_from_engine_key(self.key);
+        let version = crate::engine_check::constrained_freshness_key_version(base_key)?;
         Some(lpm_runtime::effective::ObservedNodeVersion::new(
             self.runtime_fingerprint?,
             version,
@@ -1887,7 +1961,12 @@ mod dependency_engine_freshness_tests {
 
     #[test]
     fn constrained_key_and_fingerprint_record_the_observed_node_version() {
-        for (key, version) in [("1:22.11.0", "22.11.0"), ("0:20.1.0", "20.1.0")] {
+        for (key, version) in [
+            ("1:22.11.0", "22.11.0"),
+            ("0:20.1.0", "20.1.0"),
+            ("1:22.11.0|abi:node-22-arm64", "22.11.0"),
+            ("0:20.1.0|abi:node-20-x64", "20.1.0"),
+        ] {
             let state = format!("hash\ne:{key}\nn:{FINGERPRINT_A}\n");
             let cached = parse_cached_dependency_engine_state(&state).unwrap();
             assert_eq!(
@@ -1900,6 +1979,7 @@ mod dependency_engine_freshness_tests {
         }
         for state in [
             "hash\ne:none\nn:none\n".to_string(),
+            "hash\ne:none|abi:node-22-arm64\nn:none\n".to_string(),
             "hash\ne:legacy\nn:none\n".to_string(),
             format!("hash\ne:1:unknown\nn:{FINGERPRINT_A}\n"),
             "hash\ne:1:22.11.0\nn:none\n".to_string(),
@@ -1907,6 +1987,28 @@ mod dependency_engine_freshness_tests {
             let cached = parse_cached_dependency_engine_state(&state).unwrap();
             assert_eq!(cached.observed_node(), None, "{state}");
         }
+    }
+
+    #[test]
+    fn dev_dependency_engine_key_preserves_abi_suffix_in_heterogeneous_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(member.join(".nvmrc"), "24\n").unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "lockfile_version = 4\n").unwrap();
+
+        let expected_abi = super::super::linking::workspace_member_runtime_abi_scope(&member)
+            .expect("heterogeneous member must have runtime ABI scope");
+        let cached_state = format!("hash\ne:none|abi:{expected_abi}\nn:none\n");
+        let computed = dev_dependency_engine_key(&member, Some(&cached_state)).unwrap();
+        assert_eq!(computed, format!("none|abi:{expected_abi}"));
     }
 
     #[test]

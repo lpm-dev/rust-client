@@ -50,6 +50,9 @@ pub(crate) enum PostureDecision {
 /// network at the kernel level.
 pub(crate) const REQUIRED_KERNEL_FOR_STRICT: &str = "6.7";
 
+/// V1 baseline floor: Landlock V1 landed in Linux 5.13.
+pub(crate) const REQUIRED_KERNEL_FOR_FALLBACK: &str = "5.13";
+
 /// Decide the posture from a kernel version string + the user's
 /// `allow-degraded` opt-in. Pure function — the only inputs are
 /// the two arguments.
@@ -66,6 +69,41 @@ pub(crate) fn decide_posture(kernel: &str, allow_degraded: bool) -> PostureDecis
             required_kernel: REQUIRED_KERNEL_FOR_STRICT,
         }
     }
+}
+
+/// Build the error for a failed Landlock probe: returns
+/// [`crate::SandboxError::LandlockUnavailable`] when the running kernel already
+/// meets the minimum version floor for the probed ABI, or
+/// [`crate::SandboxError::KernelTooOld`] when the kernel is older (or
+/// unparseable).
+pub(crate) fn landlock_probe_failure_error(
+    detected: &str,
+    required: &str,
+    meets_floor: bool,
+    remediation: String,
+) -> crate::SandboxError {
+    if meets_floor {
+        crate::SandboxError::LandlockUnavailable {
+            detected: detected.to_string(),
+            required: required.to_string(),
+            remediation,
+        }
+    } else {
+        crate::SandboxError::KernelTooOld {
+            detected: detected.to_string(),
+            required: required.to_string(),
+            remediation,
+        }
+    }
+}
+
+/// Return `true` iff `s` parses to a Linux kernel version meeting the Landlock
+/// V1 floor (≥ 5.13).
+pub(crate) fn meets_v1_floor(s: &str) -> bool {
+    let Some((major, minor)) = parse_major_minor(s) else {
+        return false;
+    };
+    major > 5 || (major == 5 && minor >= 13)
 }
 
 /// Parse the leading `major.minor` from a Linux kernel version
@@ -120,6 +158,61 @@ mod tests {
         assert_eq!(parse_major_minor("6.7"), Some((6, 7)));
         assert_eq!(parse_major_minor("5.15"), Some((5, 15)));
         assert_eq!(parse_major_minor("7.0"), Some((7, 0)));
+    }
+
+    #[test]
+    fn meets_v1_floor_accepts_5_13_and_above() {
+        assert!(!meets_v1_floor("5.12.9"));
+        assert!(!meets_v1_floor("unknown"));
+        assert!(meets_v1_floor("5.13.0"));
+        assert!(meets_v1_floor("6.6.12"));
+        assert!(meets_v1_floor("7.2.12-orbstack-00394"));
+    }
+
+    #[test]
+    fn failed_landlock_probe_on_modern_kernel_returns_landlock_unavailable() {
+        let err = landlock_probe_failure_error(
+            "7.2.12-orbstack-00394",
+            REQUIRED_KERNEL_FOR_FALLBACK,
+            meets_v1_floor("7.2.12-orbstack-00394"),
+            "probe failed".to_string(),
+        );
+        assert!(
+            matches!(
+                err,
+                crate::SandboxError::LandlockUnavailable {
+                    ref detected,
+                    ref required,
+                    ..
+                } if detected == "7.2.12-orbstack-00394" && required == "5.13"
+            ),
+            "expected LandlockUnavailable, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("too old"),
+            "must not claim modern kernel is too old: {err}"
+        );
+    }
+
+    #[test]
+    fn failed_landlock_probe_on_old_kernel_returns_kernel_too_old() {
+        let err = landlock_probe_failure_error(
+            "5.10.0-21-amd64",
+            REQUIRED_KERNEL_FOR_FALLBACK,
+            meets_v1_floor("5.10.0-21-amd64"),
+            "probe failed".to_string(),
+        );
+        assert!(
+            matches!(
+                err,
+                crate::SandboxError::KernelTooOld {
+                    ref detected,
+                    ref required,
+                    ..
+                } if detected == "5.10.0-21-amd64" && required == "5.13"
+            ),
+            "expected KernelTooOld, got {err:?}"
+        );
     }
 
     #[test]

@@ -562,8 +562,13 @@ async fn native_cache_scratch_failure_records_a_lifecycle_fingerprint() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["built"], 1);
     let marker = std::fs::read_to_string(package.join(".lpm-built")).unwrap();
+    let binds_script = marker.starts_with("sha256-")
+        || serde_json::from_str::<serde_json::Value>(&marker)
+            .ok()
+            .and_then(|v| v["script_hash"].as_str().map(str::to_owned))
+            .is_some_and(|s| s.starts_with("sha256-"));
     assert!(
-        marker.starts_with("sha256-"),
+        binds_script,
         "fallback marker must bind script input: {marker:?}"
     );
 }

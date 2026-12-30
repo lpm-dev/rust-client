@@ -51,9 +51,13 @@ fn prepare_tsc(
             "typescript not installed. Run: lpm install -D typescript".into()
         })
     })?;
+    let path = runtimes.path_for(cwd)?;
+    if super::tool_runtime::executable_requires_node_runtime(&entry) {
+        super::tool_runtime::ensure_node_available_on_path(&path, None, "lpm check (tsc)")?;
+    }
     Ok(Prepared {
         entry,
-        path: Some(runtimes.path_for(cwd)?),
+        path: Some(path),
         arguments,
     })
 }

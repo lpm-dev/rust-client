@@ -1,16 +1,29 @@
 use lpm_common::LpmError;
 
+#[cfg(test)]
 pub(crate) async fn read_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
     context: &str,
 ) -> Result<Vec<u8>, LpmError> {
+    match read_response_outcome(response, limit, context).await {
+        lpm_http::TransientHttpOutcome::Done(bytes) => Ok(bytes),
+        lpm_http::TransientHttpOutcome::Permanent(error)
+        | lpm_http::TransientHttpOutcome::Retry { error, .. } => Err(error),
+    }
+}
+
+pub(crate) async fn read_response_outcome(
+    mut response: reqwest::Response,
+    limit: usize,
+    context: &str,
+) -> lpm_http::TransientHttpOutcome<Vec<u8>, LpmError> {
     let too_large = || LpmError::Network(format!("{context} exceeds the {limit} byte limit"));
     if response
         .content_length()
         .is_some_and(|size| size > limit as u64)
     {
-        return Err(too_large());
+        return lpm_http::TransientHttpOutcome::Permanent(too_large());
     }
     let capacity = response
         .content_length()
@@ -18,18 +31,31 @@ pub(crate) async fn read_response(
         .unwrap_or(0)
         .min(limit);
     let mut bytes = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!(
-            "failed to read {context}: {}",
-            lpm_http::display_error(&error)
-        ))
-    })? {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(too_large());
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > limit {
+                    return lpm_http::TransientHttpOutcome::Permanent(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => return lpm_http::TransientHttpOutcome::Done(bytes),
+            Err(error) => {
+                let err = LpmError::Network(format!(
+                    "failed to read {context}: {}",
+                    lpm_http::display_error(&error)
+                ));
+                return if lpm_http::is_transient_reqwest_error(&error) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: None,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
         }
-        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
 }
 
 #[cfg(test)]

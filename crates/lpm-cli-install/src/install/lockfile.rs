@@ -1536,6 +1536,14 @@ pub(super) fn record_locked_runtimes(
     let Ok(detected) = lpm_runtime::detect::detect_runtime_versions(project_dir) else {
         return Ok(());
     };
+    record_locked_runtimes_for_detected(&detected, prior_runtimes, out)
+}
+
+fn record_locked_runtimes_for_detected(
+    detected: &[lpm_runtime::detect::DetectedRuntimeVersion],
+    prior_runtimes: Option<&lpm_lockfile::LockfileRuntimes>,
+    out: &mut lpm_lockfile::LockfileRuntimes,
+) -> Result<(), LpmError> {
     for entry in detected {
         let runtime_key = entry.runtime.as_str();
         let prior = prior_runtimes.and_then(|runtimes| runtimes.get(runtime_key));
@@ -1615,6 +1623,385 @@ pub(super) fn record_locked_runtimes(
         }
     }
     Ok(())
+}
+
+const RUNTIME_LOCK_SYNC_STAMP_FILE: &str = "runtime-lock-sync";
+
+/// Whether an error returned by [`sync_locked_runtimes_in_existing_lockfile`]
+/// indicates an integrity/checksum conflict between an installed managed
+/// runtime and `lpm.lock` that callers MUST propagate rather than ignore.
+pub fn is_runtime_checksum_conflict_error(error: &LpmError) -> bool {
+    lpm_runtime::download::is_locked_checksum_or_sidecar_error(error)
+        || error.to_string().contains("conflicts with lpm.lock")
+}
+
+fn format_file_stamp(stamp: Option<super::sync_noop::FileStamp>) -> String {
+    match stamp {
+        Some(s) => serde_json::to_string(&s).unwrap_or_else(|_| "err".to_string()),
+        None => "none".to_string(),
+    }
+}
+
+fn compute_runtime_lock_sync_stamp(
+    lock_stamp: super::sync_noop::FileStamp,
+    detected: &[lpm_runtime::detect::DetectedRuntimeVersion],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-runtime-lock-sync-v1\0");
+    hasher.update(format_file_stamp(Some(lock_stamp)).as_bytes());
+    hasher.update(b"\0");
+    for entry in detected {
+        if !entry.is_runtime_selector() {
+            continue;
+        }
+        let runtime_key = entry.runtime.as_str();
+        let (matching, channel_index_uncached): (Vec<String>, bool) = match entry.runtime {
+            lpm_runtime::detect::RuntimeKind::Node => {
+                let installed = lpm_runtime::node::list_installed().unwrap_or_default();
+                let res =
+                    lpm_runtime::node::matching_installed_for_sync_stamp(&entry.spec, &installed);
+                (res.versions, res.channel_index_uncached)
+            }
+            lpm_runtime::detect::RuntimeKind::Bun => {
+                let installed = lpm_runtime::bun::list_installed().unwrap_or_default();
+                let normalized = lpm_runtime::bun::normalize_spec(&entry.spec);
+                let mut matched: Vec<String> = if normalized.eq_ignore_ascii_case("latest") {
+                    installed
+                } else if let Ok(range) = lpm_semver::StrictVersionReq::parse(normalized) {
+                    installed
+                        .into_iter()
+                        .filter(|raw| {
+                            lpm_semver::Version::parse(raw).is_ok_and(|v| range.matches(&v))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                matched.sort_unstable();
+                (matched, false)
+            }
+        };
+        hasher.update(runtime_key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(entry.spec.trim().as_bytes());
+        hasher.update(if channel_index_uncached {
+            b"|idx:uncached@".as_slice()
+        } else {
+            b"|idx:cached@".as_slice()
+        });
+        if matching.is_empty() {
+            hasher.update(b"uninstalled");
+        } else {
+            for version in &matching {
+                hasher.update(version.as_bytes());
+                hasher.update(b":");
+                let sidecar_path = match entry.runtime {
+                    lpm_runtime::detect::RuntimeKind::Node => {
+                        lpm_runtime::node::node_version_dir(version)
+                            .ok()
+                            .map(|dir| dir.join(".lpm-archive.json"))
+                    }
+                    lpm_runtime::detect::RuntimeKind::Bun => {
+                        lpm_runtime::bun::bun_version_dir(version)
+                            .ok()
+                            .map(|dir| dir.join(".lpm-archive.json"))
+                    }
+                };
+                let sidecar_stamp = sidecar_path
+                    .as_deref()
+                    .and_then(super::sync_noop::lockfile_stamp_for_path);
+                hasher.update(format_file_stamp(sidecar_stamp).as_bytes());
+                hasher.update(b";");
+            }
+        }
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn write_runtime_lock_sync_stamp(lockfile_dir: &Path, stamp: &str) {
+    let Ok(state_dir) = lpm_common::ensure_project_state_dir(lockfile_dir) else {
+        return;
+    };
+    let path = state_dir.join(RUNTIME_LOCK_SYNC_STAMP_FILE);
+    let _ = lpm_common::write_file_atomic_with_options(
+        &path,
+        stamp.as_bytes(),
+        lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+    );
+}
+
+fn read_runtime_lock_sync_stamp(lockfile_dir: &Path) -> Option<String> {
+    let path = lockfile_dir.join(".lpm").join(RUNTIME_LOCK_SYNC_STAMP_FILE);
+    lpm_common::read_text_file_capped(&path, 1024)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn projected_lockfile_toml_for_dir(
+    lockfile: &lpm_lockfile::Lockfile,
+    lockfile_dir: &Path,
+    target_dir: &Path,
+) -> Option<String> {
+    if !lockfile.has_workspace_projections() {
+        return None;
+    }
+    let importer = if target_dir == lockfile_dir {
+        ".".to_string()
+    } else {
+        target_dir
+            .strip_prefix(lockfile_dir)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let projected = lockfile.project_importer(&importer).ok()?;
+    projected.to_toml().ok()
+}
+
+/// Synchronize `[runtimes]` entries in an existing `lpm.lock` (at the owning
+/// workspace root if inside a workspace, else `project_dir`) so newly installed
+/// or pinned managed runtimes have their resolved version and platform archive
+/// SHA-256 checksums recorded even when `lpm install` is a no-op or a runtime
+/// is pinned via `lpm use`.
+///
+/// Fast-paths without reading `lpm.lock` or touching disk when
+/// `allow_lockfile_sync` is false, no runtime is pinned, no `lpm.lock` exists,
+/// or `.lpm/runtime-lock-sync` confirms `[runtimes]` is already synchronized
+/// for the current lockfile and installed runtime sidecar stamps. When an
+/// update is needed, acquires the project install lock, rewrites the exact
+/// lockfile path that was read, and refreshes `.lpm/workspace-sync-noop.json`
+/// and `.lpm/install-hash` (using each member's projected lockfile in
+/// workspaces) so subsequent installs remain up to date.
+///
+/// Callers MUST pass `allow_lockfile_sync = false` under `--frozen-lockfile`,
+/// `lpm ci`, `CI=true`, and `lpm run`.
+pub fn sync_locked_runtimes_in_existing_lockfile(
+    project_dir: &Path,
+    allow_lockfile_sync: bool,
+) -> Result<bool, LpmError> {
+    if !allow_lockfile_sync {
+        return Ok(false);
+    }
+    let lockfile_root = crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| project_dir.to_path_buf());
+    let root_detected =
+        lpm_runtime::detect::detect_runtime_versions(&lockfile_root).unwrap_or_default();
+    let root_has_selector = root_detected
+        .iter()
+        .any(|entry| entry.is_runtime_selector());
+    let project_has_selector = if !root_has_selector && lockfile_root != project_dir {
+        lpm_runtime::detect::detect_runtime_versions(project_dir)
+            .is_ok_and(|detected| detected.iter().any(|entry| entry.is_runtime_selector()))
+    } else {
+        false
+    };
+    if !root_has_selector && !project_has_selector {
+        return Ok(false);
+    }
+
+    // Zero-read fast path for repeated warm no-op installs: check the
+    // lightweight `.lpm/runtime-lock-sync` stamp against `stat(lpm.lock)` and
+    // installed runtime sidecar stamps before reading a multi-MB `lpm.lock`.
+    // Only applies when `project_dir` does not have its own nested standalone
+    // `lpm.lock` distinct from the workspace root.
+    let probable_lock_path = lockfile_root.join(lpm_lockfile::LOCKFILE_NAME);
+    let local_lock_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
+    let pre_root_lock_stamp = super::sync_noop::lockfile_stamp_for_path(&probable_lock_path);
+    let uses_root_lock =
+        lpm_workspace::is_same_directory(&lockfile_root, project_dir) || !local_lock_path.is_file();
+    if uses_root_lock
+        && root_has_selector
+        && let Some(root_stamp) = pre_root_lock_stamp
+    {
+        let expected_stamp = compute_runtime_lock_sync_stamp(root_stamp, &root_detected);
+        if read_runtime_lock_sync_stamp(&lockfile_root).as_deref() == Some(expected_stamp.as_str())
+        {
+            return Ok(false);
+        }
+    }
+
+    // Stat local lockfile path BEFORE reading `[runtimes]` so we only persist a
+    // fast-path stamp if the file was not concurrently modified.
+    let pre_local_lock_stamp = super::sync_noop::lockfile_stamp_for_path(&local_lock_path);
+
+    // Read only `[runtimes]` without parsing `[packages]`.
+    let Ok((candidate_lockfile_path, existing_runtimes)) =
+        lpm_lockfile::Lockfile::read_project_runtimes_with_path(project_dir)
+    else {
+        return Ok(false);
+    };
+    let pre_candidate_lock_stamp = if candidate_lockfile_path == probable_lock_path {
+        pre_root_lock_stamp
+    } else if candidate_lockfile_path == local_lock_path {
+        pre_local_lock_stamp
+    } else {
+        None
+    };
+    let candidate_dir = candidate_lockfile_path
+        .parent()
+        .unwrap_or(project_dir)
+        .to_path_buf();
+    let candidate_detected = if candidate_dir == lockfile_root {
+        root_detected
+    } else {
+        lpm_runtime::detect::detect_runtime_versions(&candidate_dir).unwrap_or_default()
+    };
+    let mut fast_updated = lpm_lockfile::LockfileRuntimes::new();
+    record_locked_runtimes_for_detected(
+        &candidate_detected,
+        Some(&existing_runtimes),
+        &mut fast_updated,
+    )?;
+    for (key, value) in &existing_runtimes {
+        fast_updated
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    if fast_updated == existing_runtimes {
+        if let Some(verified_stamp) = pre_candidate_lock_stamp
+            && super::sync_noop::lockfile_stamp_for_path(&candidate_lockfile_path)
+                == Some(verified_stamp)
+        {
+            let stamp = compute_runtime_lock_sync_stamp(verified_stamp, &candidate_detected);
+            write_runtime_lock_sync_stamp(&candidate_dir, &stamp);
+        }
+        return Ok(false);
+    }
+
+    let already_holds_lock =
+        super::workspace_lockfile::current_task_holds_install_lock_for(&candidate_dir);
+    let _install_lock = if already_holds_lock {
+        None
+    } else {
+        let lock_path = lpm_common::project_install_lock(&candidate_dir);
+        match lpm_common::try_acquire_exclusive_lock(lock_path) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) | Err(_) => return Ok(false),
+        }
+    };
+
+    let Ok((mut actual_lockfile_path, mut lockfile)) =
+        lpm_lockfile::Lockfile::read_full_for_project_with_path(project_dir)
+    else {
+        return Ok(false);
+    };
+    let actual_dir = actual_lockfile_path
+        .parent()
+        .unwrap_or(project_dir)
+        .to_path_buf();
+    let _actual_lock = if actual_dir == candidate_dir
+        || super::workspace_lockfile::current_task_holds_install_lock_for(&actual_dir)
+    {
+        None
+    } else {
+        let lock_path = lpm_common::project_install_lock(&actual_dir);
+        let guard = match lpm_common::try_acquire_exclusive_lock(lock_path) {
+            Ok(Some(guard)) => guard,
+            Ok(None) | Err(_) => return Ok(false),
+        };
+        // Re-read the owning lockfile AFTER acquiring `_actual_lock` to avoid
+        // a TOCTOU race with concurrent writers on `actual_dir`.
+        let Ok((reread_path, reread_lockfile)) =
+            lpm_lockfile::Lockfile::read_full_for_project_with_path(project_dir)
+        else {
+            return Ok(false);
+        };
+        let reread_dir = reread_path.parent().unwrap_or(project_dir).to_path_buf();
+        if reread_dir != actual_dir {
+            return Ok(false);
+        }
+        actual_lockfile_path = reread_path;
+        lockfile = reread_lockfile;
+        Some(guard)
+    };
+
+    let pre_lock_stamp = super::sync_noop::lockfile_stamp_for_path(&actual_lockfile_path);
+    let pre_lock_content = lpm_common::read_text_file_capped(
+        &actual_lockfile_path,
+        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+
+    let actual_detected = if actual_dir == candidate_dir {
+        candidate_detected
+    } else {
+        lpm_runtime::detect::detect_runtime_versions(&actual_dir).unwrap_or_default()
+    };
+    let mut updated = lpm_lockfile::LockfileRuntimes::new();
+    record_locked_runtimes_for_detected(&actual_detected, Some(&lockfile.runtimes), &mut updated)?;
+    // Preserve any existing runtime entries whose selector is not currently overwritten.
+    for (key, value) in &lockfile.runtimes {
+        updated.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    if updated == lockfile.runtimes {
+        if let Some(lock_stamp) = pre_lock_stamp {
+            let stamp = compute_runtime_lock_sync_stamp(lock_stamp, &actual_detected);
+            write_runtime_lock_sync_stamp(&actual_dir, &stamp);
+        }
+        return Ok(false);
+    }
+    let pre_lockfile = lockfile.clone();
+    lockfile.runtimes = updated;
+    lockfile.write_to_file(&actual_lockfile_path).map_err(|e| {
+        LpmError::Lockfile(format!(
+            "failed to update {}: {e}",
+            actual_lockfile_path.display()
+        ))
+    })?;
+
+    let post_lock_stamp = super::sync_noop::lockfile_stamp_for_path(&actual_lockfile_path);
+    let target_dirs = super::sync_noop::refresh_workspace_sync_noop_lockfile_stamp(
+        &actual_dir,
+        pre_lock_stamp,
+        post_lock_stamp,
+    );
+    if let Some(lock_stamp) = post_lock_stamp {
+        let stamp = compute_runtime_lock_sync_stamp(lock_stamp, &actual_detected);
+        write_runtime_lock_sync_stamp(&actual_dir, &stamp);
+    }
+    if let Some(pre_content) = pre_lock_content.as_deref()
+        && let Ok(post_content) = lpm_common::read_text_file_capped(
+            &actual_lockfile_path,
+            lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+        )
+    {
+        let refresh_dir = |dir: &Path| {
+            if let (Some(pre_proj), Some(post_proj)) = (
+                projected_lockfile_toml_for_dir(&pre_lockfile, &actual_dir, dir),
+                projected_lockfile_toml_for_dir(&lockfile, &actual_dir, dir),
+            ) {
+                let _ = crate::install_state::refresh_install_hash_after_lockfile_runtimes_sync(
+                    dir,
+                    &actual_lockfile_path,
+                    &pre_proj,
+                    &post_proj,
+                );
+            } else {
+                let _ = crate::install_state::refresh_install_hash_after_lockfile_runtimes_sync(
+                    dir,
+                    &actual_lockfile_path,
+                    pre_content,
+                    &post_content,
+                );
+            }
+        };
+        refresh_dir(&actual_dir);
+        for target_dir in target_dirs {
+            if target_dir != actual_dir {
+                refresh_dir(&target_dir);
+            }
+        }
+        if project_dir != actual_dir {
+            refresh_dir(project_dir);
+        }
+    }
+    Ok(true)
 }
 
 fn verify_local_manifest_fingerprint(
@@ -10890,6 +11277,195 @@ mod rewrite_notice_tests {
             generated.packages[0].registry_published_at.as_deref(),
             Some("2020-01-01T00:00:00.000Z"),
             "member install must inherit registry_published_at from active coordinator workspace_packages without reading nonexistent <member>/lpm.lock"
+        );
+    }
+
+    #[test]
+    fn sync_locked_runtimes_respects_allow_flag_and_writes_owning_lockfile_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22.14.0\n").unwrap();
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+
+        let lockfile = lpm_lockfile::Lockfile::new();
+        let root_lock_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lockfile.write_to_file(&root_lock_path).unwrap();
+        let before = std::fs::read_to_string(&root_lock_path).unwrap();
+
+        // Disabled sync (frozen / CI / lpm run) must never touch the lockfile.
+        assert!(!sync_locked_runtimes_in_existing_lockfile(&member, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&root_lock_path).unwrap(), before);
+        assert!(
+            !member.join(lpm_lockfile::LOCKFILE_NAME).exists(),
+            "member directory must never receive a lockfile copy"
+        );
+    }
+
+    #[test]
+    fn refresh_install_hash_after_runtime_sync_preserves_security_key_and_drops_stale_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = r#"{"name":"app","version":"1.0.0"}"#;
+        std::fs::write(dir.path().join("package.json"), pkg).unwrap();
+        std::fs::create_dir_all(dir.path().join(".lpm")).unwrap();
+
+        let pre_lock = "lockfile_version = 14\n";
+        let post_lock = "lockfile_version = 14\n\n[runtimes.node]\nversion = \"22.14.0\"\n";
+        let lock_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        std::fs::write(&lock_path, post_lock).unwrap();
+
+        let platform = lpm_store::v2::PlatformTuple::current();
+        let pre_hash = crate::install_state::compute_install_hash_v10(
+            pkg,
+            pre_lock,
+            &[],
+            lpm_linker::LinkerMode::Linked,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            crate::install_state::InstallHashContext {
+                dependency_engine_key: "none",
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+            },
+        );
+        let plat_key = format!(
+            "{}/{}/{}",
+            platform.os,
+            platform.cpu,
+            platform.libc.as_deref().unwrap_or("none")
+        );
+        let original = format!(
+            "{pre_hash}\nm:1:2\nl:linked\ni:source\np:{plat_key}\na:disabled\ne:none\nn:none\nq:sigstore=enforced\nf:stale-sync-noop-proof\n"
+        );
+        let hash_path = dir.path().join(".lpm/install-hash");
+        std::fs::write(&hash_path, &original).unwrap();
+
+        let refreshed = crate::install_state::refresh_install_hash_after_lockfile_runtimes_sync(
+            dir.path(),
+            &lock_path,
+            pre_lock,
+            post_lock,
+        )
+        .unwrap();
+        assert!(refreshed, "matching pre-sync install-hash should refresh");
+
+        let after = std::fs::read_to_string(&hash_path).unwrap();
+        assert!(
+            after.lines().any(|l| l == "q:sigstore=enforced"),
+            "security verification metadata line (`q:`) must be preserved, got:\n{after}"
+        );
+        assert!(
+            !after.lines().any(|l| l.starts_with("f:")),
+            "stale sync-noop lockfile proof line (`f:`) must be dropped, got:\n{after}"
+        );
+    }
+
+    #[test]
+    fn runtime_checksum_conflict_classifier_flags_locked_conflicts() {
+        let err = LpmError::Runtime(
+            "installed node@22.14.0 checksum for node-v22.14.0-darwin-arm64.tar.gz (sha256-aaa) conflicts with lpm.lock (sha256-bbb)"
+                .to_string(),
+        );
+        assert!(is_runtime_checksum_conflict_error(&err));
+        assert!(!is_runtime_checksum_conflict_error(&LpmError::Lockfile(
+            "transient write error".to_string()
+        )));
+    }
+
+    #[test]
+    fn runtime_lock_sync_stamp_invalidates_when_locked_lower_matching_version_arrives() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", home.path().into())]);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(project.path().join(".nvmrc"), "22\n").unwrap();
+
+        // Lockfile pins 22.14.0 without checksums yet; 22.15.0 is already installed.
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.runtimes.insert(
+            "node".to_string(),
+            lpm_lockfile::LockfileRuntime {
+                version: "22.14.0".to_string(),
+                checksums: std::collections::BTreeMap::new(),
+            },
+        );
+        let lock_path = project.path().join(lpm_lockfile::LOCKFILE_NAME);
+        lockfile.write_to_file(&lock_path).unwrap();
+
+        let seed_node = |version: &str, with_sidecar: Option<&str>| {
+            let dir = home.path().join("runtimes/node").join(version);
+            #[cfg(unix)]
+            let bin = {
+                let bin_dir = dir.join("bin");
+                std::fs::create_dir_all(&bin_dir).unwrap();
+                bin_dir.join("node")
+            };
+            #[cfg(windows)]
+            let bin = {
+                std::fs::create_dir_all(&dir).unwrap();
+                dir.join("node.exe")
+            };
+            std::fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            if let Some(sha) = with_sidecar {
+                let archive = format!("node-v{version}-darwin-arm64.tar.gz");
+                let meta = lpm_runtime::download::InstalledRuntimeChecksums {
+                    filename: archive.clone(),
+                    sha256: sha.to_string(),
+                    platform_checksums: std::collections::BTreeMap::from([(
+                        archive,
+                        format!("sha256-{sha}"),
+                    )]),
+                };
+                std::fs::write(
+                    dir.join(".lpm-archive.json"),
+                    serde_json::to_vec(&meta).unwrap(),
+                )
+                .unwrap();
+            }
+        };
+
+        seed_node("22.15.0", Some(&"b".repeat(64)));
+
+        // First sync: 22.14.0 is not installed yet so lockfile is unchanged and
+        // the sync stamp is written.
+        assert!(!sync_locked_runtimes_in_existing_lockfile(project.path(), true).unwrap());
+        assert!(
+            project
+                .path()
+                .join(".lpm")
+                .join(RUNTIME_LOCK_SYNC_STAMP_FILE)
+                .is_file(),
+            "first no-op sync should write runtime-lock-sync stamp"
+        );
+
+        // Now 22.14.0 arrives with its verified checksum sidecar while 22.15.0
+        // remains the highest installed 22.x release.
+        let sha_22_14 = "a".repeat(64);
+        seed_node("22.14.0", Some(&sha_22_14));
+
+        assert!(
+            sync_locked_runtimes_in_existing_lockfile(project.path(), true).unwrap(),
+            "arrival of locked 22.14.0 must invalidate stamp and update lpm.lock checksums"
+        );
+        let updated = lpm_lockfile::Lockfile::read_full_for_project(project.path()).unwrap();
+        let node_pin = updated.runtimes.get("node").expect("node runtime entry");
+        assert_eq!(node_pin.version, "22.14.0");
+        assert_eq!(
+            node_pin
+                .checksums
+                .get("node-v22.14.0-darwin-arm64.tar.gz")
+                .map(String::as_str),
+            Some(format!("sha256-{sha_22_14}").as_str())
         );
     }
 }

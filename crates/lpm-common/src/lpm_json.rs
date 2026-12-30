@@ -124,17 +124,104 @@ pub struct LpmJsonWithLocalState<'a> {
     pub local: &'a mut Map<String, Value>,
 }
 
+/// Result of [`update_lpm_json_with_snapshot`], capturing the exact bytes
+/// before and after the locked update so callers can perform compare-and-restore
+/// rollback without racing concurrent writers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpmJsonUpdateSnapshot<T> {
+    pub mutation: LpmJsonMutation<T>,
+    pub previous_bytes: Option<Vec<u8>>,
+    pub written_bytes: Option<Vec<u8>>,
+}
+
 pub fn update_lpm_json<T>(
     project_dir: &Path,
     mutate: impl FnOnce(&mut Map<String, Value>, LpmJsonFileState) -> Result<LpmJsonMutation<T>, String>,
 ) -> Result<LpmJsonMutation<T>, LpmJsonTransactionError> {
+    update_lpm_json_with_snapshot(project_dir, mutate).map(|snapshot| snapshot.mutation)
+}
+
+/// Like [`update_lpm_json`], but also returns the raw bytes read before the
+/// mutation and the rendered bytes written (when changed), all captured under
+/// the same exclusive `lpm.json` config lock.
+pub fn update_lpm_json_with_snapshot<T>(
+    project_dir: &Path,
+    mutate: impl FnOnce(&mut Map<String, Value>, LpmJsonFileState) -> Result<LpmJsonMutation<T>, String>,
+) -> Result<LpmJsonUpdateSnapshot<T>, LpmJsonTransactionError> {
     let locked = LockedProjectConfig::acquire(project_dir)?;
-    let (mut root, file_state) = locked.read_config()?;
-    let result = mutate(&mut root, file_state).map_err(LpmJsonTransactionError::Mutation)?;
-    if result.is_changed() {
-        locked.write_config(root)?;
+    let ConfigWithRaw {
+        mut root,
+        file_state,
+        raw_bytes: previous_bytes,
+    } = locked.read_config_with_raw()?;
+    let mutation = mutate(&mut root, file_state).map_err(LpmJsonTransactionError::Mutation)?;
+    let written_bytes = if mutation.is_changed() {
+        Some(locked.write_config_returning_bytes(root)?)
+    } else {
+        None
+    };
+    Ok(LpmJsonUpdateSnapshot {
+        mutation,
+        previous_bytes,
+        written_bytes,
+    })
+}
+
+/// Under the `lpm.json` exclusive config lock, restore `lpm.json` to
+/// `previous` (or remove it when `previous` is `None`) ONLY if the file on
+/// disk still matches `expected_current`. Returns `Ok(true)` if restored,
+/// `Ok(false)` if another writer already changed `lpm.json`.
+pub fn restore_lpm_json_if_unchanged(
+    project_dir: &Path,
+    expected_current: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<bool, LpmJsonTransactionError> {
+    let locked = LockedProjectConfig::acquire(project_dir)?;
+    let current = match open_config_nofollow(&locked.path) {
+        Ok(file) => {
+            let metadata = file.metadata().map_err(|source| BoundedReadError::Io {
+                path: locked.path.clone(),
+                source,
+            })?;
+            validate_opened_config(&locked.path, &metadata)?;
+            let (bytes, _) = crate::bounded_read::read_file_capped_from_open_file(
+                file,
+                &locked.path,
+                CONFIG_FILE_SIZE_CAP_BYTES,
+            )?;
+            Some(bytes)
+        }
+        Err(BoundedReadError::NotFound { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if current.as_deref() != Some(expected_current) {
+        return Ok(false);
     }
-    Ok(result)
+    locked.recheck()?;
+    match previous {
+        Some(bytes) => {
+            write_file_atomic_with_options(
+                &locked.path,
+                bytes,
+                AtomicWriteOptions::new().sync_file().sync_parent(),
+            )
+            .map_err(|source| LpmJsonTransactionError::Write {
+                path: locked.path.clone(),
+                source,
+            })?;
+        }
+        None => match std::fs::remove_file(&locked.path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(LpmJsonTransactionError::Write {
+                    path: locked.path,
+                    source,
+                });
+            }
+        },
+    }
+    Ok(true)
 }
 
 /// Runs `mutate` under the `lpm.json` lock with `lpm.json` and the project
@@ -221,6 +308,12 @@ pub fn read_project_local_state(
 }
 
 /// The `lpm.json` lock, held for one transaction.
+struct ConfigWithRaw {
+    root: Map<String, Value>,
+    file_state: LpmJsonFileState,
+    raw_bytes: Option<Vec<u8>>,
+}
+
 struct LockedProjectConfig {
     path: PathBuf,
     state_dir: PathBuf,
@@ -284,6 +377,11 @@ impl LockedProjectConfig {
     fn read_config(
         &self,
     ) -> Result<(Map<String, Value>, LpmJsonFileState), LpmJsonTransactionError> {
+        let loaded = self.read_config_with_raw()?;
+        Ok((loaded.root, loaded.file_state))
+    }
+
+    fn read_config_with_raw(&self) -> Result<ConfigWithRaw, LpmJsonTransactionError> {
         let path = &self.path;
         let (content, file_state) = match open_config_nofollow(path) {
             Ok(file) => {
@@ -299,18 +397,30 @@ impl LockedProjectConfig {
             Err(BoundedReadError::NotFound { .. }) => (None, LpmJsonFileState::Missing),
             Err(error) => return Err(error.into()),
         };
-        let value = match content {
-            Some(content) => serde_json::from_str(crate::strip_utf8_bom_str(&content))
+        let value = match &content {
+            Some(content) => serde_json::from_str(crate::strip_utf8_bom_str(content))
                 .map_err(LpmJsonTransactionError::Parse)?,
             None => Value::Object(Map::new()),
         };
+        let raw_bytes = content.map(String::into_bytes);
         match value {
-            Value::Object(root) => Ok((root, file_state)),
+            Value::Object(root) => Ok(ConfigWithRaw {
+                root,
+                file_state,
+                raw_bytes,
+            }),
             _ => Err(LpmJsonTransactionError::RootNotObject),
         }
     }
 
     fn write_config(&self, root: Map<String, Value>) -> Result<(), LpmJsonTransactionError> {
+        self.write_config_returning_bytes(root).map(|_| ())
+    }
+
+    fn write_config_returning_bytes(
+        &self,
+        root: Map<String, Value>,
+    ) -> Result<Vec<u8>, LpmJsonTransactionError> {
         self.recheck()?;
         let mut rendered = serde_json::to_string_pretty(&Value::Object(root))
             .map_err(LpmJsonTransactionError::Serialize)?;
@@ -321,15 +431,17 @@ impl LockedProjectConfig {
                 limit: CONFIG_FILE_SIZE_CAP_BYTES,
             });
         }
+        let bytes = rendered.into_bytes();
         write_file_atomic_with_options(
             &self.path,
-            rendered,
+            &bytes,
             AtomicWriteOptions::new().sync_file().sync_parent(),
         )
         .map_err(|source| LpmJsonTransactionError::Write {
             path: self.path.clone(),
             source,
-        })
+        })?;
+        Ok(bytes)
     }
 }
 

@@ -2008,7 +2008,11 @@ pub(super) async fn run_online_fetch_phase(
     // `link_v2_finalize` handles project-side wiring identically across modes.
     // So the gate does NOT require Isolated — the default Hoisted mode is
     // fully supported.
-    let v2_targets_pre: Vec<lpm_linker::v2::V2Target> = if v2_mode && !serial_link {
+    let member_runtime_abi = super::linking::workspace_member_runtime_abi_scope(project_dir);
+    let v2_targets_pre: Vec<lpm_linker::v2::V2Target> = if v2_mode
+        && !serial_link
+        && member_runtime_abi.is_none()
+    {
         let scopes = super::linking::ProjectScopes::new(project_dir, &packages);
         let mut acc: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
         let mut all_have_sri = true;
@@ -2022,6 +2026,7 @@ pub(super) async fn run_online_fetch_phase(
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
+                        runtime_abi: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),
@@ -2042,6 +2047,7 @@ pub(super) async fn run_online_fetch_phase(
                         dependency_targets: p.dependency_targets.clone(),
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
+                        runtime_abi: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),

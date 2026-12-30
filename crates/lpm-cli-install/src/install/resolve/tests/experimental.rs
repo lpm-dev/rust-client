@@ -30,6 +30,7 @@ fn contextual_v2_target(
         dependency_targets: HashMap::new(),
         peer_targets: HashMap::new(),
         source_sri: package.integrity.clone().unwrap(),
+        runtime_abi: None,
         project_scope: None,
         project_scope_writes_beside_only: false,
         verified_object_integrity: None,

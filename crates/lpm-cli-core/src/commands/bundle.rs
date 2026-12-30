@@ -185,6 +185,14 @@ pub fn try_bundle_sync(
     };
     let runtimes = InstalledRuntimes::new(&super::tool_runtime::boundary(project_dir)?)?;
     let path = runtimes.path_for(project_dir)?;
+    let mut node_cache = super::tool_runtime::path_node_version_cache();
+    super::tool_runtime::ensure_node_available_on_path_with_cache(
+        project_dir,
+        &path,
+        Some(super::tool_runtime::ROLLDOWN_NODE_RANGE),
+        "lpm bundle (Rolldown)",
+        &mut node_cache,
+    )?;
     if !json_output {
         install_ui::phase_line(crate::install_ui::terminal_line!(
             "Bundling with {} {}",
@@ -222,6 +230,14 @@ pub async fn bundle(
         lpm_plugin::resolve_engine_version_for_current_platform("rolldown", pin.as_deref())?;
     let runtimes = InstalledRuntimes::new(&super::tool_runtime::boundary(project_dir)?)?;
     let path = runtimes.path_for(project_dir)?;
+    let mut node_cache = super::tool_runtime::path_node_version_cache();
+    super::tool_runtime::ensure_node_available_on_path_with_cache(
+        project_dir,
+        &path,
+        Some(super::tool_runtime::ROLLDOWN_NODE_RANGE),
+        "lpm bundle (Rolldown)",
+        &mut node_cache,
+    )?;
     let entry = lpm_plugin::ensure_engine("rolldown", pin.as_deref(), json_output).await?;
     if !json_output {
         install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -409,6 +425,7 @@ async fn bundle_workspace(
     let root_pin = super::tools::read_tool_version(&workspace.root, "rolldown")?;
     let runtimes = InstalledRuntimes::new(&workspace.root)?;
     let mut engines = HashMap::new();
+    let mut node_cache = super::tool_runtime::path_node_version_cache();
     let mut prepared = Vec::with_capacity(graph.len());
     for (index, member) in graph.members.iter().enumerate() {
         if !targets.contains(&index) {
@@ -421,6 +438,13 @@ async fn bundle_workspace(
             let pin = super::tools::read_tool_version(&member.path, "rolldown")?
                 .or_else(|| root_pin.clone());
             let path = runtimes.path_for(&member.path)?;
+            super::tool_runtime::ensure_node_available_on_path_with_cache(
+                &member.path,
+                &path,
+                Some(super::tool_runtime::ROLLDOWN_NODE_RANGE),
+                "lpm bundle (Rolldown)",
+                &mut node_cache,
+            )?;
             if !engines.contains_key(&pin) {
                 let entry = lpm_plugin::ensure_engine("rolldown", pin.as_deref(), json_output)
                     .await

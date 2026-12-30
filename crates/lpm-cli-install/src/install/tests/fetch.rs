@@ -153,6 +153,7 @@ fn event_link_target_index_preserves_same_artifact_instances() {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: "sha512-fixture".to_string(),
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,

@@ -369,11 +369,16 @@ async fn install_runtime(spec: &str, json_output: bool) -> Result<InstalledRunti
             report.version
         }
         RuntimeKind::Bun => {
-            let releases = lpm_runtime::bun::fetch_releases(&http_client).await?;
-            let release =
+            let release = if let Some(direct) =
+                lpm_runtime::bun::cached_or_exact_release_for_spec(&version_spec, &platform)?
+            {
+                direct
+            } else {
+                let releases = lpm_runtime::bun::fetch_releases(&http_client).await?;
                 lpm_runtime::bun::resolve_version(&releases, &version_spec)?.ok_or_else(|| {
                     LpmError::NotFound(format!("no Bun release found matching '{version_spec}'"))
-                })?;
+                })?
+            };
             let version = release.version_bare().to_string();
             if !json_output {
                 use_ui::phase_line(crate::install_ui::terminal_line!(
@@ -404,7 +409,13 @@ async fn install_runtime(spec: &str, json_output: bool) -> Result<InstalledRunti
             let report = install_runtime_with_spinner(runtime, &version, json_output, || {
                 lpm_runtime::download::install_bun_with_report(&http_client, &release, &asset)
             })
-            .await?;
+            .await
+            .map_err(|err| match err {
+                LpmError::Http { status: 404, .. } => {
+                    LpmError::NotFound(format!("no Bun release found matching '{version_spec}'"))
+                }
+                other => other,
+            })?;
             if !json_output {
                 print_verified_checksum(&report);
             }
@@ -592,21 +603,67 @@ fn pin_runtime(
 ) -> Result<PinOutcome, LpmError> {
     let (runtime, version_spec) = parse_runtime_spec(spec)?;
     validate_runtime_spec(runtime, &version_spec)?;
-    let pinned_version = known_installed_exact.map_or_else(
-        || resolve_pinned_runtime_version(runtime, &version_spec),
-        str::to_string,
-    );
-    let installed = known_installed_exact.is_some() || is_installed(runtime, &pinned_version);
-    let warning = (!installed).then(|| {
-        format!(
+    let is_channel =
+        runtime == RuntimeKind::Node && lpm_runtime::node::is_channel_spec(&version_spec);
+    let installed_list = list_installed(runtime).unwrap_or_default();
+    let matched_installed = known_installed_exact
+        .map(str::to_string)
+        .or_else(|| lpm_runtime::find_matching_installed(runtime, &version_spec, &installed_list));
+    let pinned_version = if is_channel {
+        version_spec.clone()
+    } else if let Some(exact) = known_installed_exact {
+        exact.to_string()
+    } else {
+        matched_installed
+            .clone()
+            .unwrap_or_else(|| version_spec.clone())
+    };
+    let installed = matched_installed.is_some();
+    let warning = if installed {
+        None
+    } else if runtime == RuntimeKind::Node
+        && let Some(reason) = lpm_runtime::platform::Platform::current()
+            .ok()
+            .and_then(|platform| platform.node_unavailable_reason())
+    {
+        Some(format!(
+            "node@{version_spec} cannot be installed as a managed runtime on this platform: {reason}"
+        ))
+    } else if runtime == RuntimeKind::Node
+        && lpm_runtime::node::cached_index_matches_spec(&version_spec) == Some(false)
+    {
+        Some(format!(
+            "node@{version_spec} does not match any Node.js release in the cached release index"
+        ))
+    } else {
+        Some(format!(
             "{}@{} is not currently installed. Run `lpm use {}@{}` to install it",
             runtime.as_str(),
             version_spec,
             runtime.as_str(),
             version_spec
-        )
-    });
-    write_runtime_pin(project_dir, runtime, &pinned_version)?;
+        ))
+    };
+    let snapshot = write_runtime_pin_with_snapshot(project_dir, runtime, &pinned_version)?;
+    let allow_lockfile_sync = !lpm_cli_install::install::install_running_in_ci();
+    if let Err(err) = lpm_cli_install::install::sync_locked_runtimes_in_existing_lockfile(
+        project_dir,
+        allow_lockfile_sync,
+    ) && lpm_cli_install::install::is_runtime_checksum_conflict_error(&err)
+    {
+        if let Some(written) = snapshot.written_bytes.as_deref()
+            && let Err(rollback_err) = lpm_common::restore_lpm_json_if_unchanged(
+                project_dir,
+                written,
+                snapshot.previous_bytes.as_deref(),
+            )
+        {
+            return Err(LpmError::Runtime(format!(
+                "{err}; additionally failed to roll back lpm.json: {rollback_err}"
+            )));
+        }
+        return Err(err);
+    }
     Ok(PinOutcome {
         version: pinned_version,
         installed,
@@ -625,20 +682,17 @@ fn exact_installed_version(runtime: RuntimeKind, version_spec: &str) -> Option<S
     is_installed(runtime, &version).then_some(version)
 }
 
+#[cfg(test)]
 fn select_pinned_runtime_version(
     runtime: RuntimeKind,
     version_spec: &str,
     installed: &[String],
 ) -> String {
+    if runtime == RuntimeKind::Node && lpm_runtime::node::is_channel_spec(version_spec) {
+        return version_spec.to_string();
+    }
     find_matching_installed(runtime, version_spec, installed)
         .unwrap_or_else(|| version_spec.to_string())
-}
-
-fn resolve_pinned_runtime_version(runtime: RuntimeKind, version_spec: &str) -> String {
-    list_installed(runtime).ok().map_or_else(
-        || version_spec.to_string(),
-        |installed| select_pinned_runtime_version(runtime, version_spec, &installed),
-    )
 }
 
 fn matching_installed_versions(
@@ -665,10 +719,7 @@ fn find_matching_installed(
     version_spec: &str,
     installed: &[String],
 ) -> Option<String> {
-    match runtime {
-        RuntimeKind::Node => lpm_runtime::node::find_matching_installed(version_spec, installed),
-        RuntimeKind::Bun => lpm_runtime::bun::find_matching_installed(version_spec, installed),
-    }
+    lpm_runtime::find_matching_installed(runtime, version_spec, installed)
 }
 
 fn list_installed(runtime: RuntimeKind) -> Result<Vec<String>, LpmError> {
@@ -720,12 +771,21 @@ fn read_pinned_runtime_version(
         .map(str::to_string))
 }
 
+#[cfg(test)]
 fn write_runtime_pin(
     project_dir: &std::path::Path,
     runtime: RuntimeKind,
     version: &str,
 ) -> Result<(), LpmError> {
-    lpm_common::update_lpm_json(project_dir, |root, _| {
+    write_runtime_pin_with_snapshot(project_dir, runtime, version).map(|_| ())
+}
+
+fn write_runtime_pin_with_snapshot(
+    project_dir: &std::path::Path,
+    runtime: RuntimeKind,
+    version: &str,
+) -> Result<lpm_common::LpmJsonUpdateSnapshot<()>, LpmError> {
+    lpm_common::update_lpm_json_with_snapshot(project_dir, |root, _| {
         let runtime_value = root
             .entry("runtime".to_string())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -739,7 +799,6 @@ fn write_runtime_pin(
         runtime_config.insert(runtime.as_str().to_string(), value);
         Ok(lpm_common::LpmJsonMutation::Changed(()))
     })
-    .map(|_| ())
     .map_err(lpm_json_update_error)
 }
 
@@ -1014,5 +1073,88 @@ mod tests {
 
         assert_eq!(error.error_code(), "project_file", "{error}");
         assert!(error.to_string().contains("failed to parse lpm.json"));
+    }
+
+    #[test]
+    fn pin_runtime_version_rolls_back_lpm_json_when_lockfile_checksum_conflicts() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("CI", None),
+            ("GITHUB_ACTIONS", None),
+            ("GITLAB_CI", None),
+            ("BUILDKITE", None),
+            ("CIRCLECI", None),
+        ]);
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        let original_lpm_json = "{\n  \"runtime\": {\n    \"node\": \"20.19.0\"\n  }\n}\n";
+        std::fs::write(project.path().join("lpm.json"), original_lpm_json).unwrap();
+
+        // Seed installed Node 22.14.0 with sidecar checksum `sha256-aaa...`,
+        // while lpm.lock pins 22.14.0 with conflicting checksum `sha256-bbb...`.
+        let version = "22.14.0";
+        let rt_dir = home.path().join("runtimes/node").join(version);
+        #[cfg(unix)]
+        let bin = {
+            let bin_dir = rt_dir.join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            bin_dir.join("node")
+        };
+        #[cfg(windows)]
+        let bin = {
+            std::fs::create_dir_all(&rt_dir).unwrap();
+            rt_dir.join("node.exe")
+        };
+        std::fs::write(&bin, "#!/bin/sh\necho v22.14.0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let archive = format!("node-v{version}-darwin-arm64.tar.gz");
+        let sidecar = lpm_runtime::download::InstalledRuntimeChecksums {
+            filename: archive.clone(),
+            sha256: "a".repeat(64),
+            platform_checksums: std::collections::BTreeMap::from([(
+                archive.clone(),
+                format!("sha256-{}", "a".repeat(64)),
+            )]),
+        };
+        std::fs::write(
+            rt_dir.join(".lpm-archive.json"),
+            serde_json::to_vec(&sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.runtimes.insert(
+            "node".to_string(),
+            lpm_lockfile::LockfileRuntime {
+                version: version.to_string(),
+                checksums: std::collections::BTreeMap::from([(
+                    archive,
+                    format!("sha256-{}", "b".repeat(64)),
+                )]),
+            },
+        );
+        lockfile
+            .write_to_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let err = match pin_runtime(&format!("node@{version}"), project.path(), Some(version)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected runtime checksum conflict error"),
+        };
+        assert!(
+            err.to_string().contains("conflicts with lpm.lock"),
+            "expected runtime checksum conflict error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("lpm.json")).unwrap(),
+            original_lpm_json,
+            "lpm.json must be rolled back to its previous pin on runtime checksum conflict"
+        );
     }
 }
