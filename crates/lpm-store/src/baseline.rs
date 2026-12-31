@@ -182,8 +182,8 @@ impl V2BaselineIndex {
     /// that resolves to a v2 or v3 `links/<key>/...` entry is a
     /// seed. From each seed link entry's [`LinkMeta::deps`], the
     /// dep's link-entry directory name is reconstructed
-    /// (`{safe_name}@{version}+{first16hex}`) and visited too.
-    /// Repeated until a fixed point is reached.
+    /// (`{safe_name}@{version}+{short_hex}`, with legacy 16-hex fallback)
+    /// and visited too. Repeated until a fixed point is reached.
     ///
     /// **Safety.** Any sidecar that fails to parse, any symlink that
     /// points outside both virtual stores, any non-symlink entry, and any
@@ -593,29 +593,51 @@ impl V2BaselineIndex {
             by_coords
                 .entry((meta_name, meta_version))
                 .or_insert(baseline);
+            let parent_uses_legacy_hex = link_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit_once('+'))
+                .is_some_and(|(_, suffix)| {
+                    suffix.len() == crate::v2::GraphKey::LEGACY_SHORT_HEX_LEN
+                });
             for dep in &meta_deps {
-                // `LinkMeta.deps` carries the full 64-hex digest; the
-                // on-disk dir name uses the first 16 chars. See
-                // `crate::v2::GraphKey::dir_name` for the format.
-                if dep.target_graph_key.len() < 16 {
-                    continue; // malformed sidecar
-                }
-                let short_hex = &dep.target_graph_key[..16];
-                // Avoid allocating an intermediate `safe_name` for
-                // unscoped packages (the majority) by using `Cow<str>`
-                // — borrows as-is when no replacement is needed.
-                let safe_name: std::borrow::Cow<str> = if dep.target_name.contains(['/', '\\']) {
-                    std::borrow::Cow::Owned(dep.target_name.replace(['/', '\\'], "+"))
+                let primary = if parent_uses_legacy_hex {
+                    crate::v2::GraphKey::canonical_legacy_dir_name_from_hex(
+                        &dep.target_name,
+                        &dep.target_version,
+                        &dep.target_graph_key,
+                    )
                 } else {
-                    std::borrow::Cow::Borrowed(dep.target_name.as_str())
+                    crate::v2::GraphKey::canonical_dir_name_from_hex(
+                        &dep.target_name,
+                        &dep.target_version,
+                        &dep.target_graph_key,
+                    )
                 };
-                let mut dep_dir_name =
-                    String::with_capacity(safe_name.len() + 1 + dep.target_version.len() + 17);
-                dep_dir_name.push_str(&safe_name);
-                dep_dir_name.push('@');
-                dep_dir_name.push_str(&dep.target_version);
-                dep_dir_name.push('+');
-                dep_dir_name.push_str(short_hex);
+                let fallback = if parent_uses_legacy_hex {
+                    crate::v2::GraphKey::canonical_dir_name_from_hex(
+                        &dep.target_name,
+                        &dep.target_version,
+                        &dep.target_graph_key,
+                    )
+                } else {
+                    crate::v2::GraphKey::canonical_legacy_dir_name_from_hex(
+                        &dep.target_name,
+                        &dep.target_version,
+                        &dep.target_graph_key,
+                    )
+                };
+                let dep_dir_name = match primary {
+                    Some(name) if links_root.join(&name).is_dir() => Some(name),
+                    Some(name) => match fallback {
+                        Some(alt) if links_root.join(&alt).is_dir() => Some(alt),
+                        _ => Some(name),
+                    },
+                    None => fallback,
+                };
+                let Some(dep_dir_name) = dep_dir_name else {
+                    continue;
+                };
                 let dep_link_dir = links_root.join(&dep_dir_name);
                 if visited.insert(dep_link_dir.clone()) {
                     to_visit.push_back(dep_link_dir);
@@ -3512,5 +3534,142 @@ mod tests {
                 .expect("adopted object must be discovered from object metadata record");
         assert_eq!(found_adopted.integrity, sri_adopted);
         assert_eq!(found_adopted.pristine_dir, adopted_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn for_project_reaches_transitive_dependencies_under_8_hex_schema_8() {
+        use crate::v2::link_meta::{LinkMeta, LinkMetaDep, LinkMetaPlatform};
+        use lpm_common::Timestamp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let store = V2Store::from_lpm_root(&lpm_root);
+        let project_dir = dir.path().join("project");
+        let project_nm = project_dir.join("node_modules");
+        let project_vstore = project_nm.join(".lpm");
+        std::fs::create_dir_all(&project_vstore).unwrap();
+        std::fs::write(project_vstore.join(".manifest.json"), "{}").unwrap();
+
+        let platform = crate::v2::PlatformTuple::current();
+        let esbuild_sri = synthetic_sri(b"baseline_index/schema8/esbuild");
+        let esbuild_obj = write_object(
+            &store,
+            &esbuild_sri,
+            &[(
+                "package.json",
+                b"{\"name\":\"esbuild\",\"version\":\"0.24.0\",\"scripts\":{\"postinstall\":\"node install.js\"}}",
+            )],
+        );
+        let esbuild_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "esbuild",
+            "0.24.0",
+            platform.clone(),
+            crate::v2::LinkerModeTag::Hoisted,
+        ));
+        assert_eq!(
+            esbuild_key.short_hex().len(),
+            crate::v2::GraphKey::SHORT_HEX_LEN
+        );
+        let esbuild_entry = project_vstore.join(esbuild_key.dir_name());
+        let esbuild_pkg = esbuild_entry.join("node_modules").join("esbuild");
+        std::fs::create_dir_all(&esbuild_pkg).unwrap();
+        std::fs::write(
+            esbuild_pkg.join("package.json"),
+            r#"{"name":"esbuild","version":"0.24.0","scripts":{"postinstall":"node install.js"}}"#,
+        )
+        .unwrap();
+        let meta_platform = std::sync::Arc::new(LinkMetaPlatform {
+            os: platform.os.clone(),
+            cpu: platform.cpu.clone(),
+            libc: platform.libc.clone(),
+        });
+        LinkMeta {
+            schema: 2,
+            graph_key: esbuild_key.dir_name().to_owned(),
+            graph_key_digest_hex: esbuild_key.digest_hex(),
+            name: "esbuild".into(),
+            version: "0.24.0".into(),
+            source_sri: esbuild_sri.clone(),
+            object_path: esbuild_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![],
+            platform: std::sync::Arc::clone(&meta_platform),
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&esbuild_entry)
+        .unwrap();
+
+        let vite_sri = synthetic_sri(b"baseline_index/schema8/vite");
+        let vite_obj = write_object(
+            &store,
+            &vite_sri,
+            &[(
+                "package.json",
+                b"{\"name\":\"vite\",\"version\":\"5.4.11\",\"dependencies\":{\"esbuild\":\"0.24.0\"}}",
+            )],
+        );
+        let vite_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "vite",
+            "5.4.11",
+            platform,
+            crate::v2::LinkerModeTag::Hoisted,
+        ));
+        let vite_entry = project_vstore.join(vite_key.dir_name());
+        let vite_pkg = vite_entry.join("node_modules").join("vite");
+        std::fs::create_dir_all(&vite_pkg).unwrap();
+        std::fs::write(
+            vite_pkg.join("package.json"),
+            r#"{"name":"vite","version":"5.4.11","dependencies":{"esbuild":"0.24.0"}}"#,
+        )
+        .unwrap();
+        LinkMeta {
+            schema: 2,
+            graph_key: vite_key.dir_name().to_owned(),
+            graph_key_digest_hex: vite_key.digest_hex(),
+            name: "vite".into(),
+            version: "5.4.11".into(),
+            source_sri: vite_sri,
+            object_path: vite_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![LinkMetaDep {
+                local: "esbuild".into(),
+                target_name: "esbuild".into(),
+                target_version: "0.24.0".into(),
+                target_graph_key: esbuild_key.digest_hex(),
+            }],
+            platform: meta_platform,
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&vite_entry)
+        .unwrap();
+
+        std::os::unix::fs::symlink(
+            format!(".lpm/{}/node_modules/vite", vite_key.dir_name()),
+            project_nm.join("vite"),
+        )
+        .unwrap();
+
+        let index = V2BaselineIndex::for_project(&project_dir, &lpm_root);
+        let found = index
+            .lookup("esbuild", "0.24.0")
+            .expect("schema-8 transitive esbuild must be discovered from vite's LinkMeta.deps");
+        assert_eq!(found.integrity, esbuild_sri);
     }
 }

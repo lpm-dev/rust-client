@@ -45,7 +45,7 @@
 //! # Output shape
 //!
 //! `<safe_name>@<version>+<short_hash>` where `<short_hash>` is the
-//! first 16 hex chars of the BLAKE3 digest. Human-readable so directory
+//! first 8 hex chars of the BLAKE3 digest. Human-readable so directory
 //! listings under `links/` are debuggable; collision-resistant because
 //! the full 256-bit digest still uniquely identifies the inputs in the
 //! sidecar metadata (see [`crate::v2::link_meta::LinkMeta::graph_key_digest_hex`]).
@@ -749,16 +749,44 @@ impl GraphKey {
     }
 
     /// Returns `true` if `dir_name` matches either the current canonical 8-hex
-    /// or legacy 16-hex directory name for `(name, version, digest_hex)`.
+    /// or legacy 16-hex directory name for `(name, version, digest_hex)` with
+    /// zero heap allocations.
     pub fn matches_canonical_dir_name_from_hex(
         dir_name: &str,
         name: &str,
         version: &str,
         digest_hex: &str,
     ) -> bool {
-        Self::canonical_dir_name_from_hex(name, version, digest_hex).as_deref() == Some(dir_name)
-            || Self::canonical_legacy_dir_name_from_hex(name, version, digest_hex).as_deref()
-                == Some(dir_name)
+        if !digest_hex.is_ascii() || digest_hex.len() < Self::SHORT_HEX_LEN {
+            return false;
+        }
+        let dir_bytes = dir_name.as_bytes();
+        let name_bytes = name.as_bytes();
+        let ver_bytes = version.as_bytes();
+        let prefix_len = name_bytes.len() + 1 + ver_bytes.len() + 1;
+        if dir_bytes.len() <= prefix_len {
+            return false;
+        }
+        for (&db, &nb) in dir_bytes[..name_bytes.len()].iter().zip(name_bytes.iter()) {
+            let expected = if nb == b'/' || nb == b'\\' { b'+' } else { nb };
+            if db != expected {
+                return false;
+            }
+        }
+        if dir_bytes[name_bytes.len()] != b'@' {
+            return false;
+        }
+        let ver_start = name_bytes.len() + 1;
+        let ver_end = ver_start + ver_bytes.len();
+        if &dir_bytes[ver_start..ver_end] != ver_bytes || dir_bytes[ver_end] != b'+' {
+            return false;
+        }
+        let suffix = &dir_bytes[ver_end + 1..];
+        let digest_bytes = digest_hex.as_bytes();
+        (suffix.len() == Self::SHORT_HEX_LEN && suffix == &digest_bytes[..Self::SHORT_HEX_LEN])
+            || (suffix.len() == Self::LEGACY_SHORT_HEX_LEN
+                && digest_bytes.len() >= Self::LEGACY_SHORT_HEX_LEN
+                && suffix == &digest_bytes[..Self::LEGACY_SHORT_HEX_LEN])
     }
 
     /// Legacy 16-hex directory name (`<safe_name>@<version>+<16-hex>`) used to

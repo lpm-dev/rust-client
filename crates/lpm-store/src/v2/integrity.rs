@@ -1316,7 +1316,7 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) pending_timestamp_refresh: Option<super::object_record::PendingTimestampRefresh>,
     pub(crate) expected_file_count: Option<u64>,
     pub(crate) expected_total_bytes: Option<u64>,
-    pub(crate) loaded_record_from_disk: Option<super::object_record::ObjectRecord>,
+    pub(crate) loaded_from_disk_sidecar: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1389,13 +1389,23 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
         harden_tier_of(dir, "objects")?;
         hints.tier_already_hardened = true;
     }
-    let indexed_candidate = hints
-        .indexed_record
-        .take()
-        .filter(|rec| rec.source_sri == source_sri && rec.is_valid());
+    let indexed_candidate = hints.indexed_record.take().filter(|rec| {
+        rec.source_sri == source_sri
+            && rec.is_valid()
+            && rec.expected_file_count.is_some()
+            && rec.expected_total_bytes.is_some()
+            && all_expected_anchors_present(
+                rec.object_dir_mtime_nanos,
+                rec.object_dir_ctime_nanos,
+                rec.object_dir_ino,
+                rec.object_dir_nlink,
+                rec.package_json_ino,
+                rec.package_json_mtime_nanos,
+            )
+    });
     let used_indexed_record =
         matches!(policy, ObjectIntegrityPolicy::Source) && indexed_candidate.is_some();
-    let mut disk_record_for_index: Option<super::object_record::ObjectRecord> = None;
+    let mut loaded_from_disk_sidecar = false;
     let (uses_source_integrity, preloaded_record) =
         if matches!(policy, ObjectIntegrityPolicy::Source) {
             if let Some(record) = indexed_candidate {
@@ -1420,7 +1430,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                     }
                 };
                 if let Some(rec) = record {
-                    disk_record_for_index = Some(rec.clone());
+                    loaded_from_disk_sidecar = true;
                     (true, Some(Some(rec)))
                 } else {
                     // Always verify the local-source sentinel when no ObjectRecord exists so
@@ -1626,6 +1636,11 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                         match status {
                             super::tree_hash::StructuralCompleteness::Complete => {
                                 if readonly_files && !all_files_readonly {
+                                    if used_indexed_record {
+                                        return object_integrity_with_flags_or_remove_with_timings(
+                                            dir, context, source_sri, timings, policy, hints,
+                                        );
+                                    }
                                     readonly_files = false;
                                     clear_readonly_files = true;
                                 }
@@ -1642,6 +1657,11 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                                 walked_root_identity,
                             } => {
+                                if used_indexed_record {
+                                    return object_integrity_with_flags_or_remove_with_timings(
+                                        dir, context, source_sri, timings, policy, hints,
+                                    );
+                                }
                                 let remove_start = std::time::Instant::now();
                                 let evicted = evict_incomplete_object_if_identity_matches(
                                     dir,
@@ -1700,7 +1720,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                     pending_timestamp_refresh,
                     expected_file_count: completeness.expected_file_count,
                     expected_total_bytes: completeness.expected_total_bytes,
-                    loaded_record_from_disk: disk_record_for_index,
+                    loaded_from_disk_sidecar,
                 }))
             }
             Err(err) => {
@@ -1796,7 +1816,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                 pending_timestamp_refresh: None,
                                 expected_file_count,
                                 expected_total_bytes,
-                                loaded_record_from_disk: None,
+                                loaded_from_disk_sidecar: false,
                             }));
                         }
                         Ok(None) => {}
@@ -1918,7 +1938,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 pending_timestamp_refresh: None,
                 expected_file_count,
                 expected_total_bytes,
-                loaded_record_from_disk: None,
+                loaded_from_disk_sidecar: false,
             }))
         }
         Err(err) => {
@@ -1993,6 +2013,12 @@ pub(crate) fn remove_unusable_object_dir_inner(
     context: &str,
     warn: bool,
 ) -> Result<(), LpmError> {
+    // Drop any advisory metadata index before unlinking the authoritative
+    // sidecar so a failed claim/rename can never let a revoked entry pass.
+    if let Some(objects_root) = dir.parent() {
+        let meta_dir = super::object_meta_index::object_meta_dir_for_objects_root(objects_root);
+        super::object_meta_index::remove_object_meta_index_best_effort(&meta_dir);
+    }
     // Before the claim: once the dir is claimed, a publish can rename a
     // fresh object into its place, and a later removal would take that
     // object's record.

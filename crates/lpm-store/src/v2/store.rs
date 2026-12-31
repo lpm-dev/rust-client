@@ -1033,7 +1033,10 @@ impl ReusableObject {
     }
 }
 
-type ObjectMetaIndexMap = std::collections::HashMap<String, super::object_record::ObjectRecord>;
+type CachedObjectMetaIndex = (
+    super::object_meta_index::SidecarFileStamp,
+    Arc<super::object_meta_index::ObjectMetaIndex>,
+);
 
 #[derive(Clone, Debug, Default)]
 pub struct ReusableObjectValidationBatch {
@@ -1042,18 +1045,58 @@ pub struct ReusableObjectValidationBatch {
     meta_dir_verified: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(unix)]
     meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
-    meta_index: Arc<std::sync::OnceLock<Option<Arc<ObjectMetaIndexMap>>>>,
+    meta_index: Arc<std::sync::OnceLock<Option<Arc<super::object_meta_index::ObjectMetaIndex>>>>,
 }
 
 impl ReusableObjectValidationBatch {
-    fn load_meta_index(&self, objects_root: &Path) -> Option<&Arc<ObjectMetaIndexMap>> {
+    fn load_meta_index(
+        &self,
+        store: &Store,
+    ) -> Option<&Arc<super::object_meta_index::ObjectMetaIndex>> {
         self.meta_index
-            .get_or_init(|| {
-                let meta_dir =
-                    super::object_meta_index::object_meta_dir_for_objects_root(objects_root);
-                super::object_meta_index::read_object_meta_index(&meta_dir).map(Arc::new)
-            })
+            .get_or_init(|| store.load_cached_object_meta_index())
             .as_ref()
+    }
+
+    fn lookup_verified_record(
+        &self,
+        store: &Store,
+        object_dir: &Path,
+        segment: &str,
+    ) -> Option<super::object_record::ObjectRecord> {
+        let index = self.load_meta_index(store)?;
+        #[cfg(unix)]
+        let live_stamp = {
+            use std::os::fd::AsRawFd as _;
+            let cached = self
+                .meta_dir_fd
+                .get_or_init(|| super::object_record::open_meta_dir_fd(object_dir));
+            match cached.as_ref() {
+                Some(fd) => super::object_meta_index::SidecarFileStamp::read_sidecar_at_fd(
+                    fd.as_raw_fd(),
+                    segment,
+                )?,
+                None => {
+                    let meta_dir = super::object_meta_index::object_meta_dir_for_objects_root(
+                        &store.paths.objects_root(),
+                    );
+                    super::object_meta_index::SidecarFileStamp::read_path_nofollow(
+                        &meta_dir.join(format!("{segment}.json")),
+                    )?
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let live_stamp = {
+            let _ = object_dir;
+            let meta_dir = super::object_meta_index::object_meta_dir_for_objects_root(
+                &store.paths.objects_root(),
+            );
+            super::object_meta_index::SidecarFileStamp::read_path_nofollow(
+                &meta_dir.join(format!("{segment}.json")),
+            )?
+        };
+        index.get_verified(segment, live_stamp)
     }
 }
 
@@ -1362,8 +1405,8 @@ impl Store {
             manifest_name,
             manifest_version,
         );
-        if persisted && let Some(updated) = super::object_record::read_object_record(object_dir) {
-            self.record_object_meta_index_upsert(object_dir, &updated);
+        if persisted {
+            self.record_object_meta_index_dirty(object_dir);
         }
         persisted
     }
@@ -1441,8 +1484,8 @@ impl Store {
         }
         match super::object_record::append_verified_for_if_needed(&object_dir, sri, name, version) {
             Some(new_identity) => {
-                if let Some(updated) = super::object_record::read_object_record(&object_dir) {
-                    self.record_object_meta_index_upsert(&object_dir, &updated);
+                if new_identity.is_some() {
+                    self.record_object_meta_index_dirty(&object_dir);
                 }
                 (true, new_identity)
             }
@@ -1474,9 +1517,7 @@ impl Store {
             return;
         };
         super::object_record::refresh_timestamps_if_unchanged(object_dir, pending);
-        if let Some(updated) = super::object_record::read_object_record(object_dir) {
-            self.record_object_meta_index_upsert(object_dir, &updated);
-        }
+        self.record_object_meta_index_dirty(object_dir);
     }
 
     /// Lazily convert a pre-existing writable (`0644`/`0755`) Linux store object
@@ -1762,7 +1803,7 @@ impl Store {
         if super::object_record::replace_object_record(object_dir, &record).is_err() {
             return LazyReadonlyConversionOutcome::Skipped;
         }
-        self.record_object_meta_index_upsert(object_dir, &record);
+        self.record_object_meta_index_dirty(object_dir);
         LazyReadonlyConversionOutcome::Converted {
             files: record.expected_file_count.unwrap_or(file_count),
             bytes: record.expected_total_bytes.unwrap_or(total_bytes),
@@ -1860,8 +1901,7 @@ impl Store {
         {
             if let Some(batch) = batch
                 && let Some(segment) = object_dir.file_name().and_then(|n| n.to_str())
-                && let Some(index) = batch.load_meta_index(&self.paths.objects_root())
-                && let Some(record) = index.get(segment)
+                && let Some(record) = batch.lookup_verified_record(self, &object_dir, segment)
                 && record.source_sri == sri
                 && record.manifest_name.is_some()
                 && record.manifest_version.is_some()
@@ -1871,20 +1911,18 @@ impl Store {
                     manifest_version: record.manifest_version.clone(),
                     verified_for: record.verified_for.clone(),
                 };
-                // If an advisory `.index` entry lacks a newly appended `verified_for`
-                // coordinate, fall through to the authoritative `<sri>.json` on disk.
                 let identity_matches = expected_identity.is_none_or(|(name, version)| {
                     identity.matches_requested_identity(name, version)
                 });
                 if identity_matches {
-                    let hints = Self::warm_link_meta_hints_from_record(record);
+                    let hints = Self::warm_link_meta_hints_from_record(&record);
                     return (identity, Some(hints));
                 }
             }
             if let Some(record) =
                 super::object_record::read_object_record_with_parent_check(&object_dir, false)
             {
-                self.record_object_meta_index_upsert(&object_dir, &record);
+                self.record_object_meta_index_dirty(&object_dir);
                 let hints = Self::warm_link_meta_hints_from_record(&record);
                 if record.manifest_name.is_some() && record.manifest_version.is_some() {
                     return (
@@ -2409,11 +2447,9 @@ pub struct Store {
     object_integrity_policy: ObjectIntegrityPolicy,
     security_analysis_policy: SecurityAnalysisPolicy,
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
-    pending_object_meta_index_updates: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, Option<super::object_record::ObjectRecord>>,
-        >,
-    >,
+    pending_object_meta_index_updates:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
+    cached_object_meta_index: Arc<std::sync::Mutex<Option<CachedObjectMetaIndex>>>,
     warm_index: Arc<WarmIndexCell>,
     bypass_warm_index: bool,
     /// Force deep verification / atomic replacement of existing store objects
@@ -2855,6 +2891,7 @@ impl Store {
             pending_object_meta_index_updates: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            cached_object_meta_index: Arc::new(std::sync::Mutex::new(None)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
@@ -2938,6 +2975,7 @@ impl Store {
             pending_object_meta_index_updates: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            cached_object_meta_index: Arc::new(std::sync::Mutex::new(None)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
@@ -3017,6 +3055,7 @@ impl Store {
             pending_object_meta_index_updates: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            cached_object_meta_index: Arc::new(std::sync::Mutex::new(None)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
@@ -3089,6 +3128,7 @@ impl Store {
             pending_object_meta_index_updates: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            cached_object_meta_index: Arc::new(std::sync::Mutex::new(None)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
             force_reverify: false,
@@ -6672,7 +6712,7 @@ impl Store {
             mut expected_file_count,
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             mut expected_total_bytes,
-            loaded_record_from_disk: _,
+            loaded_from_disk_sidecar: _,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -6769,21 +6809,53 @@ impl Store {
         self.reusable_object_with_timings_and_policy(sri, self.object_integrity_policy, None)
     }
 
-    fn record_object_meta_index_upsert(
+    fn load_cached_object_meta_index(
         &self,
-        object_dir: &Path,
-        record: &super::object_record::ObjectRecord,
-    ) {
-        if self.file_cas.is_some() || !record.is_valid() {
+    ) -> Option<Arc<super::object_meta_index::ObjectMetaIndex>> {
+        if self.file_cas.is_some() {
+            return None;
+        }
+        let meta_dir =
+            super::object_meta_index::object_meta_dir_for_objects_root(&self.paths.objects_root());
+        let index_path = super::object_meta_index::object_meta_index_path(&meta_dir);
+        let live_stamp =
+            super::object_meta_index::SidecarFileStamp::read_path_nofollow(&index_path)?;
+        {
+            let guard = self
+                .cached_object_meta_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_stamp, ref cached_idx)) = *guard
+                && cached_stamp == live_stamp
+            {
+                return Some(Arc::clone(cached_idx));
+            }
+        }
+        let (loaded_stamp, loaded_idx) =
+            super::object_meta_index::read_object_meta_index(&meta_dir)?;
+        let arc = Arc::new(loaded_idx);
+        *self
+            .cached_object_meta_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((loaded_stamp, Arc::clone(&arc)));
+        Some(arc)
+    }
+
+    fn record_object_meta_index_dirty(&self, object_dir: &Path) {
+        if self.file_cas.is_some() {
             return;
         }
         let Some(segment) = object_dir.file_name().and_then(|name| name.to_str()) else {
             return;
         };
-        self.pending_object_meta_index_updates
+        let mut guard = self
+            .pending_object_meta_index_updates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(segment.to_owned(), Some(record.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < 16_384 || guard.contains_key(segment) {
+            guard.insert(segment.to_owned(), true);
+        }
     }
 
     fn record_object_meta_index_removal(&self, object_dir: &Path) {
@@ -6793,10 +6865,11 @@ impl Store {
         let Some(segment) = object_dir.file_name().and_then(|name| name.to_str()) else {
             return;
         };
-        self.pending_object_meta_index_updates
+        let mut guard = self
+            .pending_object_meta_index_updates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(segment.to_owned(), None);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(segment.to_owned(), false);
     }
 
     pub fn has_pending_object_meta_index_updates(&self) -> bool {
@@ -6810,11 +6883,22 @@ impl Store {
             .is_empty()
     }
 
-    /// Best-effort flush of pending `ObjectRecord` updates into
-    /// `objects/.lpm-object-meta/.index` so subsequent warm installs load all
-    /// store object metadata in a single file read.
+    /// Best-effort flush of pending `ObjectRecord` dirty markers into
+    /// `objects/.lpm-object-meta/.index`, reading live disk sidecars under
+    /// `.index.lock` so concurrent installs never overwrite newer records.
     pub fn flush_object_meta_index(&self) {
         if self.file_cas.is_some() {
+            return;
+        }
+        let objects_root = self.paths.objects_root();
+        let meta_dir = super::object_meta_index::object_meta_dir_for_objects_root(&objects_root);
+        if super::fs_util::path_is_on_readonly_filesystem(&objects_root) {
+            return;
+        }
+        #[cfg(unix)]
+        if !dir_writable_for_current_user(&objects_root, false)
+            || !dir_writable_for_current_user(&meta_dir, false)
+        {
             return;
         }
         let updates = {
@@ -6827,15 +6911,29 @@ impl Store {
             }
             std::mem::take(&mut *guard)
         };
-        let meta_dir =
-            super::object_meta_index::object_meta_dir_for_objects_root(&self.paths.objects_root());
-        super::object_meta_index::merge_and_write_object_meta_index(&meta_dir, updates);
+        super::object_meta_index::merge_and_write_object_meta_index(
+            &objects_root,
+            &meta_dir,
+            updates,
+        );
+        *self
+            .cached_object_meta_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub fn invalidate_object_meta_index(&self) {
         if self.file_cas.is_some() {
             return;
         }
+        self.pending_object_meta_index_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .cached_object_meta_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let meta_dir =
             super::object_meta_index::object_meta_dir_for_objects_root(&self.paths.objects_root());
         super::object_meta_index::remove_object_meta_index_best_effort(&meta_dir);
@@ -7023,24 +7121,15 @@ impl Store {
                 batch.meta_dir_verified.store(true, Ordering::Release);
                 hints.meta_parent_verified = true;
             }
-            if hints.meta_parent_verified && self.file_cas.is_none() {
-                if let Some(segment) = object_dir.file_name().and_then(|n| n.to_str())
-                    && let Some(index) = batch.load_meta_index(&self.paths.objects_root())
-                    && let Some(record) = index.get(segment)
-                {
-                    hints.indexed_record = Some(record.clone());
-                }
-                #[cfg(unix)]
-                if hints.indexed_record.is_none() {
-                    use std::os::fd::AsRawFd as _;
-                    let cached = batch
-                        .meta_dir_fd
-                        .get_or_init(|| super::object_record::open_meta_dir_fd(&object_dir));
-                    hints.meta_dir_fd = cached.as_ref().map(|fd| fd.as_raw_fd());
-                }
+            if hints.meta_parent_verified
+                && self.file_cas.is_none()
+                && matches!(policy, ObjectIntegrityPolicy::Source)
+                && let Some(segment) = object_dir.file_name().and_then(|n| n.to_str())
+            {
+                hints.indexed_record = batch.lookup_verified_record(self, &object_dir, segment);
             }
             #[cfg(unix)]
-            if hints.meta_parent_verified && self.file_cas.is_some() {
+            if hints.meta_parent_verified && hints.indexed_record.is_none() {
                 use std::os::fd::AsRawFd as _;
                 let cached = batch
                     .meta_dir_fd
@@ -7062,7 +7151,7 @@ impl Store {
             mut expected_file_count,
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             mut expected_total_bytes,
-            loaded_record_from_disk,
+            loaded_from_disk_sidecar,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -7078,8 +7167,8 @@ impl Store {
             timings.total_ms = total_start.elapsed().as_millis();
             return Ok((None, timings));
         };
-        if let Some(disk_record) = loaded_record_from_disk {
-            self.record_object_meta_index_upsert(&object_dir, &disk_record);
+        if loaded_from_disk_sidecar {
+            self.record_object_meta_index_dirty(&object_dir);
         }
         let mut manifest_identity = manifest_identity;
         if self.file_cas.is_some() {
@@ -7145,6 +7234,7 @@ impl Store {
                     expected_total_bytes = expected_total_bytes.or(Some(bytes));
                 }
                 LazyReadonlyConversionOutcome::EvictedCorrupt => {
+                    self.record_object_meta_index_removal(&object_dir);
                     timings.removed_count = timings.removed_count.saturating_add(1);
                     timings.total_ms = total_start.elapsed().as_millis();
                     return Ok((None, timings));
@@ -9607,7 +9697,7 @@ impl Store {
                         }
                     }
                     if !adopted_during_settlement {
-                        self.record_object_meta_index_upsert(&object_dir, record);
+                        self.record_object_meta_index_dirty(&object_dir);
                     }
                 }
                 let cas_verified_persisted = match self.finish_file_cas_source_with_timings(
@@ -11012,6 +11102,7 @@ impl Store {
             if let Ok(adopted_record_identity) =
                 replace_object_record_with_identity(&object_dir, &adopted_record)
             {
+                self.record_object_meta_index_dirty(&object_dir);
                 Some(DirectRenameGuard {
                     object_dir: &object_dir,
                     staged_pkg_dir: staged_pkg_dir.clone(),
@@ -11181,7 +11272,9 @@ impl Store {
                     promoted_meta.metadata,
                     promoted_meta.metadata_no_ctime,
                 );
-                let _ = replace_object_record(&object_dir, &self_record);
+                if replace_object_record(&object_dir, &self_record).is_ok() {
+                    self.record_object_meta_index_dirty(&object_dir);
+                }
             } else {
                 let _ = lpm_common::remove_path_entry(&promote_tmp);
             }
@@ -11225,7 +11318,9 @@ impl Store {
                     self_record
                         .tree_snapshot
                         .reset_to_strict_metadata(new_meta.metadata, new_meta.metadata_no_ctime);
-                    let _ = replace_object_record(&object_dir, &self_record);
+                    if replace_object_record(&object_dir, &self_record).is_ok() {
+                        self.record_object_meta_index_dirty(&object_dir);
+                    }
                 }
                 if !local_source
                     && !stale_entry
@@ -12496,6 +12591,7 @@ impl Store {
                 if replace_object_record(object_dir, &record).is_err() {
                     return;
                 }
+                self.record_object_meta_index_dirty(object_dir);
             }
         }
         match lpm_security::behavioral::backfill_cached_analysis(object_dir, sri) {
@@ -12554,7 +12650,9 @@ impl Store {
             }
             record.clean_package_root = false;
             record.no_in_tree_markers = false;
-            let _ = replace_object_record(object_dir, &record);
+            if replace_object_record(object_dir, &record).is_ok() {
+                self.record_object_meta_index_dirty(object_dir);
+            }
         }
     }
 

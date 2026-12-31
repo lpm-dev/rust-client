@@ -1560,6 +1560,14 @@ pub(super) fn populate_project_link_entry(
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
     {
+        if published.meta.graph_key_digest_hex != key.digest_hex() {
+            return Err(LpmError::Store(format!(
+                "project-local virtual store: short graph-key directory collision for '{}' ({} vs {})",
+                key.dir_name(),
+                published.meta.graph_key_digest_hex,
+                key.digest_hex()
+            )));
+        }
         let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
         let is_cas = v2t.target.materialization == Materialization::CasBacked;
         let waiter_tightened = ready_state.import_method_tightened;
@@ -4382,16 +4390,17 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
         } else if previous_manifest.is_some() || previous_hoisted.is_some() {
             previous_hoisted_slots.contains(name_str.as_ref())
                 || (is_symlink_or_junction(&meta)
-                    && previous_manifest
+                    && (previous_manifest
                         .as_ref()
-                        .is_some_and(|prev| prev.root_entries.contains(name_str.as_ref())))
-                || is_lpm_managed_symlink_with_canon_root(&path, get_ws_root_canon())
+                        .is_some_and(|prev| prev.root_entries.contains(name_str.as_ref()))
+                        || is_lpm_managed_symlink_with_lazy_root(&path, &get_ws_root_canon)))
         } else {
             // No manifest and no foreign marker (npm <= 6, bun, npm workspace
             // member, or legacy LPM): remove LPM/workspace symlinks, legacy LPM
             // metadata, and non-dot package dirs containing `package.json`,
             // while preserving dot-dirs and package-less user directories.
-            is_lpm_managed_symlink_with_canon_root(&path, get_ws_root_canon())
+            (is_symlink_or_junction(&meta)
+                && is_lpm_managed_symlink_with_lazy_root(&path, &get_ws_root_canon))
                 || name_str == ".lpm-metadata.json"
                 || (!is_dot_entry && is_real_dir && path.join("package.json").is_file())
         };
@@ -4455,10 +4464,12 @@ fn reconcile_scoped_dir_with_ownership<'a>(
         } else if previous_manifest.is_some() || has_previous_hoisted {
             previous_hoisted_slots.contains(&full_name)
                 || (is_link
-                    && previous_manifest.is_some_and(|prev| prev.root_entries.contains(&full_name)))
-                || is_lpm_managed_symlink_with_canon_root(&child_path, get_ws_root_canon())
+                    && (previous_manifest
+                        .as_ref()
+                        .is_some_and(|prev| prev.root_entries.contains(&full_name))
+                        || is_lpm_managed_symlink_with_lazy_root(&child_path, get_ws_root_canon)))
         } else {
-            is_lpm_managed_symlink_with_canon_root(&child_path, get_ws_root_canon())
+            (is_link && is_lpm_managed_symlink_with_lazy_root(&child_path, get_ws_root_canon))
                 || (is_real_dir && child_path.join("package.json").is_file())
         };
         if should_remove {
@@ -4471,9 +4482,16 @@ fn reconcile_scoped_dir_with_ownership<'a>(
 }
 
 pub fn is_lpm_managed_symlink(path: &Path, workspace_root: Option<&Path>) -> bool {
-    let ws_root_canon =
-        workspace_root.map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
-    is_lpm_managed_symlink_with_canon_root(path, ws_root_canon.as_deref())
+    let ws_root_canon_cell: std::cell::OnceCell<Option<PathBuf>> = std::cell::OnceCell::new();
+    let get_ws_root_canon = || -> Option<&Path> {
+        ws_root_canon_cell
+            .get_or_init(|| {
+                workspace_root
+                    .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+            })
+            .as_deref()
+    };
+    is_lpm_managed_symlink_with_lazy_root(path, &get_ws_root_canon)
 }
 
 fn has_workspace_member_links_record(entry_path: &Path) -> bool {
@@ -4488,7 +4506,10 @@ fn has_workspace_member_links_record(entry_path: &Path) -> bool {
     false
 }
 
-fn is_lpm_managed_symlink_with_canon_root(path: &Path, ws_root_canon: Option<&Path>) -> bool {
+fn is_lpm_managed_symlink_with_lazy_root<'a>(
+    path: &Path,
+    get_ws_root_canon: &dyn Fn() -> Option<&'a Path>,
+) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
     };
@@ -4510,7 +4531,7 @@ fn is_lpm_managed_symlink_with_canon_root(path: &Path, ws_root_canon: Option<&Pa
     // workspace root that holds a `package.json`. For legacy trees that predate
     // `.workspace-member-links`, also recognize dangling symlinks whose lexically
     // resolved target lies inside the workspace root and outside `node_modules`.
-    if let Some(ws_root_canon) = ws_root_canon {
+    if let Some(ws_root_canon) = get_ws_root_canon() {
         if let Ok(resolved) = path.canonicalize()
             && resolved.starts_with(ws_root_canon)
             && resolved.join("package.json").is_file()

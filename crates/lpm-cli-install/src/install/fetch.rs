@@ -2421,6 +2421,7 @@ pub(super) async fn run_online_fetch_phase(
             let probe_one = move |plan_ref: &lpm_linker::v2::LinkPlanV2,
                                   store_ref: &lpm_store::v2::Store,
                                   batch_ref: &lpm_store::v2::ReusableObjectValidationBatch,
+                                  hints_batch: &mut lpm_linker::v2::WarmHitHintsBatch,
                                   target: &Arc<lpm_linker::v2::V2Target>,
                                   is_registry: bool|
                   -> Result<
@@ -2449,12 +2450,12 @@ pub(super) async fn run_online_fetch_phase(
                                     batch_ref,
                                 );
                             if let Some(ref hints) = hints {
-                                plan_ref.record_warm_hit_hints(
+                                plan_ref.collect_warm_hit_hints(
                                     target,
                                     &materialized.destination,
                                     meta,
                                     hints,
-                                    store_ref,
+                                    hints_batch,
                                 );
                             }
                             identity
@@ -2494,17 +2495,20 @@ pub(super) async fn run_online_fetch_phase(
                 if worker_count <= 1 {
                     tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
                         let mut hits = Vec::with_capacity(probe_targets.len());
+                        let mut hints_batch = lpm_linker::v2::WarmHitHintsBatch::default();
                         for (target, is_registry) in &probe_targets {
                             if let Some(hit) = probe_one(
                                 &plan_bg,
                                 &store_v2_bg,
                                 &warm_identity_batch,
+                                &mut hints_batch,
                                 target,
                                 *is_registry,
                             )? {
                                 hits.push(hit);
                             }
                         }
+                        plan_bg.apply_warm_hit_hints_batch(hints_batch, &store_v2_bg);
                         Ok(hits)
                     })
                     .await
@@ -2522,17 +2526,20 @@ pub(super) async fn run_online_fetch_phase(
                         let batch_chunk = warm_identity_batch.clone();
                         join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
                             let mut hits = Vec::with_capacity(end_idx - start_idx);
+                            let mut hints_batch = lpm_linker::v2::WarmHitHintsBatch::default();
                             for (target, is_registry) in &targets_chunk[start_idx..end_idx] {
                                 if let Some(hit) = probe_one(
                                     &plan_chunk,
                                     &store_chunk,
                                     &batch_chunk,
+                                    &mut hints_batch,
                                     target,
                                     *is_registry,
                                 )? {
                                     hits.push(hit);
                                 }
                             }
+                            plan_chunk.apply_warm_hit_hints_batch(hints_batch, &store_chunk);
                             Ok(hits)
                         });
                     }

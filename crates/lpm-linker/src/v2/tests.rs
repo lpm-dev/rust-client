@@ -7497,3 +7497,124 @@ fn refresh_links_after_mutated_packages_updates_hidden_fallback_for_mutated_tran
         "mutating a transitive package must still refresh hidden-fallback optional-peer links"
     );
 }
+
+#[test]
+fn prepare_link_plan_v2_rejects_divergent_full_digests_sharing_short_dir_name() {
+    use lpm_common::PackageInstanceId;
+    use lpm_store::v2::{LinkerModeTag, PlatformTuple};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Find two distinct `V2Target`s for `collide-pkg@1.0.0` whose 8-hex short suffix
+    // collides under the exact `derive_graph_keys` pipeline (~65k trials, <50 ms).
+    let platform = PlatformTuple::current();
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut pair: Option<(String, String)> = None;
+    let base_sri = "sha512-aaaa";
+    for batch_start in (0u64..300_000).step_by(4096) {
+        let batch: Vec<Arc<V2Target>> = (batch_start..batch_start + 4096)
+            .map(|i| {
+                let wid = format!("tarball:https://example.invalid/collide-{i:012}.tgz");
+                let mut t = target("collide-pkg", "1.0.0", base_sri, false);
+                t.instance_id =
+                    PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid);
+                std::sync::Arc::make_mut(&mut t.target).wrapper_id = Some(wid);
+                Arc::new(t)
+            })
+            .collect();
+        let km =
+            crate::v2::keymap::derive_graph_keys(&batch, &platform, LinkerModeTag::Hoisted, None)
+                .unwrap();
+        for t in &batch {
+            let key = km.get_for(t).unwrap();
+            let wid = t.target.wrapper_id.clone().unwrap();
+            if let Some((prev_wid, prev_hex)) = seen.insert(
+                key.dir_name().to_owned(),
+                (wid.clone(), key.digest_hex().to_owned()),
+            ) && prev_hex != key.digest_hex()
+            {
+                pair = Some((prev_wid, wid));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (wid_a, wid_b) = pair.expect("birthday search must find a 32-bit suffix collision");
+    let mut t_a = target("collide-pkg", "1.0.0", base_sri, true);
+    t_a.instance_id = PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid_a);
+    std::sync::Arc::make_mut(&mut t_a.target).wrapper_id = Some(wid_a);
+    let mut t_b = target("collide-pkg", "1.0.0", base_sri, false);
+    t_b.instance_id = PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid_b);
+    std::sync::Arc::make_mut(&mut t_b.target).wrapper_id = Some(wid_b);
+
+    let err = match crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t_a, t_b],
+        &store,
+        LinkerMode::Linked,
+    ) {
+        Ok(_) => panic!("distinct full digests sharing an 8-hex directory name must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("collision"),
+        "error must identify short graph-key directory collision, got: {err}"
+    );
+}
+
+#[test]
+fn collect_warm_hit_hints_ignores_mutable_manifests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"warm-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+    let t = target("warm-pkg", "1.0.0", &sri, true);
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let v2t = &plan.augmented_targets[0];
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        br#"{"name":"warm-pkg","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+
+    let hints = lpm_store::v2::WarmLinkMetaHints {
+        readonly_files: false,
+        no_lifecycle_scripts: true,
+        no_optional_peers: true,
+        optional_peer_names: None,
+        has_bin: Some(false),
+        package_json_ino: Some(12345),
+        package_json_mtime_nanos: Some(999),
+    };
+    let meta = crate::v2::WarmHitObservedMeta {
+        pkg_json_ino: Some(12345),
+        pkg_json_mtime_nanos: Some(999),
+        pkg_json_readonly: false,
+    };
+    let mut batch = crate::v2::WarmHitHintsBatch::default();
+    plan.collect_warm_hit_hints(v2t, &pkg_dir, meta, &hints, &mut batch);
+    assert!(
+        batch.is_empty(),
+        "mutable manifests must never populate warm-hit scriptless/bin/peer shortcuts"
+    );
+}

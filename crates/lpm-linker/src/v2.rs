@@ -1092,13 +1092,25 @@ fn link_v2_prepare_inner(
     } else {
         let key_map =
             derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
-        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+        let mut seen_keys: HashMap<&str, String> = HashMap::with_capacity(augmented_targets.len());
         let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
         for v2t in &augmented_targets {
-            if let Some(key) = key_map.get_for(v2t)
-                && !seen_keys.insert(key.dir_name())
-            {
-                duplicate_graph_keys.insert(key.dir_name().to_owned());
+            if let Some(key) = key_map.get_for(v2t) {
+                let digest = key.digest_hex();
+                match seen_keys.get(key.dir_name()) {
+                    Some(existing_digest) if existing_digest != &digest => {
+                        return Err(LpmError::Store(format!(
+                            "virtual-store linker: short graph-key directory collision for '{}' ({existing_digest} vs {digest})",
+                            key.dir_name()
+                        )));
+                    }
+                    Some(_) => {
+                        duplicate_graph_keys.insert(key.dir_name().to_owned());
+                    }
+                    None => {
+                        seen_keys.insert(key.dir_name(), digest);
+                    }
+                }
             }
         }
         (key_map, duplicate_graph_keys)
@@ -1409,63 +1421,106 @@ pub fn link_v2_try_warm_hit_with_meta(
     )))
 }
 
+/// Local per-worker accumulator for verified warm-hit manifest hints so
+/// parallel probe workers merge into [`LinkPlanV2`] and [`Store`] once per
+/// chunk instead of locking per package.
+#[derive(Debug, Default)]
+pub struct WarmHitHintsBatch {
+    no_optional_peers: Vec<String>,
+    optional_peer_names: Vec<(String, Vec<String>)>,
+    no_bin: Vec<String>,
+    scriptless_pkg_dirs: Vec<PathBuf>,
+}
+
+impl WarmHitHintsBatch {
+    pub fn is_empty(&self) -> bool {
+        self.no_optional_peers.is_empty()
+            && self.optional_peer_names.is_empty()
+            && self.no_bin.is_empty()
+            && self.scriptless_pkg_dirs.is_empty()
+    }
+}
+
 impl LinkPlanV2 {
-    /// Records verified `ObjectRecord` manifest hints for a warm-hit target so
-    /// finalization and script-blocking can skip re-opening unchanged
-    /// `package.json` files during incremental installs.
-    pub fn record_warm_hit_hints(
+    /// Collects verified `ObjectRecord` manifest hints for a warm-hit target
+    /// into a worker-local [`WarmHitHintsBatch`].
+    ///
+    /// Security invariant: only trusts immutable Linux read-only hardlink
+    /// manifests whose live `(ino, readonly_mode, mtime)` still match the
+    /// authoritative object store record verbatim. Mutable materialized
+    /// manifests (macOS reflinks, Windows, writable Linux stores) always fall
+    /// through to live manifest inspection.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn collect_warm_hit_hints(
         &self,
         target: &V2Target,
         pkg_dir: &Path,
         meta: WarmHitObservedMeta,
         hints: &lpm_store::v2::WarmLinkMetaHints,
-        store: &Store,
+        out: &mut WarmHitHintsBatch,
     ) {
-        if !hints.no_lifecycle_scripts
-            || target.target.patch_fingerprint.is_some()
-            || target.target.materialization != Materialization::CasBacked
-            || hints.package_json_mtime_nanos.is_none()
-            || hints.package_json_mtime_nanos != meta.pkg_json_mtime_nanos
-        {
-            return;
-        }
-        // On Linux read-only hardlink stores, require the live `package.json` to
-        // still be the exact read-only inode from the object store so coarse
-        // filesystem timestamp ticks cannot mask an in-place edit.
         #[cfg(target_os = "linux")]
-        if hints.readonly_files
-            && (!meta.pkg_json_readonly
-                || hints.package_json_ino.is_none()
-                || hints.package_json_ino != meta.pkg_json_ino)
         {
+            if !hints.no_lifecycle_scripts
+                || !hints.readonly_files
+                || !meta.pkg_json_readonly
+                || target.target.patch_fingerprint.is_some()
+                || target.target.materialization != Materialization::CasBacked
+                || hints.package_json_ino.is_none()
+                || hints.package_json_ino != meta.pkg_json_ino
+                || hints.package_json_mtime_nanos.is_none()
+                || hints.package_json_mtime_nanos != meta.pkg_json_mtime_nanos
+            {
+                return;
+            }
+            let Some(key) = self.key_map.get_for(target) else {
+                return;
+            };
+            if hints.no_optional_peers {
+                out.no_optional_peers.push(key.dir_name().to_owned());
+            } else if let Some(names) = hints.optional_peer_names.as_ref() {
+                out.optional_peer_names
+                    .push((key.dir_name().to_owned(), names.clone()));
+            }
+            if reconcile::is_direct(&target.target) && hints.has_bin == Some(false) {
+                out.no_bin.push(key.dir_name().to_owned());
+            }
+            if pkg_dir
+                .join("binding.gyp")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                out.scriptless_pkg_dirs.push(pkg_dir.to_path_buf());
+            }
+        }
+    }
+
+    /// Merges a worker-local [`WarmHitHintsBatch`] into this plan and store
+    /// with at most one lock acquisition per map.
+    pub fn apply_warm_hit_hints_batch(&self, batch: WarmHitHintsBatch, store: &Store) {
+        if batch.is_empty() {
             return;
         }
-        let Some(key) = self.key_map.get_for(target) else {
-            return;
-        };
-        if hints.no_optional_peers {
+        if !batch.no_optional_peers.is_empty() {
             self.observed_no_optional_peers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key.dir_name().to_owned());
-        } else if let Some(names) = hints.optional_peer_names.as_ref() {
+                .extend(batch.no_optional_peers);
+        }
+        if !batch.optional_peer_names.is_empty() {
             self.observed_optional_peer_names
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key.dir_name().to_owned(), names.clone());
+                .extend(batch.optional_peer_names);
         }
-        if reconcile::is_direct(&target.target) && hints.has_bin == Some(false) {
+        if !batch.no_bin.is_empty() {
             self.observed_no_bin
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key.dir_name().to_owned());
+                .extend(batch.no_bin);
         }
-        if pkg_dir
-            .join("binding.gyp")
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            store.mark_verified_scriptless_pkg_dir(pkg_dir.to_path_buf());
+        for pkg_dir in batch.scriptless_pkg_dirs {
+            store.mark_verified_scriptless_pkg_dir(pkg_dir);
         }
     }
 }

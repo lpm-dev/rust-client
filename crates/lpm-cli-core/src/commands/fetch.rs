@@ -640,6 +640,9 @@ async fn fetch_artifact(
                     store_v2.record_verified_for(&downloaded.sri, &target.name, &target.version);
                 }
             }
+            if store_v2.has_pending_object_meta_index_updates() {
+                store_v2.flush_object_meta_index();
+            }
         } else {
             match source {
                 FetchSource::Registry { .. } => {

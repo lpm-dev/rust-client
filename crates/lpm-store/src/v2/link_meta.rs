@@ -1414,10 +1414,11 @@ impl ProjectStoreIndex {
             Ok(compact) => {
                 return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
                     format!(
-                        "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
+                        "project virtual-store index at {} has unsupported schema {} (expected {}, {}, or {}); remove node_modules/.lpm to rebuild",
                         path.display(),
                         compact.schema,
                         PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
+                        PROJECT_STORE_INDEX_V2_SCHEMA_VERSION,
                         PROJECT_STORE_INDEX_SCHEMA_VERSION
                     ),
                 )));
@@ -1450,10 +1451,11 @@ impl ProjectStoreIndex {
                     other => {
                         return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
                             format!(
-                                "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
+                                "project virtual-store index at {} has unsupported schema {} (expected {}, {}, or {}); remove node_modules/.lpm to rebuild",
                                 path.display(),
                                 other,
                                 PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
+                                PROJECT_STORE_INDEX_V2_SCHEMA_VERSION,
                                 PROJECT_STORE_INDEX_SCHEMA_VERSION
                             ),
                         )));
@@ -1480,23 +1482,23 @@ impl ProjectStoreIndex {
                     key_dir
                 ))));
             }
-            let Some(expected_dir_name) = GraphKey::canonical_dir_name_from_hex(
-                &meta.name,
-                &meta.version,
-                &meta.graph_key_digest_hex,
-            ) else {
-                return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
-                    "malformed project virtual-store index at {}: entry '{}' has invalid graph identity",
-                    path.display(),
-                    key_dir
-                ))));
-            };
             if !GraphKey::matches_canonical_dir_name_from_hex(
                 &key_dir,
                 &meta.name,
                 &meta.version,
                 &meta.graph_key_digest_hex,
             ) {
+                let Some(expected_dir_name) = GraphKey::canonical_dir_name_from_hex(
+                    &meta.name,
+                    &meta.version,
+                    &meta.graph_key_digest_hex,
+                ) else {
+                    return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
+                        "malformed project virtual-store index at {}: entry '{}' has invalid graph identity",
+                        path.display(),
+                        key_dir
+                    ))));
+                };
                 return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
                     "malformed project virtual-store index at {}: entry '{}' does not match canonical dir '{}'",
                     path.display(),

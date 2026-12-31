@@ -17364,7 +17364,7 @@ fn lazy_readonly_conversion_strips_only_unshipped_root_junk_and_evicts_tampered_
 }
 
 #[test]
-fn object_meta_index_serves_warm_reuse_and_falls_back_to_disk_on_stale_entry() {
+fn object_meta_index_serves_warm_reuse_and_detects_sidecar_updates_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let tgz = build_test_tarball(&[
@@ -17385,7 +17385,7 @@ fn object_meta_index_serves_warm_reuse_and_falls_back_to_disk_on_stale_entry() {
         "flush_object_meta_index must write objects/.lpm-object-meta/.index"
     );
 
-    // Fresh store instance with a new batch validates through the single `.index`.
+    // Fresh store instance with a new batch validates through `.index`.
     let reopened = Store::at(dir.path());
     let batch = reopened.reusable_object_validation_batch();
     let (reused, _) = reopened
@@ -17398,27 +17398,79 @@ fn object_meta_index_serves_warm_reuse_and_falls_back_to_disk_on_stale_entry() {
     assert!(reused.no_optional_peers);
     assert!(reused.no_lifecycle_scripts);
 
-    // Corrupting an entry's anchor in `.index` (e.g., stale index) must fall back
-    // to the authoritative per-object `<sri>.json` on disk rather than evicting.
-    let seg = sri_to_segment(&sri).unwrap();
-    let entries = super::super::object_meta_index::read_object_meta_index(&meta_dir).unwrap();
-    let mut stale_rec = entries.get(&seg).unwrap().clone();
-    stale_rec.object_dir_mtime_nanos = Some(1);
-    stale_rec.package_json_mtime_nanos = Some(1);
-    let mut stale_update = std::collections::HashMap::new();
-    stale_update.insert(seg, Some(stale_rec));
-    super::super::object_meta_index::merge_and_write_object_meta_index(&meta_dir, stale_update);
-
-    let batch2 = reopened.reusable_object_validation_batch();
-    let (reused_after_stale, _) = reopened
-        .reusable_object_with_timings_in_batch(&sri, &batch2)
+    // Appending `verified_for` to `<sri>.json` WITHOUT flushing `.index` must
+    // still be visible immediately to batched validation (via live sidecar stamp check).
+    assert!(store.record_verified_for(&sri, "alias-pkg", "1.2.3"));
+    let batch_after_alias = reopened.reusable_object_validation_batch();
+    let (reused_alias, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch_after_alias)
         .unwrap();
-    let reused_after_stale = reused_after_stale
-        .expect("stale .index entry must transparently fall back to live sidecar on disk");
-    assert_eq!(reused_after_stale.path, extracted.path);
-    assert!(extracted.path.is_dir(), "valid object must not be evicted");
+    let reused_alias = reused_alias.expect("object must remain reusable after verified_for update");
+    assert!(
+        reused_alias
+            .warm_manifest_identity()
+            .matches_requested_identity("alias-pkg", "1.2.3"),
+        "batched validation must observe newly appended verified_for even when .index is unflushed"
+    );
+
+    // Removing the authoritative `<sri>.json` sidecar while `.index` still holds
+    // the entry must fail closed and reject the object rather than vouching for it.
+    let seg = sri_to_segment(&sri).unwrap();
+    std::fs::remove_file(meta_dir.join(format!("{seg}.json"))).unwrap();
+    let batch_after_revoke = reopened.reusable_object_validation_batch();
+    let (reused_revoked, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch_after_revoke)
+        .unwrap();
+    assert!(
+        reused_revoked.is_none(),
+        "deleting authoritative <sri>.json must prevent reuse even while .index exists"
+    );
 
     // Invalidate removes `.index` cleanly.
     reopened.invalidate_object_meta_index();
     assert!(!meta_dir.join(".index").exists());
+}
+
+#[test]
+fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_valid_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restored-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 7;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+
+    // Synthesize a stale indexed ObjectRecord whose anchors still match the live
+    // object dir but whose expected_file_count is stale (999 instead of 2).
+    let mut stale_rec = super::super::object_record::read_object_record(&extracted.path).unwrap();
+    stale_rec.expected_file_count = Some(999);
+
+    let mut timings = ReusableObjectCheckTimings::default();
+    let hints = super::super::integrity::ObjectValidationHints {
+        indexed_record: Some(stale_rec),
+        ..Default::default()
+    };
+    let details = super::super::integrity::object_integrity_with_flags_or_remove_with_timings(
+        &extracted.path,
+        "stale indexed completeness test",
+        &sri,
+        &mut timings,
+        ObjectIntegrityPolicy::Source,
+        hints,
+    )
+    .unwrap();
+    assert!(
+        details.is_some(),
+        "stale indexed completeness count must retry authoritative disk sidecar instead of evicting"
+    );
+    assert!(
+        extracted.path.is_dir(),
+        "valid object directory must remain intact"
+    );
 }
