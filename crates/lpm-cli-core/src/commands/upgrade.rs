@@ -185,9 +185,12 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started_at = Instant::now();
-    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let is_tty = stdin_is_tty && stderr_is_tty;
     let mode = resolve_mode(interactive, yes, json_output, is_tty)?;
     validate_major_for_mode(major, mode)?;
+    preflight_interactive_tty(mode, stdin_is_tty, stderr_is_tty)?;
     let pkg_json_path = project_dir.join("package.json");
     let original_content = match lpm_common::read_text_file_capped(
         &pkg_json_path,
@@ -1357,9 +1360,37 @@ fn warn_skipped_non_registry(skipped_non_registry: &[String]) {
 
 // ── Interactive multiselect ─────────────────────────────────────────
 
+fn preflight_interactive_tty(
+    mode: ResolvedMode,
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+) -> Result<(), LpmError> {
+    if mode == ResolvedMode::Interactive {
+        ensure_interactive_tty(stdin_is_tty, stderr_is_tty)?;
+    }
+    Ok(())
+}
+
+fn ensure_interactive_tty(stdin_is_tty: bool, stderr_is_tty: bool) -> Result<(), LpmError> {
+    if stdin_is_tty && stderr_is_tty {
+        Ok(())
+    } else {
+        Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`lpm upgrade -i` requires an interactive terminal (stdin and stderr must be TTYs); pass `-y` for non-interactive upgrades."
+                .into(),
+        })
+    }
+}
+
 fn select_candidates_interactively(
     candidates: Vec<EnrichedCandidate>,
 ) -> Result<Vec<EnrichedCandidate>, LpmError> {
+    ensure_interactive_tty(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )?;
+
     let pkg_count = {
         let mut names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
         names.dedup();
@@ -1375,7 +1406,8 @@ fn select_candidates_interactively(
     }
 
     let mut ms =
-        cliclack::multiselect("Select packages to upgrade  (space=toggle  a=all  enter=confirm)");
+        cliclack::multiselect("Select packages to upgrade  (space=toggle  a=all  enter=confirm)")
+            .max_rows(crate::prompt::menu_max_rows());
 
     let initial_indices: Vec<usize> = candidates
         .iter()
@@ -1399,7 +1431,8 @@ fn select_candidates_interactively(
     }
     ms = ms.initial_values(initial_indices);
 
-    let chosen_indices: Vec<usize> = ms.interact().map_err(prompt_err)?;
+    let chosen_indices: Vec<usize> =
+        crate::prompt::run_guarded(|| ms.interact()).map_err(prompt_err)?;
 
     let mut slots: Vec<Option<EnrichedCandidate>> = candidates.into_iter().map(Some).collect();
     let mut selected = Vec::with_capacity(chosen_indices.len());
@@ -3436,5 +3469,35 @@ mod tests {
             Some("^18.2.0"),
             "non-registry scoped virtual-store entry without `@` must be indexed"
         );
+    }
+
+    #[test]
+    fn interactive_upgrade_requires_stdin_and_stderr_terminals() {
+        for (stdin_tty, stderr_tty) in [(false, false), (false, true), (true, false)] {
+            let err = ensure_interactive_tty(stdin_tty, stderr_tty).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("interactive terminal")
+                    && msg.contains("stderr")
+                    && msg.contains("-y"),
+                "expected actionable non-TTY error for ({stdin_tty}, {stderr_tty}), got: {msg}"
+            );
+        }
+        assert!(ensure_interactive_tty(true, true).is_ok());
+    }
+
+    #[test]
+    fn interactive_upgrade_preflight_rejects_non_tty_regardless_of_dry_run() {
+        // Explicit `-i` without TTY resolves to Interactive and must fail
+        // preflight immediately (whether or not `--dry-run` is set).
+        let mode = resolve_mode(true, false, false, false).unwrap();
+        assert_eq!(mode, ResolvedMode::Interactive);
+        let err = preflight_interactive_tty(mode, false, false).unwrap_err();
+        assert!(
+            err.to_string().contains("interactive terminal"),
+            "expected interactive TTY preflight error, got: {err}"
+        );
+        assert!(preflight_interactive_tty(mode, true, true).is_ok());
+        assert!(preflight_interactive_tty(ResolvedMode::NonInteractive, false, false).is_ok());
     }
 }

@@ -2685,6 +2685,7 @@ fn write_lockfile_and_measure(
     if workspace_lockfile::stage(lockfile) {
         return Ok(lockfile_write_start.elapsed().as_millis());
     }
+    crate::install_recovery::mark_mutation_started();
     lockfile
         .write_all(lockfile_path)
         .map_err(|e| LpmError::Lockfile(format!("failed to {verb} lockfile: {e}")))?;
@@ -2816,12 +2817,14 @@ pub(super) async fn run_empty_dependency_install_phase(
         let plan =
             crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         let is_shared = plan.is_shared_workspace_store;
+        crate::install_recovery::mark_mutation_started();
         lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, project_name)?;
         crate::linker_config::reconcile_shared_workspace_store_if_standalone(
             project_dir,
             is_shared,
         )?;
     } else {
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
             lpm_linker::LinkerMode::Isolated => {
                 lpm_linker::link_packages(project_dir, &[], false, project_name)?;

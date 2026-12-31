@@ -627,6 +627,25 @@ fn apply_single_finding_rewrite(
     Ok((rewritten, updated))
 }
 
+fn format_suspicious_findings_bullets(findings: &[GuardFinding]) -> Vec<String> {
+    findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "  - {} -> {}",
+                crate::prompt::untrusted(&finding.package),
+                crate::prompt::untrusted(&finding.similar_to),
+            )
+        })
+        .collect()
+}
+
+fn print_suspicious_findings_summary(findings: &[GuardFinding]) {
+    for line in format_suspicious_findings_bullets(findings) {
+        lpm_cli_ui::install_ui::detail_untrusted(&line);
+    }
+}
+
 fn prompt_explicit_findings(
     project_dir: &Path,
     specs: &[String],
@@ -637,6 +656,7 @@ fn prompt_explicit_findings(
     if findings.len() == 1 {
         let finding = &findings[0];
         let (rewritten, updated) = apply_single_finding_rewrite(specs, finding)?;
+        print_suspicious_findings_summary(findings);
         let mut select = cliclack::select(crate::prompt::untrusted(format!(
             "{} looks like {}",
             finding.package, finding.similar_to
@@ -655,11 +675,13 @@ fn prompt_explicit_findings(
                 "Writes policy.typosquat to lpm.toml",
             );
         }
-        let choice = select
-            .item(TyposquatChoice::Cancel, "Cancel", "")
-            .initial_value(SINGLE_FINDING_DEFAULT_CHOICE)
-            .interact()
-            .map_err(crate::prompt::prompt_err)?;
+        let choice = crate::prompt::run_guarded(|| {
+            select
+                .item(TyposquatChoice::Cancel, "Cancel", "")
+                .initial_value(SINGLE_FINDING_DEFAULT_CHOICE)
+                .interact()
+        })
+        .map_err(crate::prompt::prompt_err)?;
 
         return match choice {
             TyposquatChoice::InstallSuggestion => Ok(GuardedPackageSpecs { specs: updated }),
@@ -696,16 +718,19 @@ fn prompt_explicit_findings(
         ));
     }
 
-    let choice = cliclack::select(format!("{} suspicious package names", findings.len()))
-        .item(
-            AllowAllChoice::Allow,
-            "Allow all in project policy",
-            "Writes policy.typosquat to lpm.toml",
-        )
-        .item(AllowAllChoice::Cancel, "Cancel", "")
-        .initial_value(AllowAllChoice::Cancel)
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    print_suspicious_findings_summary(findings);
+    let choice = crate::prompt::run_guarded(|| {
+        cliclack::select(format!("{} suspicious package names", findings.len()))
+            .item(
+                AllowAllChoice::Allow,
+                "Allow all in project policy",
+                "Writes policy.typosquat to lpm.toml",
+            )
+            .item(AllowAllChoice::Cancel, "Cancel", "")
+            .initial_value(AllowAllChoice::Cancel)
+            .interact()
+    })
+    .map_err(crate::prompt::prompt_err)?;
 
     match choice {
         AllowAllChoice::Allow => {
@@ -730,22 +755,25 @@ fn prompt_allow_manifest_findings(
     project_dir: &Path,
     findings: &[GuardFinding],
 ) -> Result<(), LpmError> {
-    let choice = cliclack::select(format!(
-        "{} suspicious direct dependencies in package.json",
-        findings.len()
-    ))
-    .item(
-        AllowAllChoice::Allow,
-        "Allow in project policy",
-        "Writes policy.typosquat to lpm.toml",
-    )
-    .item(
-        AllowAllChoice::Cancel,
-        "Cancel",
-        "Edit package.json or retry with the intended package",
-    )
-    .initial_value(AllowAllChoice::Cancel)
-    .interact()
+    print_suspicious_findings_summary(findings);
+    let choice = crate::prompt::run_guarded(|| {
+        cliclack::select(format!(
+            "{} suspicious direct dependencies in package.json",
+            findings.len()
+        ))
+        .item(
+            AllowAllChoice::Allow,
+            "Allow in project policy",
+            "Writes policy.typosquat to lpm.toml",
+        )
+        .item(
+            AllowAllChoice::Cancel,
+            "Cancel",
+            "Edit package.json or retry with the intended package",
+        )
+        .initial_value(AllowAllChoice::Cancel)
+        .interact()
+    })
     .map_err(crate::prompt::prompt_err)?;
 
     match choice {
@@ -761,11 +789,13 @@ fn prompt_allow_manifest_findings(
 }
 
 fn prompt_allow_reason(package: &str, similar_to: &str) -> Result<String, LpmError> {
-    let reason: String = cliclack::input(crate::prompt::untrusted(format!(
-        "Reason for allowing {package} instead of {similar_to}"
-    )))
-    .placeholder("Intentional internal package")
-    .interact()
+    let reason: String = crate::prompt::run_guarded(|| {
+        cliclack::input(crate::prompt::untrusted(format!(
+            "Reason for allowing {package} instead of {similar_to}"
+        )))
+        .placeholder("Intentional internal package")
+        .interact()
+    })
     .map_err(crate::prompt::prompt_err)?;
     let trimmed = reason.trim();
     if trimmed.is_empty() {
@@ -2096,5 +2126,34 @@ reason = "org-approved internal fork"
             suggested_command(&specs, &findings).as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn suspicious_findings_bullets_list_and_sanitize_package_pairs() {
+        let findings = vec![
+            GuardFinding {
+                arg_index: Some(0),
+                is_source_spec: false,
+                package: "expres\x1b[31m".to_string(),
+                similar_to: "express".to_string(),
+                technique: "edit_distance".to_string(),
+                source: "cli".to_string(),
+            },
+            GuardFinding {
+                arg_index: Some(1),
+                is_source_spec: false,
+                package: "axois".to_string(),
+                similar_to: "axios\nfake".to_string(),
+                technique: "transposition".to_string(),
+                source: "cli".to_string(),
+            },
+        ];
+
+        let bullets = format_suspicious_findings_bullets(&findings);
+        assert_eq!(bullets.len(), 2);
+        assert_eq!(bullets[0], "  - expres -> express");
+        assert!(bullets[1].starts_with("  - axois -> axios"));
+        assert!(!bullets[0].contains('\x1b'));
+        assert!(!bullets[1].contains('\n'));
     }
 }

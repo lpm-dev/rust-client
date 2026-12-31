@@ -84,6 +84,7 @@ const HOST_ONLY_DEFAULT_PORT_START: u16 = 3000;
 struct AssignedServicePorts {
     port_map: ServicePortMap,
     reassignments: PortReassignments,
+    reused_overrides: HashMap<String, ports::SavedPortOverride>,
     leases: Vec<ports::PortLease>,
 }
 
@@ -1389,7 +1390,7 @@ fn assign_service_ports(
     reserved_frontend_port: Option<u16>,
     service_env_ports: &HashMap<String, u16>,
 ) -> Result<AssignedServicePorts, LpmError> {
-    let port_overrides = port_allocation.read_overrides(project_dir);
+    let port_overrides = port_allocation.read_override_entries(project_dir);
     let configured_primary = primary_service_name(active_services)?;
     let primary_service = if manage_primary_endpoint {
         configured_primary
@@ -1398,6 +1399,7 @@ fn assign_service_ports(
     };
     let mut port_map: ServicePortMap = HashMap::with_capacity(active_services.len());
     let mut reassignments: PortReassignments = HashMap::new();
+    let mut reused_overrides: HashMap<String, ports::SavedPortOverride> = HashMap::new();
     let mut reserved_ports: HashMap<u16, String> = HashMap::with_capacity(active_services.len());
     if let Some(port) = reserved_frontend_port {
         reserved_ports.insert(port, "LPM public frontend".to_string());
@@ -1413,11 +1415,18 @@ fn assign_service_ports(
         if !needs_managed_port && config.port.is_none() {
             continue;
         }
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         enum RequestedPortSource {
-            Persistent,
+            SavedOverride,
+            Configured,
             Ephemeral,
         }
+
+        let (active_override, stale_override) = match port_overrides.get(name).copied() {
+            Some(entry) if !entry.matches_configured_port(config.port) => (None, true),
+            Some(entry) => (Some(entry), false),
+            None => (None, false),
+        };
 
         let cli_port = is_primary
             .then_some(primary_port)
@@ -1431,11 +1440,9 @@ fn assign_service_ports(
             .get(name)
             .copied()
             .map(|p| (p, RequestedPortSource::Ephemeral));
-        let override_port = port_overrides
-            .get(name)
-            .copied()
-            .map(|p| (p, RequestedPortSource::Persistent));
-        let configured_port = config.port.map(|p| (p, RequestedPortSource::Persistent));
+        let override_port =
+            active_override.map(|entry| (entry.port, RequestedPortSource::SavedOverride));
+        let configured_port = config.port.map(|p| (p, RequestedPortSource::Configured));
         let requested = if config.port.is_some() {
             cli_port
                 .or(override_port)
@@ -1483,7 +1490,7 @@ fn assign_service_ports(
                 port_map.insert(name.clone(), next);
                 reserved_ports.insert(next, name.clone());
                 if reassignment_is_saved {
-                    port_allocation.write_override(project_dir, name, next);
+                    port_allocation.write_override_for_port(project_dir, name, next, config.port);
                 }
             }
             ServicePortReservation::Acquired(lease) => {
@@ -1491,7 +1498,20 @@ fn assign_service_ports(
                 port_map.insert(name.clone(), port);
                 reserved_ports.insert(port, name.clone());
                 if requested_port.is_none() {
-                    port_allocation.write_override(project_dir, name, port);
+                    port_allocation.write_override_for_port(project_dir, name, port, config.port);
+                } else if stale_override && reassignment_is_saved {
+                    port_allocation.remove_override(project_dir, name);
+                } else if matches!(requested, Some((_, RequestedPortSource::SavedOverride)))
+                    && config.port.is_some_and(|configured| configured != port)
+                    && let Some(entry) = active_override
+                {
+                    tracing::info!(
+                        service = %name,
+                        port = entry.port,
+                        for_port = ?entry.for_port,
+                        "reusing saved port override"
+                    );
+                    reused_overrides.insert(name.clone(), entry);
                 }
             }
         }
@@ -1500,6 +1520,7 @@ fn assign_service_ports(
     Ok(AssignedServicePorts {
         port_map,
         reassignments,
+        reused_overrides,
         leases,
     })
 }
@@ -1617,6 +1638,7 @@ pub fn run_services_with_config(
     let AssignedServicePorts {
         port_map,
         reassignments: port_reassignments,
+        reused_overrides,
         leases: port_leases,
     } = assign_service_ports(
         project_dir,
@@ -1778,6 +1800,16 @@ pub fn run_services_with_config(
                     &format!("(port {} in use by {})", reassignment.original, reason),
                 )
             )
+        } else if let Some(reused) = reused_overrides.get(name) {
+            let note = match reused.for_port {
+                ports::SavedForPort::Configured(original) => format!(
+                    "(reusing saved override for port {original}; run `lpm ports reset` to clear)"
+                ),
+                ports::SavedForPort::Legacy | ports::SavedForPort::Unconfigured => {
+                    "(reusing saved port override; run `lpm ports reset` to clear)".to_string()
+                }
+            };
+            format!(" -> :{} {}", reused.port, ui_paint(CYAN, &note))
         } else {
             port_map
                 .get(name)
@@ -7598,6 +7630,223 @@ setInterval(() => {{}}, 1000);
             std::fs::read_to_string(&api_out).unwrap(),
             "",
             "other services must not receive another service's Vite allowed host"
+        );
+    }
+
+    #[test]
+    fn stale_saved_port_override_is_ignored_and_cleared_when_configured_port_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+            lpm_common::LpmRoot::from_dir(home.path().join(".lpm")),
+            home.path().join("port-leases"),
+        )
+        .unwrap();
+
+        let original_port = ports::find_available_port(44100).unwrap();
+        let saved_override_port = ports::find_available_port(original_port + 1).unwrap();
+        let edited_config_port = ports::find_available_port(saved_override_port + 1).unwrap();
+
+        allocation.write_override_for_port(
+            project.path(),
+            "api",
+            saved_override_port,
+            Some(original_port),
+        );
+
+        // When lpm.json still matches `for_port`, the saved override is reused
+        // and reported in `reused_overrides`.
+        let matching_services = HashMap::from([(
+            "api".to_string(),
+            ServiceConfig {
+                command: "node api.js".to_string(),
+                port: Some(original_port),
+                ..Default::default()
+            },
+        )]);
+        let reused = assign_service_ports(
+            project.path(),
+            &matching_services,
+            &mut allocation,
+            None,
+            None,
+            false,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(reused.port_map.get("api"), Some(&saved_override_port));
+        assert_eq!(
+            reused.reused_overrides.get("api"),
+            Some(&ports::SavedPortOverride {
+                port: saved_override_port,
+                for_port: ports::SavedForPort::Configured(original_port),
+            })
+        );
+        drop(reused);
+
+        // After the user edits `port` in lpm.json, the stale override is ignored
+        // and removed from saved state once the new configured port is acquired.
+        let edited_services = HashMap::from([(
+            "api".to_string(),
+            ServiceConfig {
+                command: "node api.js".to_string(),
+                port: Some(edited_config_port),
+                ..Default::default()
+            },
+        )]);
+        let refreshed = assign_service_ports(
+            project.path(),
+            &edited_services,
+            &mut allocation,
+            None,
+            None,
+            false,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(refreshed.port_map.get("api"), Some(&edited_config_port));
+        assert!(refreshed.reused_overrides.is_empty());
+        assert!(
+            !allocation
+                .read_override_entries(project.path())
+                .contains_key("api"),
+            "stale override must be cleared after acquiring the newly configured port"
+        );
+    }
+
+    #[test]
+    fn legacy_integer_port_override_without_for_port_continues_to_apply() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+            lpm_common::LpmRoot::from_dir(home.path().join(".lpm")),
+            home.path().join("port-leases"),
+        )
+        .unwrap();
+
+        let configured_port = ports::find_available_port(44200).unwrap();
+        let legacy_override_port = ports::find_available_port(configured_port + 1).unwrap();
+        // Write a real legacy integer entry (`web = <port>`) directly to ports.toml.
+        let ports_toml = home.path().join(".lpm").join("ports.toml");
+        // Seed the project hash via write_override, then replace its value with a legacy integer.
+        allocation.write_override(project.path(), "web", legacy_override_port);
+        let raw = std::fs::read_to_string(&ports_toml).unwrap();
+        let mut doc: toml::value::Table = toml::from_str(&raw).unwrap();
+        for (_, val) in &mut doc {
+            if let Some(proj) = val.as_table_mut() {
+                proj.insert(
+                    "web".to_string(),
+                    toml::Value::Integer(i64::from(legacy_override_port)),
+                );
+            }
+        }
+        std::fs::write(&ports_toml, toml::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let services = HashMap::from([(
+            "web".to_string(),
+            ServiceConfig {
+                command: "node web.js".to_string(),
+                port: Some(configured_port),
+                ..Default::default()
+            },
+        )]);
+        let assigned = assign_service_ports(
+            project.path(),
+            &services,
+            &mut allocation,
+            None,
+            None,
+            false,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(assigned.port_map.get("web"), Some(&legacy_override_port));
+        assert_eq!(
+            assigned.reused_overrides.get("web"),
+            Some(&ports::SavedPortOverride {
+                port: legacy_override_port,
+                for_port: ports::SavedForPort::Legacy,
+            })
+        );
+    }
+
+    #[test]
+    fn adding_explicit_port_to_previously_portless_service_invalidates_saved_override() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+            lpm_common::LpmRoot::from_dir(home.path().join(".lpm")),
+            home.path().join("port-leases"),
+        )
+        .unwrap();
+
+        let saved_portless = ports::find_available_port(44300).unwrap();
+        let newly_configured = ports::find_available_port(saved_portless + 1).unwrap();
+        allocation.write_override_for_port(project.path(), "web", saved_portless, None);
+
+        // While portless, the saved port is reused silently (not reported as
+        // overriding a configured port).
+        let portless_services = HashMap::from([(
+            "web".to_string(),
+            ServiceConfig {
+                command: "node web.js".to_string(),
+                host: Some("web.localhost".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let assigned_portless = assign_service_ports(
+            project.path(),
+            &portless_services,
+            &mut allocation,
+            None,
+            None,
+            false,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(assigned_portless.port_map.get("web"), Some(&saved_portless));
+        assert!(
+            assigned_portless.reused_overrides.is_empty(),
+            "portless services must not print an override-reuse notice"
+        );
+        drop(assigned_portless);
+
+        // Once the user adds an explicit `port` in lpm.json, the portless saved
+        // entry is stale and must be ignored + cleared.
+        let configured_services = HashMap::from([(
+            "web".to_string(),
+            ServiceConfig {
+                command: "node web.js".to_string(),
+                host: Some("web.localhost".to_string()),
+                port: Some(newly_configured),
+                ..Default::default()
+            },
+        )]);
+        let assigned_configured = assign_service_ports(
+            project.path(),
+            &configured_services,
+            &mut allocation,
+            None,
+            None,
+            false,
+            None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            assigned_configured.port_map.get("web"),
+            Some(&newly_configured)
+        );
+        assert!(assigned_configured.reused_overrides.is_empty());
+        assert!(
+            !allocation
+                .read_override_entries(project.path())
+                .contains_key("web"),
+            "stale portless override must be cleared once the configured port is acquired"
         );
     }
 }

@@ -1506,6 +1506,12 @@ pub async fn run(
         }
     }
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
+    if dashboard && has_services {
+        ensure_dashboard_tty(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )?;
+    }
     let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
         tunnel,
         tunnel_explicit: tunnel && deps_flags.tunnel_explicit,
@@ -3026,7 +3032,7 @@ pub async fn run(
                 )
                 .map(|_| ());
                 drop(dashboard_terminal);
-                result.map_err(LpmError::Io)
+                result.map_err(map_dashboard_io_error)
             } else {
                 Ok(())
             };
@@ -3566,6 +3572,26 @@ fn startup_proxy_lines_from_config(
             .unwrap_or(443);
     }
     lines
+}
+
+fn ensure_dashboard_tty(stdin_is_tty: bool, stdout_is_tty: bool) -> Result<(), LpmError> {
+    if stdin_is_tty && stdout_is_tty {
+        Ok(())
+    } else {
+        Err(LpmError::Dev(
+            lpm_dashboard::NON_TTY_DASHBOARD_ERROR.to_string(),
+        ))
+    }
+}
+
+fn map_dashboard_io_error(error: std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::NotConnected
+        && error.to_string() == lpm_dashboard::NON_TTY_DASHBOARD_ERROR
+    {
+        LpmError::Dev(lpm_dashboard::NON_TTY_DASHBOARD_ERROR.to_string())
+    } else {
+        LpmError::Io(error)
+    }
 }
 
 fn run_dashboard_orchestrator(
@@ -4901,7 +4927,7 @@ fn auto_install_failure(error: LpmError) -> LpmError {
         LpmError::ProjectFile(message) => LpmError::ProjectFile(format!(
             "auto-install failed: {message}\n    Use --no-install to skip dependency installation."
         )),
-        cancelled @ LpmError::ExitCode(_) => cancelled,
+        cancelled @ (LpmError::ExitCode(_) | LpmError::Interrupted { .. }) => cancelled,
         error => {
             let (error, unreported) = error
                 .with_note("auto-install failed; use --no-install to skip dependency installation");
@@ -6943,6 +6969,10 @@ mod tests {
     fn a_failed_auto_install_keeps_the_install_error_code_and_names_the_step() {
         let failed = auto_install_failure(LpmError::Network("registry unreachable".to_string()));
         let cancelled = auto_install_failure(LpmError::ExitCode(130));
+        let interrupted = auto_install_failure(LpmError::Interrupted {
+            message: "Install interrupted".to_string(),
+            exit_code: 143,
+        });
 
         assert_eq!(failed.error_code(), "network", "{failed:?}");
         assert_eq!(
@@ -6953,6 +6983,16 @@ mod tests {
         assert!(
             matches!(cancelled, LpmError::ExitCode(130)),
             "{cancelled:?}"
+        );
+        assert!(
+            matches!(
+                interrupted,
+                LpmError::Interrupted {
+                    ref message,
+                    exit_code: 143
+                } if message == "Install interrupted"
+            ),
+            "{interrupted:?}"
         );
     }
 
@@ -9812,5 +9852,17 @@ mod tests {
             }
             _ => panic!("expected WebhookCaptured"),
         }
+    }
+
+    #[test]
+    fn dashboard_tty_preflight_requires_both_stdin_and_stdout_terminals() {
+        for (stdin_tty, stdout_tty) in [(false, false), (false, true), (true, false)] {
+            let err = ensure_dashboard_tty(stdin_tty, stdout_tty).unwrap_err();
+            assert!(
+                matches!(err, LpmError::Dev(ref msg) if msg == lpm_dashboard::NON_TTY_DASHBOARD_ERROR),
+                "unexpected error for ({stdin_tty}, {stdout_tty}): {err:?}"
+            );
+        }
+        assert!(ensure_dashboard_tty(true, true).is_ok());
     }
 }

@@ -76,17 +76,46 @@ impl PortAllocation {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn read_overrides(&self, project_dir: &std::path::Path) -> HashMap<String, u16> {
         read_port_overrides_from(&self.root.ports_toml(), project_dir)
     }
 
+    pub(crate) fn read_override_entries(
+        &self,
+        project_dir: &std::path::Path,
+    ) -> HashMap<String, SavedPortOverride> {
+        read_port_override_entries_from(&self.root.ports_toml(), project_dir)
+    }
+
+    #[cfg(test)]
     pub(crate) fn write_override(
         &mut self,
         project_dir: &std::path::Path,
         service_name: &str,
         port: u16,
     ) {
-        write_port_override_to(&self.root.ports_toml(), project_dir, service_name, port);
+        self.write_override_for_port(project_dir, service_name, port, None);
+    }
+
+    pub(crate) fn write_override_for_port(
+        &mut self,
+        project_dir: &std::path::Path,
+        service_name: &str,
+        port: u16,
+        for_port: Option<u16>,
+    ) {
+        write_port_override_to(
+            &self.root.ports_toml(),
+            project_dir,
+            service_name,
+            port,
+            for_port,
+        );
+    }
+
+    pub(crate) fn remove_override(&mut self, project_dir: &std::path::Path, service_name: &str) {
+        remove_port_override_from(&self.root.ports_toml(), project_dir, service_name);
     }
 
     fn clear_overrides(&mut self, project_dir: &std::path::Path) -> Result<(), LpmError> {
@@ -6390,6 +6419,63 @@ fn framework_label(framework: &lpm_cert::framework::Framework) -> Option<String>
 
 // ── Port Persistence ───────────────────────────────────────────────
 
+/// Which `lpm.json` configured-port state a saved override entry was recorded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedForPort {
+    /// Legacy integer entry (`service = 44112`) with no recorded `for_port`.
+    Legacy,
+    /// Structured table entry saved when the service had no `port` in `lpm.json`.
+    Unconfigured,
+    /// Structured table entry saved when the service declared an explicit `port`.
+    Configured(u16),
+}
+
+/// A persisted port override for a service in `~/.lpm/ports.toml`.
+///
+/// `for_port` records whether the override came from a legacy integer entry,
+/// a portless service, or an explicit `port` in `lpm.json`, so editing or
+/// adding `port` in `lpm.json` invalidates stale overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedPortOverride {
+    pub port: u16,
+    pub for_port: SavedForPort,
+}
+
+impl SavedPortOverride {
+    /// Whether this saved override still matches a service whose current
+    /// `lpm.json` configured port is `configured_port`.
+    pub fn matches_configured_port(self, configured_port: Option<u16>) -> bool {
+        match self.for_port {
+            SavedForPort::Legacy => true,
+            SavedForPort::Unconfigured => configured_port.is_none(),
+            SavedForPort::Configured(orig) => configured_port == Some(orig),
+        }
+    }
+}
+
+fn parse_nonzero_toml_port(value: &toml::Value) -> Option<u16> {
+    value
+        .as_integer()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+fn parse_saved_port_override(value: &toml::Value) -> Option<SavedPortOverride> {
+    if let Some(port) = parse_nonzero_toml_port(value) {
+        return Some(SavedPortOverride {
+            port,
+            for_port: SavedForPort::Legacy,
+        });
+    }
+    let table = value.as_table()?;
+    let port = parse_nonzero_toml_port(table.get("port")?)?;
+    let for_port = match table.get("for_port") {
+        Some(raw) => SavedForPort::Configured(parse_nonzero_toml_port(raw)?),
+        None => SavedForPort::Unconfigured,
+    };
+    Some(SavedPortOverride { port, for_port })
+}
+
 /// Read persisted port overrides for a project.
 ///
 /// Returns a map of service_name → port from `~/.lpm/ports.toml`.
@@ -6402,10 +6488,32 @@ pub fn read_port_overrides(project_dir: &std::path::Path) -> HashMap<String, u16
     read_port_overrides_from(&path, project_dir)
 }
 
+/// Read persisted port override entries (including `for_port` provenance) for
+/// a project from `~/.lpm/ports.toml`.
+pub fn read_port_override_entries(
+    project_dir: &std::path::Path,
+) -> HashMap<String, SavedPortOverride> {
+    let path = match ports_toml_path() {
+        Some(p) => p,
+        None => return HashMap::new(),
+    };
+    read_port_override_entries_from(&path, project_dir)
+}
+
 fn read_port_overrides_from(
     path: &std::path::Path,
     project_dir: &std::path::Path,
 ) -> HashMap<String, u16> {
+    read_port_override_entries_from(path, project_dir)
+        .into_iter()
+        .map(|(name, entry)| (name, entry.port))
+        .collect()
+}
+
+fn read_port_override_entries_from(
+    path: &std::path::Path,
+    project_dir: &std::path::Path,
+) -> HashMap<String, SavedPortOverride> {
     let content =
         match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
             Ok(c) => c,
@@ -6422,12 +6530,8 @@ fn read_port_overrides_from(
 
     if let Some(project) = doc.get(&project_key).and_then(|p| p.as_table()) {
         for (name, value) in project {
-            if let Some(port) = value
-                .as_integer()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-            {
-                result.insert(name.clone(), port);
+            if let Some(entry) = parse_saved_port_override(value) {
+                result.insert(name.clone(), entry);
             }
         }
     }
@@ -6440,6 +6544,7 @@ fn write_port_override_to(
     project_dir: &std::path::Path,
     service_name: &str,
     port: u16,
+    for_port: Option<u16>,
 ) {
     let content = lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .unwrap_or_default();
@@ -6451,9 +6556,46 @@ fn write_port_override_to(
         .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
 
     if let Some(table) = project_table.as_table_mut() {
-        table.insert(service_name.to_string(), toml::Value::Integer(port as i64));
+        let mut entry = toml::value::Table::new();
+        entry.insert("port".to_string(), toml::Value::Integer(i64::from(port)));
+        if let Some(orig) = for_port {
+            entry.insert(
+                "for_port".to_string(),
+                toml::Value::Integer(i64::from(orig)),
+            );
+        }
+        table.insert(service_name.to_string(), toml::Value::Table(entry));
     }
 
+    atomic_write_toml(path, &doc);
+}
+
+fn remove_port_override_from(
+    path: &std::path::Path,
+    project_dir: &std::path::Path,
+    service_name: &str,
+) {
+    let Ok(content) =
+        lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return;
+    };
+    let Ok(mut doc) = toml::from_str::<toml::value::Table>(&content) else {
+        return;
+    };
+    let project_key = project_hash(project_dir);
+    let remove_project =
+        if let Some(table) = doc.get_mut(&project_key).and_then(|p| p.as_table_mut()) {
+            if table.remove(service_name).is_none() {
+                return;
+            }
+            table.is_empty()
+        } else {
+            return;
+        };
+    if remove_project {
+        doc.remove(&project_key);
+    }
     atomic_write_toml(path, &doc);
 }
 
@@ -8474,6 +8616,95 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         allocation.write_override(&project_dir, "web", 4001);
 
         assert_eq!(allocation.read_overrides(&project_dir)["web"], 4001);
+        assert_eq!(
+            allocation.read_override_entries(&project_dir)["web"],
+            SavedPortOverride {
+                port: 4001,
+                for_port: SavedForPort::Unconfigured,
+            }
+        );
+    }
+
+    #[test]
+    fn port_override_entries_round_trip_for_port_and_parse_legacy_integers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project_dir = tmp.path().join("my-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_key = project_hash(&project_dir);
+        let path = tmp.path().join("ports.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[{project_key}]\nlegacy = 44112\nportless = {{ port = 44115 }}\nmodern = {{ port = 44113, for_port = 44111 }}\ninvalid_for_port = {{ port = 44114, for_port = 0 }}\n"
+            ),
+        )
+        .unwrap();
+
+        let entries = read_port_override_entries_from(&path, &project_dir);
+        let legacy = entries.get("legacy").copied().expect("legacy entry");
+        assert_eq!(
+            legacy,
+            SavedPortOverride {
+                port: 44112,
+                for_port: SavedForPort::Legacy,
+            }
+        );
+        assert!(legacy.matches_configured_port(None));
+        assert!(legacy.matches_configured_port(Some(3000)));
+
+        let portless = entries.get("portless").copied().expect("portless entry");
+        assert_eq!(
+            portless,
+            SavedPortOverride {
+                port: 44115,
+                for_port: SavedForPort::Unconfigured,
+            }
+        );
+        assert!(portless.matches_configured_port(None));
+        assert!(
+            !portless.matches_configured_port(Some(5000)),
+            "adding an explicit port to a previously portless service must invalidate its saved override"
+        );
+
+        let modern = entries.get("modern").copied().expect("modern entry");
+        assert_eq!(
+            modern,
+            SavedPortOverride {
+                port: 44113,
+                for_port: SavedForPort::Configured(44111),
+            }
+        );
+        assert!(modern.matches_configured_port(Some(44111)));
+        assert!(!modern.matches_configured_port(Some(5000)));
+        assert!(!modern.matches_configured_port(None));
+        assert!(!entries.contains_key("invalid_for_port"));
+
+        // `read_port_overrides_from` keeps returning a flat service -> port map
+        // for both legacy integer entries and structured entries.
+        let flat = read_port_overrides_from(&path, &project_dir);
+        assert_eq!(flat.get("legacy"), Some(&44112));
+        assert_eq!(flat.get("portless"), Some(&44115));
+        assert_eq!(flat.get("modern"), Some(&44113));
+
+        // Structured writes persist both `port` and `for_port`, and removing a
+        // single service removes only that service.
+        write_port_override_to(&path, &project_dir, "api", 5001, Some(5000));
+        assert_eq!(
+            read_port_override_entries_from(&path, &project_dir).get("api"),
+            Some(&SavedPortOverride {
+                port: 5001,
+                for_port: SavedForPort::Configured(5000),
+            })
+        );
+        remove_port_override_from(&path, &project_dir, "api");
+        assert!(
+            !read_port_override_entries_from(&path, &project_dir).contains_key("api"),
+            "removed override must no longer be present"
+        );
+        assert!(
+            read_port_override_entries_from(&path, &project_dir).contains_key("modern"),
+            "other overrides in the same project must remain intact"
+        );
     }
 
     #[test]

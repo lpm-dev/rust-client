@@ -576,7 +576,8 @@ fn pick_selectors(
         return Ok(Vec::new());
     }
     let mut prompt =
-        cliclack::multiselect("Link skills for agents  (space=toggle  a=all  enter=confirm)");
+        cliclack::multiselect("Link skills for agents  (space=toggle  a=all  enter=confirm)")
+            .max_rows(crate::prompt::menu_max_rows());
     for (index, skill) in choices.iter().enumerate() {
         let details = skill.details.as_ref().expect("filtered above");
         prompt = prompt.item(
@@ -602,7 +603,8 @@ fn pick_selectors(
             ),
         );
     }
-    let picked: Vec<usize> = prompt.interact().map_err(crate::prompt::prompt_err)?;
+    let picked: Vec<usize> =
+        crate::prompt::run_guarded(|| prompt.interact()).map_err(crate::prompt::prompt_err)?;
     let mut selectors: Vec<String> = Vec::with_capacity(picked.len());
     for index in picked {
         let selector = match choices.get(index) {

@@ -3,7 +3,7 @@
 use crate::log_buffer::LogBuffer;
 use lpm_tunnel::webhook::CapturedWebhook;
 use lpm_tunnel::webhook_buffer::WebhookBuffer;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 pub(crate) const WEBHOOK_BODY_PREVIEW_MAX_LINES: usize = 20;
@@ -122,6 +122,12 @@ pub struct DashboardApp {
     /// open the inspector in the user's default browser without leaving
     /// the TUI.
     pub inspector_url: Option<String>,
+    /// Effective visual-row scroll offset rendered on the last frame for the
+    /// active service log panel.
+    rendered_scroll: Cell<Option<usize>>,
+    /// Exact maximum visual-row scroll offset when the last frame reached the
+    /// top of the active service's log buffer.
+    rendered_max_scroll: Cell<Option<usize>>,
     webhook_body_preview_cache: RefCell<Option<CachedWebhookBodyPreview>>,
 }
 
@@ -139,8 +145,27 @@ impl DashboardApp {
             webhook_scroll: 0,
             webhook_detail: None,
             inspector_url: None,
+            rendered_scroll: Cell::new(None),
+            rendered_max_scroll: Cell::new(None),
             webhook_body_preview_cache: RefCell::new(None),
         }
+    }
+
+    /// Record the effective visual-row scroll offset and optional top bound
+    /// observed during rendering so subsequent `scroll_up` / `scroll_down`
+    /// keypresses clamp cleanly and respond on the first keypress.
+    pub(crate) fn record_log_viewport_scroll(
+        &self,
+        effective_scroll: usize,
+        max_scroll: Option<usize>,
+    ) {
+        self.rendered_scroll.set(Some(effective_scroll));
+        self.rendered_max_scroll.set(max_scroll);
+    }
+
+    pub(crate) fn reset_scroll_bounds(&self) {
+        self.rendered_scroll.set(None);
+        self.rendered_max_scroll.set(None);
     }
 
     pub(crate) fn with_webhook_body_preview<R>(
@@ -162,6 +187,7 @@ impl DashboardApp {
         if !self.services.is_empty() {
             self.selected_service = (self.selected_service + 1) % self.services.len();
             self.scroll_offset = 0;
+            self.reset_scroll_bounds();
         }
     }
 
@@ -173,6 +199,7 @@ impl DashboardApp {
                 self.selected_service - 1
             };
             self.scroll_offset = 0;
+            self.reset_scroll_bounds();
         }
     }
 
@@ -187,7 +214,14 @@ impl DashboardApp {
     pub fn scroll_up(&mut self) {
         match self.active_tab {
             Tab::Services => {
-                if let Some(svc) = self.services.get(self.selected_service) {
+                if let Some(rendered) = self.rendered_scroll.get() {
+                    self.scroll_offset = self.scroll_offset.min(rendered);
+                }
+                if let Some(max) = self.rendered_max_scroll.get() {
+                    self.scroll_offset = (self.scroll_offset + 1).min(max);
+                } else if self.rendered_scroll.get().is_some() {
+                    self.scroll_offset = self.scroll_offset.saturating_add(1);
+                } else if let Some(svc) = self.services.get(self.selected_service) {
                     let max = svc.logs.len().saturating_sub(1);
                     self.scroll_offset = (self.scroll_offset + 1).min(max);
                 }
@@ -203,6 +237,9 @@ impl DashboardApp {
     pub fn scroll_down(&mut self) {
         match self.active_tab {
             Tab::Services => {
+                if let Some(rendered) = self.rendered_scroll.get() {
+                    self.scroll_offset = self.scroll_offset.min(rendered);
+                }
                 self.scroll_offset = self.scroll_offset.saturating_sub(1);
             }
             Tab::Webhooks => {
@@ -219,10 +256,15 @@ impl DashboardApp {
         if let Some(svc) = self.services.get_mut(service_index) {
             let was_at_bottom = self.scroll_offset == 0;
             svc.logs.push(line);
-            // If buffer overflowed and we were scrolled up, clamp offset
-            if !was_at_bottom && service_index == self.selected_service {
-                let max = svc.logs.len().saturating_sub(1);
-                self.scroll_offset = self.scroll_offset.min(max);
+            if service_index == self.selected_service {
+                // New or evicted lines can change total wrapped visual rows.
+                self.rendered_max_scroll.set(None);
+                // If buffer overflowed and we were scrolled up without a rendered
+                // visual bound, keep the offset bounded by line count.
+                if !was_at_bottom && self.rendered_scroll.get().is_none() {
+                    let max = svc.logs.len().saturating_sub(1);
+                    self.scroll_offset = self.scroll_offset.min(max);
+                }
             }
         }
     }

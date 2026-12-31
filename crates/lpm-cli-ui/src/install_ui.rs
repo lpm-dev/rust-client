@@ -598,6 +598,18 @@ pub fn settle_spinner() {
     settle_any_active_spinner();
 }
 
+/// Stops and erases any active spinner and live region without settling them
+/// to a persisted transcript row. Used on signal cancellation so progress UI
+/// cannot redraw beneath the cancellation notice.
+pub fn clear_active_progress() {
+    if let Some(spinner) = take_active_spinner(None) {
+        spinner.stop.store(true, Ordering::Release);
+        let _ = spinner.thread.join();
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), b"\r\x1b[2K");
+    }
+    let _ = crate::live_region::clear_active();
+}
+
 fn emit_line(kind: LineKind, msg: &str) {
     settle_any_active_spinner();
     crate::live_region::print_line(&format_line(kind, msg));

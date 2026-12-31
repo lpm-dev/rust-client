@@ -2085,6 +2085,7 @@ impl WorkspaceLockfileCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
+        crate::install_recovery::mark_mutation_started();
         let write_result = lpm_common::write_file_atomic_with(
             &path,
             lpm_common::AtomicWriteOptions::new(),

@@ -1012,7 +1012,7 @@ fn unresolved_source_dependency(
 /// once the error propagates past it, which a failure, unlike a cancel, also
 /// says; the restore's outcome isn't known yet here.
 fn nested_install_failure(error: LpmError) -> LpmError {
-    if matches!(error, LpmError::ExitCode(_)) {
+    if matches!(error, LpmError::ExitCode(_) | LpmError::Interrupted { .. }) {
         return error;
     }
     let (error, unreported) =
@@ -1034,6 +1034,18 @@ mod tests {
         let cancelled = nested_install_failure(LpmError::ExitCode(130));
 
         assert!(matches!(cancelled, LpmError::ExitCode(130)));
+
+        let interrupted = nested_install_failure(LpmError::Interrupted {
+            message: "Install interrupted".into(),
+            exit_code: 143,
+        });
+        assert!(matches!(
+            interrupted,
+            LpmError::Interrupted {
+                ref message,
+                exit_code: 143
+            } if message == "Install interrupted"
+        ));
     }
 
     #[test]

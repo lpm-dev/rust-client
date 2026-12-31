@@ -1977,6 +1977,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
             &prepared_plan
         };
         let is_shared = plan.is_shared_workspace_store;
+        crate::install_recovery::mark_mutation_started();
         let finalized = lpm_linker::v2::finalize_existing_link_entries_with_plan(
             project_dir,
             plan,
@@ -1990,6 +1991,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
         finalized
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
             lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
                 lpm_linker::link_packages_hoisted(
@@ -2262,6 +2264,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             allow_trust_local_store,
         )?;
         let is_shared = plan.is_shared_workspace_store;
+        crate::install_recovery::mark_mutation_started();
         let link_result =
             lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, store_v2, package_name)?;
         crate::linker_config::reconcile_shared_workspace_store_if_standalone(
@@ -2745,6 +2748,7 @@ pub(super) async fn run_online_link_phase(
         }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
             lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
                 lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, package_name)?
@@ -2973,6 +2977,7 @@ pub(super) async fn run_link_and_finish(
         result
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
             lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
                 lpm_linker::link_packages_hoisted(

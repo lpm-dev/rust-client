@@ -1217,6 +1217,7 @@ pub(crate) struct FilterArgs {
     pub(crate) fail_if_no_match: bool,
 }
 
+/// Explain why a package is in your dependency tree.
 #[derive(Args)]
 pub(crate) struct WhyArgs {
     /// Package to trace from the project root.

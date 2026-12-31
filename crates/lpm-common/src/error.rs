@@ -1149,6 +1149,10 @@ pub enum LpmError {
     #[diagnostic(code(lpm::exit_code))]
     ExitCode(i32),
 
+    #[error("{message}")]
+    #[diagnostic(code(lpm::interrupted))]
+    Interrupted { message: String, exit_code: i32 },
+
     #[error("stdout pipe closed")]
     #[diagnostic(code(lpm::stdout_broken_pipe))]
     StdoutBrokenPipe,
@@ -2151,6 +2155,7 @@ impl LpmError {
             LpmError::ProjectFile(_) => "project_file",
             LpmError::ProjectLayout(_) => "project_layout",
             LpmError::ExitCode(_) => "exit_code",
+            LpmError::Interrupted { .. } => "interrupted",
             LpmError::StdoutBrokenPipe => "stdout_broken_pipe",
             LpmError::Io(_) => "io",
             LpmError::Json(_) => "json",
@@ -2619,6 +2624,10 @@ mod tests {
             LpmError::ProjectFile("x".into()),
             LpmError::ProjectLayout("x".into()),
             LpmError::ExitCode(1),
+            LpmError::Interrupted {
+                message: "Install interrupted".into(),
+                exit_code: 130,
+            },
             LpmError::Io(std::io::Error::other("x")),
             LpmError::Json(serde_json::from_str::<serde_json::Value>("bad").unwrap_err()),
             LpmError::Task("x".into()),

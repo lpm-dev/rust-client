@@ -739,7 +739,11 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
 
 pub(super) fn task_failure(error: &LpmError) -> (Option<i32>, Option<String>) {
     match error {
-        LpmError::ExitCode(code) | LpmError::ScriptWithOutput { code, .. } => (Some(*code), None),
+        LpmError::ExitCode(code)
+        | LpmError::Interrupted {
+            exit_code: code, ..
+        }
+        | LpmError::ScriptWithOutput { code, .. } => (Some(*code), None),
         LpmError::ScriptPhase { code, phase, .. } => (Some(*code), Some(phase.clone())),
         _ => (Some(1), None),
     }
@@ -778,6 +782,22 @@ impl TaskOutputPolicy {
         Self {
             reserve_stdout: json,
             report_json: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_failure_preserves_interrupted_signal_exit_code() {
+        for code in [129, 130, 143] {
+            let error = LpmError::Interrupted {
+                message: "Install interrupted".to_string(),
+                exit_code: code,
+            };
+            assert_eq!(task_failure(&error), (Some(code), None));
         }
     }
 }

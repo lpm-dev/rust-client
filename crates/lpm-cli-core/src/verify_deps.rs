@@ -1879,7 +1879,7 @@ fn format_auto_install_failure(error: LpmError, json_output: bool) -> LpmError {
             LpmError::NpmFirewallBlocked(blocked)
         }
         blocked @ LpmError::SocketFirewallBlocked(_) => blocked,
-        cancelled @ LpmError::ExitCode(_) => cancelled,
+        cancelled @ (LpmError::ExitCode(_) | LpmError::Interrupted { .. }) => cancelled,
         other => {
             let (with_note, unreported) = other.with_note(format!(
                 "automatic dependency install failed; run `lpm install` or pass `--no-verify-deps` (or `{VERIFY_DEPS_BEFORE_RUN_ENV}=off`) to skip"
@@ -5050,6 +5050,27 @@ mod tests {
                 None,
             ),
             "editing root overrides must invalidate scoped member freshness even when member and lockfile mtimes are unchanged"
+        );
+    }
+
+    #[test]
+    fn format_auto_install_failure_passes_interrupted_error_through() {
+        let interrupted = format_auto_install_failure(
+            LpmError::Interrupted {
+                message: "Install interrupted".to_string(),
+                exit_code: 143,
+            },
+            false,
+        );
+        assert!(
+            matches!(
+                interrupted,
+                LpmError::Interrupted {
+                    ref message,
+                    exit_code: 143
+                } if message == "Install interrupted"
+            ),
+            "{interrupted:?}"
         );
     }
 }

@@ -84,6 +84,10 @@ enum SharedMaterializationError {
         actual: Arc<str>,
     },
     ExitCode(i32),
+    Interrupted {
+        message: Arc<str>,
+        exit_code: i32,
+    },
 }
 
 macro_rules! shared_materialization_error {
@@ -108,6 +112,10 @@ macro_rules! shared_materialization_error {
                 actual: Arc::from(actual),
             },
             LpmError::ExitCode(code) => SharedMaterializationError::ExitCode(code),
+            LpmError::Interrupted { message, exit_code } => SharedMaterializationError::Interrupted {
+                message: Arc::from(message),
+                exit_code,
+            },
             // Materialization raises none of the structured errors; one that
             // gets here is a variant this mirror is missing.
             error => SharedMaterializationError::Message {
@@ -212,6 +220,12 @@ impl From<SharedMaterializationError> for LpmError {
                 actual: actual.to_string(),
             },
             SharedMaterializationError::ExitCode(code) => LpmError::ExitCode(code),
+            SharedMaterializationError::Interrupted { message, exit_code } => {
+                LpmError::Interrupted {
+                    message: message.to_string(),
+                    exit_code,
+                }
+            }
         }
     }
 }

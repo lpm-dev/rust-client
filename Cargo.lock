@@ -4280,6 +4280,7 @@ name = "lpm-dashboard"
 version = "0.91.0"
 dependencies = [
  "crossterm",
+ "libc",
  "lpm-common",
  "lpm-tunnel",
  "ratatui",

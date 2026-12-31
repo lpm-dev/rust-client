@@ -424,25 +424,29 @@ fn prompt_for_source(source: Option<String>, json_output: bool) -> Result<String
             "a source is required outside a TTY; pass `lpm skills add <source>`".into(),
         ));
     }
-    let kind: &str = cliclack::select("What kind of skill source do you want to add?")
-        .item("package", "LPM.dev package", "@lpm.dev/owner.package")
-        .item(
-            "standalone",
-            "GitHub or local skill directory",
-            "owner/repo, HTTPS URL, or path",
-        )
-        .initial_value("standalone")
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    let kind: &str = crate::prompt::run_guarded(|| {
+        cliclack::select("What kind of skill source do you want to add?")
+            .item("package", "LPM.dev package", "@lpm.dev/owner.package")
+            .item(
+                "standalone",
+                "GitHub or local skill directory",
+                "owner/repo, HTTPS URL, or path",
+            )
+            .initial_value("standalone")
+            .interact()
+    })
+    .map_err(crate::prompt::prompt_err)?;
     let placeholder = if kind == "package" {
         "@lpm.dev/owner.package"
     } else {
         "owner/repo, https://github.com/owner/repo, or ./skills"
     };
-    let source: String = cliclack::input("Source")
-        .placeholder(placeholder)
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    let source: String = crate::prompt::run_guarded(|| {
+        cliclack::input("Source")
+            .placeholder(placeholder)
+            .interact()
+    })
+    .map_err(crate::prompt::prompt_err)?;
     let source = source.trim();
     if source.is_empty() {
         return Err(LpmError::Skills("a skill source is required".into()));
@@ -628,7 +632,8 @@ fn select_skills<'a>(
             "multiple skills were discovered ({candidates}); pass `--skill <name>` or `--skill '*'`"
         )));
     }
-    let mut prompt = cliclack::multiselect("Select skills  (space=toggle  a=all  enter=confirm)");
+    let mut prompt = cliclack::multiselect("Select skills  (space=toggle  a=all  enter=confirm)")
+        .max_rows(crate::prompt::menu_max_rows());
     for skill in discovered {
         prompt = prompt.item(
             skill.name.clone(),
@@ -639,7 +644,8 @@ fn select_skills<'a>(
             )),
         );
     }
-    let selected_names: Vec<String> = prompt.interact().map_err(crate::prompt::prompt_err)?;
+    let selected_names: Vec<String> =
+        crate::prompt::run_guarded(|| prompt.interact()).map_err(crate::prompt::prompt_err)?;
     if selected_names.is_empty() {
         return Err(LpmError::ConfirmationDeclined("no skills selected".into()));
     }
@@ -666,12 +672,14 @@ fn choose_scope(
             "standalone installs outside a TTY require `--project` or `--global`".into(),
         ));
     }
-    let choice: &str = cliclack::select("Install scope")
-        .item("project", "Project", "shared in this repository")
-        .item("global", "Global", "available across projects")
-        .initial_value("project")
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    let choice: &str = crate::prompt::run_guarded(|| {
+        cliclack::select("Install scope")
+            .item("project", "Project", "shared in this repository")
+            .item("global", "Global", "available across projects")
+            .initial_value("project")
+            .interact()
+    })
+    .map_err(crate::prompt::prompt_err)?;
     Ok(if choice == "global" {
         managed::Scope::Global
     } else {
@@ -701,7 +709,8 @@ fn choose_agents(
             "the selected skills have no common compatible agent target".into(),
         ));
     }
-    let mut prompt = cliclack::multiselect("Install for agents  (space=toggle  enter=confirm)");
+    let mut prompt = cliclack::multiselect("Install for agents  (space=toggle  enter=confirm)")
+        .max_rows(crate::prompt::menu_max_rows());
     for agent in compatible.iter().copied() {
         prompt = prompt.item(agent, agent.label(), "standard Agent Skills location");
     }
@@ -710,10 +719,9 @@ fn choose_agents(
     } else {
         compatible[0]
     };
-    let agents: Vec<AgentTarget> = prompt
-        .initial_values(vec![initial])
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    let agents: Vec<AgentTarget> =
+        crate::prompt::run_guarded(|| prompt.initial_values(vec![initial]).interact())
+            .map_err(crate::prompt::prompt_err)?;
     if agents.is_empty() {
         return Err(LpmError::ConfirmationDeclined(
             "no agent targets selected".into(),
@@ -741,10 +749,12 @@ fn require_confirmation(
             help: "Review the change with `--dry-run`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
         });
     }
-    let confirmed = cliclack::confirm(crate::prompt::untrusted(prompt))
-        .initial_value(false)
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+    let confirmed = crate::prompt::run_guarded(|| {
+        cliclack::confirm(crate::prompt::untrusted(prompt))
+            .initial_value(false)
+            .interact()
+    })
+    .map_err(crate::prompt::prompt_err)?;
     if confirmed {
         Ok(())
     } else {

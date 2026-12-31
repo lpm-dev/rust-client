@@ -264,6 +264,9 @@ fn exit_status(error: &lpm_common::LpmError) -> i32 {
     match error {
         lpm_common::LpmError::StdoutBrokenPipe => 0,
         lpm_common::LpmError::ExitCode(code)
+        | lpm_common::LpmError::Interrupted {
+            exit_code: code, ..
+        }
         | lpm_common::LpmError::ScriptPhase { code, .. }
         | lpm_common::LpmError::ScriptWithOutput { code, .. } => *code,
         lpm_common::LpmError::Usage { .. } => USAGE_EXIT_STATUS,
@@ -1567,6 +1570,12 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             vec![SlimErrorLine::Failed(install_ui::terminal_line!(
                 "Process exited with code {}",
                 install_ui::red(&code.to_string()),
+            ))]
+        }
+        lpm_common::LpmError::Interrupted { message, .. } => {
+            vec![SlimErrorLine::Failed(install_ui::terminal_line!(
+                "{}",
+                message.as_str()
             ))]
         }
         lpm_common::LpmError::StdoutBrokenPipe => Vec::new(),
@@ -3690,6 +3699,13 @@ mod tests {
         use lpm_common::LpmError;
         assert_eq!(exit_status(&LpmError::ExitCode(130)), 130);
         assert_eq!(
+            exit_status(&LpmError::Interrupted {
+                message: "Install interrupted".into(),
+                exit_code: 143,
+            }),
+            143
+        );
+        assert_eq!(
             exit_status(&LpmError::ScriptPhase {
                 phase: "postinstall".into(),
                 code: 3,
@@ -3700,6 +3716,24 @@ mod tests {
         );
         assert_eq!(exit_status(&LpmError::Script("x".into())), 1);
         assert_eq!(exit_status(&LpmError::NotFound("x".into())), 1);
+    }
+
+    #[test]
+    fn interrupted_error_renders_clean_line_without_io_prefix_and_valid_json_envelope() {
+        let error = lpm_common::LpmError::Interrupted {
+            message: "Install interrupted".into(),
+            exit_code: 130,
+        };
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain, ["Install interrupted"]);
+
+        let envelope = json_error_value(&error);
+        assert_eq!(envelope["success"], false);
+        assert_eq!(envelope["error_code"], "interrupted");
+        assert_eq!(envelope["error"], "Install interrupted");
     }
 
     #[test]

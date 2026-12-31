@@ -62,7 +62,21 @@ struct Recovery {
     total_bytes: usize,
     sources: Option<source::Sources>,
     moves: Option<moves::Moves>,
+    mutation_started: Arc<AtomicBool>,
     finished: bool,
+}
+
+/// Record that filesystem or manifest mutations have started for the active
+/// install recovery scope (including workspace members and nested
+/// `node_modules`).
+pub fn mark_mutation_started() {
+    let _ = ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mutation_started
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
 }
 
 tokio::task_local! {
@@ -542,6 +556,8 @@ impl Recovery {
             .ok_or_else(|| invalid("missing install recovery directory"))?;
         // Persist the intended bytes before replacement so interruption in either write is recoverable.
         write_record(&state, OsStr::new(&name), &bytes)?;
+        self.mutation_started
+            .store(true, std::sync::atomic::Ordering::Release);
         on_verified_before_write();
         lpm_common::write_file_atomic_in_dir_with(&parent, OsStr::new("package.json"), |file| {
             file.write_all(contents)
@@ -1123,6 +1139,7 @@ pub fn recover_pending_sync(root: &Path, directory: Dir) -> Result<(), LpmError>
         sources: None,
         moves: None,
         finished: false,
+        mutation_started: Arc::new(AtomicBool::new(false)),
     };
     recovery.recover(false).map_err(LpmError::Io)
 }
@@ -1197,6 +1214,94 @@ fn strip_staged_placeholders_from_current(
     Ok(Some(formatted.into_bytes()))
 }
 
+const INTERRUPTED_PRE_MUTATION_MESSAGE: &str = "Install interrupted";
+const INTERRUPTED_POST_MUTATION_MESSAGE: &str =
+    "Install interrupted. Retry the install to reconcile node_modules.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryFingerprint {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    modified: Option<cap_std::time::SystemTime>,
+}
+
+impl EntryFingerprint {
+    fn capture(directory: &Dir, path: &str) -> Self {
+        match directory.symlink_metadata(path) {
+            Ok(meta) => Self {
+                exists: true,
+                is_dir: meta.is_dir(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            Err(_) => Self {
+                exists: false,
+                is_dir: false,
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+}
+
+struct MutationSnapshot {
+    node_modules: EntryFingerprint,
+    virtual_store: EntryFingerprint,
+    lockfile: EntryFingerprint,
+    install_hash: EntryFingerprint,
+}
+
+impl MutationSnapshot {
+    fn capture(directory: &Dir) -> Self {
+        Self {
+            node_modules: EntryFingerprint::capture(directory, "node_modules"),
+            virtual_store: EntryFingerprint::capture(directory, "node_modules/.lpm"),
+            lockfile: EntryFingerprint::capture(directory, "lpm.lock"),
+            install_hash: EntryFingerprint::capture(directory, ".lpm/install-hash"),
+        }
+    }
+
+    fn changed(&self, directory: &Dir) -> bool {
+        self.node_modules != EntryFingerprint::capture(directory, "node_modules")
+            || self.virtual_store != EntryFingerprint::capture(directory, "node_modules/.lpm")
+            || self.lockfile != EntryFingerprint::capture(directory, "lpm.lock")
+            || self.install_hash != EntryFingerprint::capture(directory, ".lpm/install-hash")
+    }
+}
+
+fn cancellation_message(mutation_started: bool) -> &'static str {
+    if mutation_started {
+        INTERRUPTED_POST_MUTATION_MESSAGE
+    } else {
+        INTERRUPTED_PRE_MUTATION_MESSAGE
+    }
+}
+
+fn interrupted_error(mutation_started: bool, exit_code: i32) -> LpmError {
+    LpmError::Interrupted {
+        message: cancellation_message(mutation_started).to_string(),
+        exit_code,
+    }
+}
+
+enum ScopeOutcome<T> {
+    Completed(Result<T, LpmError>),
+    Cancelled { exit_code: i32 },
+}
+
+fn promote_signal_cancellation<T>(
+    outcome: ScopeOutcome<T>,
+    cancelled_exit_code: Option<i32>,
+) -> ScopeOutcome<T> {
+    match (outcome, cancelled_exit_code) {
+        (ScopeOutcome::Completed(_) | ScopeOutcome::Cancelled { .. }, Some(exit_code)) => {
+            ScopeOutcome::Cancelled { exit_code }
+        }
+        (outcome, None) => outcome,
+    }
+}
+
 pub async fn scope<F, T>(root: &Path, directory: Dir, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -1208,9 +1313,11 @@ where
         total_bytes: 0,
         sources: None,
         moves: None,
+        mutation_started: Arc::new(AtomicBool::new(false)),
         finished: false,
     };
     recovery.recover(discard_manifest_conflicts_active())?;
+    let pre_mutation = MutationSnapshot::capture(&recovery.directory);
     #[cfg(unix)]
     let trap_hangup = !cancellation::hangup_is_ignored();
     // Declared first so that it outlives the handlers below.
@@ -1245,41 +1352,74 @@ where
     } else {
         None
     };
-    cancellation.scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
-        let result = {
-            tokio::pin!(future);
-            #[cfg(unix)]
-            let cancelled = async {
-                let hangup_fut = async {
-                    match hangup.as_mut() {
-                        Some(sig) => {
-                            let _ = sig.recv().await;
+    cancellation
+        .scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
+            let outcome = {
+                tokio::pin!(future);
+                #[cfg(unix)]
+                let cancelled = async {
+                    let hangup_fut = async {
+                        match hangup.as_mut() {
+                            Some(sig) => {
+                                let _ = sig.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
                         }
-                        None => std::future::pending::<()>().await,
+                    };
+                    tokio::select! {
+                        _ = interrupt.recv() => 128 + libc::SIGINT,
+                        _ = terminate.recv() => 128 + libc::SIGTERM,
+                        _ = hangup_fut => 128 + libc::SIGHUP,
                     }
                 };
+                #[cfg(not(unix))]
+                let cancelled = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    130i32
+                };
                 tokio::select! {
-                    _ = interrupt.recv() => {},
-                    _ = terminate.recv() => {},
-                    _ = hangup_fut => {},
+                    biased;
+                    exit_code = cancelled => {
+                        lpm_cli_ui::install_ui::clear_active_progress();
+                        ScopeOutcome::Cancelled {
+                            exit_code: cancellation.cancelled_exit_code().unwrap_or(exit_code),
+                        }
+                    }
+                    result = &mut future => ScopeOutcome::Completed(result),
                 }
             };
-            #[cfg(not(unix))]
-            let cancelled = tokio::signal::ctrl_c();
-            tokio::select! {
-                biased;
-                _ = cancelled => Err(LpmError::Io(io::Error::new(io::ErrorKind::Interrupted, "Install interrupted. Retry the install to reconcile node_modules."))),
-                result = &mut future => result,
+            let outcome = promote_signal_cancellation(outcome, cancellation.cancelled_exit_code());
+            match outcome {
+                ScopeOutcome::Completed(result) => {
+                    ACTIVE.with(|recovery| {
+                        recovery
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .finish(result.is_ok())
+                    })?;
+                    result
+                }
+                ScopeOutcome::Cancelled { exit_code } => {
+                    // Clear any progress UI again after `future` has dropped so
+                    // nothing can redraw beneath notices or the cancellation line.
+                    lpm_cli_ui::install_ui::clear_active_progress();
+                    let mutation_started = ACTIVE.with(|recovery| {
+                        let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+                        let explicit_mutation = recovery
+                            .mutation_started
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let recorded_mutation = !recovery.records.is_empty()
+                            || recovery.sources.is_some()
+                            || recovery.moves.is_some();
+                        let fs_mutation = pre_mutation.changed(&recovery.directory);
+                        recovery.finish(false)?;
+                        Ok::<bool, io::Error>(explicit_mutation || recorded_mutation || fs_mutation)
+                    })?;
+                    Err(interrupted_error(mutation_started, exit_code))
+                }
             }
-        };
-        ACTIVE.with(|recovery| {
-            recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .finish(result.is_ok())
-        })?;
-        result
-    })).await
+        }))
+        .await
 }
 
 #[cfg(test)]
@@ -1581,5 +1721,429 @@ mod tests {
             "rollback must recover cleanly without reporting a conflict"
         );
         assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), user_edited);
+    }
+
+    #[test]
+    fn interrupted_error_distinguishes_pre_and_post_mutation_and_signal_exit_codes() {
+        assert_eq!(cancellation_message(false), "Install interrupted");
+        assert_eq!(
+            cancellation_message(true),
+            "Install interrupted. Retry the install to reconcile node_modules."
+        );
+
+        let pre = interrupted_error(false, 130);
+        assert!(
+            matches!(
+                &pre,
+                LpmError::Interrupted { message, exit_code: 130 }
+                    if message == "Install interrupted"
+            ),
+            "{pre:?}"
+        );
+        let post = interrupted_error(true, 143);
+        assert!(
+            matches!(
+                &post,
+                LpmError::Interrupted { message, exit_code: 143 }
+                    if message == "Install interrupted. Retry the install to reconcile node_modules."
+            ),
+            "{post:?}"
+        );
+
+        // When a signal (e.g. SIGTERM -> 143) fires while a guarded prompt
+        // returns `ExitCode(130)` or `Ok(())`, signal cancellation wins.
+        let promoted_err = promote_signal_cancellation::<()>(
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130))),
+            Some(143),
+        );
+        assert!(matches!(
+            promoted_err,
+            ScopeOutcome::Cancelled { exit_code: 143 }
+        ));
+        let promoted_ok = promote_signal_cancellation(ScopeOutcome::Completed(Ok(())), Some(129));
+        assert!(matches!(
+            promoted_ok,
+            ScopeOutcome::Cancelled { exit_code: 129 }
+        ));
+        let uncancelled = promote_signal_cancellation::<()>(
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130))),
+            None,
+        );
+        assert!(matches!(
+            uncancelled,
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mark_mutation_started_flags_active_recovery_scope_and_spawned_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+        scope(&root, root_dir, async move {
+            let before = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(!before);
+
+            let spawned = capture_spawned_scope();
+            tokio::spawn(with_spawned_scope(spawned, async {
+                mark_mutation_started();
+            }))
+            .await
+            .unwrap();
+
+            let after = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(after);
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn mutation_snapshot_detects_node_modules_and_lockfile_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let snapshot = MutationSnapshot::capture(&root_dir);
+        assert!(!snapshot.changed(&root_dir));
+
+        std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        assert!(snapshot.changed(&root_dir));
+
+        let after_nm = MutationSnapshot::capture(&root_dir);
+        assert!(!after_nm.changed(&root_dir));
+
+        std::fs::write(dir.path().join("lpm.lock"), "lockfileVersion = 1\n").unwrap();
+        assert!(after_nm.changed(&root_dir));
+    }
+
+    #[tokio::test]
+    async fn nested_recovery_scopes_isolate_mutation_started_tracking() {
+        let outer_dir_tmp = tempfile::tempdir().unwrap();
+        let outer_root = outer_dir_tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outer_root.join(".lpm")).unwrap();
+        let outer_dir = Dir::open_ambient_dir(&outer_root, cap_std::ambient_authority()).unwrap();
+
+        let inner_dir_tmp = tempfile::tempdir().unwrap();
+        let inner_root = inner_dir_tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(inner_root.join(".lpm")).unwrap();
+        let inner_dir = Dir::open_ambient_dir(&inner_root, cap_std::ambient_authority()).unwrap();
+
+        scope(&outer_root, outer_dir, async move {
+            let outer_before = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(!outer_before);
+
+            scope(&inner_root, inner_dir, async move {
+                mark_mutation_started();
+                let inner_after = ACTIVE.with(|r| {
+                    r.lock()
+                        .unwrap()
+                        .mutation_started
+                        .load(std::sync::atomic::Ordering::Acquire)
+                });
+                assert!(inner_after);
+                Ok::<(), LpmError>(())
+            })
+            .await
+            .unwrap();
+
+            let outer_after = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(
+                !outer_after,
+                "inner scope mutation_started must not leak to outer scope"
+            );
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_wakes_guarded_prompt_on_non_main_thread_restores_terminal_and_exits_143() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("LPM_RECOVERY_PTY_SIGTERM_CHILD").is_some() {
+            // Become session leader with the PTY slave as controlling terminal.
+            // SAFETY: child-only test process before spawning worker threads.
+            unsafe {
+                let _ = libc::setsid();
+                let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0);
+            }
+            // Mirror `main.rs`: run the Tokio runtime and synchronous guarded
+            // prompt on a non-main thread (`lpm-async-main`) while the main
+            // thread waits to join it with SIGTERM unblocked, so a process-wide
+            // SIGTERM can land on the main thread instead of the prompt thread.
+            let prompt_woke = Arc::new(AtomicBool::new(false));
+            let prompt_woke_worker = Arc::clone(&prompt_woke);
+            let worker = std::thread::Builder::new()
+                .name("lpm-async-main".to_string())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build runtime");
+
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = dir.path().canonicalize().unwrap();
+                    std::fs::create_dir_all(root.join(".lpm")).unwrap();
+                    let root_dir =
+                        Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+                    rt.block_on(scope(&root, root_dir, async move {
+                        lpm_cli_ui::prompt::run_guarded(|| {
+                            let mut ios = std::mem::MaybeUninit::<libc::termios>::uninit();
+                            // SAFETY: STDIN_FILENO is an open PTY slave.
+                            assert_eq!(
+                                unsafe { libc::tcgetattr(libc::STDIN_FILENO, ios.as_mut_ptr()) },
+                                0
+                            );
+                            // SAFETY: initialized by `tcgetattr`.
+                            let mut raw = unsafe { ios.assume_init() };
+                            // SAFETY: valid termios struct.
+                            unsafe { libc::cfmakeraw(&mut raw) };
+                            // SAFETY: applying raw mode to STDIN_FILENO.
+                            assert_eq!(
+                                unsafe {
+                                    libc::tcsetattr(
+                                        libc::STDIN_FILENO,
+                                        libc::TCSANOW,
+                                        &raw const raw,
+                                    )
+                                },
+                                0
+                            );
+                            // Notify parent that the non-main prompt thread is armed and about to block.
+                            let _ = std::io::stdout().write_all(b"PROMPT_ARMED\n");
+                            let _ = std::io::stdout().flush();
+
+                            let mut byte = 0u8;
+                            // SAFETY: reading 1 byte from STDIN_FILENO into valid stack buffer.
+                            let rc = unsafe {
+                                libc::read(libc::STDIN_FILENO, (&raw mut byte).cast(), 1)
+                            };
+                            prompt_woke_worker.store(true, std::sync::atomic::Ordering::Release);
+                            if rc < 0 {
+                                Err(io::Error::last_os_error())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(lpm_cli_ui::prompt::prompt_err)
+                    }))
+                })
+                .expect("spawn lpm-async-main");
+
+            let outcome = worker.join().expect("lpm-async-main must not panic");
+            assert!(
+                prompt_woke.load(std::sync::atomic::Ordering::Acquire),
+                "blocked prompt thread itself must wake on SIGTERM"
+            );
+
+            let mut after = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: STDIN_FILENO is still open.
+            assert_eq!(
+                unsafe { libc::tcgetattr(libc::STDIN_FILENO, after.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: initialized by `tcgetattr`.
+            let after = unsafe { after.assume_init() };
+            assert_eq!(
+                after.c_lflag & (libc::ICANON | libc::ECHO),
+                libc::ICANON | libc::ECHO,
+                "cooked mode (ICANON | ECHO) must be restored after SIGTERM, lflag={:#x}",
+                after.c_lflag
+            );
+
+            match outcome {
+                Err(LpmError::Interrupted { exit_code: 143, .. }) => std::process::exit(0),
+                other => {
+                    panic!("expected LpmError::Interrupted with exit_code 143, got: {other:?}")
+                }
+            }
+        }
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: `openpty` writes two valid descriptors on zero return.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        for fd in [master, slave] {
+            // SAFETY: `fd` is an open descriptor just created by `openpty`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0);
+            // SAFETY: setting `FD_CLOEXEC` prevents child inheritance of `master`.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        // SAFETY: owned descriptors created by `openpty`.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: owned descriptor created by `openpty`.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let slave_stdout = slave.try_clone().expect("clone slave for stdout");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "install_recovery::tests::sigterm_wakes_guarded_prompt_on_non_main_thread_restores_terminal_and_exits_143",
+                "--nocapture",
+            ])
+            .env("LPM_RECOVERY_PTY_SIGTERM_CHILD", "1")
+            .stdin(std::process::Stdio::from(slave))
+            .stdout(std::process::Stdio::from(slave_stdout))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn PTY SIGTERM child");
+
+        let mut master_file = std::fs::File::from(master);
+        let mut seen = Vec::new();
+        let wait_started = Instant::now();
+        while !seen.windows(12).any(|w| w == b"PROMPT_ARMED") {
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "child did not arm guarded prompt; output: {:?}",
+                String::from_utf8_lossy(&seen)
+            );
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 50) } > 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+        // Give the prompt thread a brief moment to enter `read(STDIN_FILENO)`.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let sent_at = Instant::now();
+        // SAFETY: sending SIGTERM to our own child test process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+
+        let mut after_sig = Vec::new();
+        let status = loop {
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 10) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf)
+                    && n > 0
+                {
+                    after_sig.extend_from_slice(&buf[..n]);
+                }
+            }
+            if let Some(status) = child.try_wait().expect("poll child status") {
+                break status;
+            }
+            if sent_at.elapsed() >= Duration::from_secs(2) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!(
+                    "guarded prompt on non-main thread did not wake within 2s after SIGTERM\nstderr:\n{stderr}"
+                );
+            }
+        };
+
+        // Drain any trailing cursor-restore bytes from the PTY master.
+        for _ in 0..5 {
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 10) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf)
+                    && n > 0
+                {
+                    after_sig.extend_from_slice(&buf[..n]);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if !status.success() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!(
+                "child failed after SIGTERM ({status})\npty after sig: {:?}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&after_sig)
+            );
+        }
+        assert!(
+            after_sig.windows(6).any(|w| w == b"\x1b[?25h"),
+            "cursor-show escape sequence must be emitted on SIGTERM: {:?}",
+            String::from_utf8_lossy(&after_sig)
+        );
+    }
+
+    #[test]
+    fn promote_signal_cancellation_prefers_recorded_signal_exit_code_over_select_branch() {
+        let promoted: ScopeOutcome<()> =
+            promote_signal_cancellation(ScopeOutcome::Cancelled { exit_code: 130 }, Some(143));
+        assert!(
+            matches!(promoted, ScopeOutcome::Cancelled { exit_code: 143 }),
+            "recorded triggering signal exit code must take precedence over select branch"
+        );
     }
 }

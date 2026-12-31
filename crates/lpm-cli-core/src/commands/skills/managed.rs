@@ -3471,6 +3471,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::ScriptWithOutput { .. }
         | LpmError::ScriptPhase { .. }
         | LpmError::ExitCode(_)
+        | LpmError::Interrupted { .. }
         | LpmError::StdoutBrokenPipe
         | LpmError::CatalogEntryInvalidRecursiveDefinition { .. }
         | LpmError::EnvGeneration { .. }
