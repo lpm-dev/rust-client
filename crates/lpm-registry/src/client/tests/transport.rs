@@ -78,6 +78,106 @@ fn backoff_delay_capped() {
 }
 
 #[test]
+fn connection_refused_retry_schedule_uses_fast_two_step_backoff() {
+    assert_eq!(
+        crate::client::transport::connection_refused_retry_delay(0),
+        Some(Duration::from_millis(100))
+    );
+    assert_eq!(
+        crate::client::transport::connection_refused_retry_delay(1),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(
+        crate::client::transport::connection_refused_retry_delay(2),
+        None
+    );
+}
+
+#[tokio::test]
+async fn connection_refused_fails_quickly_instead_of_waiting_full_exponential_backoff() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let client = RegistryClient::new()
+        .with_base_url(format!("http://{addr}"))
+        .with_cache_dir(None);
+    let request = reqwest::Request::new(
+        reqwest::Method::GET,
+        reqwest::Url::parse(&format!("http://{addr}/api/registry/health")).unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let err = client
+        .send_request_with_retry_and_npmrc_auth(request, None, None)
+        .await
+        .expect_err("closed loopback port must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, LpmError::Network(_)),
+        "expected network error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "connection refused should complete fast backoff (~350ms), took {elapsed:?}"
+    );
+}
+
+#[test]
+fn clear_metadata_memory_cache_also_clears_selective_raw_bodies_and_respects_eight_mib_cap() {
+    let client = RegistryClient::new().with_cache_dir(None);
+    let expires = std::time::Instant::now() + Duration::from_secs(60);
+    {
+        let mut cache = client
+            .selective_raw_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // >8 MiB entry must be rejected.
+        cache.insert(crate::client::state::SelectiveRawBodyEntry {
+            complete_key: "too-big".into(),
+            etag: None,
+            directive: MetadataCacheDirective::Store {
+                fresh_for: Duration::from_secs(60),
+            },
+            expires_at: expires,
+            bytes: Arc::from(vec![0u8; 8 * 1024 * 1024 + 1]),
+        });
+        assert_eq!(cache.total_bytes(), 0);
+
+        cache.insert(crate::client::state::SelectiveRawBodyEntry {
+            complete_key: "five-mb-a".into(),
+            etag: None,
+            directive: MetadataCacheDirective::Store {
+                fresh_for: Duration::from_secs(60),
+            },
+            expires_at: expires,
+            bytes: Arc::from(vec![0u8; 5 * 1024 * 1024]),
+        });
+        cache.insert(crate::client::state::SelectiveRawBodyEntry {
+            complete_key: "five-mb-b".into(),
+            etag: None,
+            directive: MetadataCacheDirective::Store {
+                fresh_for: Duration::from_secs(60),
+            },
+            expires_at: expires,
+            bytes: Arc::from(vec![0u8; 5 * 1024 * 1024]),
+        });
+        assert!(cache.total_bytes() <= 8 * 1024 * 1024);
+        assert_eq!(cache.total_bytes(), 5 * 1024 * 1024);
+    }
+
+    client.clear_metadata_memory_cache();
+    assert_eq!(
+        client
+            .selective_raw_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes(),
+        0,
+        "clear_metadata_memory_cache must release selective_raw_bodies"
+    );
+}
+
+#[test]
 fn auth_posture_attaches_bearer_only_for_auth_or_session() {
     assert!(!AuthPosture::AnonymousOnly.attaches_bearer());
     assert!(!AuthPosture::AnonymousPreferred.attaches_bearer());
@@ -679,7 +779,7 @@ async fn a_redirect_off_lpm_is_answered_by_the_host_it_ended_at() {
     let lpm = MockServer::start().await;
     let storage = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/registry/-/whoami"))
+        .and(path("/api/registry/storage-redirect"))
         .respond_with(
             ResponseTemplate::new(302)
                 .insert_header("location", format!("{}/bucket/object", storage.uri())),
@@ -708,7 +808,15 @@ async fn a_redirect_off_lpm_is_answered_by_the_host_it_ended_at() {
         .await;
     let client = RegistryClient::new().with_base_url(lpm.uri());
 
-    let error = client.whoami().await.unwrap_err();
+    let error = client
+        .send_with_retry(
+            client
+                .build_get(&format!("{}/api/registry/storage-redirect", lpm.uri()))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
     let LpmError::RegistryHttp(answer) = &error else {
         panic!("{error:?}");
     };
@@ -984,7 +1092,7 @@ async fn diagnostic_health_check_follows_in_scope_redirect_within_registry_base(
 
     let client = RegistryClient::new().with_base_url(format!("{}/lpm", server.uri()));
     assert!(
-        client.diagnostic_health_check_once().await.unwrap(),
+        client.diagnostic_health_check_once().await.unwrap().ok,
         "in-scope canonical health redirect should report healthy"
     );
     server.verify().await;

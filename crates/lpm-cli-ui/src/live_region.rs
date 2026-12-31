@@ -85,6 +85,23 @@ pub fn is_open() -> bool {
     region().is_some()
 }
 
+/// Erases and closes the currently active live region, if any, so subsequent
+/// output (such as a cancellation notice) cannot have region rows redrawn
+/// beneath it.
+pub fn clear_active() -> bool {
+    let mut guard = region();
+    let Some(drawn) = guard.take() else {
+        return false;
+    };
+    if !drawn.is_empty() {
+        let (width, _) = terminal_size();
+        let mut out = String::with_capacity(64);
+        redraw(&mut out, &drawn, None, &[], width);
+        write_stderr(out.as_bytes());
+    }
+    true
+}
+
 /// Prints one line of output, above the open region's rows if there is one.
 pub fn print_line(line: &str) {
     let masked = lpm_common::secret_mask::mask_active_str(line);
@@ -425,5 +442,20 @@ mod tests {
         assert_eq!(screen_rows("\u{1b}[32m0123456789\u{1b}[0m", 10), 1);
         assert_eq!(screen_rows("", 10), 1);
         assert_eq!(screen_rows("01234567890", 10), 2);
+    }
+
+    #[test]
+    fn clearing_an_open_region_erases_all_drawn_rows_and_closes_it() {
+        let mut screen = Screen::new(40, 10);
+        screen.feed("› Resolving\r\n");
+        let mut drawn = Vec::new();
+        draw(&mut screen, &mut drawn, rows(&["bar 1", "bar 2"]));
+        assert_eq!(screen.text(), ["› Resolving", "bar 1", "bar 2"]);
+
+        let mut out = String::new();
+        redraw(&mut out, &drawn, None, &[], 40);
+        screen.feed(&out);
+
+        assert_eq!(screen.text(), ["› Resolving"]);
     }
 }

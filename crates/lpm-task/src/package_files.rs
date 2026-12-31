@@ -18,6 +18,9 @@ pub struct TaskInputs {
     /// Adds the files of the package that Git doesn't ignore, leaving out
     /// those these output globs match.
     pub package_files_except: Option<Vec<String>>,
+    /// When `package_files_except` is set, walk all package files including
+    /// gitignored ones (used for scriptless upstream source packages).
+    pub include_gitignored_package_files: bool,
     /// Adds the `.env` files at the package root, and with the package's
     /// files the ones beside them, which Git usually ignores and build tools
     /// read themselves.
@@ -33,6 +36,7 @@ impl From<&[String]> for TaskInputs {
         Self {
             globs: globs.to_vec(),
             package_files_except: None,
+            include_gitignored_package_files: false,
             dotenv_files: false,
             env_files: Vec::new(),
         }
@@ -708,8 +712,25 @@ pub(crate) struct PackageFiles {
 pub(crate) fn package_files(root: &Path, outputs: &[String]) -> Result<PackageFiles, LpmError> {
     Walk {
         root,
-        outputs: OutputGlobs::new(outputs).map_err(LpmError::Task)?,
+        outputs: OutputGlobs::new_expanding_bare_dirs_in(root, outputs).map_err(LpmError::Task)?,
         enters_other_packages: true,
+        respect_gitignore: true,
+        ignore: OuterIgnore::load(root),
+        found: PackageFiles::default(),
+        linked_directories: Vec::new(),
+    }
+    .run()
+}
+
+/// Every file of the package at the canonical `root` (including gitignored
+/// files, excluding state directories and tool residue), handling external
+/// symlinks and broken symlinks identically to [`package_files`].
+pub(crate) fn package_source_files(root: &Path) -> Result<PackageFiles, LpmError> {
+    Walk {
+        root,
+        outputs: OutputGlobs::new(&[]).map_err(LpmError::Task)?,
+        enters_other_packages: true,
+        respect_gitignore: false,
         ignore: OuterIgnore::load(root),
         found: PackageFiles::default(),
         linked_directories: Vec::new(),
@@ -728,6 +749,7 @@ pub fn own_files(root: &Path) -> Result<Vec<PathBuf>, LpmError> {
         root: &root,
         outputs: OutputGlobs::new(&[]).map_err(LpmError::Task)?,
         enters_other_packages: false,
+        respect_gitignore: true,
         ignore: OuterIgnore::load(&root),
         found: PackageFiles::default(),
         linked_directories: Vec::new(),
@@ -782,6 +804,7 @@ struct Walk<'a> {
     root: &'a Path,
     outputs: OutputGlobs,
     enters_other_packages: bool,
+    respect_gitignore: bool,
     ignore: OuterIgnore,
     found: PackageFiles,
     /// Links to a directory, with where each leads.
@@ -941,7 +964,8 @@ impl Walk<'_> {
             return Ok(());
         }
         let has_gitignore = entries.iter().any(|entry| entry.name == ".gitignore");
-        let pushed_rules = if !in_source_folder
+        let pushed_rules = if self.respect_gitignore
+            && !in_source_folder
             && has_gitignore
             && let Some(rules) = read_rules(full_path, ".gitignore")
         {
@@ -1099,7 +1123,8 @@ impl Walk<'_> {
             return Ok(());
         }
 
-        let pushed_rules = if !in_source_folder
+        let pushed_rules = if self.respect_gitignore
+            && !in_source_folder
             && has_gitignore
             && let Some(rules) = read_rules(full_path, ".gitignore")
         {
@@ -1203,6 +1228,9 @@ impl Walk<'_> {
         is_directory: bool,
         local_rules: &[Arc<Gitignore>],
     ) -> bool {
+        if !self.respect_gitignore {
+            return false;
+        }
         local_rules
             .iter()
             .rev()

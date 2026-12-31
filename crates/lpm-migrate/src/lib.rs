@@ -262,7 +262,7 @@ pub struct DetectedSource {
 }
 
 /// A selected foreign lockfile before its format version is decoded.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedLockfile {
     pub kind: SourceKind,
     pub path: std::path::PathBuf,
@@ -336,6 +336,50 @@ impl std::fmt::Display for SourceKind {
     }
 }
 
+/// Direct dependency version pins keyed by importer path relative to the
+/// project root (`"."` for the root manifest, `"packages/a"` for a member),
+/// then by local dependency name -> exact semver version.
+pub type DirectImporterPins =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// Relative path under the project root where `lpm migrate` persists direct
+/// per-importer version pins until the first `lpm install` succeeds or rollback runs.
+pub const MIGRATE_PINS_REL_PATH: &str = ".lpm/migrate-pins.json";
+
+/// Maximum serialized size accepted when writing or reading `.lpm/migrate-pins.json`.
+pub const MIGRATE_PINS_MAX_BYTES: u64 = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES;
+
+/// Persist direct per-importer pins under `.lpm/migrate-pins.json`.
+pub fn write_migrate_pins(project_root: &Path, pins: &DirectImporterPins) -> Result<(), LpmError> {
+    if pins.is_empty() {
+        remove_migrate_pins(project_root);
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(pins)?;
+    if bytes.len() as u64 > MIGRATE_PINS_MAX_BYTES {
+        return Err(LpmError::Migrate(format!(
+            "direct migration pin map is {} bytes, exceeding the {} byte limit",
+            bytes.len(),
+            MIGRATE_PINS_MAX_BYTES
+        )));
+    }
+    lpm_common::ensure_project_state_dir(project_root)?;
+    let path = project_root.join(MIGRATE_PINS_REL_PATH);
+    lpm_common::write_file_atomic(&path, &bytes).map_err(LpmError::Io)
+}
+
+/// Read persisted direct per-importer pins from `.lpm/migrate-pins.json`, if present.
+pub fn read_migrate_pins(project_root: &Path) -> Option<DirectImporterPins> {
+    let path = project_root.join(MIGRATE_PINS_REL_PATH);
+    let content = lpm_common::read_text_file_capped(&path, MIGRATE_PINS_MAX_BYTES).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+/// Remove `.lpm/migrate-pins.json` after a successful install or migration rollback.
+pub fn remove_migrate_pins(project_root: &Path) {
+    let _ = std::fs::remove_file(project_root.join(MIGRATE_PINS_REL_PATH));
+}
+
 /// Result of a migration.
 #[derive(Debug)]
 pub struct MigrateResult {
@@ -356,6 +400,8 @@ pub struct MigrateResult {
     /// Migrated packages the source package manager fetched from a registry
     /// other than npm's and LPM's, which LPM must still fetch them from.
     pub custom_registry_packages: Vec<CustomRegistryPackage>,
+    /// Direct per-importer locked versions preserved across shared-name conflicts.
+    pub direct_pins: DirectImporterPins,
 }
 
 /// A package that was skipped during migration.
@@ -421,33 +467,81 @@ pub fn migrate_with_workspace_members(
     known_workspace_members: Option<usize>,
 ) -> Result<MigrateResult, LpmError> {
     let selected = detect::detect_lockfile(project_dir)?.ok_or_else(|| LpmError::NotFound(
-        "no lockfile found. Expected package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
+        "no lockfile found. Expected npm-shrinkwrap.json, package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, or bun.lock".into(),
     ))?;
+    migrate_selected_lockfile_with_workspace_members(
+        project_dir,
+        selected,
+        None,
+        known_workspace_members,
+    )
+}
+
+/// In-memory foreign lockfile payload used by `--dry-run` when reading a
+/// lockfile that was moved into `.lpm/migrate-backup/` without mutating disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfileSnapshotOverride {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Migrate a specifically selected foreign lockfile, optionally parsing from an
+/// in-memory `snapshot_override` (used by `--dry-run` when the source lockfile
+/// was moved into `.lpm/migrate-backup/`).
+pub fn migrate_selected_lockfile_with_workspace_members(
+    project_dir: &Path,
+    selected: DetectedLockfile,
+    snapshot_override: Option<LockfileSnapshotOverride>,
+    known_workspace_members: Option<usize>,
+) -> Result<MigrateResult, LpmError> {
     let mut yarn_berry = false;
-    let (version, mut packages) = if selected.kind == SourceKind::Bun
-        && selected
-            .path
-            .extension()
-            .is_some_and(|extension| extension == "lockb")
-    {
-        (0, bun::parse_selected(&selected.path)?)
-    } else {
-        let snapshot = read_lockfile_snapshot(&selected.path)?;
-        if selected.kind == SourceKind::Npm {
-            let parsed = npm::parse_snapshot(&snapshot)?;
-            (parsed.version, parsed.packages)
-        } else {
-            let version = detect::snapshot_version(&snapshot, &selected.path, selected.kind)?;
-            let packages = match selected.kind {
-                SourceKind::Yarn => {
-                    yarn_berry = yarn::is_berry_lockfile(&snapshot);
-                    yarn::parse_str(&snapshot)?
-                }
-                SourceKind::Pnpm => pnpm::parse_str(&snapshot)?,
-                SourceKind::Bun => bun::parse_json_str(&snapshot)?,
-                SourceKind::Npm => unreachable!("npm snapshot was parsed above"),
+    let mut direct_pins = DirectImporterPins::new();
+    let mut bun_platforms: std::collections::BTreeMap<(String, String), bun::BunPackagePlatform> =
+        std::collections::BTreeMap::new();
+    let (version, mut packages) = match snapshot_override {
+        Some(LockfileSnapshotOverride::Binary(bytes)) => (0, bun::parse_binary_bytes(&bytes)?),
+        None if selected.kind == SourceKind::Bun
+            && selected
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "lockb") =>
+        {
+            (0, bun::parse_selected(&selected.path)?)
+        }
+        other => {
+            let snapshot = match other {
+                Some(LockfileSnapshotOverride::Text(text)) => text,
+                Some(LockfileSnapshotOverride::Binary(_)) => unreachable!(),
+                None => read_lockfile_snapshot(&selected.path)?,
             };
-            (version, packages)
+            if selected.kind == SourceKind::Npm {
+                let parsed = npm::parse_snapshot(&snapshot)?;
+                direct_pins = parsed.direct_pins;
+                (parsed.version, parsed.packages)
+            } else {
+                let version = detect::snapshot_version(&snapshot, &selected.path, selected.kind)?;
+                let packages = match selected.kind {
+                    SourceKind::Yarn => {
+                        let parsed = yarn::parse_str_with_pins(&snapshot, project_dir)?;
+                        yarn_berry = parsed.is_berry;
+                        direct_pins = parsed.direct_pins;
+                        parsed.packages
+                    }
+                    SourceKind::Pnpm => {
+                        let parsed = pnpm::parse_str_with_pins(&snapshot)?;
+                        direct_pins = parsed.direct_pins;
+                        parsed.packages
+                    }
+                    SourceKind::Bun => {
+                        let parsed = bun::parse_json_str_with_metadata(&snapshot)?;
+                        direct_pins = parsed.direct_pins;
+                        bun_platforms = parsed.platform_constraints;
+                        parsed.packages
+                    }
+                    SourceKind::Npm => unreachable!("npm snapshot was parsed above"),
+                };
+                (version, packages)
+            }
         }
     };
     let source = DetectedSource {
@@ -491,6 +585,16 @@ pub fn migrate_with_workspace_members(
     // Normalize to LPM lockfile
     let (mut lockfile, skipped, mut custom_registry_packages) =
         normalize::to_lockfile_with_registries(packages)?;
+    if !bun_platforms.is_empty() {
+        for package in &mut lockfile.packages {
+            if let Some(platform) =
+                bun_platforms.get(&(package.name.clone(), package.version.clone()))
+            {
+                package.os = platform.os.clone();
+                package.cpu = platform.cpu.clone();
+            }
+        }
+    }
     if !expanded.is_empty() {
         keep_expanded_registries_unshown(&mut lockfile, &mut custom_registry_packages, &expanded);
     }
@@ -506,6 +610,11 @@ pub fn migrate_with_workspace_members(
             }),
         );
     }
+
+    // Validate against the lockfile writer schema so dry-run agrees with real writes.
+    lockfile.stream_to_toml(|_| {}).map_err(|error| {
+        LpmError::Migrate(format!("migrated lockfile failed validation: {error}"))
+    })?;
 
     // Validate
     let warnings = validate::validate(&lockfile, project_dir);
@@ -525,6 +634,7 @@ pub fn migrate_with_workspace_members(
         skipped,
         workspace_members,
         custom_registry_packages,
+        direct_pins,
     })
 }
 
@@ -703,7 +813,7 @@ mod tests {
                     "node_modules/ms": {
                         "version": "2.1.3",
                         "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
-                        "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsFVVw6Qy6/M+cSyZDJhGAVoS1CNDaMhVTDcLP06bIXw=="
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
                     }
                 }
             }"#,
@@ -737,5 +847,134 @@ mod tests {
         let error = ensure_lockfile_size(&path).unwrap_err();
 
         assert!(error.to_string().contains("exceeding"));
+    }
+
+    #[test]
+    fn migrate_rejects_lockfile_that_fails_schema_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"ms": "2.1.3"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package-lock.json"),
+            r#"{
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"dependencies": {"ms": "2.1.3"}},
+                    "node_modules/ms": {
+                        "version": "2.1.3",
+                        "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                        "integrity": "not-a-valid-sri-digest"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let err = migrate(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("integrity") || err.to_string().contains("validation"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_pins_preserve_per_importer_versions_across_shared_name_conflicts() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let npm_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            npm_dir.path().join("package.json"),
+            r#"{"dependencies": {"ms": "^2.1.0", "debug": "^4.3.4"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            npm_dir.path().join("package-lock.json"),
+            format!(
+                r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{ "dependencies": {{ "ms": "^2.1.0", "debug": "^4.3.4" }} }},
+    "node_modules/ms": {{ "version": "2.1.1", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.1.tgz", "integrity": "{valid_sri}" }},
+    "node_modules/debug": {{ "version": "4.3.4", "resolved": "https://registry.npmjs.org/debug/-/debug-4.3.4.tgz", "integrity": "{valid_sri}", "dependencies": {{ "ms": "^2.1.2" }} }},
+    "node_modules/debug/node_modules/ms": {{ "version": "2.1.2", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.2.tgz", "integrity": "{valid_sri}" }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+        let npm_res = migrate(npm_dir.path()).unwrap();
+        assert_eq!(
+            npm_res
+                .direct_pins
+                .get(".")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.1")
+        );
+
+        let pnpm_yaml = format!(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      ms: {{ specifier: ^2.1.0, version: 2.1.1 }}
+  packages/app:
+    dependencies:
+      ms: {{ specifier: ^2.1.0, version: 2.1.2 }}
+packages:
+  ms@2.1.1: {{ resolution: {{ integrity: {valid_sri} }} }}
+  ms@2.1.2: {{ resolution: {{ integrity: {valid_sri} }} }}
+snapshots:
+  ms@2.1.1: {{}}
+  ms@2.1.2: {{}}
+"#
+        );
+        let pnpm_pins = pnpm::extract_direct_pins(&pnpm_yaml);
+        assert_eq!(
+            pnpm_pins
+                .get(".")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.1")
+        );
+        assert_eq!(
+            pnpm_pins
+                .get("packages/app")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.2")
+        );
+
+        let bun_json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{ "dependencies": {{ "ms": "^2.1.0" }} }},
+    "packages/app": {{ "dependencies": {{ "ms": "^2.1.2" }} }}
+  }},
+  "packages": {{
+    "ms": ["ms@2.1.1", "", {{}}, "{valid_sri}"],
+    "packages/app/ms": ["ms@2.1.2", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let bun_pins = bun::extract_direct_pins(&bun_json);
+        assert_eq!(
+            bun_pins
+                .get(".")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.1")
+        );
+        assert_eq!(
+            bun_pins
+                .get("packages/app")
+                .and_then(|m| m.get("ms"))
+                .map(String::as_str),
+            Some("2.1.2")
+        );
     }
 }

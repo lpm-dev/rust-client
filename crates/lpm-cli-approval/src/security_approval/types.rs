@@ -137,6 +137,8 @@ pub struct AuthorizedPosture {
     pub minimum_release_age_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub minimum_release_age_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
     #[serde(default = "default_release_age_policy_string")]
     pub release_age_policy: String,
     pub sandbox_mode: String,
@@ -172,6 +174,10 @@ pub struct AuthorizedPosture {
 pub struct AuthorizedPostureView {
     pub script_policy: String,
     pub minimum_release_age_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimum_release_age_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
     pub release_age_policy: String,
     pub sandbox_mode: String,
     pub sandbox_allow_degraded: bool,
@@ -226,6 +232,7 @@ impl Default for AuthorizedPosture {
             script_policy: ScriptPolicy::default().as_str().to_string(),
             minimum_release_age_secs: DEFAULT_MIN_RELEASE_AGE_SECS,
             minimum_release_age_exclude: Vec::new(),
+            minimum_release_age_allow_unverifiable_registries: Vec::new(),
             release_age_policy: default_release_age_policy_string(),
             sandbox_mode: ResolvedSandboxMode::Default.as_str().to_string(),
             sandbox_allow_degraded: false,
@@ -314,6 +321,10 @@ impl AuthorizedPosture {
         AuthorizedPostureView {
             script_policy: self.script_policy.clone(),
             minimum_release_age_secs: self.minimum_release_age_secs,
+            minimum_release_age_exclude: self.minimum_release_age_exclude.clone(),
+            minimum_release_age_allow_unverifiable_registries: self
+                .minimum_release_age_allow_unverifiable_registries
+                .clone(),
             release_age_policy: self.release_age_policy.clone(),
             sandbox_mode: self.sandbox_mode.clone(),
             sandbox_allow_degraded: self.sandbox_allow_degraded,
@@ -380,6 +391,70 @@ impl EffectivePostureSources {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedPolicyWarning {
+    pub code: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_you_mean: Option<String>,
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedTyposquatAllow {
+    pub package: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similar_to: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedPolicyFloors {
+    pub script_policy: Option<ScriptPolicy>,
+    pub minimum_release_age_secs: Option<u64>,
+    pub minimum_release_age_exclude: Vec<String>,
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
+    pub release_age_policy: Option<ReleaseAgePolicy>,
+    pub sandbox_mode: Option<ResolvedSandboxMode>,
+    pub sandbox_allow_degraded: Option<bool>,
+    pub sigstore_verify: Option<EnforceMode>,
+    pub typosquat_guard: Option<lpm_cli_config::typosquat_config::TyposquatGuardSelection>,
+    pub typosquat_allow: Vec<ManagedTyposquatAllow>,
+    pub firewall_mode: Option<lpm_cli_config::npm_firewall_config::NpmFirewallMode>,
+    pub firewall_policies: Option<lpm_common::NpmFirewallPolicyProfile>,
+    pub install_time_source_analysis: Option<bool>,
+    pub socket_firewall: Option<bool>,
+    pub trust_policy: Option<lpm_common::TrustPolicyMode>,
+    pub trust_policy_ignore_after_secs: Option<Option<u64>>,
+    pub block_exotic_subdeps: Option<bool>,
+    pub package_import_method: Option<lpm_common::PackageImportMethod>,
+}
+
+impl ManagedPolicyFloors {
+    /// Whether the managed policy actively governs release-age cooldown
+    /// (either via a positive managed release age or via managed
+    /// `release-age-policy = "strict"` alongside any active cooldown age > 0).
+    pub fn cooldown_is_active(&self, active_age_secs: u64) -> bool {
+        self.minimum_release_age_secs.is_some_and(|secs| secs > 0)
+            || (self.release_age_policy == Some(ReleaseAgePolicy::Strict) && active_age_secs > 0)
+    }
+
+    /// Whether the managed policy owns the npm firewall regardless of whether
+    /// local approved posture enforces a stricter mode.
+    pub fn owns_firewall(&self) -> bool {
+        self.firewall_mode
+            .is_some_and(|mode| mode != lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off)
+            || self.firewall_policies.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ManagedPolicyStatus {
     pub path: String,
@@ -389,6 +464,8 @@ pub struct ManagedPolicyStatus {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enforced_controls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ManagedPolicyWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -462,6 +539,10 @@ pub struct EffectiveAuthorizedPosture {
     /// Minimum LPM version required by managed security policy (`min-lpm-version`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_min_lpm_version: Option<String>,
+    #[serde(skip)]
+    pub approved_posture: AuthorizedPosture,
+    #[serde(skip)]
+    pub managed_floors: ManagedPolicyFloors,
 }
 
 /// One entry of the managed policy's `[firewall].bypass` or
@@ -495,12 +576,22 @@ pub struct FirewallBypassStatus {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TrustPolicyStatus {
+    pub mode: String,
+    pub source: String,
+    pub ignore_after_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SecurityStatus {
     pub target: UnlockTargetKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
     pub effective_floor: AuthorizedPostureView,
     pub floor_sources: EffectivePostureSources,
+    pub trust_policy: TrustPolicyStatus,
     pub approved_posture_path: String,
     pub approved_posture_source: PostureSourceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,11 +621,14 @@ pub(super) struct ManagedPolicy {
     pub(super) status: ManagedPolicyStatus,
     pub(super) script_policy: Option<ScriptPolicy>,
     pub(super) minimum_release_age_secs: Option<u64>,
+    pub(super) minimum_release_age_exclude: Vec<String>,
+    pub(super) minimum_release_age_allow_unverifiable_registries: Vec<String>,
     pub(super) release_age_policy: Option<ReleaseAgePolicy>,
     pub(super) sandbox_mode: Option<ResolvedSandboxMode>,
     pub(super) sandbox_allow_degraded: Option<bool>,
     pub(super) sigstore_verify: Option<EnforceMode>,
     pub(super) typosquat_guard: Option<lpm_cli_config::typosquat_config::TyposquatGuardSelection>,
+    pub(super) typosquat_allow: Vec<ManagedTyposquatAllow>,
     pub(super) firewall_mode: Option<lpm_cli_config::npm_firewall_config::NpmFirewallMode>,
     pub(super) firewall_policies: Option<lpm_common::NpmFirewallPolicyProfile>,
     pub(super) firewall_bypass: Vec<ManagedFirewallBypass>,
@@ -544,6 +638,7 @@ pub(super) struct ManagedPolicy {
     /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub(super) block_exotic_subdeps: Option<bool>,
+    pub(super) package_import_method: Option<lpm_common::PackageImportMethod>,
     pub(super) min_lpm_version: Option<lpm_semver::Version>,
     pub(super) allow_file_key_storage: Option<bool>,
     pub(super) trust_committed_approvals: Option<bool>,

@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::super::lockfile::{
     LockedRows, RegistrySourceContext, build_latest_versions, locked_package_to_install_package,
     locked_registry_source_matches_active_route, lockfile_needs_dependency_engine_repair,
-    lockfile_needs_peer_state_repair, resolved_to_install_packages,
-    select_locked_ambient_root_package_from_rows, select_locked_root_package_from_rows,
+    lockfile_needs_peer_state_repair, lockfile_needs_scoped_peer_refresh,
+    resolved_to_install_packages, select_locked_ambient_root_package_from_rows,
+    select_locked_root_package_from_rows,
 };
 use super::super::{
     GateStats, InstallPackage, V2WorkspaceRootPreResolveResult, WorkspaceMemberLink,
@@ -266,16 +267,24 @@ pub(super) fn record_resolved_manifest_summaries(
         return;
     }
 
+    let mut newly_changed: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
     {
         let mut mem = kept_manifest_summary_cache()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (key, summary) in &updates {
-            if mem.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !mem.contains_key(key) {
+        for (key, summary) in updates {
+            if mem.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !mem.contains_key(&key) {
                 break;
             }
-            mem.insert(key.clone(), Arc::clone(summary));
+            if mem.get(&key).map(Arc::as_ref) != Some(summary.as_ref()) {
+                mem.insert(key.clone(), Arc::clone(&summary));
+                newly_changed.push((key, summary));
+            }
         }
+    }
+
+    if newly_changed.is_empty() {
+        return;
     }
 
     if let Some(cache_dir) = client.cache_dir() {
@@ -283,10 +292,10 @@ pub(super) fn record_resolved_manifest_summaries(
             Ok(runtime) => {
                 let cache_dir = cache_dir.to_path_buf();
                 drop(runtime.spawn_blocking(move || {
-                    persist_disk_kept_summary_index(&cache_dir, &updates);
+                    persist_disk_kept_summary_index(&cache_dir, &newly_changed);
                 }));
             }
-            Err(_) => persist_disk_kept_summary_index(cache_dir, &updates),
+            Err(_) => persist_disk_kept_summary_index(cache_dir, &newly_changed),
         }
     }
 }
@@ -399,6 +408,7 @@ pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) dependency_catalog_resolution_count: usize,
     pub(super) constrained_deps: &'a HashMap<String, String>,
     pub(super) optional_registry_roots: &'a HashSet<String>,
+    pub(super) own_required_registry_peers: &'a HashMap<String, String>,
     pub(super) pkg: &'a lpm_workspace::PackageJson,
     pub(super) arc_client: &'a Arc<RegistryClient>,
     pub(super) route_table: &'a RouteTable,
@@ -408,6 +418,7 @@ pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) overrides_changed: bool,
     pub(super) workspace_root_provider_state_changed: bool,
     pub(super) force: bool,
+    pub(super) verify_registry_signatures: bool,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
     pub(super) resolver_min_age_secs: u64,
@@ -559,6 +570,7 @@ pub(super) async fn try_incremental_resolution(
 
     let Some(kept_summaries) = kept_package_summaries_for_incremental(
         &merged.packages[..merged.kept_count],
+        spec.lockfile_version,
         &merged.peer_check_target_names,
         input.store_v2_handle,
         input.arc_client,
@@ -626,11 +638,16 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         || !input.v2_workspace_root_pre_resolve.install_pkgs.is_empty()
         || !input.non_registry_source_deps.is_empty()
         || !input.promoted_workspace_registry_roots.is_empty()
-        || !input.workspace_member_deps.is_empty()
         || input.strict_peer_dependencies
-        || input.locked_integrities.is_some()
+        || input
+            .locked_integrities
+            .is_some_and(super::super::LockedIntegrities::is_migrated)
         || input.constrained_deps.is_empty()
     {
+        return false;
+    }
+
+    if !input.own_required_registry_peers.is_empty() {
         return false;
     }
 
@@ -736,6 +753,7 @@ fn extract_kept_subgraph_spec_from_rows(
     if lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         || lockfile_needs_peer_state_repair(lockfile, input.auto_install_peers)
         || lockfile_needs_dependency_engine_repair(lockfile)
+        || lockfile_needs_scoped_peer_refresh(lockfile)
         || lockfile.metadata.resolved_with.as_deref()
             == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
         || lockfile.metadata.auto_isolated_peer_conflicts
@@ -762,11 +780,25 @@ fn extract_kept_subgraph_spec_from_rows(
     let old_specs = importer_raw_specs(old_importer);
     let current_specs = importer_raw_specs(input.current_importer_snapshot);
 
+    // Allow workspace root / member adds when declared `workspace_member_deps`
+    // are unchanged (same raw spec & optionality in old and current manifests).
+    let mut unchanged_workspace_member_locals: HashSet<&str> =
+        HashSet::with_capacity(input.workspace_member_deps.len());
+    for member in input.workspace_member_deps {
+        let local = member.link_name.as_str();
+        let old_entry = old_specs.get(local)?;
+        let current_entry = current_specs.get(local)?;
+        if old_entry != current_entry {
+            return None;
+        }
+        unchanged_workspace_member_locals.insert(local);
+    }
+
     // Bail on removals so full resolution (or uninstall's dedicated path) owns pruning.
-    if old_specs
-        .keys()
-        .any(|old_local| !input.constrained_deps.contains_key(*old_local))
-    {
+    if old_specs.keys().any(|old_local| {
+        !input.constrained_deps.contains_key(*old_local)
+            && !unchanged_workspace_member_locals.contains(*old_local)
+    }) {
         return None;
     }
 
@@ -831,6 +863,13 @@ fn extract_kept_subgraph_spec_from_rows(
     }
 
     if unchanged_roots.is_empty() || delta_deps.is_empty() {
+        return None;
+    }
+
+    if delta_deps
+        .keys()
+        .any(|local| unchanged_workspace_member_locals.contains(local.as_str()))
+    {
         return None;
     }
 
@@ -904,10 +943,22 @@ fn extract_kept_subgraph_spec_from_rows(
         if !locked_registry_source_matches_active_route(lp, registry_source) {
             return None;
         }
-        if !locked_package_platform_compatible(lp) {
+        if !locked_package_platform_compatible(lp) && !lp.optional {
             return None;
         }
-        lp.integrity.as_ref()?;
+        let integrity = lp.integrity.as_ref()?;
+        if input.verify_registry_signatures
+            && lp.registry_signatures.is_empty()
+            && !crate::registry_signatures::is_lpm_registry_package(
+                input.arc_client,
+                &lp.name,
+                lp.source.as_deref(),
+                lp.tarball.as_deref(),
+            )
+            && !super::super::linking::names_stored_object(integrity)
+        {
+            return None;
+        }
         if lp.dependencies.len() != lp.dependency_targets.len() {
             return None;
         }
@@ -1112,17 +1163,73 @@ fn unify_and_merge_delta_packages(
     })
 }
 
+fn install_package_platform_compatible(pkg: &InstallPackage) -> bool {
+    let Some(platform) = pkg.platform.as_ref() else {
+        return true;
+    };
+    if platform.os.is_empty() && platform.cpu.is_empty() && platform.libc.is_empty() {
+        return true;
+    }
+    lpm_resolver::is_platform_compatible_values(
+        platform.os.iter().map(String::as_str),
+        platform.cpu.iter().map(String::as_str),
+        platform.libc.iter().map(String::as_str),
+    )
+}
+
+/// Mark kept packages that remain active on the host platform (not pruned by
+/// incompatible `os`/`cpu`/`libc` constraints on themselves or all their
+/// ancestors).
+fn host_active_kept_mask(packages: &[InstallPackage]) -> Vec<bool> {
+    let mut index_by_id: HashMap<PackageInstanceId, usize> = HashMap::with_capacity(packages.len());
+    for (idx, pkg) in packages.iter().enumerate() {
+        if let Some(id) = pkg.instance_id {
+            index_by_id.insert(id, idx);
+        }
+    }
+
+    let mut active = vec![false; packages.len()];
+    let mut queue = VecDeque::with_capacity(packages.len());
+    for (idx, pkg) in packages.iter().enumerate() {
+        if (pkg.is_direct || pkg.root_link_names.as_ref().is_some_and(|r| !r.is_empty()))
+            && install_package_platform_compatible(pkg)
+        {
+            active[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+
+    while let Some(idx) = queue.pop_front() {
+        for &target_id in packages[idx].dependency_targets.values() {
+            if let Some(&target_idx) = index_by_id.get(&target_id)
+                && !active[target_idx]
+                && install_package_platform_compatible(&packages[target_idx])
+            {
+                active[target_idx] = true;
+                queue.push_back(target_idx);
+            }
+        }
+    }
+
+    active
+}
+
 struct KeptPeerLookup<'a> {
     by_id: HashMap<PackageInstanceId, (&'a str, Option<NpmVersion>)>,
     versions_by_name: HashMap<&'a str, Vec<Option<NpmVersion>>>,
 }
 
 impl<'a> KeptPeerLookup<'a> {
-    fn from_packages(packages: &'a [InstallPackage]) -> Self {
+    fn from_packages_with_active(packages: &'a [InstallPackage], host_active: &[bool]) -> Self {
         let mut by_id = HashMap::with_capacity(packages.len());
         let mut versions_by_name: HashMap<&'a str, Vec<Option<NpmVersion>>> =
             HashMap::with_capacity(packages.len());
-        for pkg in packages {
+        for (pkg, &is_active) in packages.iter().zip(host_active) {
+            // Foreign-platform optional packages are pruned before install and
+            // must never satisfy host peer dependencies.
+            if !is_active {
+                continue;
+            }
             let parsed_version = NpmVersion::parse(&pkg.version).ok();
             if let Some(instance_id) = pkg.instance_id {
                 by_id.insert(instance_id, (pkg.name.as_str(), parsed_version.clone()));
@@ -1136,6 +1243,12 @@ impl<'a> KeptPeerLookup<'a> {
             by_id,
             versions_by_name,
         }
+    }
+
+    #[cfg(test)]
+    fn from_packages(packages: &'a [InstallPackage]) -> Self {
+        let active = host_active_kept_mask(packages);
+        Self::from_packages_with_active(packages, &active)
     }
 }
 
@@ -1351,16 +1464,58 @@ enum LocalScanEntry {
     Invalid,
 }
 
+fn summary_from_version_metadata(
+    version_meta: &lpm_registry::VersionMetadata,
+) -> Arc<CachedKeptManifestSummary> {
+    if version_meta.peer_dependencies.is_empty() && version_meta.optional_dependencies.is_empty() {
+        return empty_manifest_summary();
+    }
+    let bundled: HashSet<&str> = version_meta
+        .bundle_dependencies
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let peers = version_meta
+        .peer_dependencies
+        .iter()
+        .map(|(name, range)| {
+            let is_optional = version_meta
+                .peer_dependencies_meta
+                .get(name)
+                .is_some_and(|meta| meta.optional);
+            (name.clone(), range.clone(), is_optional)
+        })
+        .collect::<Vec<_>>();
+    let optional_deps = version_meta
+        .optional_dependencies
+        .iter()
+        .filter(|(name, _)| !bundled.contains(name.as_str()))
+        .map(|(name, range)| (name.clone(), range.clone()))
+        .collect::<Vec<_>>();
+    if peers.is_empty() && optional_deps.is_empty() {
+        return empty_manifest_summary();
+    }
+    Arc::new(CachedKeptManifestSummary {
+        peers,
+        optional_deps,
+    })
+}
+
 /// The manifest summary of every kept package, or `None` when a kept package
 /// can't be reused as it is locked.
 async fn kept_package_summaries_for_incremental(
     kept_packages: &[InstallPackage],
+    lockfile_version: u32,
     target_names: &HashSet<String>,
     store_v2_handle: Option<&Arc<lpm_store::v2::Store>>,
     client: &Arc<RegistryClient>,
     route_table: &RouteTable,
 ) -> Option<Vec<Arc<CachedKeptManifestSummary>>> {
-    let lookup = KeptPeerLookup::from_packages(kept_packages);
+    let host_active = host_active_kept_mask(kept_packages);
+    let lookup = KeptPeerLookup::from_packages_with_active(kept_packages, &host_active);
+    let lockfile_records_edge_optionality = lockfile_version
+        >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_PEER_EDGES
+            .max(lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES);
     let mut summaries: Vec<Option<Arc<CachedKeptManifestSummary>>> =
         vec![None; kept_packages.len()];
     let mut uncached_indices: Vec<(usize, String, String)> = Vec::new();
@@ -1375,7 +1530,9 @@ async fn kept_package_summaries_for_incremental(
             let reg_key =
                 registry_summary_cache_key(client, &route, &pkg.name, &pkg.version, integrity);
             if let Some(summary) = cache.get(&reg_key) {
-                if !kept_package_peers_are_clean(pkg, summary, target_names, &lookup) {
+                if host_active[idx]
+                    && !kept_package_peers_are_clean(pkg, summary, target_names, &lookup)
+                {
                     return None;
                 }
                 summaries[idx] = Some(Arc::clone(summary));
@@ -1399,12 +1556,14 @@ async fn kept_package_summaries_for_incremental(
             let mut remaining = Vec::with_capacity(uncached_indices.len());
             for (idx, integrity, reg_key) in uncached_indices {
                 if let Some(summary) = disk_entries.get(&reg_key) {
-                    if !kept_package_peers_are_clean(
-                        &kept_packages[idx],
-                        summary,
-                        target_names,
-                        &lookup,
-                    ) {
+                    if host_active[idx]
+                        && !kept_package_peers_are_clean(
+                            &kept_packages[idx],
+                            summary,
+                            target_names,
+                            &lookup,
+                        )
+                    {
                         return None;
                     }
                     summaries[idx] = Some(Arc::clone(summary));
@@ -1428,7 +1587,7 @@ async fn kept_package_summaries_for_incremental(
 
     // Prefer registry metadata from cache so divergent registry peer declarations
     // (absent from tarball `package.json`) preserve full-resolution peer warnings.
-    let mut need_store_fallback: Vec<(usize, String)> = Vec::new();
+    let mut need_store_fallback: Vec<(usize, String, String)> = Vec::new();
     if !uncached_indices.is_empty() {
         let fetched: Vec<(
             usize,
@@ -1459,37 +1618,43 @@ async fn kept_package_summaries_for_incremental(
         let mut cache_updates: Vec<(String, Arc<CachedKeptManifestSummary>)> = Vec::new();
         for (idx, integrity, reg_key, summary) in fetched {
             if let Some(summary) = summary {
-                if !kept_package_peers_are_clean(
-                    &kept_packages[idx],
-                    &summary,
-                    target_names,
-                    &lookup,
-                ) {
+                if host_active[idx]
+                    && !kept_package_peers_are_clean(
+                        &kept_packages[idx],
+                        &summary,
+                        target_names,
+                        &lookup,
+                    )
+                {
                     return None;
                 }
                 cache_updates.push((reg_key, Arc::clone(&summary)));
                 summaries[idx] = Some(summary);
             } else {
-                need_store_fallback.push((idx, integrity));
+                need_store_fallback.push((idx, integrity, reg_key));
             }
         }
         if !cache_updates.is_empty() {
+            let mut newly_added = Vec::new();
             {
                 let mut cache = kept_manifest_summary_cache()
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (key, summary) in &cache_updates {
-                    if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(key) {
+                for (key, summary) in cache_updates {
+                    if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&key) {
                         break;
                     }
-                    cache
-                        .entry(key.clone())
-                        .or_insert_with(|| Arc::clone(summary));
+                    if cache.get(&key).map(Arc::as_ref) != Some(summary.as_ref()) {
+                        cache.insert(key.clone(), Arc::clone(&summary));
+                        newly_added.push((key, summary));
+                    }
                 }
             }
-            if let Some(cache_dir) = client.cache_dir().map(Path::to_path_buf) {
+            if !newly_added.is_empty()
+                && let Some(cache_dir) = client.cache_dir().map(Path::to_path_buf)
+            {
                 let _ = tokio::task::spawn_blocking(move || {
-                    persist_disk_kept_summary_index(&cache_dir, &cache_updates);
+                    persist_disk_kept_summary_index(&cache_dir, &newly_added);
                 })
                 .await;
             }
@@ -1498,24 +1663,98 @@ async fn kept_package_summaries_for_incremental(
 
     if !need_store_fallback.is_empty() {
         let mut store_uncached: Vec<(usize, String)> = Vec::new();
+        let mut foreign_registry_fallback: Vec<(usize, String)> = Vec::new();
         {
             let cache = kept_manifest_summary_cache()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (idx, integrity) in need_store_fallback {
+            for (idx, integrity, reg_key) in need_store_fallback {
+                let pkg = &kept_packages[idx];
                 let tar_key = format!("tar:{integrity}");
                 if let Some(summary) = cache.get(&tar_key) {
-                    if !kept_package_peers_are_clean(
-                        &kept_packages[idx],
-                        summary,
-                        target_names,
-                        &lookup,
-                    ) {
+                    if host_active[idx]
+                        && !kept_package_peers_are_clean(pkg, summary, target_names, &lookup)
+                    {
                         return None;
                     }
                     summaries[idx] = Some(Arc::clone(summary));
+                } else if !host_active[idx] && pkg.optional {
+                    // Platform-pruned optional rows are never downloaded into
+                    // `store_v2`. On v15+ lockfiles where edge optionality is
+                    // already recorded and the row declares no peers, skip
+                    // store/network lookup altogether; otherwise resolve from
+                    // registry metadata.
+                    if lockfile_records_edge_optionality
+                        && pkg.peers.is_empty()
+                        && pkg.peer_targets.is_empty()
+                    {
+                        summaries[idx] = Some(empty_manifest_summary());
+                    } else {
+                        foreign_registry_fallback.push((idx, reg_key));
+                    }
                 } else {
                     store_uncached.push((idx, integrity));
+                }
+            }
+        }
+
+        if !foreign_registry_fallback.is_empty() {
+            if foreign_registry_fallback.len() > MAX_UNCACHED_OPTIONAL_PROBES {
+                return None;
+            }
+            let fetched_foreign: Vec<(usize, String, Option<Arc<CachedKeptManifestSummary>>)> =
+                stream::iter(foreign_registry_fallback.into_iter().map(|(idx, reg_key)| {
+                    let pkg_name = kept_packages[idx].name.clone();
+                    let pkg_version = kept_packages[idx].version.clone();
+                    let route = route_table.route_for_package(&pkg_name);
+                    let client = Arc::clone(client);
+                    async move {
+                        let summary = client
+                            .get_npm_metadata_routed(&pkg_name, route)
+                            .await
+                            .ok()
+                            .and_then(|meta| {
+                                meta.versions
+                                    .get(&pkg_version)
+                                    .map(summary_from_version_metadata)
+                            });
+                        (idx, reg_key, summary)
+                    }
+                }))
+                .buffer_unordered(16)
+                .collect()
+                .await;
+
+            let mut foreign_cache_updates = Vec::new();
+            for (idx, reg_key, summary) in fetched_foreign {
+                let summary = summary?;
+                foreign_cache_updates.push((reg_key, Arc::clone(&summary)));
+                summaries[idx] = Some(summary);
+            }
+            if !foreign_cache_updates.is_empty() {
+                let mut newly_added = Vec::new();
+                {
+                    let mut cache = kept_manifest_summary_cache()
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (key, summary) in foreign_cache_updates {
+                        if cache.len() >= MAX_CACHED_MANIFEST_SUMMARIES && !cache.contains_key(&key)
+                        {
+                            break;
+                        }
+                        if cache.get(&key).map(Arc::as_ref) != Some(summary.as_ref()) {
+                            cache.insert(key.clone(), Arc::clone(&summary));
+                            newly_added.push((key, summary));
+                        }
+                    }
+                }
+                if !newly_added.is_empty()
+                    && let Some(cache_dir) = client.cache_dir().map(Path::to_path_buf)
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        persist_disk_kept_summary_index(&cache_dir, &newly_added);
+                    })
+                    .await;
                 }
             }
         }
@@ -1643,7 +1882,8 @@ async fn kept_package_summaries_for_incremental(
             }
 
             for (idx, pkg) in kept_packages.iter().enumerate() {
-                if let Some(summary) = summaries[idx].as_deref()
+                if host_active[idx]
+                    && let Some(summary) = summaries[idx].as_deref()
                     && !kept_package_peers_are_clean(pkg, summary, target_names, &lookup)
                 {
                     return None;
@@ -1654,6 +1894,9 @@ async fn kept_package_summaries_for_incremental(
 
     let mut omitted_optional_deps: HashSet<(String, String)> = HashSet::new();
     for (idx, pkg) in kept_packages.iter().enumerate() {
+        if !host_active[idx] {
+            continue;
+        }
         let summary = summaries[idx].as_deref()?;
         collect_omitted_optional_deps(pkg, summary, &mut omitted_optional_deps);
     }
@@ -1800,6 +2043,8 @@ mod tests {
             unpacked_size: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,
@@ -2033,6 +2278,1242 @@ mod tests {
         assert_eq!(
             with_optional_and_bundled.optional_deps,
             vec![("native-bin".to_string(), "^1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn incremental_keeps_lpm_registry_rows_and_bails_on_unsigned_weak_npm_rows_when_signatures_enabled()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile_path = tmp.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let client = Arc::new(RegistryClient::new());
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let gate_stats = GateStats::default();
+        let overrides = OverrideSet::empty();
+        let resolver_policy = lpm_resolver::ResolverPolicy::default();
+        let empty_set = HashSet::new();
+        let pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let empty_source_deps = HashMap::new();
+        let pkg = lpm_workspace::PackageJson {
+            name: Some("consumer".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+
+        let make_lockfile = |name: &str, source: String, integrity: &str| {
+            let mut lf = lpm_lockfile::Lockfile::new();
+            let id = PackageInstanceId::derive(name, "1.0.0", &source, name);
+            lf.packages.push(lpm_lockfile::LockedPackage {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.clone()),
+                integrity: Some(integrity.to_string()),
+                instance_id: Some(id),
+                ..Default::default()
+            });
+            lf.root_resolutions.insert(
+                name.to_string(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: Some(id),
+                    package: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    source: Some(source),
+                },
+            );
+            lf.importers.insert(
+                ".".to_string(),
+                lpm_lockfile::ImporterSnapshot {
+                    auto_install_peers: Some(true),
+                    dependencies: std::collections::BTreeMap::from([(
+                        name.to_string(),
+                        "1.0.0".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            lf
+        };
+
+        let canonical_sha512 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"pkg",
+        )
+        .to_string();
+        let weak_sha1 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha1,
+            b"pkg",
+        )
+        .to_string();
+
+        // 1. `@lpm.dev/*` from LPM registry never carries npm signatures and
+        // must remain eligible for incremental reuse even when `signatures = true`
+        // (tested with both canonical and non-canonical integrity).
+        let lpm_name = "@lpm.dev/acme.pkg";
+        let lpm_source = format!("registry+{}", client.base_url());
+        let lpm_lf = make_lockfile(lpm_name, lpm_source, &weak_sha1);
+        let lpm_rows: Vec<&lpm_lockfile::LockedPackage> = lpm_lf.packages.iter().collect();
+        let current_lpm_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                (lpm_name.to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained_lpm = HashMap::from([
+            (lpm_name.to_string(), "1.0.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let empty_own_peers = HashMap::new();
+        let input_lpm = IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &current_lpm_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &constrained_lpm,
+            optional_registry_roots: &empty_set,
+            own_required_registry_peers: &empty_own_peers,
+            pkg: &pkg,
+            arc_client: &client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &overrides,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: true,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &resolver_policy,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &pre_resolve,
+            non_registry_source_deps: &empty_source_deps,
+            promoted_workspace_registry_roots: &empty_set,
+            workspace_member_deps: &[],
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lpm_lf, &lpm_rows, &input_lpm).is_some(),
+            "@lpm.dev/* row without npm signatures must stay eligible for incremental resolution"
+        );
+
+        // 2. Unsigned weak npm row (`sha1-...`) must bail out of incremental
+        // resolution when `signatures = true` so full resolution upgrades it.
+        let npm_source = format!("registry+{}", client.npm_registry_url());
+        let weak_lf = make_lockfile("pinned", npm_source.clone(), &weak_sha1);
+        let weak_rows: Vec<&lpm_lockfile::LockedPackage> = weak_lf.packages.iter().collect();
+        let current_npm_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("pinned".to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained_npm = HashMap::from([
+            ("pinned".to_string(), "1.0.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let input_weak = IncrementalResolutionInput {
+            current_importer_snapshot: &current_npm_snapshot,
+            constrained_deps: &constrained_npm,
+            ..input_lpm
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&weak_lf, &weak_rows, &input_weak).is_none(),
+            "unsigned weak npm row must bail out of incremental resolution when signatures = true"
+        );
+
+        // 3. Unsigned canonical-SHA-512 npm row remains eligible (signature
+        // verification hydrates signatures directly for canonical hashes).
+        let canonical_lf = make_lockfile("pinned", npm_source, &canonical_sha512);
+        let canonical_rows: Vec<&lpm_lockfile::LockedPackage> =
+            canonical_lf.packages.iter().collect();
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&canonical_lf, &canonical_rows, &input_weak)
+                .is_some(),
+            "canonical sha512 npm row remains eligible for incremental resolution"
+        );
+    }
+
+    #[test]
+    fn foreign_optional_rows_stay_eligible_while_foreign_required_and_unverified_rows_bail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile_path = tmp.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let client = Arc::new(RegistryClient::new());
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let gate_stats = GateStats::default();
+        let overrides = OverrideSet::empty();
+        let resolver_policy = lpm_resolver::ResolverPolicy::default();
+        let empty_set = HashSet::new();
+        let pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let empty_source_deps = HashMap::new();
+        let empty_own_peers = HashMap::new();
+        let pkg = lpm_workspace::PackageJson {
+            name: Some("consumer".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+
+        let npm_source = format!("registry+{}", client.npm_registry_url());
+        let canonical_sha512 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"foreign-pkg",
+        )
+        .to_string();
+        let weak_sha1 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha1,
+            b"foreign-pkg",
+        )
+        .to_string();
+
+        let build_lockfile = |foreign_optional: bool, foreign_integrity: Option<&str>| {
+            let mut lf = lpm_lockfile::Lockfile::new();
+            let foreign_id = PackageInstanceId::derive(
+                "@esbuild/freebsd-arm64",
+                "0.25.0",
+                &npm_source,
+                "esbuild->@esbuild/freebsd-arm64",
+            );
+            let root_id = PackageInstanceId::derive("esbuild", "0.25.0", &npm_source, "esbuild");
+            lf.packages.push(lpm_lockfile::LockedPackage {
+                name: "esbuild".to_string(),
+                version: "0.25.0".to_string(),
+                source: Some(npm_source.clone()),
+                integrity: Some(canonical_sha512.clone()),
+                instance_id: Some(root_id),
+                dependencies: vec!["@esbuild/freebsd-arm64@0.25.0".to_string()],
+                dependency_targets: std::collections::BTreeMap::from([(
+                    "@esbuild/freebsd-arm64".to_string(),
+                    foreign_id,
+                )]),
+                optional_dependencies: vec!["@esbuild/freebsd-arm64".to_string()],
+                ..Default::default()
+            });
+            lf.packages.push(lpm_lockfile::LockedPackage {
+                name: "@esbuild/freebsd-arm64".to_string(),
+                version: "0.25.0".to_string(),
+                source: Some(npm_source.clone()),
+                integrity: foreign_integrity.map(str::to_string),
+                instance_id: Some(foreign_id),
+                os: vec!["freebsd".to_string()],
+                cpu: vec!["arm64".to_string()],
+                optional: foreign_optional,
+                ..Default::default()
+            });
+            lf.root_resolutions.insert(
+                "esbuild".to_string(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: Some(root_id),
+                    package: "esbuild".to_string(),
+                    version: "0.25.0".to_string(),
+                    source: Some(npm_source.clone()),
+                },
+            );
+            lf.importers.insert(
+                ".".to_string(),
+                lpm_lockfile::ImporterSnapshot {
+                    auto_install_peers: Some(true),
+                    dependencies: std::collections::BTreeMap::from([(
+                        "esbuild".to_string(),
+                        "0.25.0".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            lf
+        };
+
+        let current_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("esbuild".to_string(), "0.25.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained = HashMap::from([
+            ("esbuild".to_string(), "0.25.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let make_input = |verify_sigs: bool| IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &current_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &constrained,
+            optional_registry_roots: &empty_set,
+            own_required_registry_peers: &empty_own_peers,
+            pkg: &pkg,
+            arc_client: &client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &overrides,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: verify_sigs,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &resolver_policy,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &pre_resolve,
+            non_registry_source_deps: &empty_source_deps,
+            promoted_workspace_registry_roots: &empty_set,
+            workspace_member_deps: &[],
+        };
+
+        // Foreign optional row with valid integrity stays eligible.
+        let lf_opt = build_lockfile(true, Some(&canonical_sha512));
+        let rows_opt: Vec<&lpm_lockfile::LockedPackage> = lf_opt.packages.iter().collect();
+        let spec = extract_kept_subgraph_spec_from_rows(&lf_opt, &rows_opt, &make_input(false))
+            .expect("foreign-platform optional row must stay eligible");
+        assert_eq!(spec.kept_row_indices.len(), 2);
+
+        // Foreign REQUIRED row must still bail.
+        let lf_req = build_lockfile(false, Some(&canonical_sha512));
+        let rows_req: Vec<&lpm_lockfile::LockedPackage> = lf_req.packages.iter().collect();
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lf_req, &rows_req, &make_input(false)).is_none(),
+            "foreign-platform required row must bail"
+        );
+
+        // Foreign optional row missing integrity must still bail.
+        let lf_no_int = build_lockfile(true, None);
+        let rows_no_int: Vec<&lpm_lockfile::LockedPackage> = lf_no_int.packages.iter().collect();
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lf_no_int, &rows_no_int, &make_input(false))
+                .is_none(),
+            "foreign optional row without integrity must bail"
+        );
+
+        // Unsigned weak sha1 foreign optional row with verify_registry_signatures=true must bail.
+        let lf_weak = build_lockfile(true, Some(&weak_sha1));
+        let rows_weak: Vec<&lpm_lockfile::LockedPackage> = lf_weak.packages.iter().collect();
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lf_weak, &rows_weak, &make_input(true)).is_none(),
+            "unsigned weak foreign optional row must bail when signature verification is enabled"
+        );
+    }
+
+    #[test]
+    fn kept_peer_lookup_excludes_platform_pruned_optional_packages() {
+        let mut foreign_fsevents = make_pkg("fsevents", "2.3.3", "fsevents", &[], true);
+        foreign_fsevents.optional = true;
+        foreign_fsevents.platform = Some(lpm_resolver::PlatformMeta {
+            os: vec!["nonexistent-os".to_string()],
+            cpu: Vec::new(),
+            libc: Vec::new(),
+        });
+        let consumer = make_pkg("watcher", "1.0.0", "watcher", &[], true);
+        let packages = [consumer.clone(), foreign_fsevents];
+        let lookup = KeptPeerLookup::from_packages(&packages);
+        assert!(
+            !lookup.versions_by_name.contains_key("fsevents"),
+            "platform-pruned optional package must be excluded from KeptPeerLookup"
+        );
+        let summary = parse_kept_manifest_summary_bytes(
+            br#"{"name":"watcher","peerDependencies":{"fsevents":"^2.3.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !kept_package_peers_are_clean(&consumer, &summary, &HashSet::new(), &lookup),
+            "foreign optional package must not satisfy a host required peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_optional_row_missing_from_store_succeeds_on_v15_lockfile() {
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let mut foreign = make_pkg(
+            "@esbuild/freebsd-arm64",
+            "0.25.0",
+            "esbuild->@esbuild/freebsd-arm64",
+            &[],
+            false,
+        );
+        foreign.optional = true;
+        foreign.integrity = Some("sha512-foreign-missing-from-store-unique-key".to_string());
+        foreign.platform = Some(lpm_resolver::PlatformMeta {
+            os: vec!["freebsd".to_string()],
+            cpu: vec!["arm64".to_string()],
+            libc: Vec::new(),
+        });
+        let foreign_id = foreign.instance_id.unwrap();
+        let mut host_root = make_pkg(
+            "esbuild",
+            "0.25.0",
+            "esbuild",
+            &[("@esbuild/freebsd-arm64", foreign_id)],
+            true,
+        );
+        host_root.integrity = Some("sha512-host-esbuild-unique-key".to_string());
+
+        // Seed only the host root's summary in the in-memory cache; the foreign
+        // optional package is absent from memory, disk, packument cache, and store_v2.
+        let host_route = route_table.route_for_package("esbuild");
+        let host_key = registry_summary_cache_key(
+            &client,
+            &host_route,
+            "esbuild",
+            "0.25.0",
+            "sha512-host-esbuild-unique-key",
+        );
+        kept_manifest_summary_cache()
+            .write()
+            .unwrap()
+            .insert(host_key, empty_manifest_summary());
+
+        let summaries = kept_package_summaries_for_incremental(
+            &[host_root, foreign],
+            lpm_lockfile::LOCKFILE_VERSION,
+            &HashSet::new(),
+            None,
+            &client,
+            &route_table,
+        )
+        .await;
+        assert!(
+            summaries.is_some(),
+            "v15+ peerless foreign optional row missing from store must not bail incremental add"
+        );
+    }
+
+    #[test]
+    fn unchanged_workspace_member_deps_remain_eligible_while_changed_member_deps_bail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile_path = tmp.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let client = Arc::new(RegistryClient::new());
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let gate_stats = GateStats::default();
+        let overrides = OverrideSet::empty();
+        let resolver_policy = lpm_resolver::ResolverPolicy::default();
+        let empty_set = HashSet::new();
+        let pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let empty_source_deps = HashMap::new();
+        let empty_own_peers = HashMap::new();
+        let pkg = lpm_workspace::PackageJson {
+            name: Some("root".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+
+        let npm_source = format!("registry+{}", client.npm_registry_url());
+        let sha512 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"pinned",
+        )
+        .to_string();
+        let mut lf = lpm_lockfile::Lockfile::new();
+        let pinned_id = PackageInstanceId::derive("pinned", "1.0.0", &npm_source, "pinned");
+        lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "pinned".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(npm_source.clone()),
+            integrity: Some(sha512),
+            instance_id: Some(pinned_id),
+            ..Default::default()
+        });
+        lf.root_resolutions.insert(
+            "pinned".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(pinned_id),
+                package: "pinned".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(npm_source),
+            },
+        );
+        lf.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                auto_install_peers: Some(true),
+                dependencies: std::collections::BTreeMap::from([
+                    ("@acme/ui".to_string(), "workspace:*".to_string()),
+                    ("pinned".to_string(), "1.0.0".to_string()),
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let member_dir = tmp.path().join("packages/ui");
+        let member_link = WorkspaceMemberLink {
+            name: "@acme/ui".to_string(),
+            link_name: "@acme/ui".to_string(),
+            version: "1.0.0".to_string(),
+            package_dir: member_dir.clone(),
+            source_dir: member_dir,
+            optional: false,
+        };
+        let member_links = [member_link];
+        let unchanged_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("@acme/ui".to_string(), "workspace:*".to_string()),
+                ("pinned".to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained = HashMap::from([
+            ("pinned".to_string(), "1.0.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let rows: Vec<&lpm_lockfile::LockedPackage> = lf.packages.iter().collect();
+        let input_unchanged = IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &unchanged_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &constrained,
+            optional_registry_roots: &empty_set,
+            own_required_registry_peers: &empty_own_peers,
+            pkg: &pkg,
+            arc_client: &client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &overrides,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: false,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &resolver_policy,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &pre_resolve,
+            non_registry_source_deps: &empty_source_deps,
+            promoted_workspace_registry_roots: &empty_set,
+            workspace_member_deps: &member_links,
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lf, &rows, &input_unchanged).is_some(),
+            "unchanged workspace member deps must remain eligible for workspace root incremental add"
+        );
+
+        let changed_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("@acme/ui".to_string(), "workspace:^1.0.0".to_string()),
+                ("pinned".to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let input_changed = IncrementalResolutionInput {
+            current_importer_snapshot: &changed_snapshot,
+            ..input_unchanged
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lf, &rows, &input_changed).is_none(),
+            "changed workspace member dep spec must bail out of incremental add"
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_add_with_foreign_platform_optionals_produces_byte_identical_lockfile_to_full_resolve()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let make_sri = |tag: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                tag,
+            )
+            .to_string()
+        };
+
+        let packages_json = [
+            (
+                "esbuild",
+                serde_json::json!({
+                    "name": "esbuild",
+                    "dist-tags": { "latest": "0.25.0" },
+                    "versions": {
+                        "0.25.0": {
+                            "name": "esbuild",
+                            "version": "0.25.0",
+                            "optionalDependencies": {
+                                "fsevents": "2.3.3",
+                                "@esbuild/darwin-arm64": "0.25.0",
+                                "@esbuild/linux-x64": "0.25.0",
+                                "@esbuild/freebsd-arm64": "0.25.0"
+                            },
+                            "dist": {
+                                "tarball": format!("{uri}/esbuild/-/esbuild-0.25.0.tgz"),
+                                "integrity": make_sri(b"esbuild-0.25.0")
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "fsevents",
+                serde_json::json!({
+                    "name": "fsevents",
+                    "dist-tags": { "latest": "2.3.3" },
+                    "versions": {
+                        "2.3.3": {
+                            "name": "fsevents",
+                            "version": "2.3.3",
+                            "os": ["darwin"],
+                            "dist": {
+                                "tarball": format!("{uri}/fsevents/-/fsevents-2.3.3.tgz"),
+                                "integrity": make_sri(b"fsevents-2.3.3")
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "@esbuild/darwin-arm64",
+                serde_json::json!({
+                    "name": "@esbuild/darwin-arm64",
+                    "dist-tags": { "latest": "0.25.0" },
+                    "versions": {
+                        "0.25.0": {
+                            "name": "@esbuild/darwin-arm64",
+                            "version": "0.25.0",
+                            "os": ["darwin"],
+                            "cpu": ["arm64"],
+                            "dist": {
+                                "tarball": format!("{uri}/@esbuild/darwin-arm64/-/darwin-arm64-0.25.0.tgz"),
+                                "integrity": make_sri(b"esbuild-darwin-arm64-0.25.0")
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "@esbuild/linux-x64",
+                serde_json::json!({
+                    "name": "@esbuild/linux-x64",
+                    "dist-tags": { "latest": "0.25.0" },
+                    "versions": {
+                        "0.25.0": {
+                            "name": "@esbuild/linux-x64",
+                            "version": "0.25.0",
+                            "os": ["linux"],
+                            "cpu": ["x64"],
+                            "dist": {
+                                "tarball": format!("{uri}/@esbuild/linux-x64/-/linux-x64-0.25.0.tgz"),
+                                "integrity": make_sri(b"esbuild-linux-x64-0.25.0")
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "@esbuild/freebsd-arm64",
+                serde_json::json!({
+                    "name": "@esbuild/freebsd-arm64",
+                    "dist-tags": { "latest": "0.25.0" },
+                    "versions": {
+                        "0.25.0": {
+                            "name": "@esbuild/freebsd-arm64",
+                            "version": "0.25.0",
+                            "os": ["freebsd"],
+                            "cpu": ["arm64"],
+                            "dist": {
+                                "tarball": format!("{uri}/@esbuild/freebsd-arm64/-/freebsd-arm64-0.25.0.tgz"),
+                                "integrity": make_sri(b"esbuild-freebsd-arm64-0.25.0")
+                            }
+                        }
+                    }
+                }),
+            ),
+            (
+                "added-pkg",
+                serde_json::json!({
+                    "name": "added-pkg",
+                    "dist-tags": { "latest": "1.0.0" },
+                    "versions": {
+                        "1.0.0": {
+                            "name": "added-pkg",
+                            "version": "1.0.0",
+                            "dist": {
+                                "tarball": format!("{uri}/added-pkg/-/added-pkg-1.0.0.tgz"),
+                                "integrity": make_sri(b"added-pkg-1.0.0")
+                            }
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        for (pkg_name, body) in &packages_json {
+            let encoded_path = format!("/{}", pkg_name.replace('/', "%2f"));
+            let raw_path = format!("/{pkg_name}");
+            Mock::given(method("GET"))
+                .and(path(encoded_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            if pkg_name.contains('/') {
+                Mock::given(method("GET"))
+                    .and(path(raw_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(uri.clone())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let resolver_policy = lpm_resolver::ResolverPolicy::default();
+        let project_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = project_dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+
+        let build_test_lockfile =
+            |packages: &[InstallPackage],
+             deps_map: &HashMap<String, String>,
+             snapshot: &lpm_lockfile::ImporterSnapshot| {
+                let empty_removed = std::collections::BTreeMap::new();
+                let empty_linked = HashMap::new();
+                let empty_patches = lpm_lockfile::LockfilePatches::default();
+                let empty_prov = std::collections::BTreeMap::new();
+                let empty_urls = HashMap::new();
+                let empty_pins = HashMap::new();
+                let empty_repaired = HashMap::new();
+                crate::install::lockfile::build_fresh_resolved_lockfile(
+                    &crate::install::lockfile::OnlineLockfileWritePhaseInput {
+                        project_dir: project_dir.path(),
+                        lockfile_path: &lockfile_path,
+                        used_lockfile: false,
+                        resolved_with: "greedy-fusion",
+                        auto_isolated_peer_conflicts: false,
+                        packages_for_lockfile: packages,
+                        deps: deps_map,
+                        ambient_peer_installs_for_lockfile: &[],
+                        removed_peers_for_lockfile: &empty_removed,
+                        catalog_resolutions: &[],
+                        dependency_catalog_resolution_count: 0,
+                        linked_member_versions: &empty_linked,
+                        override_catalog_resolutions: &[],
+                        applied_overrides: &[],
+                        current_lockfile_patches: &empty_patches,
+                        current_importer_snapshot: snapshot,
+                        verified_provenance: &empty_prov,
+                        frozen_lockfile_active: false,
+                        fast_path_lockfile: None,
+                        fresh_urls: &empty_urls,
+                        proven_pins: &empty_pins,
+                        repaired_integrities: &empty_repaired,
+                        unrecordable_tarball_hints: 0,
+                        obsolete_binary_lockfile: false,
+                        skip_write_when_unchanged: false,
+                        json_output: true,
+                    },
+                )
+                .unwrap()
+            };
+
+        // 1. Initial full resolve of `esbuild@0.25.0` (with cross-platform optionals).
+        let initial_deps = HashMap::from([("esbuild".to_string(), "0.25.0".to_string())]);
+        let initial_res = lpm_resolver::resolve_greedy_fused_attempt_roots(
+            Arc::clone(&client),
+            lpm_resolver::RootDependencies::required(initial_deps.clone()),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            resolver_policy.clone(),
+            None,
+            None,
+        )
+        .await
+        .expect("initial resolve");
+        let initial_pkgs = resolved_to_install_packages(
+            &initial_res.packages,
+            &initial_deps,
+            &initial_res.root_aliases,
+            &initial_res.root_resolutions,
+            &initial_res.ambient_peer_installs,
+            &initial_res.cache,
+            RegistrySourceContext::new(&route_table, client.as_ref()),
+        )
+        .unwrap();
+        let initial_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([(
+                "esbuild".to_string(),
+                "0.25.0".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let initial_lockfile = build_test_lockfile(&initial_pkgs, &initial_deps, &initial_snapshot);
+        initial_lockfile.write_to_file(&lockfile_path).unwrap();
+
+        // 2. Add `added-pkg@1.0.0` via incremental resolution (with NO store_v2 so
+        //    foreign optional rows cannot exist in store).
+        let updated_deps = HashMap::from([
+            ("esbuild".to_string(), "0.25.0".to_string()),
+            ("added-pkg".to_string(), "1.0.0".to_string()),
+        ]);
+        let updated_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("added-pkg".to_string(), "1.0.0".to_string()),
+                ("esbuild".to_string(), "0.25.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let gate_stats = GateStats::default();
+        let overrides = OverrideSet::empty();
+        let empty_set = HashSet::new();
+        let empty_own_peers = HashMap::new();
+        let pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let empty_source_deps = HashMap::new();
+        let pkg = lpm_workspace::PackageJson {
+            name: Some("differential-consumer".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+
+        let attempt = try_incremental_resolution(IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &updated_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &updated_deps,
+            optional_registry_roots: &empty_set,
+            own_required_registry_peers: &empty_own_peers,
+            pkg: &pkg,
+            arc_client: &client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &overrides,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: false,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &resolver_policy,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &pre_resolve,
+            non_registry_source_deps: &empty_source_deps,
+            promoted_workspace_registry_roots: &empty_set,
+            workspace_member_deps: &[],
+        })
+        .await
+        .expect("incremental resolution must not error");
+
+        let IncrementalResolutionAttempt::Hit(inc_outcome) = attempt else {
+            panic!("expected incremental add hit with cross-platform optional deps");
+        };
+        let inc_lockfile =
+            build_test_lockfile(&inc_outcome.packages, &updated_deps, &updated_snapshot);
+
+        // 3. Full resolve of the same updated dependencies for byte-level differential check.
+        let full_res = lpm_resolver::resolve_greedy_fused_attempt_roots(
+            Arc::clone(&client),
+            lpm_resolver::RootDependencies::required(updated_deps.clone()),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            resolver_policy,
+            None,
+            None,
+        )
+        .await
+        .expect("full resolve");
+        let full_pkgs = resolved_to_install_packages(
+            &full_res.packages,
+            &updated_deps,
+            &full_res.root_aliases,
+            &full_res.root_resolutions,
+            &full_res.ambient_peer_installs,
+            &full_res.cache,
+            RegistrySourceContext::new(&route_table, client.as_ref()),
+        )
+        .unwrap();
+        let full_lockfile = build_test_lockfile(&full_pkgs, &updated_deps, &updated_snapshot);
+
+        let inc_toml = inc_lockfile.to_toml().unwrap();
+        let full_toml = full_lockfile.to_toml().unwrap();
+        assert_eq!(
+            inc_toml, full_toml,
+            "incremental add with foreign-platform optional deps must produce a byte-identical lpm.lock to full resolve"
+        );
+        for expected in [
+            "fsevents",
+            "@esbuild/darwin-arm64",
+            "@esbuild/linux-x64",
+            "@esbuild/freebsd-arm64",
+            "added-pkg",
+        ] {
+            assert!(
+                inc_toml.contains(expected),
+                "lockfile must preserve {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_add_preserves_locked_shared_transitive_version_when_newer_patch_exists() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let make_sri = |seed: &[u8]| {
+            lpm_common::integrity::Integrity::from_bytes(
+                lpm_common::integrity::HashAlgorithm::Sha512,
+                seed,
+            )
+            .to_string()
+        };
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+
+        let shared_initial = serde_json::json!({
+            "name": "shared",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "shared",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{uri}/shared/-/shared-1.0.0.tgz"),
+                        "integrity": make_sri(b"shared-1.0.0")
+                    }
+                }
+            }
+        });
+        let existing_doc = serde_json::json!({
+            "name": "existing",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "existing",
+                    "version": "1.0.0",
+                    "dependencies": { "shared": "^1.0.0" },
+                    "dist": {
+                        "tarball": format!("{uri}/existing/-/existing-1.0.0.tgz"),
+                        "integrity": make_sri(b"existing-1.0.0")
+                    }
+                }
+            }
+        });
+        let newpkg_doc = serde_json::json!({
+            "name": "newpkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "newpkg",
+                    "version": "1.0.0",
+                    "dependencies": { "shared": "^1.0.0" },
+                    "dist": {
+                        "tarball": format!("{uri}/newpkg/-/newpkg-1.0.0.tgz"),
+                        "integrity": make_sri(b"newpkg-1.0.0")
+                    }
+                }
+            }
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&shared_initial))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/existing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&existing_doc))
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(uri.clone())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let lockfile_path = project_dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+
+        // 1. Initial lockfile locks `existing@1.0.0` -> `shared@1.0.0`.
+        let initial_deps = HashMap::from([("existing".to_string(), "^1.0.0".to_string())]);
+        let initial_res = lpm_resolver::resolve_greedy_fused_attempt_roots(
+            Arc::clone(&client),
+            lpm_resolver::RootDependencies::required(initial_deps.clone()),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            lpm_resolver::ResolverPolicy::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("initial resolve");
+        let initial_pkgs = resolved_to_install_packages(
+            &initial_res.packages,
+            &initial_deps,
+            &initial_res.root_aliases,
+            &initial_res.root_resolutions,
+            &initial_res.ambient_peer_installs,
+            &initial_res.cache,
+            RegistrySourceContext::new(&route_table, client.as_ref()),
+        )
+        .unwrap();
+        let initial_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([(
+                "existing".to_string(),
+                "^1.0.0".to_string(),
+            )]),
+            ..Default::default()
+        };
+        let empty_removed = std::collections::BTreeMap::new();
+        let empty_linked = HashMap::new();
+        let empty_patches = lpm_lockfile::LockfilePatches::default();
+        let empty_prov = std::collections::BTreeMap::new();
+        let empty_urls = HashMap::new();
+        let empty_pins = HashMap::new();
+        let empty_repaired = HashMap::new();
+        let initial_lockfile = crate::install::lockfile::build_fresh_resolved_lockfile(
+            &crate::install::lockfile::OnlineLockfileWritePhaseInput {
+                project_dir: project_dir.path(),
+                lockfile_path: &lockfile_path,
+                used_lockfile: false,
+                resolved_with: "greedy-fusion",
+                auto_isolated_peer_conflicts: false,
+                packages_for_lockfile: &initial_pkgs,
+                deps: &initial_deps,
+                ambient_peer_installs_for_lockfile: &[],
+                removed_peers_for_lockfile: &empty_removed,
+                catalog_resolutions: &[],
+                dependency_catalog_resolution_count: 0,
+                linked_member_versions: &empty_linked,
+                override_catalog_resolutions: &[],
+                applied_overrides: &[],
+                current_lockfile_patches: &empty_patches,
+                current_importer_snapshot: &initial_snapshot,
+                verified_provenance: &empty_prov,
+                frozen_lockfile_active: false,
+                fast_path_lockfile: None,
+                fresh_urls: &empty_urls,
+                proven_pins: &empty_pins,
+                repaired_integrities: &empty_repaired,
+                unrecordable_tarball_hints: 0,
+                obsolete_binary_lockfile: false,
+                skip_write_when_unchanged: false,
+                json_output: true,
+            },
+        )
+        .unwrap();
+        initial_lockfile.write_to_file(&lockfile_path).unwrap();
+
+        // 2. Publish `shared@1.0.5` and `newpkg@1.0.0` (which depends on `shared@^1.0.0`).
+        server.reset().await;
+        let shared_updated = serde_json::json!({
+            "name": "shared",
+            "dist-tags": { "latest": "1.0.5" },
+            "versions": {
+                "1.0.0": {
+                    "name": "shared",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{uri}/shared/-/shared-1.0.0.tgz"),
+                        "integrity": make_sri(b"shared-1.0.0")
+                    }
+                },
+                "1.0.5": {
+                    "name": "shared",
+                    "version": "1.0.5",
+                    "dist": {
+                        "tarball": format!("{uri}/shared/-/shared-1.0.5.tgz"),
+                        "integrity": make_sri(b"shared-1.0.5")
+                    }
+                }
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&shared_updated))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/existing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&existing_doc))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/newpkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&newpkg_doc))
+            .mount(&server)
+            .await;
+
+        let fresh_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(uri.clone())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        // Evict only `shared` from the metadata cache so the delta resolve MUST
+        // fetch the updated `shared` packument containing both 1.0.0 and 1.0.5,
+        // while `existing@1.0.0` remains cached from the prior install.
+        if let Ok(entries) = std::fs::read_dir(cache_dir.path()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("shared"))
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        // Clear any in-memory cache on fresh_client (it's already empty) and
+        // record `existing@1.0.0` summary as a real prior install does.
+        record_resolved_manifest_summaries(
+            fresh_client.as_ref(),
+            &route_table,
+            &initial_pkgs,
+            &initial_res.cache,
+        );
+        let locked = super::super::super::locked_versions(
+            project_dir.path(),
+            &lockfile_path,
+            &route_table,
+            &fresh_client,
+        )
+        .unwrap();
+        let excluded = HashSet::from([lpm_resolver::CanonicalKey::from_dep_name("newpkg")]);
+        let preferred = locked
+            .without_packages(&excluded)
+            .map(Arc::new)
+            .unwrap_or(locked);
+        let policy_with_locked = lpm_resolver::ResolverPolicy::default()
+            .with_preferred_versions(preferred)
+            .with_enforced_locked_versions(true);
+
+        let updated_deps = HashMap::from([
+            ("existing".to_string(), "^1.0.0".to_string()),
+            ("newpkg".to_string(), "^1.0.0".to_string()),
+        ]);
+        let updated_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("existing".to_string(), "^1.0.0".to_string()),
+                ("newpkg".to_string(), "^1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let mut pkg = lpm_workspace::PackageJson::default();
+        pkg.dependencies
+            .insert("existing".to_string(), "^1.0.0".to_string());
+        pkg.dependencies
+            .insert("newpkg".to_string(), "^1.0.0".to_string());
+        let empty_opt_roots = HashSet::new();
+        let empty_own_peers = HashMap::new();
+        let empty_non_reg = HashMap::new();
+        let empty_promoted = HashSet::new();
+        let empty_pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let gate_stats = GateStats::default();
+        let override_set = OverrideSet::empty();
+
+        let attempt = try_incremental_resolution(IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &updated_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &updated_deps,
+            optional_registry_roots: &empty_opt_roots,
+            own_required_registry_peers: &empty_own_peers,
+            pkg: &pkg,
+            arc_client: &fresh_client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &override_set,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: false,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &policy_with_locked,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &empty_pre_resolve,
+            non_registry_source_deps: &empty_non_reg,
+            promoted_workspace_registry_roots: &empty_promoted,
+            workspace_member_deps: &[],
+        })
+        .await
+        .expect("incremental resolution must not error");
+
+        let IncrementalResolutionAttempt::Hit(outcome) = attempt else {
+            panic!("adding newpkg with locked preferred versions must hit incremental resolution");
+        };
+        let shared_versions: Vec<&str> = outcome
+            .packages
+            .iter()
+            .filter(|p| p.name == "shared")
+            .map(|p| p.version.as_str())
+            .collect();
+        assert_eq!(
+            shared_versions,
+            vec!["1.0.0"],
+            "incremental add must preserve locked shared@1.0.0 instead of drifting to 1.0.5"
         );
     }
 }

@@ -15,7 +15,7 @@ struct ManagedToolRow {
     error: Option<String>,
 }
 
-/// What `lpm plugin` does.
+/// Manage the tools behind lint, fmt, bundle, and check.
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum PluginCmd {
     /// List installed managed plugins.
@@ -446,28 +446,54 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
 
         // Update specific plugin
         let previous = latest_installed_version(name)?;
-        let version = if lpm_plugin::user_facing_engine_tool_names().contains(&name) {
-            if json_output {
+        let outcome = if lpm_plugin::user_facing_engine_tool_names().contains(&name) {
+            let version = if json_output {
                 lpm_plugin::update_engine(name).await?
             } else {
                 let mut observer = render_engine_update_event;
                 lpm_plugin::update_engine_with_observer(name, &mut observer).await?
+            };
+            lpm_plugin::PluginUpdateOutcome {
+                version,
+                check_error: None,
             }
         } else if json_output {
-            lpm_plugin::update_plugin(name).await?
+            lpm_plugin::update_plugin_outcome(name).await?
         } else {
             let mut observer = render_plugin_update_event;
             lpm_plugin::update_plugin_with_observer(name, &mut observer).await?
         };
         if json_output {
-            let json = serde_json::json!({
+            let mut json = serde_json::json!({
                 "success": true,
                 "plugin": name,
-                "version": version,
+                "version": outcome.version,
             });
+            if let Some(err) = &outcome.check_error {
+                json["update_check_failed"] = serde_json::json!(true);
+                json["warning"] =
+                    serde_json::json!(format!("failed to check for {name} updates: {err}"));
+            }
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        } else if let Some(err) = &outcome.check_error {
+            install_ui::warn_untrusted(&format!("Failed to check for {name} updates: {err}"));
+            if previous.is_some() {
+                install_ui::warn_untrusted(&format!(
+                    "Kept {name} {}; update check failed",
+                    outcome.version
+                ));
+            } else {
+                install_ui::warn_untrusted(&format!(
+                    "Using cached/bundled {name} {}; update check failed",
+                    outcome.version
+                ));
+            }
         } else {
-            install_ui::done_line(format_update_message(name, previous.as_deref(), &version));
+            install_ui::done_line(format_update_message(
+                name,
+                previous.as_deref(),
+                &outcome.version,
+            ));
         }
     } else {
         // Update all managed tools that are installed.
@@ -486,7 +512,7 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
         for ((def, installed), prefetched) in installed_plugins.into_iter().zip(prefetched_versions)
         {
             let previous = installed.last().map(String::as_str);
-            let version = if json_output {
+            let outcome = if json_output {
                 lpm_plugin::update_plugin_with_prefetched_latest(def.name, prefetched).await?
             } else {
                 let mut observer = render_plugin_update_event;
@@ -498,12 +524,33 @@ async fn update(plugin_name: Option<&str>, json_output: bool) -> Result<(), LpmE
                 .await?
             };
             if !json_output {
-                install_ui::done_line(format_update_message(def.name, previous, &version));
+                if let Some(err) = &outcome.check_error {
+                    install_ui::warn_untrusted(&format!(
+                        "Failed to check for {} updates: {err}",
+                        def.name
+                    ));
+                    install_ui::warn_untrusted(&format!(
+                        "Kept {} {}; update check failed",
+                        def.name, outcome.version
+                    ));
+                } else {
+                    install_ui::done_line(format_update_message(
+                        def.name,
+                        previous,
+                        &outcome.version,
+                    ));
+                }
             }
-            updated.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "plugin": def.name,
-                "version": version,
-            }));
+                "version": outcome.version,
+            });
+            if let Some(err) = &outcome.check_error {
+                row["update_check_failed"] = serde_json::json!(true);
+                row["warning"] =
+                    serde_json::json!(format!("failed to check for {} updates: {err}", def.name));
+            }
+            updated.push(row);
         }
 
         let mut engine_errors: Vec<(String, String)> = Vec::new();
@@ -669,6 +716,23 @@ mod tests {
                 && message.contains("\x1b[2m→\x1b[22m")
                 && message.contains("\x1b[33m1.58.0\x1b[39m"),
             "update message must color both versions yellow and dim the arrow, got: {message:?}"
+        );
+    }
+
+    #[test]
+    fn plugin_help_uses_command_description_instead_of_internal_comment() {
+        use clap::CommandFactory as _;
+        let cli = crate::cli::args::Cli::command();
+        let plugin_cmd = cli
+            .find_subcommand("plugin")
+            .expect("plugin subcommand must exist");
+        let about = plugin_cmd
+            .get_about()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            !about.contains("What `lpm plugin` does"),
+            "internal doc comment must not leak into plugin help: {about}"
         );
     }
 }

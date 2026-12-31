@@ -83,7 +83,7 @@ fn doctor_warns_when_lpm_json_still_carries_env_sync_state() {
 }
 
 #[test]
-fn doctor_continues_to_warn_for_unknown_top_level_lpm_json_fields() {
+fn doctor_fails_for_unknown_top_level_lpm_json_fields() {
     let project = TempProject::empty(r#"{"name":"doctor-config","version":"1.0.0"}"#);
     project.write_file("lpm.json", r#"{"notAnLpmField": {}}"#);
 
@@ -97,10 +97,10 @@ fn doctor_continues_to_warn_for_unknown_top_level_lpm_json_fields() {
         ),
         (
             Some("lpm_json_schema_warnings"),
-            Some("warn"),
+            Some("fail"),
             Some("unknown field \"notAnLpmField\"")
         ),
-        "doctor must preserve its warning contract for unknown fields: {config_check}"
+        "doctor must fail for unknown lpm.json fields: {config_check}"
     );
 }
 

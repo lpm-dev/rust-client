@@ -22,7 +22,7 @@ pub const MAX_DEV_SERVICES: usize = 256;
 pub const MAX_READY_TIMEOUT_SECS: u64 = 60 * 60;
 
 /// Configuration from `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LpmJsonConfig {
     /// Optional JSON Schema URI used by editors.
@@ -122,6 +122,9 @@ pub struct LpmJsonConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub task_fields_set: HashMap<String, TaskConfigFieldsSet>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub remote_cache_fields_set: RemoteCacheFieldsSet,
     #[serde(skip)]
     #[schemars(skip)]
     pub inherited_from_workspace_root: Option<std::path::PathBuf>,
@@ -262,6 +265,8 @@ impl WorkspaceEnvContractMeta {
 #[derive(Debug, Clone)]
 pub enum LpmJsonContractError {
     Read(String),
+    UnknownKey(Box<lpm_common::error::UnknownConfigKeyError>),
+    InvalidCacheEnv(Box<lpm_common::error::InvalidCacheEnvError>),
     Contract(String),
 }
 
@@ -269,6 +274,19 @@ impl std::fmt::Display for LpmJsonContractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(msg) | Self::Contract(msg) => f.write_str(msg),
+            Self::UnknownKey(err) => match &err.did_you_mean {
+                Some(suggestion) => write!(
+                    f,
+                    "unknown key `{}` at `{}` in {} (did you mean `{suggestion}`?)",
+                    err.key, err.path, err.file
+                ),
+                None => write!(
+                    f,
+                    "unknown key `{}` at `{}` in {}",
+                    err.key, err.path, err.file
+                ),
+            },
+            Self::InvalidCacheEnv(err) => f.write_str(&err.message),
         }
     }
 }
@@ -277,8 +295,17 @@ impl std::error::Error for LpmJsonContractError {}
 
 impl LpmJsonContractError {
     pub fn into_lpm_error(self) -> lpm_common::LpmError {
+        self.into_lpm_error_with_read_fallback(lpm_common::LpmError::Task)
+    }
+
+    pub fn into_lpm_error_with_read_fallback(
+        self,
+        fallback: impl FnOnce(String) -> lpm_common::LpmError,
+    ) -> lpm_common::LpmError {
         match self {
-            Self::Read(msg) => lpm_common::LpmError::Task(msg),
+            Self::Read(msg) => fallback(msg),
+            Self::UnknownKey(err) => lpm_common::LpmError::UnknownConfigKey(err),
+            Self::InvalidCacheEnv(err) => lpm_common::LpmError::InvalidCacheEnv(err),
             Self::Contract(msg) => lpm_common::LpmError::EnvValidation(msg),
         }
     }
@@ -1497,7 +1524,7 @@ pub fn clear_workspace_env_contract_cache() {
 
 /// Schema version shared between `.lpm/workspace-sync-noop.json` writers and
 /// the read-only verified member index loader.
-pub const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 11;
+pub const WORKSPACE_SYNC_NOOP_SCHEMA: u32 = 19;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 struct SyncNoopFileStampProjection {
@@ -2390,7 +2417,32 @@ pub fn read_lpm_json_with_workspace_env_contract_typed(
     }
     let epoch_before = current_workspace_env_contract_cache_epoch();
     let result = (|| -> Result<Option<LpmJsonConfig>, LpmJsonContractError> {
-        let local = read_lpm_json(project_dir).map_err(LpmJsonContractError::Read)?;
+        let local = read_lpm_json_detailed(project_dir).map_err(|err| match err {
+            ConfigReadError::UnknownKey {
+                path,
+                key,
+                did_you_mean,
+            } => LpmJsonContractError::UnknownKey(Box::new(
+                lpm_common::error::UnknownConfigKeyError {
+                    file: "lpm.json".to_string(),
+                    path,
+                    key,
+                    did_you_mean,
+                },
+            )),
+            ConfigReadError::InvalidCacheEnv {
+                path,
+                pattern,
+                message,
+            } => LpmJsonContractError::InvalidCacheEnv(Box::new(
+                lpm_common::error::InvalidCacheEnvError {
+                    path,
+                    pattern,
+                    message,
+                },
+            )),
+            other => LpmJsonContractError::Read(other.to_string()),
+        })?;
         apply_workspace_env_contract(project_dir, local, None)
             .map_err(LpmJsonContractError::Contract)
     })();
@@ -2529,13 +2581,60 @@ pub fn resolve_effective_schema_definition(
 }
 
 /// Configuration for `lpm check`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct CheckConfig {
     /// Default type-check engine (`"tsc"` or `"tsgo"`). Overridden by `--engine`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<CheckEngineConfig>,
+}
+
+impl<'de> Deserialize<'de> for CheckConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["engine"];
+
+        struct CheckVisitor;
+
+        impl<'de> Visitor<'de> for CheckVisitor {
+            type Value = CheckConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a check configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = CheckConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "engine" => config.engine = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(CheckVisitor)
+    }
 }
 
 /// Type-check engine selectable in `lpm.json > check.engine`.
@@ -2767,8 +2866,187 @@ pub struct VaultSyncAuthorityCheckpoints {
     pub organizations: HashMap<String, VaultSyncRegistryCheckpoints>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteCacheFieldsSet {
+    pub enabled: bool,
+    pub provider: bool,
+    pub env_include: bool,
+    pub env_allow_secrets: bool,
+}
+
+#[derive(Default)]
+struct RemoteCacheEnvPatch {
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    allow_secrets: Option<bool>,
+}
+
+impl RemoteCacheEnvPatch {
+    fn into_config(self) -> (RemoteCacheEnvConfig, bool, bool) {
+        let include_set = self.include.is_some();
+        let allow_secrets_set = self.allow_secrets.is_some();
+        (
+            RemoteCacheEnvConfig {
+                include: self.include.unwrap_or_default(),
+                exclude: self.exclude.unwrap_or_default(),
+                allow_secrets: self.allow_secrets.unwrap_or(false),
+                root_policy: None,
+            },
+            include_set,
+            allow_secrets_set,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteCacheEnvPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["include", "exclude", "allowSecrets"];
+
+        struct EnvVisitor;
+
+        impl<'de> Visitor<'de> for EnvVisitor {
+            type Value = RemoteCacheEnvPatch;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a remoteCache.env configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut patch = RemoteCacheEnvPatch::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "include" => patch.include = Some(access.next_value()?),
+                        "exclude" => patch.exclude = Some(access.next_value()?),
+                        "allowSecrets" => patch.allow_secrets = Some(access.next_value()?),
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(patch)
+            }
+        }
+
+        deserializer.deserialize_map(EnvVisitor)
+    }
+}
+
+#[derive(Default)]
+struct RemoteCachePatch {
+    enabled: Option<bool>,
+    provider: Option<RemoteCacheProvider>,
+    team: Option<String>,
+    url: Option<String>,
+    max_artifact_mib: Option<u64>,
+    signature: bool,
+    read_only: bool,
+    env: RemoteCacheEnvPatch,
+}
+
+impl<'de> Deserialize<'de> for RemoteCachePatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &[
+            "enabled",
+            "provider",
+            "team",
+            "url",
+            "maxArtifactMib",
+            "signature",
+            "readOnly",
+            "env",
+        ];
+
+        struct RemoteCacheVisitor;
+
+        impl<'de> Visitor<'de> for RemoteCacheVisitor {
+            type Value = RemoteCachePatch;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a remoteCache configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut patch = RemoteCachePatch::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "enabled" => patch.enabled = Some(access.next_value()?),
+                        "provider" => patch.provider = Some(access.next_value()?),
+                        "team" => patch.team = access.next_value()?,
+                        "url" => patch.url = access.next_value()?,
+                        "maxArtifactMib" => patch.max_artifact_mib = access.next_value()?,
+                        "signature" => patch.signature = access.next_value()?,
+                        "readOnly" => patch.read_only = access.next_value()?,
+                        "env" => patch.env = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(patch)
+            }
+        }
+
+        deserializer.deserialize_map(RemoteCacheVisitor)
+    }
+}
+
+impl RemoteCachePatch {
+    fn into_config(self) -> (RemoteCacheConfig, RemoteCacheFieldsSet) {
+        let (env, env_include, env_allow_secrets) = self.env.into_config();
+        let fields_set = RemoteCacheFieldsSet {
+            enabled: self.enabled.is_some(),
+            provider: self.provider.is_some(),
+            env_include,
+            env_allow_secrets,
+        };
+        let config = RemoteCacheConfig {
+            enabled: self.enabled.unwrap_or(false),
+            provider: self.provider.unwrap_or_default(),
+            team: self.team,
+            url: self.url,
+            max_artifact_mib: self.max_artifact_mib,
+            signature: self.signature,
+            read_only: self.read_only,
+            env,
+        };
+        (config, fields_set)
+    }
+}
+
 /// Hosted cache configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteCacheConfig {
@@ -2812,6 +3090,15 @@ pub struct RemoteCacheConfig {
     pub env: RemoteCacheEnvConfig,
 }
 
+impl<'de> Deserialize<'de> for RemoteCacheConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        RemoteCachePatch::deserialize(deserializer).map(|patch| patch.into_config().0)
+    }
+}
+
 /// The service that holds a project's remote task cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -2838,7 +3125,7 @@ impl RemoteCacheProvider {
 }
 
 /// Env safety controls for hosted task cache uploads.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteCacheEnvConfig {
@@ -2853,10 +3140,26 @@ pub struct RemoteCacheEnvConfig {
     /// Permit secret-looking variable names after explicit project opt-in.
     #[serde(default, rename = "allowSecrets")]
     pub allow_secrets: bool,
+
+    /// Workspace-root env policy enforced alongside this member's policy so
+    /// member `include` rules cannot unblock secret-looking or declared-secret
+    /// variables that the workspace root blocks.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub root_policy: Option<Box<RemoteCacheEnvConfig>>,
+}
+
+impl<'de> Deserialize<'de> for RemoteCacheEnvConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        RemoteCacheEnvPatch::deserialize(deserializer).map(|patch| patch.into_config().0)
+    }
 }
 
 /// `cert` configuration block in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct CertBlock {
@@ -2873,8 +3176,56 @@ pub struct CertBlock {
     pub allow_public_dns: bool,
 }
 
+impl<'de> Deserialize<'de> for CertBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["extraPermittedDns", "allowPublicDns"];
+
+        struct CertVisitor;
+
+        impl<'de> Visitor<'de> for CertVisitor {
+            type Value = CertBlock;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a cert configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = CertBlock::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "extraPermittedDns" => config.extra_permitted_dns = access.next_value()?,
+                        "allowPublicDns" => config.allow_public_dns = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(CertVisitor)
+    }
+}
+
 /// Tunnel configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TunnelConfig {
     /// Full tunnel domain (e.g., "acme-api.lpm.llc"). Setting it enables the
@@ -2885,8 +3236,55 @@ pub struct TunnelConfig {
     pub domain: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for TunnelConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["domain"];
+
+        struct TunnelVisitor;
+
+        impl<'de> Visitor<'de> for TunnelVisitor {
+            type Value = TunnelConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tunnel configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = TunnelConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "domain" => config.domain = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(TunnelVisitor)
+    }
+}
+
 /// Dev reverse-proxy configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct ProxyConfig {
@@ -2903,11 +3301,60 @@ pub struct ProxyConfig {
     pub http_redirect: Option<bool>,
 }
 
+impl<'de> Deserialize<'de> for ProxyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["host", "port", "httpRedirect"];
+
+        struct ProxyVisitor;
+
+        impl<'de> Visitor<'de> for ProxyVisitor {
+            type Value = ProxyConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a proxy configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = ProxyConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "host" => config.host = access.next_value()?,
+                        "port" => config.port = access.next_value()?,
+                        "httpRedirect" => config.http_redirect = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(ProxyVisitor)
+    }
+}
+
 /// Publish configuration in `lpm.json`.
 ///
 /// Controls which registries `lpm publish` targets and per-registry settings.
 /// CLI flags (`--npm`, `--lpm`) override these values.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PublishConfig {
     /// Target registries. e.g., `["lpm", "npm"]`.
@@ -2932,6 +3379,57 @@ pub struct PublishConfig {
     pub gitlab: Option<GitlabPublishConfig>,
 }
 
+impl<'de> Deserialize<'de> for PublishConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["registries", "lpm", "npm", "github", "gitlab"];
+
+        struct PublishVisitor;
+
+        impl<'de> Visitor<'de> for PublishVisitor {
+            type Value = PublishConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a publish configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = PublishConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "registries" => config.registries = access.next_value()?,
+                        "lpm" => config.lpm = access.next_value()?,
+                        "npm" => config.npm = access.next_value()?,
+                        "github" => config.github = access.next_value()?,
+                        "gitlab" => config.gitlab = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(PublishVisitor)
+    }
+}
+
 fn default_publish_registries() -> Vec<String> {
     vec!["lpm".to_string()]
 }
@@ -2949,7 +3447,7 @@ impl Default for PublishConfig {
 }
 
 /// LPM registry publish configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LpmPublishConfig {
     /// Override package name for LPM (must be `@lpm.dev/owner.pkg` format).
@@ -2957,8 +3455,55 @@ pub struct LpmPublishConfig {
     pub name: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for LpmPublishConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["name"];
+
+        struct LpmPublishVisitor;
+
+        impl<'de> Visitor<'de> for LpmPublishVisitor {
+            type Value = LpmPublishConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an lpm publish configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = LpmPublishConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "name" => config.name = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(LpmPublishVisitor)
+    }
+}
+
 /// npm-specific publish configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct NpmPublishConfig {
@@ -2993,6 +3538,57 @@ pub struct NpmPublishConfig {
     pub from_publish_config: PublishConfigFields,
 }
 
+impl<'de> Deserialize<'de> for NpmPublishConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["name", "access", "tag", "registry", "otpRequired"];
+
+        struct NpmPublishVisitor;
+
+        impl<'de> Visitor<'de> for NpmPublishVisitor {
+            type Value = NpmPublishConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an npm publish configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = NpmPublishConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "name" => config.name = access.next_value()?,
+                        "access" => config.access = access.next_value()?,
+                        "tag" => config.tag = access.next_value()?,
+                        "registry" => config.registry = access.next_value()?,
+                        "otpRequired" => config.otp_required = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(NpmPublishVisitor)
+    }
+}
+
 /// The npm publish settings `package.json > publishConfig` supplied, for
 /// errors that name where a value is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3013,7 +3609,7 @@ pub enum PublishConfigRegistry {
 }
 
 /// GitHub Packages publish configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct GithubPublishConfig {
@@ -3026,8 +3622,56 @@ pub struct GithubPublishConfig {
     pub access: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for GithubPublishConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["name", "access"];
+
+        struct GithubPublishVisitor;
+
+        impl<'de> Visitor<'de> for GithubPublishVisitor {
+            type Value = GithubPublishConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a github publish configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = GithubPublishConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "name" => config.name = access.next_value()?,
+                        "access" => config.access = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(GithubPublishVisitor)
+    }
+}
+
 /// GitLab Packages publish configuration in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(deny_unknown_fields)]
 pub struct GitlabPublishConfig {
@@ -3047,8 +3691,58 @@ pub struct GitlabPublishConfig {
     pub registry: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for GitlabPublishConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &["name", "access", "projectId", "registry"];
+
+        struct GitlabPublishVisitor;
+
+        impl<'de> Visitor<'de> for GitlabPublishVisitor {
+            type Value = GitlabPublishConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a gitlab publish configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = GitlabPublishConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "name" => config.name = access.next_value()?,
+                        "access" => config.access = access.next_value()?,
+                        "projectId" => config.project_id = access.next_value()?,
+                        "registry" => config.registry = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                lpm_common::error::format_unknown_key_serde_error(other, KNOWN),
+                            ));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(GitlabPublishVisitor)
+    }
+}
+
 /// Configuration for a dev service in `lpm.json`.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Shell command to run.
@@ -3130,7 +3824,7 @@ impl ServiceConfig {
 }
 
 /// Configuration for a single task in `lpm.json`.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TaskConfig {
     /// Command to run (overrides package.json scripts).
@@ -3375,11 +4069,42 @@ pub fn generate_schema() -> serde_json::Value {
                 .to_string(),
         ),
     );
+    let extension_pattern = serde_json::json!({ "^x-": {} });
+    obj.insert("patternProperties".to_string(), extension_pattern.clone());
+    if let Some(defs) = obj
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for def_name in [
+            "TaskConfig",
+            "ServiceConfig",
+            "StructuredEnvDefinition",
+            "RemoteCacheConfig",
+            "RemoteCacheEnvConfig",
+            "ProxyConfig",
+            "TunnelConfig",
+            "CheckConfig",
+            "CertBlock",
+            "PublishConfig",
+            "LpmPublishConfig",
+            "NpmPublishConfig",
+            "GithubPublishConfig",
+            "GitlabPublishConfig",
+        ] {
+            if let Some(def_obj) = defs
+                .get_mut(def_name)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                def_obj.insert("patternProperties".to_string(), extension_pattern.clone());
+            }
+        }
+    }
     serde_json::to_value(&schema).expect("schema serializes to JSON")
 }
 
 /// Return unknown object fields using the same generated contract served to editors.
-/// Parsing remains forward-compatible; callers such as Doctor can surface these as warnings.
+/// Unknown keys are rejected at parse time; callers such as Doctor use this walk to
+/// collect every offending path in a single pass.
 pub fn unknown_field_paths(document: &serde_json::Value) -> Vec<String> {
     let mut paths = Vec::new();
     collect_unknown_field_paths(
@@ -3410,6 +4135,9 @@ fn collect_unknown_field_paths(
             .and_then(serde_json::Value::as_object);
         let additional = schema.get("additionalProperties");
         for (key, nested_value) in object {
+            if key.starts_with("x-") {
+                continue;
+            }
             let nested_path = if path.is_empty() {
                 key.clone()
             } else {
@@ -3523,16 +4251,70 @@ pub fn read_lpm_json(project_dir: &Path) -> Result<Option<LpmJsonConfig>, String
 #[derive(Debug)]
 pub enum ConfigReadError {
     Configuration(String),
+    UnknownKey {
+        path: String,
+        key: String,
+        did_you_mean: Option<String>,
+    },
+    InvalidCacheEnv {
+        path: String,
+        pattern: String,
+        message: String,
+    },
     Schema {
         error: lpm_env_source::SourceError,
         config: Box<LpmJsonConfig>,
     },
 }
 
+impl ConfigReadError {
+    pub fn into_lpm_error(self) -> lpm_common::LpmError {
+        match self {
+            Self::UnknownKey {
+                path,
+                key,
+                did_you_mean,
+            } => lpm_common::LpmError::UnknownConfigKey(Box::new(
+                lpm_common::error::UnknownConfigKeyError {
+                    file: "lpm.json".to_string(),
+                    path,
+                    key,
+                    did_you_mean,
+                },
+            )),
+            Self::InvalidCacheEnv {
+                path,
+                pattern,
+                message,
+            } => lpm_common::LpmError::InvalidCacheEnv(Box::new(
+                lpm_common::error::InvalidCacheEnvError {
+                    path,
+                    pattern,
+                    message,
+                },
+            )),
+            Self::Configuration(message) => lpm_common::LpmError::Task(message),
+            Self::Schema { error, .. } => lpm_common::LpmError::EnvValidation(error.to_string()),
+        }
+    }
+}
+
 impl std::fmt::Display for ConfigReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Configuration(message) => formatter.write_str(message),
+            Self::UnknownKey {
+                path,
+                key,
+                did_you_mean,
+            } => match did_you_mean {
+                Some(suggestion) => write!(
+                    formatter,
+                    "unknown key `{key}` at `{path}` in lpm.json (did you mean `{suggestion}`?)"
+                ),
+                None => write!(formatter, "unknown key `{key}` at `{path}` in lpm.json"),
+            },
+            Self::InvalidCacheEnv { message, .. } => formatter.write_str(message),
             Self::Schema { error, .. } => error.fmt(formatter),
         }
     }
@@ -3549,6 +4331,336 @@ impl From<String> for ConfigReadError {
 impl From<&str> for ConfigReadError {
     fn from(message: &str) -> Self {
         Self::Configuration(message.to_owned())
+    }
+}
+
+/// Read `lpm.json` preserving structured [`lpm_common::LpmError`] variants
+/// (`UnknownConfigKey`, `InvalidCacheEnv`).
+pub fn read_lpm_json_for_task(
+    project_dir: &Path,
+) -> Result<Option<LpmJsonConfig>, lpm_common::LpmError> {
+    read_lpm_json_detailed(project_dir).map_err(ConfigReadError::into_lpm_error)
+}
+
+/// Parse one captured document while preserving structured `UnknownConfigKey`
+/// and `InvalidCacheEnv` variants for callers that wrap other errors in their
+/// own error type.
+pub fn parse_lpm_json_in_preserving_typed_errors(
+    project_dir: &Path,
+    content: &str,
+    fallback: impl FnOnce(String) -> lpm_common::LpmError,
+) -> Result<LpmJsonConfig, lpm_common::LpmError> {
+    parse_lpm_json_in_detailed(project_dir, content).map_err(|error| match error {
+        ConfigReadError::UnknownKey { .. } | ConfigReadError::InvalidCacheEnv { .. } => {
+            error.into_lpm_error()
+        }
+        other => fallback(other.to_string()),
+    })
+}
+
+/// Read `lpm.json` preserving structured `UnknownConfigKey` and `InvalidCacheEnv`
+/// variants while letting callers wrap other read/schema errors in their own error type.
+pub fn read_lpm_json_preserving_typed_errors(
+    project_dir: &Path,
+    fallback: impl FnOnce(String) -> lpm_common::LpmError,
+) -> Result<Option<LpmJsonConfig>, lpm_common::LpmError> {
+    read_lpm_json_detailed(project_dir).map_err(|error| match error {
+        ConfigReadError::UnknownKey { .. } | ConfigReadError::InvalidCacheEnv { .. } => {
+            error.into_lpm_error()
+        }
+        other => fallback(other.to_string()),
+    })
+}
+
+pub fn read_lpm_json_for_remote_cache_status(
+    project_dir: &Path,
+) -> Result<Option<LpmJsonConfig>, lpm_common::LpmError> {
+    let member_config = read_lpm_json_for_task(project_dir)?;
+    let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
+        return Ok(member_config);
+    };
+    if lpm_workspace::is_same_directory(&location.root, project_dir)
+        || location.undeclared_project.is_some()
+        || !location
+            .member
+            .is_some_and(|member_dir| lpm_workspace::is_same_directory(member_dir, project_dir))
+    {
+        return Ok(member_config);
+    }
+    let Some(root_config) = read_lpm_json_for_task(&location.root)? else {
+        return Ok(member_config);
+    };
+    Ok(inherit_workspace_root_tasks(
+        &location.root,
+        &root_config,
+        member_config,
+        &HashMap::new(),
+    ))
+}
+
+fn format_unknown_key_de_error(unknown: &str, known: &[&'static str]) -> String {
+    lpm_common::error::format_unknown_key_serde_error(unknown, known)
+}
+
+fn parse_unknown_key_de_error(parent_path: &str, error_text: &str) -> Option<ConfigReadError> {
+    let (key, did_you_mean) = lpm_common::error::parse_unknown_key_serde_error(error_text)?;
+    let path = if parent_path.is_empty() || parent_path == "." {
+        key.clone()
+    } else {
+        format!("{parent_path}.{key}")
+    };
+    Some(ConfigReadError::UnknownKey {
+        path,
+        key,
+        did_you_mean,
+    })
+}
+
+struct UniqueServices(HashMap<String, ServiceConfig>);
+
+impl<'de> Deserialize<'de> for UniqueServices {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_unique_services(deserializer).map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for LpmJsonConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &[
+            "$schema",
+            "vault",
+            "name",
+            "vaultSync",
+            "runtime",
+            "env",
+            "tasks",
+            "remoteCache",
+            "tools",
+            "check",
+            "services",
+            "proxy",
+            "https",
+            "tunnel",
+            "publish",
+            "envSchema",
+            "brokerSuggestions",
+            "brokerRequests",
+            "environments",
+            "cert",
+        ];
+
+        struct ConfigVisitor;
+
+        impl<'de> Visitor<'de> for ConfigVisitor {
+            type Value = LpmJsonConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an lpm.json configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut config = LpmJsonConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "$schema" => config.schema = access.next_value()?,
+                        "vault" => config.vault = access.next_value()?,
+                        "name" => config.name = access.next_value()?,
+                        "vaultSync" => config.vault_sync = access.next_value()?,
+                        "runtime" => config.runtime = access.next_value()?,
+                        "env" => config.env = access.next_value()?,
+                        "tasks" => config.tasks = access.next_value()?,
+                        "remoteCache" => {
+                            let patch: Option<RemoteCachePatch> = access.next_value()?;
+                            if let Some(patch) = patch {
+                                let (remote, fields_set) = patch.into_config();
+                                config.remote_cache = Some(remote);
+                                config.remote_cache_fields_set = fields_set;
+                            } else {
+                                config.remote_cache = None;
+                                config.remote_cache_fields_set = RemoteCacheFieldsSet::default();
+                            }
+                        }
+                        "tools" => config.tools = access.next_value()?,
+                        "check" => config.check = access.next_value()?,
+                        "services" => {
+                            let unique: UniqueServices = access.next_value()?;
+                            config.services = unique.0;
+                        }
+                        "proxy" => config.proxy = access.next_value()?,
+                        "https" => config.https = access.next_value()?,
+                        "tunnel" => config.tunnel = access.next_value()?,
+                        "publish" => config.publish = access.next_value()?,
+                        "envSchema" => config.env_schema_source = access.next_value()?,
+                        "brokerSuggestions" => config.broker_suggestions = access.next_value()?,
+                        "brokerRequests" => config.broker_requests = access.next_value()?,
+                        "environments" => config.environments = access.next_value()?,
+                        "cert" => config.cert = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(format_unknown_key_de_error(
+                                other, KNOWN,
+                            )));
+                        }
+                    }
+                }
+                Ok(config)
+            }
+        }
+
+        deserializer.deserialize_map(ConfigVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &[
+            "command",
+            "dependsOn",
+            "cache",
+            "outputs",
+            "inputs",
+            "env",
+            "cacheEnv",
+            "vaultEnv",
+            "cachePortable",
+        ];
+
+        struct TaskVisitor;
+
+        impl<'de> Visitor<'de> for TaskVisitor {
+            type Value = TaskConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a task configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut task = TaskConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "command" => task.command = access.next_value()?,
+                        "dependsOn" => task.depends_on = access.next_value()?,
+                        "cache" => task.cache = access.next_value()?,
+                        "outputs" => task.outputs = access.next_value()?,
+                        "inputs" => task.inputs = access.next_value()?,
+                        "env" => task.env = access.next_value()?,
+                        "cacheEnv" => task.cache_env = access.next_value()?,
+                        "vaultEnv" => task.vault_env = access.next_value()?,
+                        "cachePortable" => task.cache_portable = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(format_unknown_key_de_error(
+                                other, KNOWN,
+                            )));
+                        }
+                    }
+                }
+                Ok(task)
+            }
+        }
+
+        deserializer.deserialize_map(TaskVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ServiceConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const KNOWN: &[&str] = &[
+            "command",
+            "port",
+            "dependsOn",
+            "readyPort",
+            "readyUrl",
+            "readyTimeout",
+            "env",
+            "restart",
+            "primary",
+            "host",
+            "cwd",
+        ];
+
+        struct ServiceVisitor;
+
+        impl<'de> Visitor<'de> for ServiceVisitor {
+            type Value = ServiceConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a service configuration object")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut command: Option<String> = None;
+                let mut service = ServiceConfig::default();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if key.starts_with("x-") {
+                        let _: serde::de::IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "command" => command = Some(access.next_value()?),
+                        "port" => service.port = access.next_value()?,
+                        "dependsOn" => service.depends_on = access.next_value()?,
+                        "readyPort" => service.ready_port = access.next_value()?,
+                        "readyUrl" => service.ready_url = access.next_value()?,
+                        "readyTimeout" => service.ready_timeout = access.next_value()?,
+                        "env" => service.env = access.next_value()?,
+                        "restart" => service.restart = access.next_value()?,
+                        "primary" => service.primary = access.next_value()?,
+                        "host" => service.host = access.next_value()?,
+                        "cwd" => service.cwd = access.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(format_unknown_key_de_error(
+                                other, KNOWN,
+                            )));
+                        }
+                    }
+                }
+                service.command =
+                    command.ok_or_else(|| serde::de::Error::missing_field("command"))?;
+                Ok(service)
+            }
+        }
+
+        deserializer.deserialize_map(ServiceVisitor)
     }
 }
 
@@ -3585,6 +4697,9 @@ pub fn parse_lpm_json_from_value_in(
     let config: LpmJsonConfig = serde_path_to_error::deserialize(value).map_err(|failure| {
         let path = failure.path().to_string();
         let error = failure.inner();
+        if let Some(unknown) = parse_unknown_key_de_error(&path, &error.to_string()) {
+            return unknown.to_string();
+        }
         if path == "envSchema" || path.starts_with("envSchema.") {
             if let Some(message) = unknown_env_schema_field_in_value(value)
                 .map(|unknown| lpm_env_source::unknown_field_error("lpm.json", &unknown).to_string())
@@ -3694,18 +4809,21 @@ fn parse_lpm_json_inner(
         .map_err(|failure| {
             let path = failure.path().to_string();
             let error = failure.inner();
+            if let Some(unknown) = parse_unknown_key_de_error(&path, &error.to_string()) {
+                return unknown;
+            }
             if path == "envSchema" || path.starts_with("envSchema.") {
                 if let Some(message) = unknown_env_schema_field(content) {
-                    return message;
+                    return ConfigReadError::Configuration(message);
                 }
                 let safe_path: String = path.chars().flat_map(char::escape_default).collect();
-                return format!("invalid lpm.json data at {safe_path} (line {}, column {}): check envSchema field names and value types", error.line(), error.column());
+                return ConfigReadError::Configuration(format!("invalid lpm.json data at {safe_path} (line {}, column {}): check envSchema field names and value types", error.line(), error.column()));
             }
-            match error.classify() {
+            ConfigReadError::Configuration(match error.classify() {
                 serde_json::error::Category::Syntax | serde_json::error::Category::Eof => format!("failed to parse lpm.json: {error}"),
                 serde_json::error::Category::Data => format!("invalid lpm.json data: {error}"),
                 serde_json::error::Category::Io => format!("failed to read lpm.json: {error}"),
-            }
+            })
         })?;
     deserializer
         .end()
@@ -3714,8 +4832,53 @@ fn parse_lpm_json_inner(
     finalize_parsed_lpm_json(config, content, project_dir, root)
 }
 
-/// Merge workspace-root `lpm.json > tasks` defaults into a workspace member's
-/// config.
+fn merge_workspace_root_remote_cache(
+    root_remote: &RemoteCacheConfig,
+    member_remote: Option<RemoteCacheConfig>,
+    member_fields_set: RemoteCacheFieldsSet,
+) -> RemoteCacheConfig {
+    let Some(mut member) = member_remote else {
+        return root_remote.clone();
+    };
+    if !member_fields_set.enabled {
+        member.enabled = root_remote.enabled;
+    }
+    if !member_fields_set.provider {
+        member.provider = root_remote.provider;
+    }
+    // Root security controls are monotonic: members cannot relax readOnly,
+    // required signatures, allowSecrets, or upload exclusions set at the
+    // workspace root, and member env.include cannot unblock what root blocks.
+    member.read_only = root_remote.read_only || member.read_only;
+    member.signature = root_remote.signature || member.signature;
+    member.env.allow_secrets = if member_fields_set.env_allow_secrets {
+        root_remote.env.allow_secrets && member.env.allow_secrets
+    } else {
+        root_remote.env.allow_secrets
+    };
+    if !member_fields_set.env_include {
+        member.env.include = root_remote.env.include.clone();
+    }
+    for pattern in &root_remote.env.exclude {
+        if !member.env.exclude.contains(pattern) {
+            member.env.exclude.push(pattern.clone());
+        }
+    }
+    member.env.root_policy = Some(Box::new(root_remote.env.clone()));
+    if member.team.is_none() {
+        member.team = root_remote.team.clone();
+    }
+    if member.url.is_none() {
+        member.url = root_remote.url.clone();
+    }
+    if member.max_artifact_mib.is_none() {
+        member.max_artifact_mib = root_remote.max_artifact_mib;
+    }
+    member
+}
+
+/// Merge workspace-root `lpm.json > tasks` and `remoteCache` defaults into a
+/// workspace member's config.
 ///
 /// A root task applies to the member only when the member defines a matching
 /// script in its `package.json` or explicitly declares the task in its own
@@ -3728,7 +4891,7 @@ pub fn inherit_workspace_root_tasks(
     member_config: Option<LpmJsonConfig>,
     member_scripts: &HashMap<String, String>,
 ) -> Option<LpmJsonConfig> {
-    if root_config.tasks.is_empty() {
+    if root_config.tasks.is_empty() && root_config.remote_cache.is_none() {
         return member_config;
     }
 
@@ -3738,13 +4901,22 @@ pub fn inherit_workspace_root_tasks(
                 .as_ref()
                 .is_some_and(|cfg| cfg.tasks.contains_key(name))
     });
-    if !has_inheritable_task {
+    if !has_inheritable_task && root_config.remote_cache.is_none() {
         return member_config;
     }
 
     let mut effective = member_config.unwrap_or_default();
     effective.inherited_from_workspace_root = Some(root_dir.to_path_buf());
     effective.inherited_root_content_digest = root_config.root_content_digest;
+
+    if let Some(root_remote) = &root_config.remote_cache {
+        let member_fields_set = effective.remote_cache_fields_set;
+        effective.remote_cache = Some(merge_workspace_root_remote_cache(
+            root_remote,
+            effective.remote_cache.take(),
+            member_fields_set,
+        ));
+    }
 
     let mut member_defined: std::collections::HashSet<String> =
         member_scripts.keys().cloned().collect();
@@ -3833,6 +5005,7 @@ fn finalize_parsed_lpm_json(
         config.task_fields_set = extract_task_fields_set(content);
     }
     validate_task_cache_globs(&config)?;
+    validate_task_cache_env(&config)?;
 
     if let Some(vault_id) = config.vault.as_deref()
         && !lpm_vault::vault_id::is_safe_vault_id(vault_id)
@@ -4021,6 +5194,29 @@ fn validate_task_cache_globs(config: &LpmJsonConfig) -> Result<(), String> {
                         "invalid lpm.json data: tasks.{task_name}.{field} contains invalid glob {pattern:?}: {reason}"
                     )
                 })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_task_cache_env(config: &LpmJsonConfig) -> Result<(), ConfigReadError> {
+    let mut task_names: Vec<_> = config.tasks.keys().collect();
+    task_names.sort_unstable();
+    for task_name in task_names {
+        let Some(names) = &config.tasks[task_name].cache_env else {
+            continue;
+        };
+        let path = format!("tasks.{task_name}.cacheEnv");
+        for name in names {
+            if name.is_empty() || name.contains(['*', '?', '[', ']']) {
+                return Err(ConfigReadError::InvalidCacheEnv {
+                    path: path.clone(),
+                    pattern: name.clone(),
+                    message: format!(
+                        "invalid lpm.json data: {path} contains unsupported wildcard or empty name {name:?}; wildcards are not supported in `cacheEnv` — list exact environment variable names or omit `cacheEnv` to hash all inherited variables"
+                    ),
+                });
             }
         }
     }
@@ -6047,5 +7243,436 @@ mod tests {
                     .contains_key("NEW_KEY")
             );
         });
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_top_level_key_with_suggestion() {
+        let err = parse_lpm_json(r#"{"taskss":{}}"#)
+            .expect_err("unknown top-level key must fail at parse time");
+        assert!(err.contains("taskss"), "error should name path: {err}");
+        assert!(err.contains("tasks"), "error should suggest `tasks`: {err}");
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_task_key_with_path_and_suggestion() {
+        let err = parse_lpm_json(r#"{"tasks":{"build":{"dependsOnn":["^build"]}}}"#)
+            .expect_err("unknown key inside tasks.build must fail at parse time");
+        assert!(
+            err.contains("tasks.build.dependsOnn"),
+            "error should include full JSON path: {err}"
+        );
+        assert!(
+            err.contains("dependsOn"),
+            "error should suggest `dependsOn`: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_service_key_with_path_and_suggestion() {
+        let err =
+            parse_lpm_json(r#"{"services":{"web":{"command":"node srv.js","readyPortt":3000}}}"#)
+                .expect_err("unknown key inside services.web must fail at parse time");
+        assert!(
+            err.contains("services.web.readyPortt"),
+            "error should include full JSON path: {err}"
+        );
+        assert!(
+            err.contains("readyPort"),
+            "error should suggest `readyPort`: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_environment_key_with_path_and_suggestion() {
+        let err = parse_lpm_json(
+            r#"{"environments":{"staging":{"extendss":"base","file":".env.staging"}}}"#,
+        )
+        .expect_err("unknown key inside environments.staging must fail at parse time");
+        assert!(
+            err.contains("environments.staging.extendss"),
+            "error should include full JSON path: {err}"
+        );
+        assert!(
+            err.contains("extends"),
+            "error should suggest `extends`: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_lpm_json_allows_schema_and_extension_keys() {
+        let cfg = parse_lpm_json(
+            r#"{
+                "$schema": "https://cli.lpm.dev/schemas/lpm.json",
+                "x-custom": {"any": [1, 2, 3]},
+                "tasks": {
+                    "build": {
+                        "cache": true,
+                        "outputs": ["dist/**"],
+                        "x-owner": "platform"
+                    }
+                },
+                "services": {
+                    "web": {
+                        "command": "node server.js",
+                        "x-note": "local only"
+                    }
+                },
+                "environments": {
+                    "staging": {
+                        "file": ".env.staging",
+                        "x-tier": "preprod"
+                    }
+                }
+            }"#,
+        )
+        .expect("$schema and x-* extension keys must be accepted");
+        assert!(cfg.tasks["build"].cache);
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_wildcards_in_cache_env() {
+        let err = parse_lpm_json(
+            r#"{"tasks":{"build":{"cache":true,"cacheEnv":["NEXT_PUBLIC_*"],"outputs":["dist/**"]}}}"#,
+        )
+        .expect_err("wildcard in cacheEnv must fail closed at parse time");
+        assert!(
+            err.contains("tasks.build.cacheEnv"),
+            "error should name config path: {err}"
+        );
+        assert!(
+            err.contains("NEXT_PUBLIC_*"),
+            "error should name offending pattern: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_member_inherits_root_remote_cache_policy() {
+        let root_cfg = parse_lpm_json(
+            r#"{
+                "remoteCache": {
+                    "enabled": true,
+                    "provider": "vercel",
+                    "readOnly": true,
+                    "signature": true,
+                    "env": { "exclude": ["*"] }
+                },
+                "tasks": {
+                    "build": { "cache": true, "outputs": ["dist/**"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_scripts = HashMap::from([("build".to_string(), "tsc".to_string())]);
+        let merged =
+            inherit_workspace_root_tasks(Path::new("/ws"), &root_cfg, None, &member_scripts)
+                .expect("member with build script must inherit root config");
+        let remote = merged
+            .remote_cache
+            .expect("member must inherit root remoteCache settings");
+        assert!(remote.enabled);
+        assert_eq!(remote.provider, RemoteCacheProvider::Vercel);
+        assert!(remote.read_only);
+        assert!(remote.signature);
+        assert_eq!(remote.env.exclude, vec!["*".to_string()]);
+    }
+
+    #[test]
+    fn workspace_member_cannot_weaken_root_remote_cache_security_policy() {
+        let root_cfg = parse_lpm_json(
+            r#"{
+                "remoteCache": {
+                    "enabled": true,
+                    "provider": "vercel",
+                    "readOnly": true,
+                    "signature": true,
+                    "env": { "exclude": ["SECRET_*"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_cfg = parse_lpm_json(
+            r#"{
+                "remoteCache": {
+                    "enabled": true,
+                    "provider": "vercel",
+                    "readOnly": false,
+                    "signature": false,
+                    "env": { "allowSecrets": true }
+                },
+                "tasks": {
+                    "build": { "cache": true, "outputs": ["dist/**"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_scripts = HashMap::from([("build".to_string(), "tsc".to_string())]);
+        let merged = inherit_workspace_root_tasks(
+            Path::new("/ws"),
+            &root_cfg,
+            Some(member_cfg),
+            &member_scripts,
+        )
+        .expect("member must inherit root remoteCache policy even without root tasks");
+        let remote = merged.remote_cache.expect("remoteCache must be present");
+        assert!(remote.read_only, "member must not disable root readOnly");
+        assert!(remote.signature, "member must not disable root signature");
+        assert!(
+            remote.env.exclude.contains(&"SECRET_*".to_string()),
+            "root env.exclude must be preserved"
+        );
+        assert!(
+            !remote.env.allow_secrets,
+            "member must not enable allowSecrets when root keeps it false"
+        );
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_keys_in_nested_config_blocks_and_allows_x_extensions() {
+        let cases = [
+            (
+                r#"{"remoteCache":{"enbled":true}}"#,
+                "remoteCache.enbled",
+                "enbled",
+                Some("enabled"),
+            ),
+            (
+                r#"{"remoteCache":{"env":{"allowSecretss":true}}}"#,
+                "remoteCache.env.allowSecretss",
+                "allowSecretss",
+                Some("allowSecrets"),
+            ),
+            (
+                r#"{"proxy":{"httpRedirct":false}}"#,
+                "proxy.httpRedirct",
+                "httpRedirct",
+                Some("httpRedirect"),
+            ),
+            (
+                r#"{"tunnel":{"domian":"app.lpm.llc"}}"#,
+                "tunnel.domian",
+                "domian",
+                Some("domain"),
+            ),
+            (
+                r#"{"check":{"engin":"tsgo"}}"#,
+                "check.engin",
+                "engin",
+                Some("engine"),
+            ),
+        ];
+        for (input, expected_path, expected_key, expected_suggestion) in cases {
+            let err = parse_lpm_json_inner(input, None, None)
+                .expect_err(&format!("expected unknown key error for {input}"));
+            match err {
+                ConfigReadError::UnknownKey {
+                    path,
+                    key,
+                    did_you_mean,
+                } => {
+                    assert_eq!(path, expected_path, "input: {input}");
+                    assert_eq!(key, expected_key, "input: {input}");
+                    assert_eq!(
+                        did_you_mean.as_deref(),
+                        expected_suggestion,
+                        "input: {input}"
+                    );
+                }
+                other => panic!("expected UnknownKey for {input}, got {other:?}"),
+            }
+        }
+
+        let valid = parse_lpm_json(
+            r#"{
+                "remoteCache": { "x-note": 1, "env": { "x-tag": 2 } },
+                "proxy": { "x-proxy": true },
+                "tunnel": { "x-tunnel": "ok" },
+                "check": { "x-check": "ok" }
+            }"#,
+        )
+        .expect("x-* extension keys must be accepted inside nested config blocks");
+        assert!(valid.remote_cache.is_some());
+    }
+
+    #[test]
+    fn parse_lpm_json_preserves_backticks_and_omits_unrelated_suggestions_for_short_keys() {
+        let backtick_err =
+            parse_lpm_json_inner(r#"{"tasks":{"build":{"bad`key":true}}}"#, None, None)
+                .expect_err("backtick unknown key must fail");
+        match backtick_err {
+            ConfigReadError::UnknownKey {
+                path,
+                key,
+                did_you_mean,
+            } => {
+                assert_eq!(path, "tasks.build.bad`key");
+                assert_eq!(key, "bad`key");
+                assert_eq!(did_you_mean, None);
+            }
+            other => panic!("expected UnknownKey, got {other:?}"),
+        }
+
+        for short_key in ["foo", "xyz", "ab"] {
+            let input = format!(r#"{{"{short_key}":true}}"#);
+            let err = parse_lpm_json_inner(&input, None, None).expect_err("short unknown key");
+            match err {
+                ConfigReadError::UnknownKey {
+                    key, did_you_mean, ..
+                } => {
+                    assert_eq!(key, short_key);
+                    assert_eq!(
+                        did_you_mean, None,
+                        "short unrelated key {short_key:?} must not falsely suggest a short known key"
+                    );
+                }
+                other => panic!("expected UnknownKey, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_member_partial_remote_cache_inherits_root_env_include_and_allow_secrets() {
+        let root_cfg = parse_lpm_json(
+            r#"{
+                "remoteCache": {
+                    "enabled": true,
+                    "provider": "vercel",
+                    "env": {
+                        "include": ["PUBLIC_*"],
+                        "allowSecrets": true
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let member_cfg = parse_lpm_json(
+            r#"{
+                "remoteCache": {
+                    "team": "web"
+                }
+            }"#,
+        )
+        .unwrap();
+        let merged = inherit_workspace_root_tasks(
+            Path::new("/ws"),
+            &root_cfg,
+            Some(member_cfg),
+            &HashMap::new(),
+        )
+        .expect("merged config");
+        let remote = merged.remote_cache.expect("remoteCache");
+        assert!(remote.enabled);
+        assert_eq!(remote.provider, RemoteCacheProvider::Vercel);
+        assert_eq!(remote.team.as_deref(), Some("web"));
+        assert_eq!(remote.env.include, vec!["PUBLIC_*".to_string()]);
+        assert!(remote.env.allow_secrets);
+        assert!(remote.env.root_policy.is_some());
+    }
+
+    #[test]
+    fn generated_schema_allows_x_extensions_in_strict_blocks() {
+        let schema = generate_schema();
+        assert!(schema["patternProperties"]["^x-"].is_object());
+        for def in [
+            "TaskConfig",
+            "ServiceConfig",
+            "StructuredEnvDefinition",
+            "RemoteCacheConfig",
+            "RemoteCacheEnvConfig",
+            "ProxyConfig",
+            "TunnelConfig",
+            "CheckConfig",
+            "CertBlock",
+            "PublishConfig",
+            "LpmPublishConfig",
+            "NpmPublishConfig",
+            "GithubPublishConfig",
+            "GitlabPublishConfig",
+        ] {
+            assert!(
+                schema["$defs"][def]["patternProperties"]["^x-"].is_object(),
+                "expected patternProperties ^x- on $defs.{def}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_lpm_json_rejects_unknown_keys_in_cert_and_publish_blocks_and_allows_x_extensions() {
+        let cases = [
+            (
+                r#"{"cert":{"allowPublicDNS":true}}"#,
+                "cert.allowPublicDNS",
+                "allowPublicDNS",
+                Some("allowPublicDns"),
+            ),
+            (
+                r#"{"publish":{"regisries":["npm"]}}"#,
+                "publish.regisries",
+                "regisries",
+                Some("registries"),
+            ),
+            (
+                r#"{"publish":{"lpm":{"nmae":"@lpm.dev/a.b"}}}"#,
+                "publish.lpm.nmae",
+                "nmae",
+                Some("name"),
+            ),
+            (
+                r#"{"publish":{"npm":{"otpRequred":true}}}"#,
+                "publish.npm.otpRequred",
+                "otpRequred",
+                Some("otpRequired"),
+            ),
+            (
+                r#"{"publish":{"github":{"acess":"public"}}}"#,
+                "publish.github.acess",
+                "acess",
+                Some("access"),
+            ),
+            (
+                r#"{"publish":{"gitlab":{"projctId":"42"}}}"#,
+                "publish.gitlab.projctId",
+                "projctId",
+                Some("projectId"),
+            ),
+        ];
+        for (input, expected_path, expected_key, expected_suggestion) in cases {
+            let err = parse_lpm_json_inner(input, None, None)
+                .expect_err(&format!("expected unknown key error for {input}"));
+            match err {
+                ConfigReadError::UnknownKey {
+                    path,
+                    key,
+                    did_you_mean,
+                } => {
+                    assert_eq!(path, expected_path, "input: {input}");
+                    assert_eq!(key, expected_key, "input: {input}");
+                    assert_eq!(
+                        did_you_mean.as_deref(),
+                        expected_suggestion,
+                        "input: {input}"
+                    );
+                }
+                other => panic!("expected UnknownKey for {input}, got {other:?}"),
+            }
+        }
+
+        let valid = parse_lpm_json(
+            r#"{
+                "cert": { "x-ca": "internal", "allowPublicDns": false },
+                "publish": {
+                    "x-release": true,
+                    "lpm": { "x-lpm": 1 },
+                    "npm": { "x-npm": 2, "otpRequired": true },
+                    "github": { "x-gh": 3 },
+                    "gitlab": { "x-gl": 4, "projectId": "123" }
+                }
+            }"#,
+        )
+        .expect("x-* extension keys must be accepted inside cert and publish blocks");
+        assert!(valid.cert.is_some());
+        let publish = valid.publish.expect("publish config");
+        assert_eq!(publish.registries, vec!["lpm".to_string()]);
+        assert_eq!(publish.npm.unwrap().otp_required, Some(true));
+        assert_eq!(publish.gitlab.unwrap().project_id.as_deref(), Some("123"));
     }
 }

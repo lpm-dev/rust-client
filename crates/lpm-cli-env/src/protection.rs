@@ -345,10 +345,14 @@ pub(super) fn format_protected_env_output(
                 }
             }
             let count = selected.len();
-            let rendered = lpm_env::format_env(&selected, format, secret_keys);
+            let rendered =
+                lpm_env::try_format_env(&selected, format, secret_keys).map_err(LpmError::Env)?;
             (count, rendered)
         } else {
-            (vars.len(), lpm_env::format_env(vars, format, secret_keys))
+            (
+                vars.len(),
+                lpm_env::try_format_env(vars, format, secret_keys).map_err(LpmError::Env)?,
+            )
         };
         return Ok(ProtectedPrintOutput {
             rendered,
@@ -476,7 +480,8 @@ pub(super) fn format_protected_env_output(
     omitted.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     let emitted_count = public_vars.len();
-    let mut rendered = lpm_env::format_env(&public_vars, format, secret_keys);
+    let mut rendered =
+        lpm_env::try_format_env(&public_vars, format, secret_keys).map_err(LpmError::Env)?;
     if !omitted.is_empty() && matches!(format, PrintFormat::Dotenv | PrintFormat::Shell) {
         for (key, display) in &omitted {
             if !rendered.is_empty() {

@@ -3548,9 +3548,12 @@ dependencies = [
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
+ "oxc_codegen",
  "oxc_parser",
+ "oxc_semantic",
  "oxc_span",
  "oxc_syntax",
+ "oxc_transformer",
  "rayon",
  "serde",
  "serde_json",
@@ -4277,6 +4280,7 @@ name = "lpm-dashboard"
 version = "0.91.0"
 dependencies = [
  "crossterm",
+ "libc",
  "lpm-common",
  "lpm-tunnel",
  "ratatui",
@@ -4813,6 +4817,7 @@ dependencies = [
 name = "lpm-runner"
 version = "0.91.0"
 dependencies = [
+ "blake3",
  "cap-std",
  "core-foundation 0.10.1",
  "dirs",
@@ -4845,8 +4850,10 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_yaml",
  "sha2 0.11.3",
  "signal-hook 0.4.6",
+ "signal-hook-registry",
  "socket2",
  "tempfile",
  "toml",

@@ -193,8 +193,17 @@ const PROCESS_ENV_VARS: &[&str] = &[
     "TERM",
     "COMSPEC",
     "LPM_PERSONAL_OVERRIDES_MARKER",
+    "LPM_INJECTED_ENV",
+    "LPM_CRON",
+    "LPM_CRON_ENV_PRELOADED",
+    "LPM_CRON_ENV_KEYS",
+    "LPM_CRON_ENV_VAULT_KEYS",
+    "LPM_CRON_ENV_HIDDEN_KEYS",
+    "LPM_CRON_ENV_PROTECTED",
+    "LPM_CRON_ENV_PROJECT_DIR",
     "LPM_SESSION_PROXY",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
+    "LPM_INTERNAL_INJECTED_NODE_PATH",
     "LPM_PM_SWITCHED",
     "LPM_PM_ON_FAIL",
     "LPM_SESSION_LOG_FILE",
@@ -2148,5 +2157,11 @@ mod tests {
             worsening.is_blocked(),
             "adding another member to an already over-full exactlyOne group must block"
         );
+    }
+
+    #[test]
+    fn internal_injected_env_manifest_name_is_denied_from_project_env() {
+        assert!(is_denied_env_var("LPM_INJECTED_ENV"));
+        assert!(is_denied_env_var("lpm_injected_env"));
     }
 }

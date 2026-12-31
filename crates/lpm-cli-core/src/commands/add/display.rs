@@ -3,6 +3,61 @@ use lpm_common::LpmError;
 use std::io::Write;
 use std::path::Path;
 
+/// Collapses multiple `release_age_unverifiable` warning details targeting the
+/// same `registry_host` into a single aggregated warning + detail while
+/// preserving other warning details in order.
+pub(super) fn aggregate_warning_details(
+    raw_warnings: Vec<String>,
+    raw_details: Vec<serde_json::Value>,
+) -> (Vec<String>, Vec<serde_json::Value>) {
+    if raw_details.is_empty() {
+        return (raw_warnings, raw_details);
+    }
+    let mut unverifiable_messages: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut unverifiable_by_host: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    let mut other_details: Vec<serde_json::Value> = Vec::new();
+    for detail in raw_details {
+        if detail.get("code").and_then(serde_json::Value::as_str)
+            == Some("release_age_unverifiable")
+            && let Some(host) = detail
+                .get("registry_host")
+                .and_then(serde_json::Value::as_str)
+        {
+            if let Some(msg) = detail.get("message").and_then(serde_json::Value::as_str) {
+                unverifiable_messages.insert(msg.to_string());
+            }
+            let entry = unverifiable_by_host.entry(host.to_string()).or_default();
+            if let Some(pkgs) = detail.get("packages").and_then(serde_json::Value::as_array) {
+                for pkg in pkgs.iter().filter_map(serde_json::Value::as_str) {
+                    entry.insert(pkg.to_string());
+                }
+            }
+        } else {
+            other_details.push(detail);
+        }
+    }
+
+    let mut warnings: Vec<String> = raw_warnings
+        .into_iter()
+        .filter(|w| !unverifiable_messages.contains(w))
+        .collect();
+    let mut details = other_details;
+    if !unverifiable_by_host.is_empty() {
+        let (agg_warnings, agg_details) =
+            crate::release_age_config::emit_unverifiable_release_age_warnings(
+                &unverifiable_by_host,
+                true,
+            );
+        warnings.extend(agg_warnings);
+        details.extend(agg_details);
+    }
+    (warnings, details)
+}
+
 /// The `lpm add --dry-run --json` document: the root package's preview,
 /// with the warnings the add gave in `warnings`, as `lpm add --json` has
 /// them.
@@ -11,6 +66,8 @@ struct DryRunDocument<'a> {
     #[serde(flatten)]
     root: &'a super::preview::PackagePreview,
     warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_details: Vec<serde_json::Value>,
 }
 
 /// Prints the dry run of the packages in `packages`. `warnings` are the
@@ -22,7 +79,8 @@ pub(super) fn print_dry_run(
     firewall: Option<serde_json::Value>,
     socket_firewall: Option<serde_json::Value>,
     security: Option<serde_json::Value>,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
+    warning_details: Vec<serde_json::Value>,
 ) -> Result<(), LpmError> {
     let mut previews = std::mem::take(packages).into_iter();
     let Some(mut root) = previews.next() else {
@@ -36,10 +94,17 @@ pub(super) fn print_dry_run(
         let failed = |error| {
             crate::output::stdout_json_error(error, "failed to serialize add dry-run output")
         };
+        let (mut warnings, warning_details) = aggregate_warning_details(warnings, warning_details);
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        warnings.extend(
+            crate::security_approval::take_security_warnings()
+                .into_iter()
+                .map(|warning| warning.message),
+        );
         let document = DryRunDocument {
             root: &root,
             warnings,
+            warning_details,
         };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
@@ -49,6 +114,7 @@ pub(super) fn print_dry_run(
             .and_then(|()| stdout.flush())
             .map_err(crate::output::stdout_io_error)?;
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         eprintln!("\n  Dry run -- no project files will be modified.\n");
         for package in std::iter::once(&root).chain(root.source_dependencies.iter()) {
             eprintln!(
@@ -94,30 +160,41 @@ struct MultiDryRunDocument<'a> {
     dry_run: bool,
     items: &'a [super::preview::PackagePreview],
     warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_details: Vec<serde_json::Value>,
 }
 
 /// Prints the dry run of multiple independent targets in `packages`.
 pub(super) fn print_multi_dry_run(
     packages: &mut Vec<super::preview::PackagePreview>,
     json_output: bool,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
+    warning_details: Vec<serde_json::Value>,
 ) -> Result<(), LpmError> {
     if json_output {
         let failed = |error| {
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
         };
+        let (mut warnings, warning_details) = aggregate_warning_details(warnings, warning_details);
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        warnings.extend(
+            crate::security_approval::take_security_warnings()
+                .into_iter()
+                .map(|warning| warning.message),
+        );
         let document = MultiDryRunDocument {
             success: true,
             dry_run: true,
             items: packages,
             warnings,
+            warning_details,
         };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
         stdout.write_all(b"\n")?;
     } else if !packages.is_empty() {
+        let _ = crate::security_approval::take_security_warnings();
         eprintln!("\n  Dry run -- no project files will be modified.\n");
         for root in packages.iter() {
             for package in std::iter::once(root).chain(root.source_dependencies.iter()) {
@@ -199,6 +276,7 @@ fn framework_label(ecosystem: &str, framework: &str) -> String {
         "react-router" => "React Router",
         "tanstack-start" => "TanStack Start",
         "astro" => "Astro",
+        "laravel" => "Laravel",
         _ => "unknown",
     }
     .to_string()

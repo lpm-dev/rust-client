@@ -46,14 +46,57 @@ pub fn run_internal_tick(args: InternalCronTickArgs) -> Result<(), LpmError> {
 }
 
 pub fn run_internal_run(args: InternalCronRunArgs) -> Result<(), LpmError> {
+    if let Some(script_name) = args.exec_script {
+        let project_dir = args.project_dir.ok_or_else(|| LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: "missing --project-dir for internal cron script execution".to_string(),
+        })?;
+        let boundary = args.boundary.unwrap_or_else(|| project_dir.clone());
+        return runner::execute_package_script_subprocess(
+            &project_dir,
+            &boundary,
+            &script_name,
+            args.filter.as_deref(),
+            args.env.as_deref(),
+            &args.script_args,
+        );
+    }
+
+    let home = args.home.ok_or_else(|| LpmError::Cron {
+        code: "cron.schedule_invalid",
+        message: "missing --home for internal cron runner".to_string(),
+    })?;
+
+    if args.resync_dispatcher {
+        let store = CronStore::new(&home);
+        ops::with_cron_ops_lock(&store, || {
+            let registry = store.load_registry().map_err(platform::cron_err_to_lpm)?;
+            let local_tz = jiff::tz::TimeZone::system();
+            let hints = compile_wake_hints(&registry.jobs, &local_tz);
+            let _ = platform::sync_os_dispatcher_without_enable(&home, &hints);
+            Ok(())
+        })?;
+        return Ok(());
+    }
+
+    let id = args.id.ok_or_else(|| LpmError::Cron {
+        code: "cron.schedule_invalid",
+        message: "missing --id for internal cron runner".to_string(),
+    })?;
+    let slot = args.slot.ok_or_else(|| LpmError::Cron {
+        code: "cron.schedule_invalid",
+        message: "missing --slot for internal cron runner".to_string(),
+    })?;
     let trigger = match args.trigger.as_str() {
         "catch_up" => RunTrigger::CatchUp,
         "manual" => RunTrigger::Manual,
         _ => RunTrigger::Schedule,
     };
-    let record = runner::execute_job_by_id(&args.home, &args.id, args.slot, trigger, false)?;
-    if record.status.is_failure() {
-        Err(LpmError::ExitCode(record.exit_code.unwrap_or(1)))
+    let outcome = runner::execute_job_by_id(&home, &id, slot, trigger, false)?;
+    if outcome.record.status == lpm_cron::RunStatus::Cancelled {
+        Err(LpmError::ExitCode(128 + outcome.record.signal.unwrap_or(2)))
+    } else if outcome.record.status.is_failure() {
+        Err(LpmError::ExitCode(outcome.record.exit_code.unwrap_or(1)))
     } else {
         Ok(())
     }
@@ -74,6 +117,11 @@ pub fn repair_dispatcher_after_self_update(preferred_exe: Option<&std::path::Pat
     let local_tz = jiff::tz::TimeZone::system();
     let hints = compile_wake_hints(&registry.jobs, &local_tz);
     if !matches!(hints, lpm_cron::WakeHints::Empty) {
-        let _ = platform::sync_os_dispatcher_with_exe(root.root(), &hints, preferred_exe);
+        let _ = platform::sync_os_dispatcher_with_exe_and_mode(
+            root.root(),
+            &hints,
+            preferred_exe,
+            platform::DispatcherSyncMode::SyncWithoutEnable,
+        );
     }
 }

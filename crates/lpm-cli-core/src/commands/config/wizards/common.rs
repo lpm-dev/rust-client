@@ -51,15 +51,14 @@ pub(in crate::commands::config) fn format_bool_enabled(value: bool) -> &'static 
 
 pub(in crate::commands::config) fn announce_bool_set(key: &str, value: bool, json_output: bool) {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                key: value,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            key: value,
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set {} = {}",
             key,
@@ -91,15 +90,14 @@ pub(in crate::commands::config) async fn persist_string(
 
 pub(in crate::commands::config) fn announce_set(key: &str, value: &str, json_output: bool) {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                key: value,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            key: value,
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Done · {} = {}",
             key,

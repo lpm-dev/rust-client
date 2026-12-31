@@ -254,6 +254,689 @@ fn ensured_store_tiers()
     &ENSURED
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadonlyStoreTierIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VerifiedReadonlyAncestor {
+    #[cfg(unix)]
+    RealDir {
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+        mode: u32,
+        uid: u32,
+        requires_rofs: bool,
+    },
+    #[cfg(unix)]
+    Symlink {
+        link_path: PathBuf,
+        link_dev: u64,
+        link_ino: u64,
+        link_uid: u32,
+        link_parent_requires_rofs: bool,
+        raw_target: PathBuf,
+        target_path: PathBuf,
+        target_dev: u64,
+        target_ino: u64,
+        target_mode: u32,
+        target_uid: u32,
+        target_requires_rofs: bool,
+        single_hop: bool,
+    },
+    #[cfg(windows)]
+    RealDir {
+        path: PathBuf,
+        volume: u64,
+        file_index: u64,
+    },
+    #[cfg(not(any(unix, windows)))]
+    RealDir { path: PathBuf },
+}
+
+impl VerifiedReadonlyAncestor {
+    fn still_matches(&self) -> bool {
+        self.still_matches_with(&path_is_on_readonly_filesystem)
+    }
+
+    fn still_matches_with(&self, is_rofs: &impl Fn(&Path) -> bool) -> bool {
+        #[cfg(not(unix))]
+        let _ = is_rofs;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            match self {
+                Self::RealDir {
+                    path,
+                    dev,
+                    ino,
+                    mode,
+                    uid,
+                    requires_rofs,
+                } => {
+                    let meta_ok = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                        meta.is_dir()
+                            && !is_symlink_or_junction(&meta)
+                            && meta.dev() == *dev
+                            && meta.ino() == *ino
+                            && (meta.permissions().mode() & 0o7777) == *mode
+                            && meta.uid() == *uid
+                    });
+                    meta_ok && (!*requires_rofs || is_rofs(path))
+                }
+                Self::Symlink {
+                    link_path,
+                    link_dev,
+                    link_ino,
+                    link_uid,
+                    link_parent_requires_rofs,
+                    raw_target,
+                    target_path,
+                    target_dev,
+                    target_ino,
+                    target_mode,
+                    target_uid,
+                    target_requires_rofs,
+                    single_hop,
+                } => {
+                    let link_ok = std::fs::symlink_metadata(link_path).is_ok_and(|meta| {
+                        meta.file_type().is_symlink()
+                            && meta.dev() == *link_dev
+                            && meta.ino() == *link_ino
+                            && meta.uid() == *link_uid
+                    });
+                    if !link_ok
+                        || std::fs::read_link(link_path).ok().as_deref()
+                            != Some(raw_target.as_path())
+                    {
+                        return false;
+                    }
+                    if *link_parent_requires_rofs && !link_path.parent().is_some_and(is_rofs) {
+                        return false;
+                    }
+                    let target_meta = if *single_hop {
+                        std::fs::symlink_metadata(target_path)
+                            .ok()
+                            .filter(|meta| meta.is_dir() && !is_symlink_or_junction(meta))
+                    } else {
+                        std::fs::metadata(link_path)
+                            .ok()
+                            .filter(|meta| meta.is_dir())
+                    };
+                    let target_ok = target_meta.is_some_and(|meta| {
+                        meta.dev() == *target_dev
+                            && meta.ino() == *target_ino
+                            && (meta.permissions().mode() & 0o7777) == *target_mode
+                            && meta.uid() == *target_uid
+                    });
+                    if !target_ok {
+                        return false;
+                    }
+                    if *target_requires_rofs {
+                        let probe_path = if *single_hop { target_path } else { link_path };
+                        if !is_rofs(probe_path) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            let Self::RealDir {
+                path,
+                volume,
+                file_index,
+            } = self;
+            let Ok(dir) = std::fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            else {
+                return false;
+            };
+            let Ok(meta) = dir.metadata() else {
+                return false;
+            };
+            if !meta.is_dir() || is_symlink_or_junction(&meta) {
+                return false;
+            }
+            lpm_common::atomic_write::file_identity(&dir)
+                .is_ok_and(|(v, idx)| v == *volume && idx == *file_index)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let Self::RealDir { path } = self;
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReadonlyStoreTierCacheEntry {
+    tier: ReadonlyStoreTierIdentity,
+    tier_is_rofs: bool,
+    allow_owner_only_writable: bool,
+    ancestors: Vec<VerifiedReadonlyAncestor>,
+}
+
+/// Returns `true` iff `path` resides on a read-only mounted filesystem
+/// (`ST_RDONLY` on Unix, `FILE_READ_ONLY_VOLUME` on Windows). Returns `false`
+/// on any probe error so read-only filesystem relaxations fail closed.
+pub(crate) fn path_is_on_readonly_filesystem(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<::libc::statvfs>::uninit();
+        // SAFETY: `cpath` is a valid NUL-terminated path and `st` is writable.
+        if unsafe { ::libc::statvfs(cpath.as_ptr(), st.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `statvfs` returned 0 and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        (st.f_flag & ::libc::ST_RDONLY) != 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetVolumeInformationByHandleW,
+        };
+        use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
+
+        let Ok(dir) = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return false;
+        };
+        let mut flags: u32 = 0;
+        // SAFETY: `dir` is an open directory handle and `flags` is writable;
+        // optional output buffer pointers may be null.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                dir.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        ok != 0 && (flags & FILE_READ_ONLY_VOLUME) != 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Descriptor-bound `fstatvfs` probe for an already-opened `O_NOFOLLOW`
+/// directory handle, eliminating path-based symlink-swap races.
+#[cfg(unix)]
+fn file_is_on_readonly_filesystem(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut st = std::mem::MaybeUninit::<::libc::statvfs>::uninit();
+    // SAFETY: `file` is a valid open file descriptor and `st` is writable.
+    if unsafe { ::libc::fstatvfs(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatvfs` returned 0 and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    (st.f_flag & ::libc::ST_RDONLY) != 0
+}
+
+fn read_verified_readonly_tier_identity_with(
+    path: &Path,
+    allow_owner_only_writable: bool,
+    is_rofs: &impl Fn(&Path) -> bool,
+) -> Option<(ReadonlyStoreTierIdentity, bool)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_dir() || is_symlink_or_junction(&metadata) {
+        return None;
+    }
+    let tier_is_rofs = is_rofs(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = metadata.permissions().mode() & 0o7777;
+        if (mode & 0o002) != 0 {
+            return None;
+        }
+        let uid = metadata.uid();
+        let euid = lpm_common::current_uid();
+        let readonly_ok = if tier_is_rofs {
+            true
+        } else if (mode & 0o020) != 0 {
+            false
+        } else {
+            ((mode & 0o222) == 0 && (uid == euid || uid == 0))
+                || (uid == 0 && euid != 0)
+                || (allow_owner_only_writable && uid == euid && (mode & 0o077) == 0)
+        };
+        if !readonly_ok {
+            return None;
+        }
+        Some((
+            ReadonlyStoreTierIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode,
+                uid,
+            },
+            tier_is_rofs,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let _ = allow_owner_only_writable;
+        // On Windows/NTFS, `FILE_ATTRIBUTE_READONLY` on a directory is ignored
+        // for file creation; only genuine read-only filesystems may degrade.
+        if !tier_is_rofs {
+            return None;
+        }
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let handle_meta = dir.metadata().ok()?;
+        if !handle_meta.is_dir() || is_symlink_or_junction(&handle_meta) {
+            return None;
+        }
+        let (volume, file_index) = lpm_common::atomic_write::file_identity(&dir).ok()?;
+        Some((ReadonlyStoreTierIdentity { volume, file_index }, true))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = allow_owner_only_writable;
+        if !tier_is_rofs {
+            return None;
+        }
+        Some((ReadonlyStoreTierIdentity {}, true))
+    }
+}
+
+#[cfg(unix)]
+fn check_readonly_dir_unix_perms(
+    dir: &Path,
+    meta: &std::fs::Metadata,
+    euid: u32,
+    dir_is_rofs: bool,
+) -> std::io::Result<(u32, u32, bool)> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o002) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing world-writable store ancestor {} (mode {:04o})",
+                dir.display(),
+                mode
+            ),
+        ));
+    }
+    let group_writable = (mode & 0o020) != 0;
+    if !dir_is_rofs && group_writable {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing group-writable store ancestor {} (mode {:04o})",
+                dir.display(),
+                mode
+            ),
+        ));
+    }
+    let uid = meta.uid();
+    let foreign_non_root = uid != euid && uid != 0;
+    if !dir_is_rofs && foreign_non_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing store ancestor {} owned by another user (uid {uid})",
+                dir.display()
+            ),
+        ));
+    }
+    let requires_rofs = group_writable || foreign_non_root;
+    Ok((mode, uid, requires_rofs))
+}
+
+fn verify_real_dir_ancestor(
+    dir: &Path,
+    meta: &std::fs::Metadata,
+    #[cfg(unix)] euid: u32,
+    #[cfg(unix)] dir_is_rofs: bool,
+) -> std::io::Result<VerifiedReadonlyAncestor> {
+    if !meta.is_dir() || is_symlink_or_junction(meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked or non-directory store ancestor {}",
+                dir.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mode, uid, requires_rofs) =
+            check_readonly_dir_unix_perms(dir, meta, euid, dir_is_rofs)?;
+        Ok(VerifiedReadonlyAncestor::RealDir {
+            path: dir.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode,
+            uid,
+            requires_rofs,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        let handle_meta = handle.metadata()?;
+        if !handle_meta.is_dir() || is_symlink_or_junction(&handle_meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing symlinked or non-directory store ancestor {}",
+                    dir.display()
+                ),
+            ));
+        }
+        let (volume, file_index) = lpm_common::atomic_write::file_identity(&handle)?;
+        Ok(VerifiedReadonlyAncestor::RealDir {
+            path: dir.to_path_buf(),
+            volume,
+            file_index,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(VerifiedReadonlyAncestor::RealDir {
+            path: dir.to_path_buf(),
+        })
+    }
+}
+
+/// Validate `LPM_HOME` and all intermediate ancestor directories up to `path`
+/// without modifying permissions (purely read-only), determining read-only
+/// filesystem status per directory via `is_rofs` so a directory on a writable
+/// filesystem never inherits ROFS relaxation from a read-only mount elsewhere
+/// in the path.
+///
+/// - Rejects non-normalized path components (`..`, etc.) beneath `LPM_HOME`.
+/// - Always refuses world-writable (`0o002`) directories.
+/// - Refuses group-writable (`0o020`) and non-root foreign-owned directories
+///   on writable filesystems (`!is_rofs(dir)`).
+/// - Preserves the explicitly supported single user-owned symlink at `store`
+///   or `store/v2` (verifying its single-hop `O_DIRECTORY | O_NOFOLLOW` target
+///   via `fstatvfs` on the opened fd without `chmod`ing), while refusing
+///   symlinks anywhere else beneath `LPM_HOME`.
+fn verify_readonly_store_ancestors_with(
+    path: &Path,
+    is_rofs: &impl Fn(&Path) -> bool,
+    #[cfg(unix)] is_rofs_file: &impl Fn(&std::fs::File, &Path) -> bool,
+) -> std::io::Result<Vec<VerifiedReadonlyAncestor>> {
+    let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
+        return Ok(Vec::new());
+    };
+    verify_readonly_store_ancestors_for_root_with(
+        lpm_root.root(),
+        path,
+        is_rofs,
+        #[cfg(unix)]
+        is_rofs_file,
+    )
+}
+
+fn verify_readonly_store_ancestors_for_root_with(
+    root_raw: &Path,
+    path: &Path,
+    is_rofs: &impl Fn(&Path) -> bool,
+    #[cfg(unix)] is_rofs_file: &impl Fn(&std::fs::File, &Path) -> bool,
+) -> std::io::Result<Vec<VerifiedReadonlyAncestor>> {
+    let (base, relative) = if let Ok(rel) = path.strip_prefix(root_raw) {
+        (root_raw.to_path_buf(), rel)
+    } else if let Ok(canon) = std::fs::canonicalize(root_raw)
+        && let Ok(rel) = path.strip_prefix(&canon)
+    {
+        (canon, rel)
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let mut normal_components = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(seg) => normal_components.push(seg),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing non-normalized store tier path {}", path.display()),
+                ));
+            }
+        }
+    }
+    if normal_components.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    #[cfg(unix)]
+    let euid = lpm_common::current_uid();
+    #[cfg(not(unix))]
+    let _ = is_rofs;
+
+    let mut verified = Vec::with_capacity(normal_components.len());
+
+    // Validate `base` (`LPM_HOME`), which may be a real directory or a user- or
+    // root-owned symlink pointing to a real non-world-writable directory.
+    let base_meta = std::fs::symlink_metadata(&base)?;
+    #[cfg(unix)]
+    if base_meta.file_type().is_symlink() {
+        use std::os::unix::fs::MetadataExt as _;
+        let link_uid = base_meta.uid();
+        let link_parent_requires_rofs = link_uid != euid && link_uid != 0;
+        if link_parent_requires_rofs && !base.parent().is_some_and(is_rofs) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing symlinked LPM home directory {} owned by another user (uid {link_uid})",
+                    base.display()
+                ),
+            ));
+        }
+        let raw_target = std::fs::read_link(&base)?;
+        let target_meta = std::fs::metadata(&base)?;
+        if !target_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing symlinked LPM home directory {} whose target is not a directory",
+                    base.display()
+                ),
+            ));
+        }
+        let target_rofs = is_rofs(&base);
+        let (target_mode, target_uid, target_requires_rofs) =
+            check_readonly_dir_unix_perms(&base, &target_meta, euid, target_rofs)?;
+        verified.push(VerifiedReadonlyAncestor::Symlink {
+            link_path: base.clone(),
+            link_dev: base_meta.dev(),
+            link_ino: base_meta.ino(),
+            link_uid,
+            link_parent_requires_rofs,
+            raw_target,
+            target_path: base.clone(),
+            target_dev: target_meta.dev(),
+            target_ino: target_meta.ino(),
+            target_mode,
+            target_uid,
+            target_requires_rofs,
+            single_hop: false,
+        });
+    } else {
+        let base_rofs = is_rofs(&base);
+        verified.push(verify_real_dir_ancestor(
+            &base, &base_meta, euid, base_rofs,
+        )?);
+    }
+    #[cfg(not(unix))]
+    {
+        if is_symlink_or_junction(&base_meta) {
+            let target_meta = std::fs::metadata(&base)?;
+            if !target_meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing symlinked LPM home directory {} whose target is not a directory",
+                        base.display()
+                    ),
+                ));
+            }
+        } else {
+            verified.push(verify_real_dir_ancestor(&base, &base_meta)?);
+        }
+    }
+
+    let mut cur = base;
+    #[cfg(unix)]
+    let mut first_was_store = false;
+    #[cfg(unix)]
+    let mut resolved_store_symlink = false;
+    let ancestor_count = normal_components.len().saturating_sub(1);
+    for (depth, seg) in normal_components
+        .into_iter()
+        .take(ancestor_count)
+        .enumerate()
+    {
+        #[cfg(not(unix))]
+        let _ = depth;
+        cur.push(seg);
+        #[cfg(unix)]
+        let allows_store_symlink = !resolved_store_symlink
+            && ((depth == 0 && seg == std::ffi::OsStr::new("store"))
+                || (depth == 1 && first_was_store && seg == std::ffi::OsStr::new("v2")));
+        #[cfg(unix)]
+        if depth == 0 && seg == std::ffi::OsStr::new("store") {
+            first_was_store = true;
+        }
+        let meta = std::fs::symlink_metadata(&cur)?;
+        #[cfg(unix)]
+        if allows_store_symlink && meta.file_type().is_symlink() {
+            use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+            let link_uid = meta.uid();
+            let link_parent_requires_rofs = link_uid != euid;
+            if link_parent_requires_rofs && !cur.parent().is_some_and(is_rofs) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing symlinked store directory {} that is not owned by the current user",
+                        cur.display()
+                    ),
+                ));
+            }
+            let raw_target = std::fs::read_link(&cur)?;
+            let joined = if raw_target.is_absolute() {
+                raw_target.clone()
+            } else {
+                cur.parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(&raw_target)
+            };
+            let target: PathBuf = joined.components().collect();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(::libc::O_DIRECTORY | ::libc::O_NOFOLLOW | ::libc::O_CLOEXEC)
+                .open(&target)?;
+            let target_meta = file.metadata()?;
+            let target_rofs = is_rofs_file(&file, &target);
+            let (target_mode, target_uid, target_requires_rofs) =
+                check_readonly_dir_unix_perms(&target, &target_meta, euid, target_rofs)?;
+            verified.push(VerifiedReadonlyAncestor::Symlink {
+                link_path: cur.clone(),
+                link_dev: meta.dev(),
+                link_ino: meta.ino(),
+                link_uid,
+                link_parent_requires_rofs,
+                raw_target,
+                target_path: target.clone(),
+                target_dev: target_meta.dev(),
+                target_ino: target_meta.ino(),
+                target_mode,
+                target_uid,
+                target_requires_rofs,
+                single_hop: true,
+            });
+            cur = target;
+            resolved_store_symlink = true;
+            continue;
+        }
+        #[cfg(unix)]
+        let cur_rofs = is_rofs(&cur);
+        verified.push(verify_real_dir_ancestor(
+            &cur,
+            &meta,
+            #[cfg(unix)]
+            euid,
+            #[cfg(unix)]
+            cur_rofs,
+        )?);
+    }
+    Ok(verified)
+}
+
+fn readonly_store_tiers() -> &'static std::sync::RwLock<
+    std::collections::HashMap<PathBuf, std::sync::Arc<ReadonlyStoreTierCacheEntry>>,
+> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, RwLock};
+
+    static READONLY: LazyLock<RwLock<HashMap<PathBuf, Arc<ReadonlyStoreTierCacheEntry>>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    &READONLY
+}
+
 fn hardened_store_tiers()
 -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, StoreTierDirIdentity>> {
     use std::collections::HashMap;
@@ -322,11 +1005,127 @@ pub(crate) fn invalidate_hardened_store_tier(path: &Path) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(path);
+    readonly_store_tiers()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(path);
     #[cfg(unix)]
     tightened_store_ancestors()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|(_, cached_path)| cached_path != path && !cached_path.starts_with(path));
+}
+
+/// [`harden_store_tier_once`] for read/reuse paths that also tolerate and
+/// memoize verified read-only store tiers (on Unix: `0500`/`0555` user-owned,
+/// root-owned non-group/world-writable, or `EROFS` mounts; on non-Unix:
+/// `ReadOnlyFilesystem` mounts only) without repeating `chmod` calls on every
+/// link entry. Validates `LPM_HOME` and intermediate ancestors beneath it,
+/// memoizes their identities on cache hits, and rejects world-writable
+/// directories, disallowed symlinks, and non-`EROFS` group-writable or
+/// foreign-owned writable tiers.
+pub(crate) fn harden_store_tier_once_or_readonly(path: &Path) -> std::io::Result<()> {
+    use std::sync::PoisonError;
+
+    let cached_hardened = hardened_store_tiers()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .copied();
+    if let Some(expected) = cached_hardened {
+        if read_verified_tier_identity(path) == Some(expected) {
+            return Ok(());
+        }
+        invalidate_hardened_store_tier(path);
+    }
+    let cached_readonly = readonly_store_tiers()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .cloned();
+    if let Some(expected) = cached_readonly {
+        let tier_still_rofs = expected.tier_is_rofs && path_is_on_readonly_filesystem(path);
+        if read_verified_readonly_tier_identity_with(
+            path,
+            expected.allow_owner_only_writable,
+            &|_| tier_still_rofs,
+        ) == Some((expected.tier, expected.tier_is_rofs))
+            && expected
+                .ancestors
+                .iter()
+                .all(VerifiedReadonlyAncestor::still_matches)
+        {
+            return Ok(());
+        }
+        invalidate_hardened_store_tier(path);
+    }
+
+    // Preserve already-read-only non-group/world-writable tiers owned by the
+    // current user or root (such as `0500` or `0555` from `chmod -R a-w`, or
+    // `0555` on a read-only mount) without chmodding them back to `0700`
+    // during read-only warm reuse, after validating `LPM_HOME` and all
+    // intermediate ancestors with per-directory ROFS detection.
+    #[cfg(unix)]
+    if let Some((tier, tier_is_rofs)) =
+        read_verified_readonly_tier_identity_with(path, false, &path_is_on_readonly_filesystem)
+        && (tier.mode & 0o222) == 0
+    {
+        let ancestors = verify_readonly_store_ancestors_with(
+            path,
+            &path_is_on_readonly_filesystem,
+            &|f, _| file_is_on_readonly_filesystem(f),
+        )?;
+        readonly_store_tiers()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                path.to_path_buf(),
+                std::sync::Arc::new(ReadonlyStoreTierCacheEntry {
+                    tier,
+                    tier_is_rofs,
+                    allow_owner_only_writable: false,
+                    ancestors,
+                }),
+            );
+        return Ok(());
+    }
+
+    match harden_store_tier_once(path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let is_rofs_err = error.kind() == std::io::ErrorKind::ReadOnlyFilesystem;
+            let is_os_perm_denied = error.kind() == std::io::ErrorKind::PermissionDenied
+                && error.raw_os_error().is_some();
+            if (is_rofs_err || is_os_perm_denied)
+                && let Some((tier, tier_is_rofs)) = read_verified_readonly_tier_identity_with(
+                    path,
+                    true,
+                    &path_is_on_readonly_filesystem,
+                )
+            {
+                let ancestors = verify_readonly_store_ancestors_with(
+                    path,
+                    &path_is_on_readonly_filesystem,
+                    #[cfg(unix)]
+                    &|f, _| file_is_on_readonly_filesystem(f),
+                )?;
+                readonly_store_tiers()
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        path.to_path_buf(),
+                        std::sync::Arc::new(ReadonlyStoreTierCacheEntry {
+                            tier,
+                            tier_is_rofs,
+                            allow_owner_only_writable: true,
+                            ancestors,
+                        }),
+                    );
+                return Ok(());
+            }
+            Err(error)
+        }
+    }
 }
 
 /// [`ensure_store_tier_dir_locked`] for an existing tier a reuse reads,
@@ -2467,6 +3266,7 @@ pub(crate) mod linux_copy {
             false,
             None,
             true,
+            true,
         );
         if copied.is_err() {
             drop(destination);
@@ -2572,7 +3372,25 @@ pub(crate) mod linux_copy {
         name: &CStr,
         warm_source: bool,
         known_dst_dev: Option<u64>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
+        copy_file_at_writable_io_with_reflink(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            true,
+        )
+    }
+
+    pub fn copy_file_at_writable_io_with_reflink(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+        allow_reflink: bool,
+    ) -> std::io::Result<u64> {
         copy_file_at_io_with_mode(
             src_dir_fd,
             dst_dir_fd,
@@ -2581,8 +3399,9 @@ pub(crate) mod linux_copy {
             known_dst_dev,
             true,
             false,
+            allow_reflink,
         )
-        .map(|_| ())
+        .map(|(_, len)| len)
         .map_err(|(_, error)| error)
     }
 
@@ -2598,6 +3417,7 @@ pub(crate) mod linux_copy {
             .map_err(|(_, error)| error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_open_files(
         source: &mut File,
         destination: &mut File,
@@ -2606,6 +3426,7 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
         need_metadata: bool,
+        allow_reflink: bool,
     ) -> std::io::Result<Option<Metadata>> {
         fill(
             source,
@@ -2613,6 +3434,7 @@ pub(crate) mod linux_copy {
             source_metadata,
             warm_source,
             known_dst_dev,
+            allow_reflink,
         )?;
         let mut dst_meta = destination.metadata()?;
         if (dst_meta.permissions().mode() & 0o7777) != mode {
@@ -2660,6 +3482,7 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             true,
+            true,
         );
         copied.map_err(|error| {
             drop(destination);
@@ -2683,9 +3506,12 @@ pub(crate) mod linux_copy {
             known_dst_dev,
             false,
             true,
+            true,
         )
+        .map(|(meta, _)| meta)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_file_at_io_with_mode(
         src_dir_fd: RawFd,
         dst_dir_fd: RawFd,
@@ -2694,7 +3520,8 @@ pub(crate) mod linux_copy {
         known_dst_dev: Option<u64>,
         ensure_owner_writable: bool,
         need_metadata: bool,
-    ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
+        allow_reflink: bool,
+    ) -> Result<(Option<Metadata>, u64), (&'static str, std::io::Error)> {
         // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let src_fd = unsafe {
             libc::openat(
@@ -2715,6 +3542,7 @@ pub(crate) mod linux_copy {
                 std::io::Error::other("the source is not a regular file"),
             ));
         }
+        let source_len = source_metadata.len();
         let mut mode = source_metadata.permissions().mode() & 0o7777;
         if ensure_owner_writable {
             mode |= 0o200;
@@ -2741,8 +3569,9 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             need_metadata,
+            allow_reflink,
         );
-        copied.map_err(|error| {
+        copied.map(|meta| (meta, source_len)).map_err(|error| {
             drop(destination);
             // SAFETY: `dst_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
             unsafe {
@@ -2758,8 +3587,12 @@ pub(crate) mod linux_copy {
         source_metadata: &Metadata,
         warm_source: bool,
         known_dst_dev: Option<u64>,
+        allow_reflink: bool,
     ) -> std::io::Result<()> {
         let len = source_metadata.len();
+        if !allow_reflink {
+            return copy_through_buffer(source, destination, len);
+        }
         let src_dev = source_metadata.dev();
         let non_reflink_device = NO_REFLINK_DEVICES.contains(src_dev);
         let threshold = if warm_source || non_reflink_device {
@@ -3356,6 +4189,332 @@ mod parallel_fallback_tests {
         assert_eq!(
             ACTIVE_MATERIALIZE_HELPERS.load(std::sync::atomic::Ordering::Acquire),
             0
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod readonly_tier_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreModes(Vec<PathBuf>);
+    impl Drop for RestoreModes {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    #[test]
+    fn verify_readonly_store_ancestors_validates_base_symlinks_and_rofs_rules() {
+        if lpm_common::current_uid() == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("home");
+        let objects = lpm_home.join("store/v2/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::set_permissions(&lpm_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            lpm_home.join("store"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            lpm_home.join("store/v2"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let _restore = RestoreModes(vec![
+            lpm_home.clone(),
+            lpm_home.join("store"),
+            lpm_home.join("store/v2"),
+            objects.clone(),
+        ]);
+
+        let never_rofs = |_: &Path| false;
+        let always_rofs = |_: &Path| true;
+        let never_rofs_file = |_: &std::fs::File, _: &Path| false;
+        let always_rofs_file = |_: &std::fs::File, _: &Path| true;
+
+        // Clean hierarchy passes and memoized ancestor identities match.
+        let ancestors = verify_readonly_store_ancestors_for_root_with(
+            &lpm_home,
+            &objects,
+            &never_rofs,
+            &never_rofs_file,
+        )
+        .unwrap();
+        assert_eq!(ancestors.len(), 3);
+        assert!(
+            ancestors
+                .iter()
+                .all(VerifiedReadonlyAncestor::still_matches)
+        );
+
+        // Non-normalized `..` components beneath LPM_HOME must be rejected.
+        let parent_traversal = lpm_home.join("store/v2/../v2/objects");
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &parent_traversal,
+                &never_rofs,
+                &never_rofs_file,
+            )
+            .is_err(),
+            "non-normalized `..` store tier path must be rejected"
+        );
+
+        // Group-writable ancestor is rejected on non-ROFS, allowed on ROFS.
+        std::fs::set_permissions(
+            lpm_home.join("store"),
+            std::fs::Permissions::from_mode(0o770),
+        )
+        .unwrap();
+        assert!(
+            !ancestors
+                .iter()
+                .all(VerifiedReadonlyAncestor::still_matches),
+            "cached ancestor identity must invalidate when mode widens"
+        );
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &objects,
+                &never_rofs,
+                &never_rofs_file,
+            )
+            .is_err(),
+            "group-writable ancestor must be rejected on a writable filesystem"
+        );
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &objects,
+                &always_rofs,
+                &always_rofs_file,
+            )
+            .is_ok(),
+            "group-writable ancestor must be allowed on genuine ROFS mounts"
+        );
+
+        // World-writable ancestor or LPM_HOME must always be rejected, even on ROFS.
+        std::fs::set_permissions(
+            lpm_home.join("store"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &objects,
+                &always_rofs,
+                &always_rofs_file,
+            )
+            .is_err(),
+            "world-writable store ancestor must always be rejected"
+        );
+        std::fs::set_permissions(
+            lpm_home.join("store"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        std::fs::set_permissions(&lpm_home, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &objects,
+                &always_rofs,
+                &always_rofs_file,
+            )
+            .is_err(),
+            "world-writable LPM_HOME base must always be rejected"
+        );
+        std::fs::set_permissions(&lpm_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Single user-owned symlink at `store/v2` pointing to a real non-world-writable dir
+        // is supported; a chained 2-hop symlink must be rejected.
+        let sym_home = dir.path().join("sym-store-home");
+        let real_v2 = dir.path().join("real-v2");
+        let real_objects = real_v2.join("objects");
+        std::fs::create_dir_all(sym_home.join("store")).unwrap();
+        std::fs::create_dir_all(&real_objects).unwrap();
+        std::fs::set_permissions(&sym_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            sym_home.join("store"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&real_v2, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&real_objects, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore_sym = RestoreModes(vec![real_v2.clone(), real_objects]);
+        std::os::unix::fs::symlink(&real_v2, sym_home.join("store/v2")).unwrap();
+
+        let sym_objects = sym_home.join("store/v2/objects");
+        let sym_ancestors = verify_readonly_store_ancestors_for_root_with(
+            &sym_home,
+            &sym_objects,
+            &never_rofs,
+            &never_rofs_file,
+        )
+        .expect("single user-owned symlink at store/v2 must be accepted");
+        assert!(
+            sym_ancestors
+                .iter()
+                .all(VerifiedReadonlyAncestor::still_matches)
+        );
+
+        let chain_target = dir.path().join("chain-v2");
+        std::os::unix::fs::symlink(&real_v2, &chain_target).unwrap();
+        std::fs::remove_file(sym_home.join("store/v2")).unwrap();
+        std::os::unix::fs::symlink(&chain_target, sym_home.join("store/v2")).unwrap();
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &sym_home,
+                &sym_objects,
+                &never_rofs,
+                &never_rofs_file,
+            )
+            .is_err(),
+            "chained 2-hop symlink at store/v2 must be rejected"
+        );
+    }
+
+    #[test]
+    fn per_directory_rofs_rejects_writable_group_writable_tier_and_accepts_rofs_mount_with_0775_ancestor()
+     {
+        if lpm_common::current_uid() == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("home");
+        let store_dir = lpm_home.join("store");
+        let v2_dir = store_dir.join("v2");
+        let objects = v2_dir.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+
+        let _restore = RestoreModes(vec![
+            lpm_home.clone(),
+            store_dir.clone(),
+            v2_dir.clone(),
+            objects.clone(),
+        ]);
+
+        // Case A: read-only mounted ancestor (`store` is ROFS) + writable `0770` tier
+        // (`objects` is NOT on ROFS) must be REJECTED — tier must not inherit ROFS from ancestor.
+        std::fs::set_permissions(&lpm_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&v2_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let only_store_is_rofs = |p: &Path| p == store_dir;
+        assert!(
+            read_verified_readonly_tier_identity_with(&objects, false, &only_store_is_rofs)
+                .is_none(),
+            "writable 0770 tier must be rejected even when an ancestor is on a read-only mount"
+        );
+        assert!(
+            read_verified_readonly_tier_identity_with(&objects, true, &only_store_is_rofs)
+                .is_none(),
+            "writable 0770 tier must stay rejected even when owner-only writable tiers are allowed"
+        );
+
+        // Similarly, a writable `0770` ancestor beneath a read-only tier must be REJECTED.
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let only_objects_is_rofs = |p: &Path| p == objects;
+        let only_objects_is_rofs_file = |_: &std::fs::File, p: &Path| p == objects;
+        assert!(
+            verify_readonly_store_ancestors_for_root_with(
+                &lpm_home,
+                &objects,
+                &only_objects_is_rofs,
+                &only_objects_is_rofs_file,
+            )
+            .is_err(),
+            "writable 0770 ancestor must be rejected even when the child tier is on a read-only mount"
+        );
+
+        // Case B: `0555` tier on a genuine ROFS mount with `0775` ROFS ancestors (`store`, `v2`)
+        // must be ACCEPTED, and cached ancestor identities must invalidate immediately if an
+        // ancestor requiring ROFS (`0775`) flips to writable (`remount,rw`) while the tier stays ROFS.
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&v2_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let store_tree_is_rofs = |p: &Path| p.starts_with(&store_dir);
+        let store_tree_is_rofs_file = |_: &std::fs::File, p: &Path| p.starts_with(&store_dir);
+        let (tier, tier_is_rofs) =
+            read_verified_readonly_tier_identity_with(&objects, false, &store_tree_is_rofs)
+                .expect("0555 tier on a genuine ROFS mount must be accepted");
+        assert!(tier_is_rofs);
+        assert_eq!(tier.mode & 0o777, 0o555);
+        let ancestors = verify_readonly_store_ancestors_for_root_with(
+            &lpm_home,
+            &objects,
+            &store_tree_is_rofs,
+            &store_tree_is_rofs_file,
+        )
+        .expect("0775 ancestors on a genuine ROFS mount must be accepted");
+        assert_eq!(ancestors.len(), 3);
+        assert!(
+            ancestors
+                .iter()
+                .all(|a| a.still_matches_with(&store_tree_is_rofs)),
+            "cached 0775 ROFS ancestors must match while still on a read-only mount"
+        );
+        // Simulate cross-mount `mount -o remount,rw` on `store/` while `objects/` remains ROFS.
+        assert!(
+            !ancestors
+                .iter()
+                .all(|a| a.still_matches_with(&only_objects_is_rofs)),
+            "cached 0775 ancestor requiring ROFS must invalidate when remounted writable"
+        );
+
+        // Case C: Owner-only `0700` writable tier under a read-only `0755` ancestor is ACCEPTED
+        // when `allow_owner_only_writable = true` (after ancestor tightening fails with EROFS)
+        // and ancestor probe returns `true` while tier probe returns `false`.
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&v2_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ancestors_rofs_tier_rw = |p: &Path| p == store_dir || p == v2_dir;
+        let ancestors_rofs_tier_rw_file =
+            |_: &std::fs::File, p: &Path| p == store_dir || p == v2_dir;
+        let never_rofs = |_: &Path| false;
+        let (owner_tier, owner_tier_is_rofs) =
+            read_verified_readonly_tier_identity_with(&objects, true, &ancestors_rofs_tier_rw)
+                .expect("owner-only 0700 tier under ROFS 0755 ancestor must be accepted");
+        assert!(!owner_tier_is_rofs);
+        assert_eq!(owner_tier.mode & 0o777, 0o700);
+        let owner_ancestors = verify_readonly_store_ancestors_for_root_with(
+            &lpm_home,
+            &objects,
+            &ancestors_rofs_tier_rw,
+            &ancestors_rofs_tier_rw_file,
+        )
+        .expect("read-only 0755 ancestors must validate cleanly");
+        assert!(
+            owner_ancestors
+                .iter()
+                .all(|a| a.still_matches_with(&never_rofs)),
+            "0755 ancestors owned by current user do not require ROFS on cache hit"
+        );
+    }
+
+    #[test]
+    fn path_is_on_readonly_filesystem_reports_false_for_writable_tempdir_and_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !path_is_on_readonly_filesystem(dir.path()),
+            "writable tempdir must not be reported as a read-only filesystem"
+        );
+        assert!(
+            !path_is_on_readonly_filesystem(&dir.path().join("does-not-exist")),
+            "missing path probe must fail closed to false"
         );
     }
 }

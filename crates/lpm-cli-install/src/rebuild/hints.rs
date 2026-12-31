@@ -1,4 +1,7 @@
-use super::build_cache::{BuildMarkerState, marker_matches_scripts, read_build_marker};
+use super::build_cache::{
+    RuntimeAbiContext, compute_runtime_abi_context_for_project, marker_matches_current_build,
+    read_build_marker,
+};
 use super::scripts::{BUILD_MARKER, package_baseline_dir_indexed, read_lifecycle_scripts};
 use super::trust::{evaluate_trust_with_hash, name_matches_trusted_scope, parse_trusted_scopes};
 use crate::install_ui;
@@ -78,6 +81,7 @@ pub fn scriptable_package_rows_with_index(
     };
 
     let walk_start = std::time::Instant::now();
+    let runtime_abi: std::sync::OnceLock<Option<RuntimeAbiContext>> = std::sync::OnceLock::new();
 
     let per_pkg = |(name, version, integrity): &(String, String, Option<String>)|
      -> Option<ScriptableHintRow> {
@@ -100,11 +104,20 @@ pub fn scriptable_package_rows_with_index(
         };
 
         let script_hash = compute_script_hash(&pkg_dir);
-        let is_built = matches!(
-            read_build_marker(&pkg_dir.join(BUILD_MARKER)),
-            Ok(BuildMarkerState::Present { key })
-                if marker_matches_scripts(key.as_deref(), name, &scripts, script_hash.as_deref())
-        );
+        let is_built = read_build_marker(&pkg_dir.join(BUILD_MARKER)).is_ok_and(|state| {
+            marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                name,
+                &scripts,
+                script_hash.as_deref(),
+                || {
+                    runtime_abi
+                        .get_or_init(|| compute_runtime_abi_context_for_project(project_dir))
+                        .as_ref()
+                },
+            )
+        });
 
         // Strict/tiered gate — same four-way match as `rebuild::run` at
         // the main rebuild loop. `Strict` + `LegacyNameOnly` are trusted;
@@ -321,6 +334,7 @@ pub fn all_scripted_packages_trusted_in_context(
     };
 
     let mut has_any_unbuilt = false;
+    let runtime_abi: std::cell::OnceCell<Option<RuntimeAbiContext>> = std::cell::OnceCell::new();
 
     for (name, version, integrity) in packages {
         // v2-aware lookup, routed through the invocation-local index. Same
@@ -344,11 +358,20 @@ pub fn all_scripted_packages_trusted_in_context(
         let scripts: std::collections::HashMap<String, String> =
             script_data.phase_bodies.into_iter().collect();
         let script_hash = Some(script_data.hash);
-        if matches!(
-            read_build_marker(&pkg_dir.join(BUILD_MARKER)),
-            Ok(BuildMarkerState::Present { key })
-                if marker_matches_scripts(key.as_deref(), name, &scripts, script_hash.as_deref())
-        ) {
+        if read_build_marker(&pkg_dir.join(BUILD_MARKER)).is_ok_and(|state| {
+            marker_matches_current_build(
+                &state,
+                &pkg_dir,
+                name,
+                &scripts,
+                script_hash.as_deref(),
+                || {
+                    runtime_abi
+                        .get_or_init(|| compute_runtime_abi_context_for_project(project_dir))
+                        .as_ref()
+                },
+            )
+        }) {
             continue;
         }
 

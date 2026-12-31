@@ -1,0 +1,48 @@
+---
+source: tests/workflows/tests/global_and_dlx.rs
+expression: "redact_paths(&install_json, &project)"
+---
+{
+  "success": true,
+  "status": "pending_script_review",
+  "package": "gen-cli-tool",
+  "version": "2.0.0",
+  "saved_spec": "2.0.0",
+  "source": "upstream-npm",
+  "commands": [],
+  "aliases": {},
+  "pending_commands": [
+    "gen-cli"
+  ],
+  "blocked_count": 1,
+  "blocked_packages": [
+    {
+      "name": "gen-cli-tool",
+      "version": "2.0.0",
+      "phases_present": [
+        "postinstall"
+      ]
+    }
+  ],
+  "install_root": "<HOME>/.lpm/global/installs/gen-cli-tool@2.0.0",
+  "path_hint": {
+    "bin_dir": "<HOME>/.lpm/bin",
+    "on_path": false,
+    "marker_already_present": false,
+    "banner_printed": false
+  },
+  "next_steps": [
+    {
+      "description": "Inspect blocked global lifecycle scripts",
+      "command": "lpm approve-scripts --global --list"
+    },
+    {
+      "description": "Approve blocked scripts for gen-cli-tool",
+      "command": "lpm approve-scripts --global"
+    },
+    {
+      "description": "Rebuild gen-cli-tool to execute approved scripts",
+      "command": "lpm global rebuild gen-cli-tool"
+    }
+  ]
+}

@@ -99,7 +99,8 @@ pub(super) fn normalize_github_request(
     reference: Option<&str>,
 ) -> Result<(GitHubRepository, Option<String>), LpmError> {
     let repository = canonicalize_github_repository(url)?;
-    let original_ref = validate_git_reference(reference)?;
+    let parsed_ref = parse_yarn_git_reference(&repository, reference)?;
+    let original_ref = validate_git_reference(parsed_ref.as_deref())?;
     let normalized_ref = original_ref.map(|reference| {
         if is_full_commit(&reference) {
             reference.to_ascii_lowercase()
@@ -108,6 +109,29 @@ pub(super) fn normalize_github_request(
         }
     });
     Ok((repository, normalized_ref))
+}
+
+fn parse_yarn_git_reference(
+    repository: &GitHubRepository,
+    reference: Option<&str>,
+) -> Result<Option<String>, LpmError> {
+    let Some(raw) = reference else {
+        return Ok(None);
+    };
+    for part in raw.split('&') {
+        if let Some(workspace) = part.strip_prefix("workspace=") {
+            return Err(LpmError::DependencySource(format!(
+                "GitHub dependency `{}/{}` uses unsupported Yarn `#workspace={workspace}` fragment; LPM does not support installing a workspace subdirectory from a Git URL",
+                repository.owner, repository.repository
+            )));
+        }
+    }
+    lpm_resolver::specifier::normalize_yarn_git_fragment(raw).map_err(|reason| {
+        LpmError::DependencySource(format!(
+            "GitHub dependency `{}/{}` has invalid Yarn Git fragment `#{raw}`: {reason}",
+            repository.owner, repository.repository
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -169,7 +193,7 @@ pub fn download_github_archive_to_file<'fut>(
                     .to_string(),
             ));
         }
-        let expected = expected_integrity.map(Integrity::parse).transpose()?;
+        let expected = expected_integrity.map(lpm_common::Sri::parse).transpose()?;
 
         let client = github_http_client()?;
         let mut body_retry = lpm_registry::TarballBodyRetry::default();
@@ -189,14 +213,16 @@ pub fn download_github_archive_to_file<'fut>(
         let sha512_sri = sha512_integrity.to_string();
         let sri = match expected {
             Some(expected) => {
-                let computed = match expected.algorithm {
+                let computed = match expected.strongest_algorithm() {
                     HashAlgorithm::Sha512 => &sha512_integrity,
-                    HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => expected_computed
-                        .as_ref()
-                        .expect("non-SHA-512 expected integrity is hashed while spooling"),
+                    HashAlgorithm::Sha384 | HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => {
+                        expected_computed
+                            .as_ref()
+                            .expect("non-SHA-512 expected integrity is hashed while spooling")
+                    }
                 };
                 expected.verify_integrity(computed)?;
-                expected.to_string()
+                computed.to_string()
             }
             None => sha512_sri.clone(),
         };
@@ -251,7 +277,7 @@ async fn spool_github_archive(
     client: &reqwest::Client,
     url: &Url,
     endpoints: &GitHubEndpoints,
-    expected_integrity: Option<&Integrity>,
+    expected_integrity: Option<&lpm_common::Sri>,
 ) -> Result<SpooledGitHubArchive, lpm_registry::TarballBodyError> {
     use lpm_registry::TarballBodyError;
 
@@ -331,8 +357,8 @@ async fn spool_github_archive(
 
     let mut sha512 = sha2::Sha512::new();
     let mut expected_hasher = expected_integrity
-        .filter(|expected| expected.algorithm != HashAlgorithm::Sha512)
-        .map(Integrity::hasher);
+        .filter(|expected| expected.strongest_algorithm() != HashAlgorithm::Sha512)
+        .map(lpm_common::Sri::hasher);
     let mut compressed_size = 0_u64;
     while let Some(chunk) = super::fetch::next_body_chunk(&mut response)
         .await
@@ -1143,6 +1169,57 @@ mod security_and_resolution_tests {
             .expect_err("control characters must be rejected");
 
         assert!(error.to_string().contains("control"));
+    }
+
+    #[test]
+    fn normalize_github_request_parses_yarn_fragments_and_rejects_workspace_fragment() {
+        let (_, commit_ref) = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("commit=0123456789abcdef0123456789abcdef01234567&prepare=true"),
+        )
+        .unwrap();
+        assert_eq!(
+            commit_ref.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let (_, head_ref) =
+            normalize_github_request("git+https://github.com/org/repo.git", Some("head=main"))
+                .unwrap();
+        assert_eq!(head_ref.as_deref(), Some("refs/heads/main"));
+
+        let (_, tag_ref) =
+            normalize_github_request("git+https://github.com/org/repo.git", Some("tag=v1.2.3"))
+                .unwrap();
+        assert_eq!(tag_ref.as_deref(), Some("refs/tags/v1.2.3"));
+
+        let (_, commit_over_head) = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("head=main&commit=0123456789abcdef0123456789abcdef01234567"),
+        )
+        .unwrap();
+        assert_eq!(
+            commit_over_head.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        for empty_frag in ["commit=", "head=", "tag="] {
+            let empty_err =
+                normalize_github_request("git+https://github.com/org/repo.git", Some(empty_frag))
+                    .unwrap_err()
+                    .to_string();
+            assert!(empty_err.contains("org/repo"), "{empty_err}");
+            assert!(empty_err.contains("empty"), "{empty_err}");
+        }
+
+        let err = normalize_github_request(
+            "git+https://github.com/org/repo.git",
+            Some("head=main&workspace=packages/a"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("org/repo"), "{err}");
+        assert!(err.contains("workspace=packages/a"), "{err}");
     }
 
     #[test]

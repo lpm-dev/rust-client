@@ -20,7 +20,9 @@
 
 use crate::detect;
 use crate::node;
-use crate::node_identity::{ScriptNodeIdentity, script_node_identity};
+use crate::node_identity::{
+    ScriptNodeIdentity, SelectorEnvironment, identity_with_environment, script_node_identity,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -108,6 +110,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 pub struct PathNodeVersionCache {
     resolutions: Mutex<HashMap<PathNodeIdentity, Arc<OnceLock<Option<PathNodeResolution>>>>>,
     managed_node_root: OnceLock<Option<PathBuf>>,
+    selector_environment: OnceLock<SelectorEnvironment>,
     recorded: Option<RecordedNodeVersions>,
     recordings: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -251,6 +254,7 @@ impl PathNodeVersionCache {
         Self {
             resolutions: Mutex::new(HashMap::new()),
             managed_node_root: OnceLock::new(),
+            selector_environment: OnceLock::new(),
             recorded: Some(recorded),
             recordings: Mutex::new(Vec::new()),
         }
@@ -293,11 +297,20 @@ impl PathNodeVersionCache {
             .managed_node_root
             .get_or_init(managed_node_root)
             .as_deref();
+        let selector_environment = self
+            .selector_environment
+            .get_or_init(SelectorEnvironment::from_process);
 
         for _attempt in 0..2 {
             let executable_before = node_executable_in_path(cwd, path);
             let identity_before = executable_before.as_deref().and_then(|executable| {
-                path_node_identity(executable, cwd, path, managed_node_root)
+                path_node_identity(
+                    executable,
+                    cwd,
+                    path,
+                    managed_node_root,
+                    selector_environment,
+                )
             });
             let Some(identity) = identity_before else {
                 let version = node_version_on_path(cwd, path, executable_before.as_deref());
@@ -343,7 +356,13 @@ impl PathNodeVersionCache {
                     node_executable_in_path(cwd, path)
                         .as_deref()
                         .and_then(|executable| {
-                            path_node_identity(executable, cwd, path, managed_node_root)
+                            path_node_identity(
+                                executable,
+                                cwd,
+                                path,
+                                managed_node_root,
+                                selector_environment,
+                            )
                         });
                 let is_stable = identity_after.as_ref() == Some(&identity);
                 let resolution = PathNodeResolution {
@@ -389,13 +408,27 @@ impl PathNodeVersionCache {
         }
 
         let executable_final = node_executable_in_path(cwd, path);
-        let identity_before = executable_final
-            .as_deref()
-            .and_then(|executable| path_node_identity(executable, cwd, path, managed_node_root));
+        let identity_before = executable_final.as_deref().and_then(|executable| {
+            path_node_identity(
+                executable,
+                cwd,
+                path,
+                managed_node_root,
+                selector_environment,
+            )
+        });
         let version = node_version_on_path(cwd, path, executable_final.as_deref());
         let identity_after = node_executable_in_path(cwd, path)
             .as_deref()
-            .and_then(|executable| path_node_identity(executable, cwd, path, managed_node_root));
+            .and_then(|executable| {
+                path_node_identity(
+                    executable,
+                    cwd,
+                    path,
+                    managed_node_root,
+                    selector_environment,
+                )
+            });
         let is_stable = identity_before.is_some() && identity_after == identity_before;
         PathNodeResolution {
             version: is_stable.then_some(version).flatten(),
@@ -866,8 +899,9 @@ fn path_node_identity(
     cwd: &Path,
     path: &OsStr,
     managed_node_root: Option<&Path>,
+    environment: &SelectorEnvironment,
 ) -> Option<PathNodeIdentity> {
-    let script = script_node_identity(executable, cwd, path, managed_node_root)?;
+    let script = identity_with_environment(executable, cwd, path, managed_node_root, environment)?;
     let context = if script.node_binary
         || managed_node_root.is_some_and(|root| script.canonical_executable.starts_with(root))
     {
@@ -1462,27 +1496,57 @@ mod tests {
         let bin_dir = tempfile::tempdir().unwrap();
         let member_a = tempfile::tempdir().unwrap();
         let member_b = tempfile::tempdir().unwrap();
+        fs::write(
+            member_a.path().join("package.json"),
+            r#"{"name":"member-a","volta":{"node":"20.11.0"}}"#,
+        )
+        .unwrap();
+        fs::write(member_a.path().join(".nvmrc"), "20\n").unwrap();
+        fs::write(
+            member_b.path().join("package.json"),
+            r#"{"name":"member-b","volta":{"node":"22.14.0"}}"#,
+        )
+        .unwrap();
+        fs::write(member_b.path().join(".nvmrc"), "22\n").unwrap();
         let node = test_node_path(bin_dir.path());
         crate::node_identity::write_unrunnable_node_binary(&node);
 
         let path_a = std::env::join_paths([member_a.path(), bin_dir.path()]).unwrap();
         let path_b = std::env::join_paths([member_b.path(), bin_dir.path()]).unwrap();
-        let fingerprint = probe_node_fingerprint_on_path(member_a.path(), &path_a).unwrap();
-        let observed = ObservedNodeVersion::new(fingerprint.clone(), "22.14.0");
+        let fingerprint_a = probe_node_fingerprint_on_path(member_a.path(), &path_a).unwrap();
+        let fingerprint_b = probe_node_fingerprint_on_path(member_b.path(), &path_b).unwrap();
+        assert_eq!(
+            fingerprint_a, fingerprint_b,
+            "real node binary must produce identical fingerprints across separate project directories"
+        );
+        let observed = ObservedNodeVersion::new(fingerprint_a.clone(), "22.14.0");
 
         let mut cache = PathNodeVersionCache::default();
         let first = cache.resolve_with_observed(member_a.path(), &path_a, Some(&observed));
         assert_eq!(first.version(), Some("22.14.0"));
 
-        // Second workspace member has a different cwd and PATH prefix and passes no observed
-        // version; an unrunnable binary can only succeed here if the shared in-memory cache hits.
+        // Second project has different package.json + .nvmrc, different cwd and PATH prefix, and
+        // passes no observed version; an unrunnable binary can only succeed here with 0 extra
+        // subprocess spawns if the shared cache hits.
         let second = cache.resolve_with_observed(member_b.path(), &path_b, None);
         assert_eq!(
             second.version(),
             Some("22.14.0"),
-            "real node binary resolution must reuse across workspace member cwds without re-probing"
+            "real node binary resolution must reuse across project cwds without re-probing"
         );
-        assert_eq!(second.runtime_fingerprint(), Some(fingerprint.as_str()));
+        assert_eq!(second.runtime_fingerprint(), Some(fingerprint_a.as_str()));
+
+        // Separate process-style RecordedNodeVersions reuse across two project directories.
+        let records = tempfile::tempdir().unwrap();
+        record_version(records.path(), &fingerprint_a, "22.14.0\n");
+        let across_projects =
+            PathNodeVersionCache::with_recorded_versions(RecordedNodeVersions::at(records.path()))
+                .resolve(member_b.path(), &path_b);
+        assert_eq!(across_projects.version(), Some("22.14.0"));
+        assert_eq!(
+            across_projects.runtime_fingerprint(),
+            Some(fingerprint_a.as_str())
+        );
     }
 
     #[cfg(unix)]

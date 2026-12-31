@@ -68,6 +68,7 @@ pub struct WorkspaceResolutionKey {
     scope_registries: Vec<(String, String)>,
     credentialed_origins: Vec<(AuthScope, [u8; 32])>,
     package_route_overrides: Vec<(String, RouteMode)>,
+    replace_registry_host: crate::npmrc::ReplaceRegistryHost,
     tls_fingerprint: Option<[u8; 32]>,
 }
 
@@ -292,8 +293,29 @@ impl RouteTable {
                 RouteMode::Proxy => b"proxy\0" as &[u8],
             });
         }
+        hasher.update(b"replace-registry-host:");
+        match self.replace_registry_host() {
+            crate::npmrc::ReplaceRegistryHost::Always => hasher.update(b"mode:always\0"),
+            crate::npmrc::ReplaceRegistryHost::Npmjs => hasher.update(b"mode:npmjs\0"),
+            crate::npmrc::ReplaceRegistryHost::Never => hasher.update(b"mode:never\0"),
+            crate::npmrc::ReplaceRegistryHost::Host { raw, .. } => {
+                hasher.update(b"host:");
+                hasher.update(raw.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
         let digest = hasher.finalize();
         hex::encode(&digest[..8])
+    }
+
+    #[inline]
+    pub fn replace_registry_host(&self) -> &crate::npmrc::ReplaceRegistryHost {
+        self.npmrc
+            .replace_registry_host
+            .as_ref()
+            .map_or(&crate::npmrc::ReplaceRegistryHost::Never, |setting| {
+                &setting.value
+            })
     }
 
     /// Pick the upstream for a specific package name.
@@ -558,10 +580,18 @@ impl RouteTable {
     }
 
     /// Whether `.npmrc` configured any active TLS overrides (`cafile`, `ca`,
-    /// `strict-ssl=false`, client identity, or per-origin TLS).
+    /// `NODE_EXTRA_CA_CERTS`, `strict-ssl=false`, client identity, or per-origin TLS).
     #[inline]
     pub fn has_tls_overrides(&self) -> bool {
         !self.npmrc.tls.is_empty()
+    }
+
+    /// Whether `.npmrc` configured non-additive TLS overrides (`cafile`, `ca`,
+    /// `strict-ssl=false`, client identity, or per-origin TLS) beyond
+    /// process-wide `NODE_EXTRA_CA_CERTS`.
+    #[inline]
+    pub fn has_non_additive_tls_overrides(&self) -> bool {
+        self.npmrc.tls.has_non_additive_overrides()
     }
 
     /// Borrow the underlying `RouteMode`. Useful for code paths that
@@ -579,6 +609,7 @@ impl RouteTable {
     pub fn supports_workspace_fetch_sharing(&self) -> bool {
         self.npmrc.default_registry.is_none()
             && self.npmrc.scope_registries.is_empty()
+            && *self.replace_registry_host() == crate::npmrc::ReplaceRegistryHost::Never
             && self.npmrc.tls.is_empty()
     }
 
@@ -626,6 +657,7 @@ impl RouteTable {
             scope_registries,
             credentialed_origins,
             package_route_overrides,
+            replace_registry_host: self.replace_registry_host().clone(),
             tls_fingerprint,
         })
     }
@@ -1707,6 +1739,57 @@ mod tests {
         assert_eq!(
             scopes_a.routing_fingerprint(),
             scopes_b.routing_fingerprint()
+        );
+
+        let replace_always = make_table("replace-registry-host=always\n", RouteMode::Direct);
+        let replace_npmjs = make_table("replace-registry-host=npmjs\n", RouteMode::Direct);
+        let replace_literal_always_host =
+            make_table("replace-registry-host=always.\n", RouteMode::Direct);
+        assert_ne!(
+            base.routing_fingerprint(),
+            replace_always.routing_fingerprint()
+        );
+        assert_ne!(
+            replace_always.routing_fingerprint(),
+            replace_npmjs.routing_fingerprint()
+        );
+        assert_ne!(
+            replace_always.routing_fingerprint(),
+            replace_literal_always_host.routing_fingerprint(),
+            "literal host `always.` must not collide with reserved mode `always`"
+        );
+        assert_ne!(
+            replace_always.workspace_resolution_key(),
+            replace_literal_always_host.workspace_resolution_key()
+        );
+        assert_ne!(
+            base.workspace_resolution_key(),
+            replace_always.workspace_resolution_key()
+        );
+        assert!(!replace_always.supports_workspace_fetch_sharing());
+
+        // Additive-only NODE_EXTRA_CA_CERTS keeps non-additive override false
+        // (allowing dlx receipt reuse) while requiring workspace-keyed TLS client
+        // sharing instead of bypassing TLS configuration.
+        let mut additive_npmrc = crate::npmrc::NpmrcConfig::default();
+        additive_npmrc
+            .tls
+            .additive_roots
+            .push(crate::npmrc::TaggedRoot {
+                pem_bytes: std::sync::Arc::new(
+                    b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
+                ),
+                source: "NODE_EXTRA_CA_CERTS (/tmp/extra.pem)".to_string(),
+                line: 1,
+            });
+        additive_npmrc.finalize();
+        let additive_table = RouteTable::new(RouteMode::Direct, additive_npmrc).unwrap();
+        assert!(additive_table.has_tls_overrides());
+        assert!(!additive_table.has_non_additive_tls_overrides());
+        assert!(!additive_table.supports_workspace_fetch_sharing());
+        assert_ne!(
+            base.workspace_resolution_key(),
+            additive_table.workspace_resolution_key()
         );
     }
 

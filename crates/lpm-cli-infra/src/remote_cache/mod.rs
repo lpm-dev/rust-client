@@ -396,18 +396,62 @@ pub fn try_restore(
     applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
     validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
 ) -> Option<lpm_task::cache::CacheHit> {
+    match try_restore_inner(
+        client,
+        key,
+        project_dir,
+        None,
+        output_globs,
+        applies,
+        validate,
+    ) {
+        lpm_task::cache::LocalRestore::Hit(hit) => Some(hit),
+        _ => None,
+    }
+}
+
+/// Restore the remote entry under `key`, enforcing per-task owned-output safety.
+pub fn try_restore_for_task(
+    client: &RemoteCacheClient,
+    key: &str,
+    project_dir: &Path,
+    task_name: &str,
+    output_globs: &[String],
+    applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
+    validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
+) -> lpm_task::cache::LocalRestore {
+    try_restore_inner(
+        client,
+        key,
+        project_dir,
+        Some(task_name),
+        output_globs,
+        applies,
+        validate,
+    )
+}
+
+fn try_restore_inner(
+    client: &RemoteCacheClient,
+    key: &str,
+    project_dir: &Path,
+    task_name: Option<&str>,
+    output_globs: &[String],
+    applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
+    validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
+) -> lpm_task::cache::LocalRestore {
     if client.limits.lookups_refused() || !client.github_lookups_allowed() {
-        return None;
+        return lpm_task::cache::LocalRestore::Missing;
     }
     if client.limits.lookups_paused() {
         client.skipping_while_busy(LimitedRequest::Lookup);
-        return None;
+        return lpm_task::cache::LocalRestore::Missing;
     }
-    match client.restore(key, project_dir, output_globs, applies, validate) {
-        Ok(hit) => hit,
+    match client.restore_with_task(key, project_dir, task_name, output_globs, applies, validate) {
+        Ok(outcome) => outcome,
         Err(reason) => {
             warn_once(&reason);
-            None
+            lpm_task::cache::LocalRestore::Missing
         }
     }
 }
@@ -424,6 +468,32 @@ pub fn try_store(
     env_vars: &HashMap<String, String>,
     inherited_env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
 ) {
+    try_store_with_declared_secrets(
+        client,
+        published,
+        stdout,
+        stderr,
+        duration_ms,
+        env_vars,
+        inherited_env,
+        &std::collections::HashSet::new(),
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote cache upload policy checks env vars, inherited env, declared secrets, and logs"
+)]
+pub fn try_store_with_declared_secrets(
+    client: &RemoteCacheClient,
+    published: lpm_task::cache::PublishedCacheEntry,
+    stdout: &str,
+    stderr: &str,
+    duration_ms: u64,
+    env_vars: &HashMap<String, String>,
+    inherited_env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    declared_secrets: &std::collections::HashSet<String>,
+) {
     if client.read_only || client.limits.uploads_refused() {
         return;
     }
@@ -433,9 +503,14 @@ pub fn try_store(
         return;
     }
 
-    if let Some(reason) =
-        upload_block_reason(&client.env_policy, env_vars, inherited_env, stdout, stderr)
-    {
+    if let Some(reason) = upload_block_reason_with_secrets(
+        &client.env_policy,
+        env_vars,
+        inherited_env,
+        declared_secrets,
+        stdout,
+        stderr,
+    ) {
         warn_once(&reason);
         return;
     }
@@ -571,6 +646,7 @@ impl RemoteCacheClient {
         }
     }
 
+    #[cfg(test)]
     fn restore(
         &self,
         key: &str,
@@ -579,32 +655,68 @@ impl RemoteCacheClient {
         applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
         validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
     ) -> Result<Option<lpm_task::cache::CacheHit>, String> {
+        match self.restore_with_task(key, project_dir, None, output_globs, applies, validate)? {
+            lpm_task::cache::LocalRestore::Hit(hit) => Ok(Some(hit)),
+            _ => Ok(None),
+        }
+    }
+
+    fn restore_with_task(
+        &self,
+        key: &str,
+        project_dir: &Path,
+        task_name: Option<&str>,
+        output_globs: &[String],
+        applies: impl FnOnce(&lpm_task::cache::CacheMeta) -> Applies,
+        validate: impl FnOnce(&lpm_task::cache::CacheMeta) -> Result<bool, lpm_common::LpmError>,
+    ) -> Result<lpm_task::cache::LocalRestore, String> {
         let Some(artifact) = block_on_remote(self.clone().fetch_verified_artifact(key.to_owned()))?
         else {
-            return Ok(None);
+            return Ok(lpm_task::cache::LocalRestore::Missing);
         };
         let file = artifact
             .as_file()
             .try_clone()
             .map_err(|e| format!("failed to retain verified remote cache artifact: {e}"))?;
         let mut keep = false;
-        let hit = lpm_task::cache::restore_remote_artifact_from_file_if(
-            key,
-            file,
-            project_dir,
-            output_globs,
-            |meta| {
-                let applies = applies(meta);
-                keep = applies == Applies::NotNow;
-                applies == Applies::Yes
-            },
-            validate,
-        )
-        .map_err(|e| format!("remote cache artifact could not be restored: {e}"))?;
-        if hit.is_some() || keep {
+        let outcome = if let Some(name) = task_name {
+            lpm_task::cache::restore_remote_artifact_for_task_if(
+                key,
+                file,
+                project_dir,
+                name,
+                output_globs,
+                |meta| {
+                    let applies = applies(meta);
+                    keep = applies == Applies::NotNow;
+                    applies == Applies::Yes
+                },
+                validate,
+            )
+            .map_err(|e| format!("remote cache artifact could not be restored: {e}"))?
+        } else {
+            match lpm_task::cache::restore_remote_artifact_from_file_if(
+                key,
+                file,
+                project_dir,
+                output_globs,
+                |meta| {
+                    let applies = applies(meta);
+                    keep = applies == Applies::NotNow;
+                    applies == Applies::Yes
+                },
+                validate,
+            )
+            .map_err(|e| format!("remote cache artifact could not be restored: {e}"))?
+            {
+                Some(hit) => lpm_task::cache::LocalRestore::Hit(hit),
+                None => lpm_task::cache::LocalRestore::Declined,
+            }
+        };
+        if matches!(outcome, lpm_task::cache::LocalRestore::Hit(_)) || keep {
             fill_local_cache_in_background(key.to_owned(), artifact);
         }
-        Ok(hit)
+        Ok(outcome)
     }
 
     /// Looks the artifact up and downloads it to a private temporary file,

@@ -22,6 +22,103 @@ pub struct UnknownField {
     pub name: String,
 }
 
+/// Damerau-Levenshtein distance scaled to key length so short unrelated keys
+/// such as `foo` or `xyz` do not falsely suggest short known keys like `env`.
+pub fn nearest_known_config_key(unknown: &str, known: &[&'static str]) -> Option<&'static str> {
+    let unknown_lower: Vec<char> = unknown.to_ascii_lowercase().chars().collect();
+    let len = unknown_lower.len();
+    let max_dist = match len {
+        0..=2 => return None,
+        3..=4 => 1,
+        5..=7 => 2,
+        _ => 3,
+    };
+    let mut best: Option<(&'static str, usize)> = None;
+    for &candidate in known {
+        let cand_lower: Vec<char> = candidate.to_ascii_lowercase().chars().collect();
+        if len.abs_diff(cand_lower.len()) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein(&unknown_lower, &cand_lower);
+        if dist <= max_dist && dist < len && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((candidate, dist));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = val;
+        }
+    }
+    d[m][n]
+}
+
+const UNKNOWN_KEY_PREFIX: &str = "unknown key `";
+const UNKNOWN_KEY_SUGGEST_MID: &str = "` (did you mean `";
+const UNKNOWN_KEY_SUGGEST_END: &str = "`?)";
+
+pub fn format_unknown_key_serde_error(unknown: &str, known: &[&'static str]) -> String {
+    match nearest_known_config_key(unknown, known) {
+        Some(suggestion) => {
+            format!(
+                "{UNKNOWN_KEY_PREFIX}{unknown}{UNKNOWN_KEY_SUGGEST_MID}{suggestion}{UNKNOWN_KEY_SUGGEST_END}"
+            )
+        }
+        None => format!("{UNKNOWN_KEY_PREFIX}{unknown}`"),
+    }
+}
+
+fn strip_serde_json_location_suffix(text: &str) -> &str {
+    let Some((before_col, col)) = text.rsplit_once(" column ") else {
+        return text;
+    };
+    if col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()) {
+        return text;
+    }
+    let Some((before_line, line)) = before_col.rsplit_once(" at line ") else {
+        return text;
+    };
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return text;
+    }
+    before_line
+}
+
+/// Parses an error string produced by [`format_unknown_key_serde_error`] from
+/// the right (tolerating `serde_json`'s trailing `at line L column C`) so keys
+/// containing backticks, quotes, or Unicode are recovered without truncation.
+pub fn parse_unknown_key_serde_error(error_text: &str) -> Option<(String, Option<String>)> {
+    let trimmed = strip_serde_json_location_suffix(error_text);
+    let rest = trimmed.strip_prefix(UNKNOWN_KEY_PREFIX)?;
+    if let Some(before_end) = rest.strip_suffix(UNKNOWN_KEY_SUGGEST_END)
+        && let Some((key, suggestion)) = before_end.rsplit_once(UNKNOWN_KEY_SUGGEST_MID)
+        && !suggestion.is_empty()
+        && !suggestion.contains('`')
+    {
+        return Some((key.to_string(), Some(suggestion.to_string())));
+    }
+    let key = rest.strip_suffix('`')?;
+    Some((key.to_string(), None))
+}
+
 /// The first unknown field of an `envSchema` document, including imported
 /// schema files, in document order.
 pub fn first_unknown_definition_field(document: &[u8]) -> Option<UnknownField> {

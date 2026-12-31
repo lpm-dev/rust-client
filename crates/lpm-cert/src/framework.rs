@@ -69,6 +69,28 @@ impl CommandPortPlanner {
         Self { framework, scripts }
     }
 
+    /// Detected framework for the loaded project manifest.
+    pub fn framework(&self) -> &Framework {
+        &self.framework
+    }
+
+    /// Framework launched by `command` (resolving nested package scripts), if recognized.
+    pub fn command_framework(&self, command: &str) -> Option<Framework> {
+        self.analyze_command(command, 0).framework
+    }
+
+    /// Whether `command` invokes a package-manager script defined in this directory's `package.json`.
+    pub fn defines_command_script(&self, command: &str) -> bool {
+        let Some(words) = shlex::split(command) else {
+            return false;
+        };
+        let Some(executable_index) = first_executable_index(&words) else {
+            return false;
+        };
+        package_manager_script_name(&words, executable_index)
+            .is_some_and(|script_name| self.scripts.contains_key(script_name))
+    }
+
     /// Distinguish listener commands from generic workers, including nested package scripts.
     pub fn port_intent(&self, command: &str) -> CommandPortIntent {
         let analysis = self.analyze_command(command, 0);

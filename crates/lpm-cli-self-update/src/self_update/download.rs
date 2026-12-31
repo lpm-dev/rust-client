@@ -44,68 +44,117 @@ pub(super) async fn fetch_bounded(
     url: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, LpmError> {
-    let Some(mut response) = fetch_bounded_response(client, url, max_bytes).await? else {
-        return Ok(None);
-    };
+    lpm_http::retry_transient_http_bounded(lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED, || async {
+        let mut response = match fetch_bounded_response_outcome(client, url, max_bytes).await {
+            lpm_http::TransientHttpOutcome::Done(Some(response)) => response,
+            lpm_http::TransientHttpOutcome::Done(None) => {
+                return lpm_http::TransientHttpOutcome::Done(None);
+            }
+            lpm_http::TransientHttpOutcome::Permanent(error) => {
+                return lpm_http::TransientHttpOutcome::Permanent(LpmError::from(error));
+            }
+            lpm_http::TransientHttpOutcome::Retry { error, retry_after } => {
+                return lpm_http::TransientHttpOutcome::Retry {
+                    error: LpmError::from(error),
+                    retry_after,
+                };
+            }
+        };
 
-    let prealloc = response
-        .content_length()
-        .map_or(0, |length| (length as usize).min(max_bytes));
-    let mut buffer = Vec::with_capacity(prealloc);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!(
-            "fetch {} body read failed: {}",
-            safe_remote_label(url),
-            lpm_http::display_error(&error.without_url())
-        ))
-    })? {
-        if buffer.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(body_exceeded_cap(url, max_bytes));
+        let prealloc = response
+            .content_length()
+            .map_or(0, |length| (length as usize).min(max_bytes));
+        let mut buffer = Vec::with_capacity(prealloc);
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buffer.len().saturating_add(chunk.len()) > max_bytes {
+                        return lpm_http::TransientHttpOutcome::Permanent(body_exceeded_cap(
+                            url, max_bytes,
+                        ));
+                    }
+                    buffer.extend_from_slice(&chunk);
+                }
+                Ok(None) => return lpm_http::TransientHttpOutcome::Done(Some(buffer)),
+                Err(error) => {
+                    let retryable = lpm_http::is_transient_reqwest_error(&error);
+                    let err = LpmError::Network(format!(
+                        "fetch {} body read failed: {}",
+                        safe_remote_label(url),
+                        lpm_http::display_error(&error.without_url())
+                    ));
+                    return if retryable {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            }
         }
-        buffer.extend_from_slice(&chunk);
-    }
-    Ok(Some(buffer))
+    })
+    .await
 }
 
-async fn fetch_bounded_response(
+async fn fetch_bounded_response_outcome(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
-) -> Result<Option<reqwest::Response>, StagedAssetError> {
-    let response = client
-        .get(url)
-        .header("User-Agent", "lpm-cli")
-        .send()
-        .await
-        .map_err(|error| {
-            LpmError::Network(format!(
+) -> lpm_http::TransientHttpOutcome<Option<reqwest::Response>, StagedAssetError> {
+    let response = match client.get(url).header("User-Agent", "lpm-cli").send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let retryable = lpm_http::is_transient_reqwest_error(&error);
+            let err = StagedAssetError::Failed(LpmError::Network(format!(
                 "release asset fetch from {} failed: {}",
                 safe_remote_label(url),
                 lpm_http::display_error(&error.without_url())
-            ))
-        })?;
+            )));
+            return if retryable {
+                lpm_http::TransientHttpOutcome::Retry {
+                    error: err,
+                    retry_after: None,
+                }
+            } else {
+                lpm_http::TransientHttpOutcome::Permanent(err)
+            };
+        }
+    };
 
     let status = response.status();
     if status.as_u16() == 404 {
-        return Ok(None);
+        return lpm_http::TransientHttpOutcome::Done(None);
     }
     if !status.is_success() {
-        return Err(StagedAssetError::Failed(LpmError::Network(format!(
+        let headers = response.headers().clone();
+        let err = StagedAssetError::Failed(LpmError::Network(format!(
             "fetch {} returned HTTP {}",
             safe_remote_label(url),
             status.as_u16()
-        ))));
+        )));
+        return if lpm_http::is_transient_http_status(status, &headers) {
+            lpm_http::TransientHttpOutcome::Retry {
+                error: err,
+                retry_after: lpm_http::bounded_retry_after(&headers),
+            }
+        } else {
+            lpm_http::TransientHttpOutcome::Permanent(err)
+        };
     }
 
     if let Some(advertised) = response.content_length()
         && advertised > max_bytes as u64
     {
-        return Err(StagedAssetError::TooLarge(LpmError::SelfUpdate(format!(
-            "{} advertises {advertised} bytes; cap of {max_bytes} would be exceeded — refusing the download",
-            safe_remote_label(url)
-        ))));
+        return lpm_http::TransientHttpOutcome::Permanent(StagedAssetError::TooLarge(
+            LpmError::SelfUpdate(format!(
+                "{} advertises {advertised} bytes; cap of {max_bytes} would be exceeded — refusing the download",
+                safe_remote_label(url)
+            )),
+        ));
     }
-    Ok(Some(response))
+    lpm_http::TransientHttpOutcome::Done(Some(response))
 }
 
 fn body_exceeded_cap(url: &str, max_bytes: usize) -> LpmError {
@@ -316,24 +365,68 @@ pub(super) async fn fetch_asset_to_staged_file(
     max_bytes: usize,
     current_exe: &std::path::Path,
 ) -> Result<Option<StagedAsset>, StagedAssetError> {
-    let Some(mut response) = fetch_bounded_response(client, url, max_bytes).await? else {
-        return Ok(None);
-    };
-    let mut staged = StagedAssetWriter::beside(current_exe, max_bytes)?;
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        LpmError::Network(format!(
-            "fetch {} body read failed: {}",
-            safe_remote_label(url),
-            lpm_http::display_error(&error.without_url())
-        ))
-    })? {
-        if !staged.append(&chunk)? {
-            return Err(StagedAssetError::TooLarge(body_exceeded_cap(
-                url, max_bytes,
-            )));
+    lpm_http::retry_transient_http(|| async {
+        let mut response = match fetch_bounded_response_outcome(client, url, max_bytes).await {
+            lpm_http::TransientHttpOutcome::Done(Some(response)) => response,
+            lpm_http::TransientHttpOutcome::Done(None) => {
+                return lpm_http::TransientHttpOutcome::Done(None);
+            }
+            lpm_http::TransientHttpOutcome::Permanent(error) => {
+                return lpm_http::TransientHttpOutcome::Permanent(error);
+            }
+            lpm_http::TransientHttpOutcome::Retry { error, retry_after } => {
+                return lpm_http::TransientHttpOutcome::Retry { error, retry_after };
+            }
+        };
+        let mut staged = match StagedAssetWriter::beside(current_exe, max_bytes) {
+            Ok(staged) => staged,
+            Err(error) => {
+                return lpm_http::TransientHttpOutcome::Permanent(StagedAssetError::Failed(error));
+            }
+        };
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => match staged.append(&chunk) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return lpm_http::TransientHttpOutcome::Permanent(
+                            StagedAssetError::TooLarge(body_exceeded_cap(url, max_bytes)),
+                        );
+                    }
+                    Err(error) => {
+                        return lpm_http::TransientHttpOutcome::Permanent(
+                            StagedAssetError::Failed(error),
+                        );
+                    }
+                },
+                Ok(None) => {
+                    return match staged.finish() {
+                        Ok(asset) => lpm_http::TransientHttpOutcome::Done(Some(asset)),
+                        Err(error) => lpm_http::TransientHttpOutcome::Permanent(
+                            StagedAssetError::Failed(error),
+                        ),
+                    };
+                }
+                Err(error) => {
+                    let retryable = lpm_http::is_transient_reqwest_error(&error);
+                    let err = StagedAssetError::Failed(LpmError::Network(format!(
+                        "fetch {} body read failed: {}",
+                        safe_remote_label(url),
+                        lpm_http::display_error(&error.without_url())
+                    )));
+                    return if retryable {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            }
         }
-    }
-    Ok(Some(staged.finish()?))
+    })
+    .await
 }
 
 /// Unpacks `compressed`, a staged gzip file, into a staged binary beside
@@ -562,12 +655,14 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
+            for _ in 0..lpm_http::DEFAULT_TRANSIENT_HTTP_ATTEMPTS {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
         });
         let secret = "release-mirror-secret";
         let url = format!("http://{address}/asset?token={secret}");

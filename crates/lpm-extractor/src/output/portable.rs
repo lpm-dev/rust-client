@@ -704,14 +704,19 @@ impl NewFile {
         let file =
             lpm_common::owner_only::create_immutable_file_in_dir(&self.directory, &self.name)
                 .map_err(|error| {
-                    if error.kind() == io::ErrorKind::AlreadyExists
-                        && let Ok(meta) = self.directory.symlink_metadata(&self.name)
-                        && meta.file_type().is_symlink()
-                    {
-                        return path_error(
-                            io::Error::new(io::ErrorKind::InvalidInput, error),
-                            &self.path,
-                        );
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        if let Ok(meta) = self.directory.symlink_metadata(&self.name)
+                            && meta.file_type().is_symlink()
+                        {
+                            return path_error(
+                                io::Error::new(io::ErrorKind::InvalidInput, error),
+                                &self.path,
+                            );
+                        }
+                        return LpmError::Archive(format!(
+                            "path collision in tarball (filesystem alias or Unicode normalization conflict): {}",
+                            self.path.display()
+                        ));
                     }
                     path_error(error, &self.path)
                 })?;
@@ -730,14 +735,19 @@ impl NewFile {
             .directory
             .open_with(&self.name, options)
             .map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists
-                    && let Ok(meta) = self.directory.symlink_metadata(&self.name)
-                    && meta.file_type().is_symlink()
-                {
-                    return path_error(
-                        io::Error::new(io::ErrorKind::InvalidInput, error),
-                        &self.path,
-                    );
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    if let Ok(meta) = self.directory.symlink_metadata(&self.name)
+                        && meta.file_type().is_symlink()
+                    {
+                        return path_error(
+                            io::Error::new(io::ErrorKind::InvalidInput, error),
+                            &self.path,
+                        );
+                    }
+                    return LpmError::Archive(format!(
+                        "path collision in tarball (filesystem alias or Unicode normalization conflict): {}",
+                        self.path.display()
+                    ));
                 }
                 path_error(error, &self.path)
             })?

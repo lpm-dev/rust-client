@@ -185,6 +185,9 @@ pub(crate) fn validate_workspace_internal_ranges(
                     Err(_) if !versions.contains_key(dependency.as_str()) => continue,
                     Err(error) => return Err(error),
                 };
+                if is_local_folder_spec(&resolved) {
+                    continue;
+                }
                 let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
                     .map_or(dependency.as_str(), |(target, _)| target);
                 let Some(version) = versions.get(target_name) else {
@@ -337,6 +340,9 @@ pub(super) fn plan_dependency_updates(
                     Err(_) if !bumped_versions.contains_key(dependency.as_str()) => continue,
                     Err(error) => return Err(error),
                 };
+                if is_local_folder_spec(&resolved) {
+                    continue;
+                }
                 let target_name = lpm_workspace::parse_workspace_protocol(dependency, &resolved)
                     .map_or(dependency.as_str(), |(target, _)| target);
                 let Some((old_version, new_version)) = bumped_versions.get(target_name) else {
@@ -374,6 +380,13 @@ pub(super) fn plan_dependency_updates(
         }
     }
     Ok(updates)
+}
+
+fn is_local_folder_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    lpm_workspace::workspace_relative_path(trimmed).is_some()
+        || trimmed.starts_with("link:")
+        || trimmed.starts_with("file:")
 }
 
 fn workspace_spec_range<'a>(dependency: &'a str, spec: &'a str) -> &'a str {

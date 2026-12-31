@@ -34,6 +34,8 @@ fn package_with_source(name: &str, source: &str) -> InstallPackage {
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: Some("2025-01-01T00:00:00.000Z".to_string()),
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,
@@ -515,6 +517,30 @@ fn npm_firewall_package_includes_public_npm_registry_from_npmrc() {
             "https://REGISTRY.NPMJS.ORG/",
             "registry+https://REGISTRY.NPMJS.ORG",
         ),
+        (
+            "https://registry.npmjs.org./",
+            "registry+https://registry.npmjs.org.",
+        ),
+        (
+            "https://registry.npmjs.com./",
+            "registry+https://registry.npmjs.com.",
+        ),
+        (
+            "https://registry.yarnpkg.com/",
+            "registry+https://registry.yarnpkg.com",
+        ),
+        (
+            "https://registry.yarnpkg.com:443/",
+            "registry+https://registry.yarnpkg.com:443",
+        ),
+        (
+            "https://registry.yarnpkg.com./",
+            "registry+https://registry.yarnpkg.com.",
+        ),
+        (
+            "https://REGISTRY.YARNPKG.COM./",
+            "registry+https://REGISTRY.YARNPKG.COM.",
+        ),
     ] {
         let npmrc = lpm_registry::NpmrcConfig::parse(
             &format!("registry={registry}\n"),
@@ -684,6 +710,12 @@ fn npm_firewall_package_from_selected_event_includes_public_npm_registry_from_np
         "https://registry.npmjs.com/",
         "https://registry.npmjs.com:443/",
         "https://REGISTRY.NPMJS.ORG/",
+        "https://registry.npmjs.org./",
+        "https://registry.npmjs.com./",
+        "https://registry.yarnpkg.com/",
+        "https://registry.yarnpkg.com:443/",
+        "https://registry.yarnpkg.com./",
+        "https://REGISTRY.YARNPKG.COM./",
     ] {
         let npmrc = lpm_registry::NpmrcConfig::parse(
             &format!("registry={registry}\n"),

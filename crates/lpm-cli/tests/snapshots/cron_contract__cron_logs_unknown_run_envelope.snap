@@ -1,0 +1,10 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: unknown_run
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "cron error: run `does-not-exist` not found for cron job `live-log`",
+  "error_code": "cron.run_not_found"
+}

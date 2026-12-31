@@ -1,6 +1,6 @@
 use super::types::{
     AuthBuffer, AuthScope, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryTarget, TaggedBool,
-    TaggedPath, TaggedRoot, TlsOverrides,
+    TaggedPackageImportMethod, TaggedPath, TaggedReplaceRegistryHost, TaggedRoot, TlsOverrides,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -67,6 +67,12 @@ pub struct NpmrcConfig {
     /// `hoist=true|false` parsed across merged `.npmrc` layers (`hoist=false` disables
     /// the hidden private fallback `node_modules/.lpm/node_modules/`).
     pub hoist: Option<TaggedBool>,
+    /// `dedupe-peer-dependents=true|false` parsed across merged `.npmrc` layers.
+    pub dedupe_peer_dependents: Option<TaggedBool>,
+    /// `package-import-method=auto|hardlink|clone|copy|clone-or-copy` parsed across `.npmrc` layers.
+    pub package_import_method: Option<TaggedPackageImportMethod>,
+    /// `replace-registry-host=always|npmjs|never` parsed across `.npmrc` layers.
+    pub replace_registry_host: Option<TaggedReplaceRegistryHost>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -74,6 +80,8 @@ pub struct NpmrcConfig {
     /// Private — callers should reach for `origin_auth` after finalize,
     /// or `auth_for_url` for lookup.
     pub(super) auth_buffers: HashMap<AuthScope, AuthBuffer>,
+    pub(super) default_registry_cleared: bool,
+    pub(super) cleared_scope_registries: std::collections::HashSet<String>,
 
     pub(super) pending_ca_roots: Option<Vec<TaggedRoot>>,
     pub(super) pending_cafile: Option<TaggedPath>,
@@ -209,6 +217,10 @@ impl NpmrcConfig {
             .is_some_and(|setting| setting.value);
         for unknown in std::mem::take(&mut self.unknown_configs) {
             let describe = || match &unknown.key {
+                Some(key) if is_known_third_party_lifecycle_npmrc_key(key) => format!(
+                    "{}:{}: unsupported tool-specific npm config '{key}' — LPM does not forward .npmrc tool settings to lifecycle scripts; set the corresponding environment variable and approve it via `lpm.scripts.passEnv` if needed",
+                    unknown.source, unknown.line
+                ),
                 Some(key) => format!(
                     "{}:{}: unknown npm config '{key}' — check the key spelling",
                     unknown.source, unknown.line
@@ -267,10 +279,21 @@ impl NpmrcConfig {
             return;
         }
         self.expanded_data_bytes = combined_expanded_bytes;
-        if other.default_registry.is_some() {
+        if other.default_registry_cleared {
+            self.default_registry = None;
+            self.default_registry_cleared = true;
+        } else if other.default_registry.is_some() {
             self.default_registry = other.default_registry;
+            self.default_registry_cleared = false;
         }
-        self.scope_registries.extend(other.scope_registries);
+        for scope in other.cleared_scope_registries {
+            self.scope_registries.remove(&scope);
+            self.cleared_scope_registries.insert(scope);
+        }
+        for (scope, target) in other.scope_registries {
+            self.cleared_scope_registries.remove(&scope);
+            self.scope_registries.insert(scope, target);
+        }
         for (origin, other_buf) in other.auth_buffers {
             self.auth_buffers
                 .entry(origin)
@@ -298,6 +321,15 @@ impl NpmrcConfig {
         if other.hoist.is_some() {
             self.hoist = other.hoist;
         }
+        if other.dedupe_peer_dependents.is_some() {
+            self.dedupe_peer_dependents = other.dedupe_peer_dependents;
+        }
+        if other.package_import_method.is_some() {
+            self.package_import_method = other.package_import_method;
+        }
+        if other.replace_registry_host.is_some() {
+            self.replace_registry_host = other.replace_registry_host;
+        }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());
         let other_unknown_count = other.unknown_configs.len();
@@ -322,6 +354,7 @@ impl NpmrcConfig {
         //   `~/.npmrc strict-ssl=false` persists across projects unless a
         //   project explicitly says `=true`.
         self.tls.extra_roots.extend(other.tls.extra_roots);
+        self.tls.additive_roots.extend(other.tls.additive_roots);
         if other.tls.strict_ssl.is_some() {
             self.tls.strict_ssl = other.tls.strict_ssl;
         }
@@ -438,5 +471,93 @@ impl NpmrcConfig {
     /// and doesn't need a URL parse round-trip.
     pub fn tls_for_origin(&self, origin: &OriginKey) -> Option<&OriginTlsOverrides> {
         self.tls.per_origin.get(origin)
+    }
+}
+
+/// Returns true for recognized third-party tool-specific `.npmrc` settings
+/// (such as binary download mirrors or browser install toggles) that npm
+/// historically exposed to lifecycle scripts as `npm_config_*` env vars.
+fn is_known_third_party_lifecycle_npmrc_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const KNOWN_EXACT: &[&str] = &[
+        "electron_mirror",
+        "electron_custom_dir",
+        "electron_custom_filename",
+        "puppeteer_download_host",
+        "puppeteer_download_base_url",
+        "puppeteer_skip_download",
+        "puppeteer_skip_chromium_download",
+        "puppeteer_executable_path",
+        "puppeteer_cache_dir",
+        "cypress_install_binary",
+        "cypress_download_mirror",
+        "prisma_engines_mirror",
+        "sharp_binary_host",
+        "sharp_libvips_binary_host",
+        "sass_binary_site",
+        "sentrycli_cdnurl",
+        "chromedriver_cdnurl",
+        "geckodriver_cdnurl",
+        "operadriver_cdnurl",
+        "canvas_binary_host_mirror",
+        "sqlite3_binary_host_mirror",
+        "better_sqlite3_binary_host_mirror",
+        "node_sqlite3_binary_host_mirror",
+        "swc_binary_site",
+        "python_mirror",
+        "disturl",
+        "nodedir",
+        "devdir",
+    ];
+    if KNOWN_EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    const KNOWN_SUFFIXES: &[&str] = &[
+        "_mirror",
+        "_binary_host",
+        "_binary_host_mirror",
+        "_binary_site",
+        "_cdnurl",
+        "_download_host",
+        "_download_base_url",
+    ];
+    KNOWN_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(test)]
+mod lifecycle_key_tests {
+    use super::*;
+
+    #[test]
+    fn recognized_third_party_npmrc_keys_explain_non_forwarding_instead_of_spelling_error() {
+        let mut config = NpmrcConfig::default();
+        config.unknown_configs.push(UnknownConfig {
+            source: ".npmrc".into(),
+            line: 1,
+            key: Some("electron_mirror".into()),
+        });
+        config.unknown_configs.push(UnknownConfig {
+            source: ".npmrc".into(),
+            line: 2,
+            key: Some("regsitry".into()),
+        });
+        config.finalize();
+
+        assert!(
+            config.warnings.iter().any(|w| w.contains("electron_mirror")
+                && w.contains("unsupported tool-specific npm config")
+                && w.contains("passEnv")
+                && !w.contains("check the key spelling")),
+            "warnings: {:?}",
+            config.warnings
+        );
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("regsitry") && w.contains("check the key spelling")),
+            "warnings: {:?}",
+            config.warnings
+        );
     }
 }

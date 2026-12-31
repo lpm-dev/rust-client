@@ -21,8 +21,12 @@ mod run;
 mod run_runtime;
 #[path = "../task_cache_portability.rs"]
 mod task_cache_portability;
+#[path = "../task_cache_safety.rs"]
+mod task_cache_safety;
 #[path = "../task_cache_vault_env.rs"]
 mod task_cache_vault_env;
+#[path = "../tool_interop_shims.rs"]
+mod tool_interop_shims;
 #[path = "../tools.rs"]
 mod tools;
 #[path = "../use.rs"]

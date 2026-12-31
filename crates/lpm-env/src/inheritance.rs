@@ -18,8 +18,10 @@
 //!
 //! Resolution for `preview`: base (.env) → staging (.env.staging) → preview (no file, inherits all)
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 /// Named environment definitions with optional inheritance.
 ///
@@ -27,14 +29,23 @@ use std::collections::{HashMap, HashSet};
 /// ```json
 /// { "environments": { "staging": { "extends": "base", "file": ".env.staging" } } }
 /// ```
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 pub struct EnvironmentsConfig {
     #[serde(flatten)]
     pub envs: HashMap<String, EnvDefinition>,
 }
 
+impl<'de> Deserialize<'de> for EnvironmentsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        HashMap::<String, EnvDefinition>::deserialize(deserializer).map(|envs| Self { envs })
+    }
+}
+
 /// A single environment definition — either a file path string or a structured object.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum EnvDefinition {
     /// Simple: just a file path (e.g., `"base": ".env"`)
@@ -43,7 +54,7 @@ pub enum EnvDefinition {
     Structured(StructuredEnvDefinition),
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct StructuredEnvDefinition {
     /// Parent environment to inherit from.
@@ -52,6 +63,109 @@ pub struct StructuredEnvDefinition {
     /// The .env file for this environment (optional — may inherit everything).
     #[serde(default)]
     file: Option<String>,
+}
+
+fn visit_structured_env_map<'de, A>(mut access: A) -> Result<StructuredEnvDefinition, A::Error>
+where
+    A: MapAccess<'de>,
+{
+    const KNOWN: &[&str] = &["extends", "file"];
+    let mut extends: Option<Option<String>> = None;
+    let mut file: Option<Option<String>> = None;
+    while let Some(key) = access.next_key::<String>()? {
+        match key.as_str() {
+            "extends" => {
+                if extends.is_some() {
+                    return Err(de::Error::duplicate_field("extends"));
+                }
+                extends = Some(access.next_value()?);
+            }
+            "file" => {
+                if file.is_some() {
+                    return Err(de::Error::duplicate_field("file"));
+                }
+                file = Some(access.next_value()?);
+            }
+            other if other.starts_with("x-") => {
+                let _: IgnoredAny = access.next_value()?;
+            }
+            other => {
+                return Err(de::Error::custom(crate::format_unknown_key_serde_error(
+                    other, KNOWN,
+                )));
+            }
+        }
+    }
+    Ok(StructuredEnvDefinition {
+        extends: extends.flatten(),
+        file: file.flatten(),
+    })
+}
+
+impl<'de> Deserialize<'de> for StructuredEnvDefinition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StructuredVisitor;
+
+        impl<'de> Visitor<'de> for StructuredVisitor {
+            type Value = StructuredEnvDefinition;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an environment definition object")
+            }
+
+            fn visit_map<A>(self, access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                visit_structured_env_map(access)
+            }
+        }
+
+        deserializer.deserialize_map(StructuredVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvDefinition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EnvDefinitionVisitor;
+
+        impl<'de> Visitor<'de> for EnvDefinitionVisitor {
+            type Value = EnvDefinition;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a .env file path string or an environment definition object")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(EnvDefinition::File(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(EnvDefinition::File(value))
+            }
+
+            fn visit_map<A>(self, access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                visit_structured_env_map(access).map(EnvDefinition::Structured)
+            }
+        }
+
+        deserializer.deserialize_any(EnvDefinitionVisitor)
+    }
 }
 
 impl EnvDefinition {

@@ -92,6 +92,12 @@ fn parse_metadata_to_cache_info_inner(
         metadata.versions.len(),
     );
     builder.set_dist_tags(dist_tags);
+    builder.set_has_any_version_release_time(
+        metadata
+            .time
+            .keys()
+            .any(|key| key != "created" && key != "modified"),
+    );
 
     let mut canonical_stack = [0u8; 64];
     for (ver_str, ver_meta) in &metadata.versions {
@@ -178,6 +184,9 @@ fn parse_owned_metadata_to_cache_info_inner(
         versions.len(),
     );
     builder.set_dist_tags(dist_tags);
+    builder.set_has_any_version_release_time(
+        time.keys().any(|key| key != "created" && key != "modified"),
+    );
 
     let mut canonical_stack = [0u8; 64];
     for (ver_str, mut ver_meta) in versions {

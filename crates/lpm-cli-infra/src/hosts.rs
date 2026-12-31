@@ -350,6 +350,7 @@ fn confirm_hosts_file_clean(
                 plan.path.display()
             ),
             help: "Run it in an interactive terminal to be asked first, or run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
 

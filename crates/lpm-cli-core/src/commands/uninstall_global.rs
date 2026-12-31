@@ -93,6 +93,12 @@ fn run_under_lock(root: &LpmRoot, package: &str) -> Result<UninstallOutcome, Lpm
              uninstalling."
         )));
     }
+    if active.source == lpm_global::PackageSource::LocalLink {
+        let package_safe = sanitize_for_terminal(package);
+        return Err(LpmError::Global(format!(
+            "'{package_safe}' is a local global link. Run `lpm global unlink {package_safe}` to remove it."
+        )));
+    }
 
     let owned_aliases: Vec<(String, AliasEntry)> = manifest
         .aliases
@@ -1443,6 +1449,42 @@ mod tests {
             !trust_after.trusted.contains_key("lodash@4.17.21"),
             "lodash trust entry should be pruned; got {:?}",
             trust_after.trusted
+        );
+    }
+
+    #[test]
+    fn uninstall_local_global_link_returns_unlink_guidance_without_poisoned_manifest_warning() {
+        let tmp = TempDir::new().unwrap();
+        let root = LpmRoot::from_dir(tmp.path());
+        let mut manifest = GlobalManifest::default();
+        manifest.packages.insert(
+            "my-linked-cli".into(),
+            PackageEntry {
+                saved_spec: "link:/tmp/my-linked-cli".into(),
+                resolved: "1.0.0".into(),
+                installed_at: Timestamp::now(),
+                root: "links/.lpm-link-abc123".into(),
+                commands: vec!["my-linked-cli".into()],
+                source: lpm_global::PackageSource::LocalLink,
+                integrity: String::new(),
+            },
+        );
+        write_for(&root, &manifest).unwrap();
+
+        let err = run_under_lock(&root, "my-linked-cli")
+            .expect_err("removing a local global link must fail with unlink guidance");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, LpmError::Global(_)),
+            "expected LpmError::Global, got {err:?}"
+        );
+        assert!(
+            msg.contains("lpm global unlink my-linked-cli"),
+            "error must point to `lpm global unlink`: {msg}"
+        );
+        assert!(
+            !msg.contains("manifest may be poisoned"),
+            "error must not claim the manifest may be poisoned: {msg}"
         );
     }
 }

@@ -87,28 +87,33 @@ impl WorkspaceGraph {
             });
         }
 
-        // Build edges: member i depends on member j if j's name appears in i's deps
+        // Build edges: member i depends on member j if j's path or name is
+        // referenced by i's dependency declarations.
         let mut edge_builder =
-            WorkspaceEdgeBuilder::new(members.len(), &name_to_idx, &duplicate_names);
+            WorkspaceEdgeBuilder::new(workspace, members.len(), &name_to_idx, &duplicate_names);
 
         for (idx, member) in workspace.members.iter().enumerate() {
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.dependencies.iter(),
                 DependencyKind::Dependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.dev_dependencies.iter(),
                 DependencyKind::DevDependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.optional_dependencies.iter(),
                 DependencyKind::OptionalDependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.peer_dependencies.iter(),
                 DependencyKind::PeerDependency,
             );
@@ -264,13 +269,14 @@ impl WorkspaceGraph {
     /// Level 0 = packages with no workspace dependencies, Level 1 = depends only on level 0, etc.
     pub fn topological_levels(&self) -> Result<Vec<Vec<usize>>, GraphError> {
         let n = self.members.len();
-        let mut unmet_deps: Vec<usize> = self.edges.iter().map(|deps| deps.len()).collect();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut unmet_deps: Vec<usize> = self.edges.iter().map(Vec::len).collect();
         let mut levels: Vec<Vec<usize>> = Vec::new();
-
-        // Start with packages that have no dependencies
         let mut current_level: Vec<usize> = (0..n).filter(|&i| unmet_deps[i] == 0).collect();
-
-        let mut processed = 0;
+        let mut processed = 0usize;
 
         while !current_level.is_empty() {
             processed += current_level.len();
@@ -291,7 +297,121 @@ impl WorkspaceGraph {
 
         if processed != n {
             let in_cycle: Vec<&str> = (0..n)
-                .filter(|i| unmet_deps[*i] > 0)
+                .filter(|&i| unmet_deps[i] > 0)
+                .map(|i| self.members[i].name.as_str())
+                .collect();
+            return Err(GraphError::Cycle(in_cycle.join(", ")));
+        }
+
+        Ok(levels)
+    }
+
+    /// Compute the bridge closure of `seeds`: all members on any directed
+    /// dependency path between two members of `seeds` (`ancestors(seeds) ∩
+    /// descendants(seeds)` along `edges`, always including `seeds` itself).
+    ///
+    /// Keeping unselected intermediate bridge nodes preserves transitive
+    /// ordering between selected members (e.g. `app -> ui (no script) -> zcore`
+    /// or `a -> b -> c` with `--filter a --filter c`) while excluding unrelated
+    /// packages and cycles outside the selected paths.
+    pub fn bridge_closure(&self, seeds: &HashSet<usize>) -> HashSet<usize> {
+        let n = self.members.len();
+        let mut ancestors = vec![false; n];
+        let mut queue = VecDeque::new();
+        for &idx in seeds {
+            if idx < n && !ancestors[idx] {
+                ancestors[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            for &dep in &self.edges[node] {
+                if dep < n && !ancestors[dep] {
+                    ancestors[dep] = true;
+                    queue.push_back(dep);
+                }
+            }
+        }
+
+        let mut descendants = vec![false; n];
+        for &idx in seeds {
+            if idx < n && !descendants[idx] {
+                descendants[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            for &dependent in &self.reverse_edges[node] {
+                if dependent < n && !descendants[dependent] {
+                    descendants[dependent] = true;
+                    queue.push_back(dependent);
+                }
+            }
+        }
+
+        (0..n).filter(|&i| ancestors[i] && descendants[i]).collect()
+    }
+
+    /// Topological sort grouped by level restricted to the induced subgraph of
+    /// `subset`. Cycles completely outside `subset` do not fail the sort.
+    pub fn topological_levels_for_subset(
+        &self,
+        subset: &HashSet<usize>,
+    ) -> Result<Vec<Vec<usize>>, GraphError> {
+        let n = self.members.len();
+        let mut included = vec![false; n];
+        let mut included_count = 0usize;
+        for &idx in subset {
+            if idx < n && !included[idx] {
+                included[idx] = true;
+                included_count += 1;
+            }
+        }
+        if included_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut unmet_deps: Vec<usize> = (0..n)
+            .map(|i| {
+                if included[i] {
+                    self.edges[i].iter().filter(|&&dep| included[dep]).count()
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut levels: Vec<Vec<usize>> = Vec::new();
+
+        // Start with selected packages that have no dependencies inside the subset.
+        let mut current_level: Vec<usize> = (0..n)
+            .filter(|&i| included[i] && unmet_deps[i] == 0)
+            .collect();
+
+        let mut processed = 0usize;
+
+        while !current_level.is_empty() {
+            processed += current_level.len();
+            let mut next_level = Vec::new();
+
+            for &node in &current_level {
+                for &dependent in &self.reverse_edges[node] {
+                    if !included[dependent] {
+                        continue;
+                    }
+                    unmet_deps[dependent] -= 1;
+                    if unmet_deps[dependent] == 0 {
+                        next_level.push(dependent);
+                    }
+                }
+            }
+
+            levels.push(current_level);
+            current_level = next_level;
+        }
+
+        if processed != included_count {
+            let in_cycle: Vec<&str> = (0..n)
+                .filter(|&i| included[i] && unmet_deps[i] > 0)
                 .map(|i| self.members[i].name.as_str())
                 .collect();
             return Err(GraphError::Cycle(in_cycle.join(", ")));
@@ -417,6 +537,7 @@ impl WorkspaceGraph {
 }
 
 struct WorkspaceEdgeBuilder<'a> {
+    target_index: lpm_workspace::WorkspaceTargetIndex<'a>,
     name_to_idx: &'a HashMap<String, usize>,
     duplicate_names: &'a HashSet<String>,
     edges: Vec<Vec<usize>>,
@@ -427,11 +548,13 @@ struct WorkspaceEdgeBuilder<'a> {
 
 impl<'a> WorkspaceEdgeBuilder<'a> {
     fn new(
+        workspace: &'a Workspace,
         member_count: usize,
         name_to_idx: &'a HashMap<String, usize>,
         duplicate_names: &'a HashSet<String>,
     ) -> Self {
         WorkspaceEdgeBuilder {
+            target_index: lpm_workspace::WorkspaceTargetIndex::new(workspace),
             name_to_idx,
             duplicate_names,
             edges: vec![vec![]; member_count],
@@ -444,28 +567,47 @@ impl<'a> WorkspaceEdgeBuilder<'a> {
     fn push_edges<'dep>(
         &mut self,
         from_idx: usize,
+        from_dir: &std::path::Path,
         deps: impl Iterator<Item = (&'dep String, &'dep String)>,
         kind: DependencyKind,
     ) {
         for (dep_name, dep_spec) in deps {
-            let target_name = lpm_workspace::parse_workspace_protocol(dep_name, dep_spec)
-                .map_or(dep_name.as_str(), |(target, _)| target);
-            if self.duplicate_names.contains(target_name) {
-                continue;
-            }
-            if let Some(&dep_idx) = self.name_to_idx.get(target_name)
+            let target_idx = match self.target_index.resolve(from_dir, dep_name, dep_spec) {
+                lpm_workspace::WorkspaceDependencyTarget::Member(dep_idx) => Some(dep_idx),
+                lpm_workspace::WorkspaceDependencyTarget::NotLocal => {
+                    let trimmed = dep_spec.trim();
+                    if trimmed.starts_with("file:")
+                        || trimmed.starts_with("link:")
+                        || self.duplicate_names.contains(dep_name.as_str())
+                    {
+                        None
+                    } else {
+                        self.name_to_idx.get(dep_name.as_str()).copied()
+                    }
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Root
+                | lpm_workspace::WorkspaceDependencyTarget::Missing
+                | lpm_workspace::WorkspaceDependencyTarget::Ambiguous { .. } => None,
+            };
+
+            if let Some(dep_idx) = target_idx
                 && dep_idx != from_idx
             {
-                self.edges[from_idx].push(dep_idx);
-                self.reverse_edges[dep_idx].push(from_idx);
-                self.dependency_edges[from_idx].push(DependencyEdge {
+                if !self.edges[from_idx].contains(&dep_idx) {
+                    self.edges[from_idx].push(dep_idx);
+                    self.reverse_edges[dep_idx].push(from_idx);
+                }
+                let forward_edge = DependencyEdge {
                     target: dep_idx,
                     kind,
-                });
-                self.reverse_dependency_edges[dep_idx].push(DependencyEdge {
-                    target: from_idx,
-                    kind,
-                });
+                };
+                if !self.dependency_edges[from_idx].contains(&forward_edge) {
+                    self.dependency_edges[from_idx].push(forward_edge);
+                    self.reverse_dependency_edges[dep_idx].push(DependencyEdge {
+                        target: from_idx,
+                        kind,
+                    });
+                }
             }
         }
     }
@@ -531,6 +673,7 @@ mod tests {
             root: PathBuf::from("/"),
             root_package: PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         }
     }
 
@@ -828,5 +971,115 @@ mod tests {
             .position(|&idx| idx == graph.index_of("app").unwrap())
             .unwrap();
         assert!(pos_ui < pos_app);
+    }
+
+    #[test]
+    fn topological_levels_for_subset_ignores_cycle_outside_selection_and_rejects_cycle_inside() {
+        let ws = make_workspace(vec![
+            make_member("cyc-a", &["cyc-b"]),
+            make_member("cyc-b", &["cyc-a"]),
+            make_member("solo", &[]),
+            make_member("leaf", &["solo"]),
+        ]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        // Full graph still reports the cycle.
+        assert!(graph.topological_levels().is_err());
+
+        // Selected acyclic subgraph ignores the unrelated cycle.
+        let solo_idx = graph.index_of("solo").unwrap();
+        let leaf_idx = graph.index_of("leaf").unwrap();
+        let acyclic_subset: HashSet<usize> = [solo_idx, leaf_idx].into_iter().collect();
+        let levels = graph
+            .topological_levels_for_subset(&acyclic_subset)
+            .expect("unrelated cycle must not fail filtered subset");
+        assert_eq!(levels, vec![vec![solo_idx], vec![leaf_idx]]);
+
+        // Cycle inside the selected subset still fails and names only cyclic members.
+        let cyc_a = graph.index_of("cyc-a").unwrap();
+        let cyc_b = graph.index_of("cyc-b").unwrap();
+        let cyclic_subset: HashSet<usize> = [cyc_a, cyc_b, solo_idx].into_iter().collect();
+        let err = graph
+            .topological_levels_for_subset(&cyclic_subset)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cyc-a") && err.contains("cyc-b"), "{err}");
+        assert!(!err.contains("solo"), "{err}");
+    }
+
+    #[test]
+    fn bridge_closure_preserves_intermediate_ordering_and_excludes_unrelated_cycles() {
+        let ws = make_workspace(vec![
+            make_member("cyc-a", &["cyc-b"]),
+            make_member("cyc-b", &["cyc-a"]),
+            make_member("zcore", &[]),
+            make_member("ui", &["zcore"]),
+            make_member("app", &["ui", "cyc-a"]),
+        ]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+        let app = graph.index_of("app").unwrap();
+        let ui = graph.index_of("ui").unwrap();
+        let zcore = graph.index_of("zcore").unwrap();
+
+        let closure = graph.bridge_closure(&[app, zcore].into_iter().collect());
+        assert_eq!(closure, [app, ui, zcore].into_iter().collect());
+
+        let levels = graph
+            .topological_levels_for_subset(&closure)
+            .expect("dangling cycle outside bridge paths must not fail sort");
+        assert_eq!(levels, vec![vec![zcore], vec![ui], vec![app]]);
+    }
+
+    #[test]
+    fn dependency_filter_follows_a_relative_workspace_path_to_its_member() {
+        let mut web = make_member("web", &[]);
+        web.package
+            .dependencies
+            .insert("lib".to_string(), "workspace:../core".to_string());
+        let ws = make_workspace(vec![
+            web,
+            make_member("core", &["other"]),
+            make_member("lib", &["other"]),
+            make_member("other", &[]),
+        ]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        let web_idx = graph.index_of("web").unwrap();
+        let core_idx = graph.index_of("core").unwrap();
+        let lib_idx = graph.index_of("lib").unwrap();
+        let other_idx = graph.index_of("other").unwrap();
+
+        let deps = graph.transitive_dependencies(web_idx);
+        assert!(deps.contains(&core_idx), "web must follow path to core");
+        assert!(
+            deps.contains(&other_idx),
+            "web must transitively include core's dependency other"
+        );
+        assert!(
+            !deps.contains(&lib_idx),
+            "web must not fall back to unrelated member named after the alias key"
+        );
+    }
+
+    #[test]
+    fn graph_follows_member_output_subdirectory_dependencies() {
+        let mut web = make_member("web", &[]);
+        web.package.dependencies.insert(
+            "core-dist".to_string(),
+            "workspace:../core/dist".to_string(),
+        );
+        let mut app = make_member("app", &[]);
+        app.package
+            .dependencies
+            .insert("core-link".to_string(), "link:../core/dist".to_string());
+        let ws = make_workspace(vec![web, app, make_member("core", &[])]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        let web_idx = graph.index_of("web").unwrap();
+        let app_idx = graph.index_of("app").unwrap();
+        let core_idx = graph.index_of("core").unwrap();
+
+        assert!(graph.transitive_dependencies(web_idx).contains(&core_idx));
+        assert!(graph.transitive_dependencies(app_idx).contains(&core_idx));
     }
 }

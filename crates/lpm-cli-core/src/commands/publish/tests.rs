@@ -92,7 +92,7 @@ fn secret_scan_json_envelope_preserves_machine_fields() {
     assert!(json["matches"][0].get("matchedText").is_none());
     assert_eq!(
         json["hint"],
-        "Add a scoped entry under `lpm.secretScanAllow` in package.json or use --allow-secrets to bypass (not recommended)"
+        "Add a scoped entry in package.json under `lpm.secretScanAllow`: `{\"lpm\":{\"secretScanAllow\":[{\"path\":\"<file>\",\"pattern\":\"<pattern>\"}]}}`, or use --allow-secrets to bypass (not recommended)"
     );
 }
 
@@ -193,6 +193,7 @@ fn release_publish_intent_rejects_a_replaced_member_with_identical_manifests() {
         false,
         false,
         None,
+        false,
     )
     .expect_err("directory identity replacement must invalidate the release publish intent")
     .to_string();

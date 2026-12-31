@@ -1305,3 +1305,851 @@ fn rebuild_strict_plus_sandbox_log_suppresses_strict_banner_under_logonly() {
         .expect("spawn lpm rebuild --strict-sandbox --sandbox-log");
     assert_security_approval_scope(&out, "trust-bulk-approve");
 }
+
+#[tokio::test]
+async fn workspace_root_rebuild_enforces_member_deny_all_isolation() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tgz_a = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-a",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    let tgz_b = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-b",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    mock.with_package("green-a", "1.0.0", &tgz_a).await;
+    mock.with_package("green-b", "1.0.0", &tgz_b).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-isolation",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" },
+  "lpm": { "trustedDependencies": ["green-a"] }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "green-b": "1.0.0" },
+  "lpm": {
+    "trustedDependencies": ["green-b"],
+    "scripts": { "denyAll": true }
+  }
+}"#,
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/a"),
+        &["trust-bulk-approve"],
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/b"),
+        &["trust-bulk-approve"],
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for rebuild isolation");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let rebuild_out = lpm(&project)
+        .args(["rebuild", "--dry-run", "--force", "--json"])
+        .output()
+        .expect("run workspace root rebuild --dry-run --force --json");
+    assert!(
+        rebuild_out.status.success(),
+        "workspace root rebuild dry-run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let json = assertions::parse_json_output(&rebuild_out.stdout);
+    let names: Vec<&str> = json["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"green-a"),
+        "trusted member A package must be included: {json:#}"
+    );
+    assert!(
+        !names.contains(&"green-b"),
+        "member B with denyAll=true must be excluded: {json:#}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_rebuild_isolates_per_member_script_policy() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tgz_a = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-a",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    let tgz_b = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-b",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    mock.with_package("green-a", "1.0.0", &tgz_a).await;
+    mock.with_package("green-b", "1.0.0", &tgz_b).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-policy-isolation",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "lpm": { "scripts": { "scriptPolicy": "allow" } }
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" },
+  "lpm": { "scripts": { "scriptPolicy": "deny" } }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "green-b": "1.0.0" },
+  "lpm": { "trustedDependencies": ["green-b"] }
+}"#,
+    );
+    write_signed_unlock_for(&project, project.path(), &["scripts-allow"]);
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/b"),
+        &["trust-bulk-approve"],
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for per-member scriptPolicy isolation");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let rebuild_out = lpm(&project)
+        .args(["rebuild", "--dry-run", "--force", "--json"])
+        .output()
+        .expect("run workspace root rebuild --dry-run --force --json");
+    assert!(
+        rebuild_out.status.success(),
+        "workspace root rebuild dry-run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let json = assertions::parse_json_output(&rebuild_out.stdout);
+    let names: Vec<&str> = json["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"green-b"),
+        "trusted member B package must be included: {json:#}"
+    );
+    assert!(
+        !names.contains(&"green-a"),
+        "root scriptPolicy=allow must not widen member A with scriptPolicy=deny: {json:#}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_rebuild_untrusted_member_does_not_block_trusting_member() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tgz_shared = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "shared-scripted",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    mock.with_package("shared-scripted", "1.0.0", &tgz_shared)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-shared-trust",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "shared-scripted": "1.0.0" }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "shared-scripted": "1.0.0" },
+  "lpm": { "trustedDependencies": ["shared-scripted"] }
+}"#,
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/b"),
+        &["trust-bulk-approve"],
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for shared scripted package");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let rebuild_out = lpm(&project)
+        .args(["rebuild", "--dry-run", "--force", "--json"])
+        .output()
+        .expect("run workspace root rebuild --dry-run --force --json");
+    assert!(
+        rebuild_out.status.success(),
+        "workspace root rebuild dry-run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let json = assertions::parse_json_output(&rebuild_out.stdout);
+    let names: Vec<&str> = json["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["shared-scripted"],
+        "trusting member B must still select shared-scripted even though member A does not trust it: {json:#}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_rebuild_validates_explicit_names_before_running_scripts() {
+    if !node_available() {
+        return;
+    }
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let marker_script = "node -e \"require('fs').writeFileSync('ran.marker', 'yes')\"";
+    let tgz_a = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-a",
+            "version": "1.0.0",
+            "scripts": { "postinstall": marker_script }
+        }),
+        &[],
+    );
+    mock.with_package("green-a", "1.0.0", &tgz_a).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-upfront-names",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" }
+}"#,
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for upfront name validation");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" },
+  "lpm": { "trustedDependencies": ["green-a"] }
+}"#,
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/a"),
+        &["trust-bulk-approve"],
+    );
+
+    fn contains_named_file(dir: &std::path::Path, target: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name() == target {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) && contains_named_file(&path, target) {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(
+        !contains_named_file(project.path(), "ran.marker"),
+        "untrusted install must not have created ran.marker"
+    );
+
+    let rebuild_out = lpm(&project)
+        .args(["rebuild", "green-a", "missing-pkg", "--json"])
+        .output()
+        .expect("run workspace root rebuild with missing package name");
+    assert!(
+        !rebuild_out.status.success(),
+        "rebuild with a missing package name must fail\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+
+    // Ensure green-a's postinstall never ran before validation failed.
+    assert!(
+        !contains_named_file(project.path(), "ran.marker"),
+        "valid package script must not execute when another requested package name is missing"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_rebuild_preflights_later_member_sandbox_before_running_earlier_scripts() {
+    if !node_available() {
+        return;
+    }
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let marker_script = "node -e \"require('fs').writeFileSync('ran.marker', 'yes')\"";
+    let tgz_a = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-a",
+            "version": "1.0.0",
+            "scripts": { "postinstall": marker_script }
+        }),
+        &[],
+    );
+    let tgz_b = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "green-b",
+            "version": "1.0.0",
+            "scripts": { "postinstall": marker_script }
+        }),
+        &[],
+    );
+    mock.with_package("green-a", "1.0.0", &tgz_a).await;
+    mock.with_package("green-b", "1.0.0", &tgz_b).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-sandbox-preflight",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "green-b": "1.0.0" }
+}"#,
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for sandbox preflight test");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Trust both packages, and give member B an unapproved `[sandbox] mode = "none"`.
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "green-a": "1.0.0" },
+  "lpm": { "trustedDependencies": ["green-a"] }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "green-b": "1.0.0" },
+  "lpm": { "trustedDependencies": ["green-b"] }
+}"#,
+    );
+    project.write_file("packages/b/lpm.toml", "[sandbox]\nmode = \"none\"\n");
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/a"),
+        &["trust-bulk-approve"],
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/b"),
+        &["trust-bulk-approve"],
+    );
+
+    let rebuild_out = lpm(&project)
+        .args(["rebuild", "--json"])
+        .output()
+        .expect("run workspace root rebuild with unapproved member B sandbox");
+    assert!(
+        !rebuild_out.status.success(),
+        "rebuild must fail when later member requests unapproved sandbox mode\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let json = assertions::parse_json_output(&rebuild_out.stdout);
+    assert_eq!(
+        json["error"]["code"].as_str(),
+        Some("SECURITY_APPROVAL_REQUIRED"),
+        "expected SECURITY_APPROVAL_REQUIRED: {json:#}"
+    );
+
+    fn has_marker(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == "ran.marker" {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) && has_marker(&entry.path()) {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(
+        !has_marker(project.path()),
+        "earlier member A script must not execute when later member B fails sandbox preflight"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_rebuild_two_pass_trust_avoids_approval_error_on_built_shared_pkg() {
+    if !node_available() {
+        return;
+    }
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tgz_shared = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "shared-scripted",
+            "version": "1.0.0",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        }),
+        &[("build.js", GREEN_BUILD_JS_BODY.as_bytes())],
+    );
+    mock.with_package("shared-scripted", "1.0.0", &tgz_shared)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "ws-rebuild-two-pass",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    // Alphabetically first member does NOT trust shared-scripted; second member DOES.
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "shared-scripted": "1.0.0" }
+}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "shared-scripted": "1.0.0" },
+  "lpm": { "trustedDependencies": ["shared-scripted"] }
+}"#,
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/b"),
+        &["trust-bulk-approve"],
+    );
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("workspace install for two-pass trust test");
+    assert!(
+        install.status.success(),
+        "workspace install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Build once so shared-scripted is already built.
+    let first_rebuild = lpm(&project)
+        .args(["rebuild", "--json"])
+        .output()
+        .expect("initial workspace rebuild");
+    assert!(
+        first_rebuild.status.success(),
+        "initial rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&first_rebuild.stdout),
+        String::from_utf8_lossy(&first_rebuild.stderr)
+    );
+
+    // Named rebuild on the already-built shared package must let trusting member B
+    // claim it in pass 1 instead of failing on untrusted member A.
+    let second_rebuild = lpm(&project)
+        .args(["rebuild", "shared-scripted", "--json"])
+        .output()
+        .expect("named workspace rebuild on already-built shared package");
+    assert!(
+        second_rebuild.status.success(),
+        "named rebuild on already-built trusted shared package must not fail on untrusted sibling:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&second_rebuild.stdout),
+        String::from_utf8_lossy(&second_rebuild.stderr)
+    );
+
+    // Dry-run with a `--query` selector matching 0 scripted packages must report no-match.
+    let dry_nomatch = lpm(&project)
+        .args(["rebuild", "--dry-run", "--query", "#nonexistent-pkg"])
+        .output()
+        .expect("dry-run rebuild with zero-match query");
+    assert!(
+        dry_nomatch.status.success(),
+        "dry-run zero-match query failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&dry_nomatch.stdout),
+        String::from_utf8_lossy(&dry_nomatch.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&dry_nomatch.stdout),
+        String::from_utf8_lossy(&dry_nomatch.stderr)
+    );
+    assert!(
+        combined.contains("No packages with lifecycle scripts matched selector"),
+        "dry-run zero-match query must say no packages matched selector, got:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn single_non_root_importer_union_lockfile_query_matches_relative_local_dep() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "single-member-local-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "vendor/local-scripted/package.json",
+        &serde_json::json!({
+            "name": "local-scripted",
+            "version": "1.0.0",
+            "license": "MIT",
+            "scripts": { "postinstall": GREEN_POSTINSTALL }
+        })
+        .to_string(),
+    );
+    project.write_file("vendor/local-scripted/build.js", GREEN_BUILD_JS_BODY);
+    project.write_file(
+        "packages/a/package.json",
+        r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "local-scripted": "file:../../vendor/local-scripted" },
+  "lpm": { "trustedDependencies": ["local-scripted"] }
+}"#,
+    );
+    write_signed_unlock_for(
+        &project,
+        &project.path().join("packages/a"),
+        &["trust-bulk-approve"],
+    );
+
+    let install = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install single non-root member with relative file dep");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Strip the empty "." importer from lpm.lock so the union lockfile has ONLY
+    // the single non-root importer `packages/a`.
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_from_file(&lock_path).unwrap();
+    lf.importers.remove(".");
+    lf.write_all(&lock_path).unwrap();
+
+    let licenses_out = lpm(&project)
+        .args(["licenses", "--query", "#local-scripted", "--json"])
+        .output()
+        .expect("run lpm licenses --query #local-scripted --json");
+    assert!(
+        licenses_out.status.success(),
+        "licenses --query failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&licenses_out.stdout),
+        String::from_utf8_lossy(&licenses_out.stderr)
+    );
+    let licenses_json = assertions::parse_json_output(&licenses_out.stdout);
+    let license_pkgs: Vec<&str> = licenses_json["packages"]
+        .as_array()
+        .expect("licenses packages array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        license_pkgs,
+        vec!["local-scripted"],
+        "licenses --query must match relative local dep in single non-root importer lockfile: {licenses_json:#}"
+    );
+
+    let rebuild_out = lpm(&project)
+        .args([
+            "rebuild",
+            "--dry-run",
+            "--force",
+            "--query",
+            "#local-scripted",
+            "--json",
+        ])
+        .output()
+        .expect("run lpm rebuild --dry-run --force --query #local-scripted --json");
+    assert!(
+        rebuild_out.status.success(),
+        "rebuild --query failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let rebuild_json = assertions::parse_json_output(&rebuild_out.stdout);
+    let rebuild_pkgs: Vec<&str> = rebuild_json["packages"]
+        .as_array()
+        .expect("rebuild packages array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(
+        rebuild_pkgs,
+        vec!["local-scripted"],
+        "rebuild --query must match relative local dep in single non-root importer lockfile: {rebuild_json:#}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn named_rebuild_rebuilds_even_when_build_marker_is_current() {
+    if !node_available() {
+        return;
+    }
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let tarball = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "native-echo",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').appendFileSync('build-count.txt', 'x')\""
+            }
+        }),
+        &[],
+    );
+    mock.with_package("native-echo", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "named-rebuild-always-runs",
+  "version": "1.0.0",
+  "dependencies": { "native-echo": "1.0.0" }
+}"#,
+    );
+    write_signed_unlock_for(&project, project.path(), &["scripts-allow"]);
+
+    let install = support::lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("install native-echo");
+    assert!(
+        install.status.success(),
+        "install failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // First rebuild builds the package and writes the v2 .lpm-built marker.
+    let first = lpm(&project)
+        .args(["rebuild", "--all", "--json"])
+        .output()
+        .expect("first rebuild");
+    assert!(
+        first.status.success(),
+        "first rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json = assertions::parse_json_output(&first.stdout);
+    assert_eq!(
+        first_json["built"], 1,
+        "first rebuild must build: {first_json}"
+    );
+
+    // Second unnamed rebuild is a no-op because the v2 marker matches.
+    let second = lpm(&project)
+        .args(["rebuild", "--all", "--json"])
+        .output()
+        .expect("second unnamed rebuild");
+    assert!(
+        second.status.success(),
+        "second rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_json = assertions::parse_json_output(&second.stdout);
+    assert_eq!(
+        second_json["built"], 0,
+        "unnamed rebuild with matching marker must be a no-op: {second_json}"
+    );
+
+    // Explicitly named `lpm rebuild native-echo` must rebuild even without --force.
+    let named = lpm(&project)
+        .args(["rebuild", "native-echo", "--json"])
+        .output()
+        .expect("named rebuild");
+    assert!(
+        named.status.success(),
+        "named rebuild failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&named.stdout),
+        String::from_utf8_lossy(&named.stderr)
+    );
+    let named_json = assertions::parse_json_output(&named.stdout);
+    assert_eq!(
+        named_json["built"], 1,
+        "explicitly named `lpm rebuild native-echo` must rebuild even when marker matches: {named_json}"
+    );
+}

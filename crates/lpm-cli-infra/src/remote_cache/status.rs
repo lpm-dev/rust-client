@@ -29,8 +29,7 @@ pub fn status_for_project(
     let local_path = root
         .as_ref()
         .map_or_else(|| PathBuf::from("~/.lpm/cache/tasks"), LpmRoot::cache_tasks);
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(|error| LpmError::Task(format!("cache status: {error}")))?;
+    let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_remote_cache_status(project_dir)?;
     if !remote_cache_requested(lpm_config.as_ref()) {
         let local_bytes = local_task_cache_size(&local_path)?;
         return Ok(CacheStatus {

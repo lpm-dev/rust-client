@@ -11,8 +11,11 @@ repository.workspace = true
 lpm-common = { workspace = true }
 lpm-tunnel = { workspace = true }
 serde_json = { workspace = true }
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "unstable-rendered-line-info"] }
 crossterm = "0.29"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

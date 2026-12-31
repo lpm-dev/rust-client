@@ -1,9 +1,13 @@
 use super::cache::{
-    CacheContext, CacheStoreRequest, WorkspaceCacheContract, is_task_cached_with_config,
-    prepare_package_script_cache_context, try_cache_hit_with_context, try_cache_store_with_context,
-    watch_task,
+    CacheContext, CacheLookupOutcome, CacheStoreRequest, WorkspaceCacheContract,
+    capture_pre_execution_outputs_for_task, is_task_cached_with_config,
+    prepare_package_script_cache_context, record_uncached_outputs_for_task,
+    try_cache_hit_with_context, try_cache_store_with_context, watch_task,
 };
-use super::format::{print_captured_stderr, print_captured_stdout};
+use super::format::{
+    emit_output_conflict_notice, emit_untracked_outputs_notice, print_captured_stderr,
+    print_captured_stdout,
+};
 use super::runtime::prepare_runtime;
 use crate::install_ui;
 use lpm_common::LpmError;
@@ -204,6 +208,12 @@ pub(crate) async fn run_with_reserved_stdout(
             .flatten()
     };
     let lpm_config = super::read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+    let _inherited_workspace_env_guard = super::prevalidate_inherited_workspace_task_envs(
+        project_dir,
+        std::iter::once(script_name),
+        env_mode,
+        lpm_config.as_ref(),
+    )?;
     run_with_loaded_context(
         project_dir,
         script_name,
@@ -256,38 +266,45 @@ pub(super) fn run_with_loaded_context(
             bin_hint,
             lpm_config,
             session,
+            reserve_stdout,
         )?
     };
     let caching_enabled = cache_context.is_some();
     let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
 
-    if let Some(hit) = cache_context
+    match cache_context
         .as_ref()
         .map(|context| try_cache_hit_with_context(project_dir, context))
         .transpose()?
-        .flatten()
     {
-        env_access.check()?;
-        // Cache hit — replay output
-        if !hit.stdout.is_empty() {
-            if reserve_stdout {
-                print_captured_stderr(&hit.stdout);
-            } else {
-                print_captured_stdout(&hit.stdout);
+        Some(CacheLookupOutcome::Hit(hit)) => {
+            env_access.check()?;
+            emit_untracked_outputs_notice(script_name, &hit.untracked_outputs, reserve_stdout);
+            // Cache hit — replay output
+            if !hit.stdout.is_empty() {
+                if reserve_stdout {
+                    print_captured_stderr(&hit.stdout);
+                } else {
+                    print_captured_stdout(&hit.stdout)?;
+                }
             }
+            if !hit.stderr.is_empty() {
+                print_captured_stderr(&hit.stderr);
+            }
+            install_ui::done_line(crate::install_ui::terminal_line!(
+                "{} · restored from {} (originally {})",
+                install_ui::yellow(script_name),
+                install_ui::dim("cache"),
+                install_ui::green(&install_ui::format_duration(
+                    std::time::Duration::from_millis(hit.meta.duration_ms)
+                )),
+            ));
+            return Ok(());
         }
-        if !hit.stderr.is_empty() {
-            print_captured_stderr(&hit.stderr);
+        Some(CacheLookupOutcome::Conflict(paths)) => {
+            emit_output_conflict_notice(script_name, &paths, reserve_stdout);
         }
-        install_ui::done_line(crate::install_ui::terminal_line!(
-            "{} · restored from {} (originally {})",
-            install_ui::yellow(script_name),
-            install_ui::dim("cache"),
-            install_ui::green(&install_ui::format_duration(
-                std::time::Duration::from_millis(hit.meta.duration_ms)
-            )),
-        ));
-        return Ok(());
+        Some(CacheLookupOutcome::Miss) | None => {}
     }
 
     install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -303,12 +320,13 @@ pub(super) fn run_with_loaded_context(
     };
     print_run_metadata(cache_status, command.as_deref());
 
+    let task_marker = caching_enabled.then(watch_task).transpose()?;
+    let pre_outputs = capture_pre_execution_outputs_for_task(project_dir, script_name, lpm_config);
     let start = std::time::Instant::now();
 
     if caching_enabled || reserve_stdout {
-        let task_marker = caching_enabled.then(watch_task).transpose()?;
         // Run with tee capture (output streams to terminal + captured for cache)
-        let output = lpm_runner::script::run_script_captured_with_config(
+        let output = match lpm_runner::script::run_script_captured_with_config(
             project_dir,
             script_name,
             extra_args,
@@ -316,12 +334,24 @@ pub(super) fn run_with_loaded_context(
             bin_hint,
             reserve_stdout,
             lpm_config,
-        )?;
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                record_uncached_outputs_for_task(
+                    project_dir,
+                    script_name,
+                    lpm_config,
+                    &pre_outputs,
+                    task_marker.as_ref(),
+                );
+                return Err(error);
+            }
+        };
         let duration_ms = start.elapsed().as_millis() as u64;
-        if !output.stdout_truncated
+        if !output.output_truncated()
             && let (Some(context), Some(task)) = (cache_context.as_ref(), &task_marker)
         {
-            try_cache_store_with_context(
+            let _ = try_cache_store_with_context(
                 CacheStoreRequest {
                     task,
                     project_dir,
@@ -333,13 +363,23 @@ pub(super) fn run_with_loaded_context(
                     duration_ms,
                     stdout: &output.stdout,
                     stderr: &output.stderr,
+                    pre_outputs: &pre_outputs,
+                    json_output: reserve_stdout,
                 },
                 context,
+            );
+        } else {
+            record_uncached_outputs_for_task(
+                project_dir,
+                script_name,
+                lpm_config,
+                &pre_outputs,
+                task_marker.as_ref(),
             );
         }
     } else {
         // Run normally (inherited stdio, no capture), reusing the loaded manifest.
-        lpm_runner::script::run_script_with_config_and_package(
+        let run_res = lpm_runner::script::run_script_with_config_and_package(
             project_dir,
             script_name,
             extra_args,
@@ -347,7 +387,15 @@ pub(super) fn run_with_loaded_context(
             bin_hint,
             lpm_config,
             preloaded_package,
-        )?;
+        );
+        record_uncached_outputs_for_task(
+            project_dir,
+            script_name,
+            lpm_config,
+            &pre_outputs,
+            task_marker.as_ref(),
+        );
+        run_res?;
     }
 
     env_access.check()?;
@@ -569,6 +617,13 @@ pub fn run_watch(
                 )?;
                 cycle_filter
                     .replace(task_watch_filter(&dir, &plan)?.with_config_dependencies(&root_watch));
+                let _inherited_workspace_env_guard =
+                    super::prevalidate_inherited_workspace_task_envs(
+                        &dir,
+                        plan.levels.iter().flatten().map(String::as_str),
+                        mode.as_deref(),
+                        plan.config.as_ref(),
+                    )?;
                 let report = super::execute_single_package_task_plan(
                     &dir,
                     &plan,
@@ -717,20 +772,43 @@ pub fn try_exec_sync(
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        super::ensure_folder_linked_for_run(project_dir, env_mode, None, json_output)?;
+        let loaded_pkg = super::read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let discovered_ws = super::discover_workspace_root_for_run(project_dir)?;
+        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(super::DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Exec,
                 project_dir,
                 no_verify_deps,
-                None,
+                preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+        let runtime_ctx = super::build_preloaded_project_context(
+            pkg_content.as_deref(),
+            package.as_ref(),
+            loaded_pkg.confirmed_absent,
+            discovered_ws.as_ref(),
+            None,
+        );
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync_with_context(
+            project_dir,
+            false,
+            &runtime_ctx,
+        )?
+        else {
             return Ok(None);
         };
         exec_with_hint(
@@ -818,20 +896,43 @@ pub fn try_run_file_sync(
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         check_file_target_within_focus(project_dir, file_path)?;
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        super::ensure_folder_linked_for_run(project_dir, env_mode, None, json_output)?;
+        let loaded_pkg = super::read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let discovered_ws = super::discover_workspace_root_for_run(project_dir)?;
+        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(super::DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 no_verify_deps,
-                None,
+                preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync(project_dir, false)? else {
+        let runtime_ctx = super::build_preloaded_project_context(
+            pkg_content.as_deref(),
+            package.as_ref(),
+            loaded_pkg.confirmed_absent,
+            discovered_ws.as_ref(),
+            None,
+        );
+        let Some(bin_hint) = super::runtime::try_prepare_runtime_sync_with_context(
+            project_dir,
+            false,
+            &runtime_ctx,
+        )?
+        else {
             return Ok(None);
         };
         lpm_runner::script::set_skip_env_validation(no_env_check);

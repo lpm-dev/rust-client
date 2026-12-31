@@ -224,6 +224,20 @@ fn parse_atom(s: &str, original_input: &str) -> Result<FilterExpr, ParseError> {
         return Ok(FilterExpr::PathGlob(s.to_string()));
     }
 
+    // Bare relative directory path: contains `/`, does not start with `@`,
+    // and has a non-empty first segment with no glob characters (e.g.
+    // `apps/web`, `packages/core/*`). Keep `*/foo` and `@scope/pkg` as name
+    // filters.
+    if !s.starts_with('@')
+        && let Some((first_segment, _)) = s.split_once('/')
+        && !first_segment.is_empty()
+        && !first_segment.contains('*')
+        && !first_segment.contains('?')
+        && !s.contains(['!', '[', ']', '{', '}'])
+    {
+        return Ok(FilterExpr::PathGlob(format!("./{s}")));
+    }
+
     parse_name_atom(s, original_input)
 }
 
@@ -642,5 +656,45 @@ mod tests {
             }
             other => panic!("expected UnexpectedChar with position, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bare_relative_directory_selects_the_member_at_that_path() {
+        assert_eq!(
+            parse("apps/web").unwrap(),
+            FilterExpr::PathGlob("./apps/web".into())
+        );
+        assert_eq!(
+            parse("packages/core/*").unwrap(),
+            FilterExpr::PathGlob("./packages/core/*".into())
+        );
+        assert_eq!(
+            parse("!apps/web").unwrap(),
+            FilterExpr::Exclude(Box::new(FilterExpr::PathGlob("./apps/web".into())))
+        );
+        assert_eq!(
+            parse("apps/web...").unwrap(),
+            FilterExpr::WithDeps(Box::new(FilterExpr::PathGlob("./apps/web".into())))
+        );
+    }
+
+    #[test]
+    fn scoped_name_glob_with_a_slash_stays_a_name_filter() {
+        assert_eq!(
+            parse("*/foo").unwrap(),
+            FilterExpr::GlobName("*/foo".into())
+        );
+        assert_eq!(
+            parse("app?/web").unwrap(),
+            FilterExpr::GlobName("app?/web".into())
+        );
+        assert_eq!(
+            parse("@scope/pkg").unwrap(),
+            FilterExpr::ExactName("@scope/pkg".into())
+        );
+        assert_eq!(
+            parse("@scope/*").unwrap(),
+            FilterExpr::GlobName("@scope/*".into())
+        );
     }
 }

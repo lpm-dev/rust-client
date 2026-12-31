@@ -301,6 +301,7 @@ async fn run_global_under_store_lock(
                 aggregate.rows.len()
             ),
             help: super::approve_without_asking_help(true, dry_run),
+            agent_command: None,
         });
     }
     run_global_interactive(
@@ -490,27 +491,24 @@ pub(super) fn emit_rerun_hint_stderr(origins: &[String]) {
         output::info(
             "Unable to derive the affected global list. Run \
              `lpm approve-scripts --global --list` to see which globals \
-             were affected, then reinstall those to execute approved scripts.",
+             were affected, then rebuild those with `lpm global rebuild <pkg>`.",
         );
         return;
     }
     if origins.len() == 1 {
         output::info(&format!(
-            "Next step — reinstall to execute approved scripts: \
-             `lpm uninstall -g {0} && lpm install -g {0}`. \
-             (`lpm rebuild --global` is a planned follow-up.)",
+            "Next step — rebuild to execute approved scripts: `lpm global rebuild {0}`.",
             origins[0],
         ));
         return;
     }
-    output::info("Next step — reinstall the affected globals to execute approved scripts:");
+    output::info("Next step — rebuild the affected globals to execute approved scripts:");
     for o in origins {
         eprintln!(
             "{}",
-            install_ui::terminal_line!("    lpm uninstall -g {} && lpm install -g {}", o, o)
+            install_ui::terminal_line!("    lpm global rebuild {}", o)
         );
     }
-    eprintln!("(`lpm rebuild --global` is a planned follow-up.)");
 }
 
 /// Build the structured `next_step` JSON payload that mirrors
@@ -518,7 +516,7 @@ pub(super) fn emit_rerun_hint_stderr(origins: &[String]) {
 /// without parsing the prose.
 pub(super) fn rerun_next_step_json(origins: &[String]) -> serde_json::Value {
     serde_json::json!({
-        "kind": "reinstall_globals",
+        "kind": "rebuild_globals",
         "origins": origins,
     })
 }
@@ -533,8 +531,8 @@ pub(super) fn rerun_next_steps_json(origins: &[String]) -> serde_json::Value {
 
     let mut steps = Vec::with_capacity(origins.len());
     for origin in origins {
-        let description = format!("Reinstall {origin} to run approved scripts");
-        let command = format!("lpm uninstall -g {origin} && lpm install -g {origin}");
+        let description = format!("Rebuild {origin} to run approved scripts");
+        let command = format!("lpm global rebuild {origin}");
         steps.push(crate::json_contract::command_next_step(
             &description,
             &command,

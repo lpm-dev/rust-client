@@ -39,6 +39,7 @@ impl LpmDependencyProvider {
             unusable_versions: Arc::default(),
             range_cache: Mutex::new(HashMap::new()),
             refreshed_metadata: Mutex::new(HashSet::new()),
+            exact_locked_fallback_tried: Mutex::new(HashSet::new()),
             available_versions_cache: Mutex::new(HashMap::new()),
             include_optional_dependencies: true,
         }
@@ -90,6 +91,7 @@ impl LpmDependencyProvider {
             unusable_versions: Arc::default(),
             range_cache: Mutex::new(HashMap::new()),
             refreshed_metadata: Mutex::new(HashSet::new()),
+            exact_locked_fallback_tried: Mutex::new(HashSet::new()),
             available_versions_cache: Mutex::new(HashMap::new()),
             include_optional_dependencies: true,
         }

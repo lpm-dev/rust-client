@@ -780,3 +780,465 @@ async fn typosquat_match_aliases_keep_scoped_and_unrestricted_exceptions_distinc
         }
     }
 }
+
+#[tokio::test]
+async fn typosquat_env_on_blocks_lookalike_even_when_default_and_managed_policy_ignores_repo_allow()
+{
+    let mock = MockRegistry::start().await;
+    mock.with_package("expres", "1.0.0", &make_tarball("expres", "1.0.0"))
+        .await;
+
+    let env_project = TempProject::empty(r#"{"name":"env-on-typo","version":"1.0.0"}"#);
+    let env_out = lpm_with_registry(&env_project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "on")
+        .args(["install", "expres", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(!env_out.status.success());
+    let env_json = parse_json_output(&env_out.stdout);
+    assert_eq!(env_json["error_code"], "typosquat_suspected");
+
+    let managed_project = TempProject::empty(r#"{"name":"managed-typo","version":"1.0.0"}"#);
+    let policy_path = managed_project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "typosquat-guard = \"on\"\n").unwrap();
+    managed_project.write_file(
+        "lpm.toml",
+        "[[policy.typosquat.allow]]\npackage = \"expres\"\nsimilar-to = \"express\"\nreason = \"repo attempt\"\n",
+    );
+    let managed_blocked = lpm_with_registry(&managed_project, &mock.url())
+        .args(["install", "expres", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(!managed_blocked.status.success());
+    let blocked_json = parse_json_output(&managed_blocked.stdout);
+    assert_eq!(blocked_json["error_code"], "managed_policy_denied");
+
+    std::fs::write(
+        &policy_path,
+        "typosquat-guard = \"on\"\n\n[[typosquat.allow]]\npackage = \"expres\"\nsimilar-to = \"express\"\nreason = \"admin approved\"\n",
+    )
+    .unwrap();
+    let managed_allowed = lpm_with_registry(&managed_project, &mock.url())
+        .args(["install", "expres", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        managed_allowed.status.success(),
+        "managed [[typosquat.allow]] must allow package:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&managed_allowed.stdout),
+        String::from_utf8_lossy(&managed_allowed.stderr),
+    );
+}
+
+#[tokio::test]
+async fn install_multiple_suspicious_packages_json_suggests_rewritten_command_and_surfaces_invalid_env_warning()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_package("expres", "1.0.0", &make_tarball("expres", "1.0.0"))
+        .await;
+    mock.with_package("axois", "1.0.0", &make_tarball("axois", "1.0.0"))
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"multi-typo","version":"1.0.0"}"#);
+    let config_path = project.home().join(".lpm/config.toml");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "typosquat-guard = \"on\"\n").unwrap();
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "expres", "axois", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "JSON mode must not emit invalid env warning to stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_json_output(&out.stdout);
+    assert_eq!(json["error_code"], "typosquat_suspected");
+    assert_eq!(
+        json["error"]["suggested_command"],
+        "lpm install express axios"
+    );
+    assert!(
+        json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| item["code"] == "typosquat_env_invalid")),
+        "expected typosquat_env_invalid warning in JSON response: {json}"
+    );
+}
+
+#[tokio::test]
+async fn install_valid_package_json_surfaces_invalid_typosquat_env_warning_with_empty_stderr() {
+    let mock = MockRegistry::start().await;
+    mock.with_package("left-pad", "1.0.0", &make_tarball("left-pad", "1.0.0"))
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"valid-typo-env","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "left-pad", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "valid package install must succeed with invalid LPM_TYPOSQUAT_GUARD:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "JSON mode must not emit invalid env warning to stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_json_output(&out.stdout);
+    assert_eq!(json["success"], true);
+    assert!(
+        json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| {
+                item.as_str().is_some_and(|text| {
+                    text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+                })
+            })),
+        "expected invalid LPM_TYPOSQUAT_GUARD warning in successful install JSON response: {json}"
+    );
+}
+
+#[tokio::test]
+async fn standalone_warm_repeat_install_json_surfaces_invalid_typosquat_env_warning_with_empty_stderr()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_package("left-pad", "1.0.0", &make_tarball("left-pad", "1.0.0"))
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"warm-standalone-typo","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    let seed = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "seed install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&seed.stdout),
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    let warm = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "warm repeat install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert!(
+        warm.stderr.is_empty(),
+        "JSON warm repeat install must not emit stderr warnings: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let json = parse_json_output(&warm.stdout);
+    assert_eq!(json["success"], true);
+    assert_eq!(
+        json["up_to_date"], true,
+        "expected sync_noop fast path: {json}"
+    );
+    let warnings = json["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected warnings array on warm repeat install: {json}"));
+    assert_eq!(warnings.len(), 1, "expected single warning: {json}");
+    assert!(
+        warnings[0].as_str().is_some_and(|text| {
+            text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+        }),
+        "expected invalid LPM_TYPOSQUAT_GUARD warning in warm repeat install JSON: {json}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_cold_and_warm_repeat_install_json_surface_single_invalid_typosquat_env_warning_with_empty_stderr()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_package("left-pad", "1.0.0", &make_tarball("left-pad", "1.0.0"))
+        .await;
+
+    let project =
+        TempProject::empty(r#"{"name":"warm-ws-typo","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+
+    let cold = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        cold.status.success(),
+        "cold workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert!(
+        cold.stderr.is_empty(),
+        "JSON cold workspace install must not emit stderr warnings: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let cold_json = parse_json_output(&cold.stdout);
+    assert_eq!(cold_json["success"], true);
+    assert_eq!(cold_json["recursive"], true);
+    let cold_warnings = cold_json["warnings"].as_array().unwrap_or_else(|| {
+        panic!("expected warnings array on cold workspace install: {cold_json}")
+    });
+    assert_eq!(
+        cold_warnings.len(),
+        1,
+        "expected single deduplicated warning on cold workspace report: {cold_json}"
+    );
+    assert!(
+        cold_warnings[0].as_str().is_some_and(|text| {
+            text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+        }),
+        "expected invalid LPM_TYPOSQUAT_GUARD warning in cold workspace install JSON: {cold_json}"
+    );
+
+    let warm = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "--json", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "warm workspace repeat install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert!(
+        warm.stderr.is_empty(),
+        "JSON workspace warm repeat install must not emit stderr warnings: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let json = parse_json_output(&warm.stdout);
+    assert_eq!(json["success"], true);
+    assert_eq!(json["recursive"], true);
+    assert_eq!(
+        json["up_to_date"], true,
+        "expected workspace sync_noop fast path: {json}"
+    );
+    let warnings = json["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected warnings array on warm workspace install: {json}"));
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected single deduplicated warning on workspace report: {json}"
+    );
+    assert!(
+        warnings[0].as_str().is_some_and(|text| {
+            text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+        }),
+        "expected invalid LPM_TYPOSQUAT_GUARD warning in workspace warm install JSON: {json}"
+    );
+}
+
+#[tokio::test]
+async fn non_json_warm_install_emits_invalid_typosquat_env_warning_exactly_once_on_stderr() {
+    let mock = MockRegistry::start().await;
+    mock.with_package("left-pad", "1.0.0", &make_tarball("left-pad", "1.0.0"))
+        .await;
+
+    let standalone = TempProject::empty(
+        r#"{"name":"warm-human-standalone","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&standalone, &mock.url())
+        .args(["install", "--no-skills"])
+        .assert()
+        .success();
+
+    let warm_standalone = lpm_with_registry(&standalone, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        warm_standalone.status.success(),
+        "warm standalone human install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm_standalone.stdout),
+        String::from_utf8_lossy(&warm_standalone.stderr)
+    );
+    let standalone_stderr = String::from_utf8_lossy(&warm_standalone.stderr);
+    assert_eq!(
+        standalone_stderr.matches("typosquat_env_invalid").count(),
+        1,
+        "expected exactly one typosquat_env_invalid warning on standalone stderr:\n{standalone_stderr}"
+    );
+
+    let workspace = TempProject::empty(
+        r#"{"name":"warm-human-ws","private":true,"workspaces":["packages/*"]}"#,
+    );
+    workspace.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    workspace.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&workspace, &mock.url())
+        .args(["install", "--no-skills"])
+        .assert()
+        .success();
+
+    let warm_workspace = lpm_with_registry(&workspace, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args(["install", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        warm_workspace.status.success(),
+        "warm workspace human install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm_workspace.stdout),
+        String::from_utf8_lossy(&warm_workspace.stderr)
+    );
+    let workspace_stderr = String::from_utf8_lossy(&warm_workspace.stderr);
+    assert_eq!(
+        workspace_stderr.matches("typosquat_env_invalid").count(),
+        1,
+        "expected exactly one typosquat_env_invalid warning on workspace stderr:\n{workspace_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn add_json_and_dry_run_json_surface_invalid_typosquat_env_warning_with_empty_stderr() {
+    let mock = MockRegistry::start().await;
+    mock.with_package("alpha-src", "1.0.0", &make_tarball("alpha-src", "1.0.0"))
+        .await;
+    mock.with_package("beta-src", "1.0.0", &make_tarball("beta-src", "1.0.0"))
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"add-typo-warn","version":"1.0.0"}"#);
+
+    let single_dry = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args([
+            "add",
+            "alpha-src",
+            "--path",
+            "vendor",
+            "--dry-run",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        single_dry.status.success(),
+        "single dry-run add failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&single_dry.stdout),
+        String::from_utf8_lossy(&single_dry.stderr)
+    );
+    assert!(
+        single_dry.stderr.is_empty(),
+        "single dry-run add --json must not write to stderr: {}",
+        String::from_utf8_lossy(&single_dry.stderr)
+    );
+    let single_dry_json = parse_json_output(&single_dry.stdout);
+    assert_eq!(single_dry_json["dry_run"], true);
+    assert!(
+        single_dry_json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| {
+                item.as_str().is_some_and(|text| {
+                    text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+                })
+            })),
+        "expected typosquat_env_invalid in single dry-run JSON: {single_dry_json}"
+    );
+
+    let multi_dry = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args([
+            "add",
+            "alpha-src",
+            "beta-src",
+            "--path",
+            "vendor",
+            "--dry-run",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_dry.status.success(),
+        "multi dry-run add failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&multi_dry.stdout),
+        String::from_utf8_lossy(&multi_dry.stderr)
+    );
+    assert!(
+        multi_dry.stderr.is_empty(),
+        "multi dry-run add --json must not write to stderr: {}",
+        String::from_utf8_lossy(&multi_dry.stderr)
+    );
+    let multi_dry_json = parse_json_output(&multi_dry.stdout);
+    assert_eq!(multi_dry_json["dry_run"], true);
+    assert!(
+        multi_dry_json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| {
+                item.as_str().is_some_and(|text| {
+                    text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+                })
+            })),
+        "expected typosquat_env_invalid in multi dry-run JSON: {multi_dry_json}"
+    );
+
+    let real_add = lpm_with_registry(&project, &mock.url())
+        .env("LPM_TYPOSQUAT_GUARD", "maybe-typo")
+        .args([
+            "add",
+            "alpha-src",
+            "--path",
+            "vendor",
+            "--yes",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real_add.status.success(),
+        "real add --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&real_add.stdout),
+        String::from_utf8_lossy(&real_add.stderr)
+    );
+    assert!(
+        real_add.stderr.is_empty(),
+        "real add --json must not write to stderr: {}",
+        String::from_utf8_lossy(&real_add.stderr)
+    );
+    let real_add_json = parse_json_output(&real_add.stdout);
+    assert!(
+        real_add_json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| {
+                item.as_str().is_some_and(|text| {
+                    text.contains("LPM_TYPOSQUAT_GUARD") && text.contains("typosquat_env_invalid")
+                })
+            })),
+        "expected typosquat_env_invalid in real add JSON: {real_add_json}"
+    );
+}

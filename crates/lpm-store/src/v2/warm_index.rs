@@ -1480,7 +1480,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !inspect_package_manifest_is_scriptless(dir.path())
+            inspect_package_manifest_is_scriptless(dir.path())
                 .unwrap()
                 .0
         );
@@ -1488,6 +1488,17 @@ mod tests {
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"name":"null-scripts","scripts":null}"#,
+        )
+        .unwrap();
+        assert!(
+            inspect_package_manifest_is_scriptless(dir.path())
+                .unwrap()
+                .0
+        );
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"non-string-phase","scripts":{"postinstall":42}}"#,
         )
         .unwrap();
         assert!(

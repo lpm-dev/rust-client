@@ -49,12 +49,12 @@ pub use baseline::{
     find_installed_package_baseline, find_installed_package_baseline_by_identity,
     find_installed_package_baseline_by_identity_indexed, find_installed_package_baseline_indexed,
     find_unique_installed_package_baseline, find_v2_baseline_for_package_dir,
-    forget_v2_link_snapshot,
+    find_v2_baseline_for_project_package_dir, forget_v2_link_snapshot,
 };
 pub use copy_owners::CopyOwners;
 pub use gc::{GcPreview, GcResult};
 pub use integrity::{
-    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256,
+    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256, compute_sri_hash_sha384,
     read_recorded_source_integrity, read_stored_integrity,
 };
 pub use security_analysis::SecurityAnalysisPolicy;

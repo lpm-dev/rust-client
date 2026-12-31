@@ -13,8 +13,7 @@ pub async fn run_signatures(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
-    let inputs = registry_signature_inputs_from_discovery(discovery);
+    let inputs = registry_signature_inputs_for_project(project_dir)?;
     let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
         project_dir,
         Some(client.base_url()),
@@ -53,6 +52,50 @@ pub async fn run_signatures(
     Ok(())
 }
 
+fn registry_signature_inputs_for_project(
+    project_dir: &Path,
+) -> Result<Vec<crate::registry_signatures::RegistrySignatureInput>, LpmError> {
+    let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
+    match discovery {
+        SnapshotDiscovery::Lpm {
+            discovery,
+            snapshot,
+        } => {
+            let lockfile_dir = discovery
+                .lockfile_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&discovery.project_root);
+            let is_at_lockfile_root =
+                lpm_workspace::is_same_directory(lockfile_dir, &discovery.project_root);
+            if is_at_lockfile_root {
+                let importer_set = lpm_lockfile::ImporterSet::read(
+                    &discovery.project_root,
+                    lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+                )
+                .map_err(|e| {
+                    LpmError::Lockfile(format!(
+                        "failed to read workspace lockfile packages for {}: {e}",
+                        discovery.project_root.display()
+                    ))
+                })?;
+                if importer_set.covers_workspace() {
+                    let packages = importer_set.distinct_packages().map_err(|e| {
+                        LpmError::Lockfile(format!(
+                            "failed to collect workspace lockfile packages for {}: {e}",
+                            discovery.project_root.display()
+                        ))
+                    })?;
+                    return Ok(lpm_registry_signature_inputs_from_packages(packages));
+                }
+            }
+            drop(discovery);
+            Ok(lpm_registry_signature_inputs(snapshot.lockfile))
+        }
+        other => Ok(registry_signature_inputs_from_discovery(other)),
+    }
+}
+
 fn registry_signature_inputs_from_discovery(
     discovery: SnapshotDiscovery,
 ) -> Vec<crate::registry_signatures::RegistrySignatureInput> {
@@ -89,8 +132,13 @@ fn lpm_registry_signature_inputs(
     lockfile: Arc<lpm_lockfile::Lockfile>,
 ) -> Vec<crate::registry_signatures::RegistrySignatureInput> {
     let lockfile = Arc::try_unwrap(lockfile).unwrap_or_else(|lockfile| (*lockfile).clone());
-    lockfile
-        .packages
+    lpm_registry_signature_inputs_from_packages(lockfile.packages)
+}
+
+fn lpm_registry_signature_inputs_from_packages(
+    packages: Vec<lpm_lockfile::LockedPackage>,
+) -> Vec<crate::registry_signatures::RegistrySignatureInput> {
+    packages
         .into_iter()
         .map(
             |package| crate::registry_signatures::RegistrySignatureInput {
@@ -239,5 +287,63 @@ sig = "MEQCIEvidence"
             inputs[0].resolved_url.as_deref(),
             Some("https://registry.example.test/private-pkg/-/private-pkg-1.0.0.tgz")
         );
+    }
+
+    #[test]
+    fn workspace_root_signature_inputs_cover_all_members_and_member_stays_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("packages/a")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/b")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let make_member_lock = |name: &str| {
+            let mut lock = lpm_lockfile::Lockfile::new();
+            lock.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+            lock.packages.push(lpm_lockfile::LockedPackage {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("registry+https://registry.npmjs.org".to_string()),
+                integrity: Some(
+                    "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                        .to_string(),
+                ),
+                ..Default::default()
+            });
+            lock
+        };
+
+        let mut union = lpm_lockfile::Lockfile::new();
+        union.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+        union
+            .absorb_importer("packages/a", make_member_lock("pkg-a"))
+            .unwrap();
+        union
+            .absorb_importer("packages/b", make_member_lock("pkg-b"))
+            .unwrap();
+        union.write_all(&ws.join("lpm.lock")).unwrap();
+
+        let root_inputs = registry_signature_inputs_for_project(ws).unwrap();
+        let mut root_names: Vec<_> = root_inputs.iter().map(|p| p.name.as_str()).collect();
+        root_names.sort();
+        assert_eq!(root_names, vec!["pkg-a", "pkg-b"]);
+
+        let member_inputs = registry_signature_inputs_for_project(&ws.join("packages/a")).unwrap();
+        let member_names: Vec<_> = member_inputs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(member_names, vec!["pkg-a"]);
     }
 }

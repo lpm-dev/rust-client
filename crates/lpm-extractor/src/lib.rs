@@ -26,7 +26,9 @@ mod writers;
 use flate2::bufread::GzDecoder as BufReadGzDecoder;
 #[cfg(test)]
 use flate2::read::GzDecoder;
-use lpm_common::{Integrity, LpmError};
+#[cfg(test)]
+use lpm_common::Integrity;
+use lpm_common::LpmError;
 pub use npm_tar::NpmTarStream;
 use output::OutputTree;
 use std::collections::{HashMap, hash_map::RandomState};
@@ -126,7 +128,77 @@ impl<R: Read> BoundedTarEntry<'_, R> {
                 "bounded tar link entries require explicit extraction",
             ));
         }
-        self.inner.unpack(destination).map(|_| ())
+        if entry_type.is_dir() {
+            match std::fs::symlink_metadata(destination) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "tar directory destination is not a directory: {}",
+                            destination.display()
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(destination)?;
+                }
+                Err(error) => return Err(error),
+            }
+            #[cfg(unix)]
+            if let Ok(mode) = self.inner.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let safe_mode = (mode & 0o755) | 0o700;
+                std::fs::set_permissions(destination, std::fs::Permissions::from_mode(safe_mode))?;
+            }
+            return Ok(());
+        }
+        if entry_type.is_file() {
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(destination) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    std::fs::remove_file(destination)?;
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "tar file destination is an existing directory: {}",
+                            destination.display()
+                        ),
+                    ));
+                }
+            }
+            let expected_size = self.inner.size();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)?;
+            let copied = std::io::copy(&mut self.inner, &mut file)?;
+            if copied != expected_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "tar entry byte count mismatch for {}: expected {expected_size}, copied {copied}",
+                        destination.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            if let Ok(mode) = self.inner.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let safe_mode = mode & 0o755;
+                file.set_permissions(std::fs::Permissions::from_mode(safe_mode))?;
+            }
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("unsupported bounded tar entry type: {entry_type:?}"),
+        ))
     }
 }
 
@@ -682,7 +754,7 @@ fn invalid_tar_metadata(message: &str) -> LpmError {
 ///
 /// Returns `Ok(())` if the hash matches, `Err` with details if not.
 pub fn verify_integrity(data: &[u8], expected_sri: &str) -> Result<(), LpmError> {
-    let expected = Integrity::parse(expected_sri)?;
+    let expected = lpm_common::Sri::parse(expected_sri)?;
     expected.verify(data)
 }
 
@@ -690,7 +762,7 @@ pub fn verify_integrity(data: &[u8], expected_sri: &str) -> Result<(), LpmError>
 ///
 /// Reads the file in 64KB chunks — never buffers the full tarball in memory.
 pub fn verify_integrity_file(path: &Path, expected_sri: &str) -> Result<(), LpmError> {
-    let expected = Integrity::parse(expected_sri)?;
+    let expected = lpm_common::Sri::parse(expected_sri)?;
     expected.verify_file(path)
 }
 
@@ -732,15 +804,11 @@ const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 /// hosts (< 4 GiB).
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
 /// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
-/// 4–8 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
+/// at least 4 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
 /// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one large buffered decode
-/// is resident at once across all workers).
+/// is resident at once across all workers; larger archives stream).
 const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
-/// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
-/// at least 8 GiB of effective memory (still gated by the single-slot
-/// [`LARGE_DECODE_GATE`] and backed by `SystemBuffer` OS mmap/munmap so memory
-/// returns to the OS immediately on drop).
-const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 128 * 1024 * 1024;
+const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
 const LARGE_DECODE_GATE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 fn effective_hybrid_buffered_compressed_size_for_memory_limit(
@@ -891,17 +959,100 @@ const DEFAULT_EXTRACTION_LIMITS: ExtractionLimits = ExtractionLimits {
     max_path_ledger_bytes: MAX_PATH_LEDGER_BYTES,
 };
 
-/// Maximum decode buffer size eligible for retention in the bounded small
-/// decode buffer pool (`<= 4 MiB`, up to `cpu_count.clamp(1, 4)` slabs).
+/// Maximum small decode buffer size eligible for retention in the decode
+/// buffer pool (`<= 4 MiB`).
 const MAX_POOLED_DECODE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum decode buffer size eligible for retention in the bounded large
-/// decode buffer pool (`4 MiB..=24 MiB`, up to 2 slabs on `>= 4 GiB` hosts),
-/// avoiding ~50–75k `mmap`/`munmap` minor page faults on 4–24 MiB tarballs
-/// while draining cleanly at the end of the fetch phase via
-/// [`drain_decode_buffer_pool`].
-const MAX_LARGE_POOLED_DECODE_BUFFER_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum large decode buffer size eligible for retention in the decode
+/// buffer pool (`4 MiB..=16 MiB` on `>= 4 GiB` hosts). Above this threshold,
+/// `SystemBuffer` allocates directly from the OS so pages return immediately
+/// on drop.
+const MAX_LARGE_POOLED_DECODE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// Independent idle byte ceiling for retained small decode slabs (`<= 4 MiB`).
+const SMALL_TIER_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024;
+/// Independent idle byte ceiling for retained large decode slabs (`4..=16 MiB`).
+const LARGE_TIER_MAX_IDLE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_MEMORY_FOR_DECODE_BUFFER_POOL_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Default)]
+struct DecodeBufferTier {
+    slabs: Vec<Vec<u8>>,
+    idle_bytes: usize,
+}
+
+impl DecodeBufferTier {
+    fn take(&mut self, len: usize, max_slab_bytes: usize) -> Option<Vec<u8>> {
+        let (best_idx, _) = self
+            .slabs
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len && b.capacity() <= max_slab_bytes)
+            .min_by_key(|(_, b)| b.capacity())?;
+        let slab = self.slabs.swap_remove(best_idx);
+        self.idle_bytes = self.idle_bytes.saturating_sub(slab.capacity());
+        Some(slab)
+    }
+
+    fn return_slab(&mut self, slab: Vec<u8>, max_idle_bytes: usize, max_slabs: usize) {
+        let cap = slab.capacity();
+        // Check the tier's idle budget before evicting so an oversized slab
+        // never evicts existing reusable slabs.
+        if max_idle_bytes == 0 || max_slabs == 0 || cap == 0 || cap > max_idle_bytes {
+            return;
+        }
+        while self.slabs.len() >= max_slabs || self.idle_bytes.saturating_add(cap) > max_idle_bytes
+        {
+            let Some((evict_idx, _)) = self
+                .slabs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.capacity())
+            else {
+                break;
+            };
+            let evicted = self.slabs.swap_remove(evict_idx);
+            self.idle_bytes = self.idle_bytes.saturating_sub(evicted.capacity());
+        }
+        if self.slabs.len() < max_slabs && self.idle_bytes.saturating_add(cap) <= max_idle_bytes {
+            self.idle_bytes = self.idle_bytes.saturating_add(cap);
+            self.slabs.push(slab);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slabs.clear();
+        self.idle_bytes = 0;
+    }
+}
+
+#[derive(Default)]
+struct DecodeBufferPoolState {
+    small: DecodeBufferTier,
+    large: DecodeBufferTier,
+}
+
+impl DecodeBufferPoolState {
+    fn take_small(&mut self, len: usize) -> Option<Vec<u8>> {
+        self.small.take(len, MAX_POOLED_DECODE_BUFFER_BYTES)
+    }
+
+    fn take_large(&mut self, len: usize) -> Option<Vec<u8>> {
+        self.large.take(len, MAX_LARGE_POOLED_DECODE_BUFFER_BYTES)
+    }
+
+    fn return_small(&mut self, slab: Vec<u8>, max_idle_bytes: usize, max_slabs: usize) {
+        self.small.return_slab(slab, max_idle_bytes, max_slabs);
+    }
+
+    fn return_large(&mut self, slab: Vec<u8>, max_idle_bytes: usize, max_slabs: usize) {
+        self.large.return_slab(slab, max_idle_bytes, max_slabs);
+    }
+
+    fn clear(&mut self) {
+        self.small.clear();
+        self.large.clear();
+    }
+}
 
 fn decode_buffer_pool_capacity_for_host(
     memory_limit_bytes: Option<u64>,
@@ -920,36 +1071,59 @@ fn decode_buffer_pool_capacity() -> usize {
     )
 }
 
+fn small_decode_buffer_pool_idle_limit_for_host(
+    memory_limit_bytes: Option<u64>,
+    cpu_count: usize,
+) -> usize {
+    let cap = decode_buffer_pool_capacity_for_host(memory_limit_bytes, cpu_count);
+    if cap == 0 {
+        return 0;
+    }
+    cap.saturating_mul(MAX_POOLED_DECODE_BUFFER_BYTES)
+        .min(SMALL_TIER_MAX_IDLE_BYTES)
+}
+
+fn small_decode_buffer_pool_idle_limit() -> usize {
+    small_decode_buffer_pool_idle_limit_for_host(
+        lpm_common::resources::effective_memory_limit_bytes(),
+        lpm_common::resources::effective_cpu_count(),
+    )
+}
+
+fn large_decode_buffer_pool_idle_limit_for_host(memory_limit_bytes: Option<u64>) -> usize {
+    if large_decode_buffer_pool_capacity_for_host(memory_limit_bytes) == 0 {
+        return 0;
+    }
+    LARGE_TIER_MAX_IDLE_BYTES
+}
+
+fn large_decode_buffer_pool_idle_limit() -> usize {
+    large_decode_buffer_pool_idle_limit_for_host(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
 fn large_decode_buffer_pool_capacity_for_host(memory_limit_bytes: Option<u64>) -> usize {
     if memory_limit_bytes.is_some_and(|bytes| bytes < MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES) {
         return 0;
     }
-    2
+    1
 }
 
 fn large_decode_buffer_pool_capacity() -> usize {
     large_decode_buffer_pool_capacity_for_host(lpm_common::resources::effective_memory_limit_bytes())
 }
 
-fn decode_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
-    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-fn large_decode_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
-    static LARGE_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> =
+fn decode_buffer_pool() -> &'static std::sync::Mutex<DecodeBufferPoolState> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<DecodeBufferPoolState>> =
         std::sync::OnceLock::new();
-    LARGE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    POOL.get_or_init(|| std::sync::Mutex::new(DecodeBufferPoolState::default()))
 }
 
 /// Release all retained decode buffer slabs back to the allocator/OS once a
 /// batch fetch phase completes so peak post-fetch RSS returns to baseline.
 pub fn drain_decode_buffer_pool() {
     decode_buffer_pool()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-    large_decode_buffer_pool()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
@@ -962,20 +1136,15 @@ pub(crate) enum DecodedBuffer {
 }
 
 impl DecodedBuffer {
-    fn take_from_pool(pool: &std::sync::Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
+    fn take_from_pool(len: usize, large: bool) -> Vec<u8> {
         let recycled = {
-            let mut guard = pool
+            let mut pool = decode_buffer_pool()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((best_idx, _)) = guard
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.capacity() >= len)
-                .min_by_key(|(_, b)| b.capacity())
-            {
-                Some(guard.swap_remove(best_idx))
+            if large {
+                pool.take_large(len)
             } else {
-                None
+                pool.take_small(len)
             }
         };
         match recycled {
@@ -1000,12 +1169,12 @@ impl DecodedBuffer {
     fn for_overwrite(len: usize) -> Self {
         let pool_cap = decode_buffer_pool_capacity();
         if pool_cap > 0 && len <= MAX_POOLED_DECODE_BUFFER_BYTES {
-            Self::Pooled(Self::take_from_pool(decode_buffer_pool(), len))
+            Self::Pooled(Self::take_from_pool(len, false))
         } else if large_decode_buffer_pool_capacity() > 0
             && len > MAX_POOLED_DECODE_BUFFER_BYTES
             && len <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
         {
-            Self::LargePooled(Self::take_from_pool(large_decode_buffer_pool(), len))
+            Self::LargePooled(Self::take_from_pool(len, true))
         } else {
             Self::System(system_buffer::SystemBuffer::zeroed(len))
         }
@@ -1021,7 +1190,7 @@ impl DecodedBuffer {
     fn capacity(&self) -> usize {
         match self {
             // Small pooled buffers (<= 4 MiB) are charged by logical decoded
-            // length; large pooled buffers (4..=24 MiB) are charged by their
+            // length; large pooled buffers (4..=16 MiB) are charged by their
             // true Vec capacity so an oversized recycled slab cannot slip past
             // `EXTRACT_BUDGET`.
             Self::Pooled(buf) => buf.len(),
@@ -1062,44 +1231,37 @@ impl AsRef<[u8]> for DecodedBuffer {
     }
 }
 
-fn return_to_pool(pool: &std::sync::Mutex<Vec<Vec<u8>>>, cap_limit: usize, returned: Vec<u8>) {
-    let mut guard = pool
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() < cap_limit {
-        guard.push(returned);
-    } else if let Some((min_idx, min_cap)) = guard
-        .iter()
-        .enumerate()
-        .map(|(idx, b)| (idx, b.capacity()))
-        .min_by_key(|&(_, cap)| cap)
-        && returned.capacity() > min_cap
-    {
-        guard[min_idx] = returned;
-    }
-}
-
 impl Drop for DecodedBuffer {
     fn drop(&mut self) {
         match self {
             Self::Pooled(buf) => {
-                let pool_cap = decode_buffer_pool_capacity();
-                if pool_cap > 0
+                let small_idle_limit = small_decode_buffer_pool_idle_limit();
+                let small_max_slabs = decode_buffer_pool_capacity();
+                if small_idle_limit > 0
+                    && small_max_slabs > 0
                     && buf.capacity() > 0
                     && buf.capacity() <= MAX_POOLED_DECODE_BUFFER_BYTES
                 {
                     let returned = std::mem::take(buf);
-                    return_to_pool(decode_buffer_pool(), pool_cap, returned);
+                    decode_buffer_pool()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .return_small(returned, small_idle_limit, small_max_slabs);
                 }
             }
             Self::LargePooled(buf) => {
-                let pool_cap = large_decode_buffer_pool_capacity();
-                if pool_cap > 0
+                let large_idle_limit = large_decode_buffer_pool_idle_limit();
+                let large_max_slabs = large_decode_buffer_pool_capacity();
+                if large_idle_limit > 0
+                    && large_max_slabs > 0
                     && buf.capacity() > MAX_POOLED_DECODE_BUFFER_BYTES
                     && buf.capacity() <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
                 {
                     let returned = std::mem::take(buf);
-                    return_to_pool(large_decode_buffer_pool(), pool_cap, returned);
+                    decode_buffer_pool()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .return_large(returned, large_idle_limit, large_max_slabs);
                 }
             }
             Self::System(_) => {}
@@ -1341,8 +1503,8 @@ static EXTRACT_BUDGET: std::sync::LazyLock<AllocBudget> = std::sync::LazyLock::n
 });
 
 /// Single-slot gate limiting concurrent `>16 MiB` buffered `libdeflate`
-/// allocations to one at a time so raising the routed decode ceiling
-/// (48 MiB on 4–8 GiB hosts, 128 MiB on >=8 GiB hosts) keeps peak RSS bounded.
+/// allocations to one at a time so the 48 MiB routed decode ceiling keeps
+/// peak RSS bounded.
 /// Concurrent private-staging callers fall back to the pipelined decoder;
 /// legacy callback-mode (v1) callers fall back to serial streaming gzip.
 static LARGE_DECODE_GATE: std::sync::LazyLock<AllocBudget> =
@@ -3367,7 +3529,7 @@ where
     };
     let mut path_ledger_budget = PathLedgerBudget::new(limits.max_path_ledger_bytes);
     let needs_source_stamp =
-        compute_blake3 || !inspection_mode.is_private_staging() || current_collect_source_stamps();
+        !inspection_mode.is_private_staging() || current_collect_source_stamps();
     let mut output = OutputTree::new_with_private_staging(
         extraction_root,
         target_dir.to_path_buf(),
@@ -4296,6 +4458,66 @@ fn classify_with_hash_and_pending<E: ExtractionRecord>(
     }
 
     Ok(ArchivePathMatch::New { folded_hash })
+}
+
+/// Compute the extractor's canonical case-folded archive path key.
+///
+/// Mirrors the exact normalization used during tarball extraction so publishers
+/// and extractors agree on which paths collide under cross-platform case folding.
+pub fn case_fold_archive_path_key(path: &Path) -> String {
+    let mut key = String::with_capacity(path.as_os_str().len());
+    case_fold_path_key_into(path, &mut key);
+    key
+}
+
+/// Detect the first pair of distinct archive paths that collide under the
+/// extractor's case-fold comparison, including file-vs-directory prefix
+/// collisions (for example regular file `LICENSE` colliding with
+/// `LICENSE/info.txt` or `license/info.txt`).
+///
+/// Exact duplicates (`a == b`) are ignored; returns `Some((first, conflicting))`
+/// for the first collision where two distinct paths share the same case-fold key
+/// or one entry's case-folded path is a directory prefix of another entry.
+pub fn find_case_fold_path_collision<I, P>(paths: I) -> Option<(PathBuf, PathBuf)>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut seen_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut key = String::with_capacity(128);
+    for path in paths {
+        let path = path.as_ref();
+        case_fold_path_key_into(path, &mut key);
+        if let Some(existing) = seen_files.get(&key) {
+            if existing != path {
+                return Some((existing.clone(), path.to_path_buf()));
+            }
+            continue;
+        }
+        if let Some(existing_child) = seen_dirs.get(&key) {
+            return Some((existing_child.clone(), path.to_path_buf()));
+        }
+
+        // Check every ancestor directory prefix against existing files, and
+        // record those directory prefixes so a later file cannot collide with
+        // an existing directory.
+        let mut slash_pos = 0usize;
+        while let Some(rel_slash) = key[slash_pos..].find('/') {
+            let prefix_end = slash_pos + rel_slash;
+            let prefix = &key[..prefix_end];
+            if let Some(existing_file) = seen_files.get(prefix) {
+                return Some((existing_file.clone(), path.to_path_buf()));
+            }
+            if !seen_dirs.contains_key(prefix) {
+                seen_dirs.insert(prefix.to_string(), path.to_path_buf());
+            }
+            slash_pos = prefix_end + 1;
+        }
+
+        seen_files.insert(key.clone(), path.to_path_buf());
+    }
+    None
 }
 
 fn case_fold_path_key_into(path: &Path, key: &mut String) {
@@ -6941,8 +7163,28 @@ mod tests {
         );
         assert_eq!(
             large_decode_buffer_pool_capacity_for_host(Some(4 * 1024 * 1024 * 1024)),
-            2,
-            ">=4 GiB hosts must allow 2 large decode buffer slabs"
+            1,
+            ">=4 GiB hosts must allow large decode buffer pooling within the idle byte budget"
+        );
+        assert_eq!(
+            small_decode_buffer_pool_idle_limit_for_host(Some(1024 * 1024 * 1024), 8),
+            0,
+            "<=1 GiB hosts must have 0 small-tier idle byte retention"
+        );
+        assert_eq!(
+            small_decode_buffer_pool_idle_limit_for_host(Some(4 * 1024 * 1024 * 1024), 16),
+            SMALL_TIER_MAX_IDLE_BYTES,
+            "small-tier decode pool idle retention must be capped at 8 MiB"
+        );
+        assert_eq!(
+            large_decode_buffer_pool_idle_limit_for_host(Some(2 * 1024 * 1024 * 1024)),
+            0,
+            "<4 GiB hosts must have 0 large-tier idle byte retention"
+        );
+        assert_eq!(
+            large_decode_buffer_pool_idle_limit_for_host(Some(4 * 1024 * 1024 * 1024)),
+            LARGE_TIER_MAX_IDLE_BYTES,
+            ">=4 GiB hosts must have an independent 16 MiB large-tier idle budget"
         );
 
         if decode_buffer_pool_capacity() > 0 {
@@ -6972,7 +7214,7 @@ mod tests {
             let first_large = DecodedBuffer::for_overwrite(large_len);
             assert!(
                 matches!(first_large, DecodedBuffer::LargePooled(_)),
-                "4..=24 MiB decodes on >=4 GiB hosts use LargePooled"
+                "4..=16 MiB decodes on >=4 GiB hosts use LargePooled"
             );
             assert!(first_large.capacity() >= large_len);
             let large_ptr = first_large.as_ptr();
@@ -6983,20 +7225,91 @@ mod tests {
             assert_eq!(second_large.as_ptr(), large_ptr);
             drop(second_large);
 
-            drain_decode_buffer_pool();
+            // Returning multiple slabs must stay within each tier's independent idle limit.
+            let a = DecodedBuffer::for_overwrite(10 * 1024 * 1024);
+            let b = DecodedBuffer::for_overwrite(10 * 1024 * 1024);
+            let c = DecodedBuffer::for_overwrite(3 * 1024 * 1024);
+            drop(a);
+            drop(b);
+            drop(c);
+            let guard = decode_buffer_pool()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
-                large_decode_buffer_pool()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty(),
-                "drain_decode_buffer_pool must empty large slabs"
+                guard.small.idle_bytes <= SMALL_TIER_MAX_IDLE_BYTES,
+                "small-tier idle bytes {} exceeded 8 MiB limit",
+                guard.small.idle_bytes
             );
+            assert!(
+                guard.large.idle_bytes <= LARGE_TIER_MAX_IDLE_BYTES,
+                "large-tier idle bytes {} exceeded 16 MiB limit",
+                guard.large.idle_bytes
+            );
+            drop(guard);
+
+            drain_decode_buffer_pool();
         }
+
+        // Retaining a 14 MiB large slab must never starve small-slab reuse hits,
+        // and an oversized slab must never evict existing slabs in either tier.
+        let mut pool = DecodeBufferPoolState::default();
+        pool.return_large(
+            Vec::with_capacity(14 * 1024 * 1024),
+            LARGE_TIER_MAX_IDLE_BYTES,
+            1,
+        );
+        assert_eq!(pool.large.slabs.len(), 1);
+        assert_eq!(pool.large.idle_bytes, 14 * 1024 * 1024);
+
+        let small_seed = Vec::with_capacity(256 * 1024);
+        let small_ptr = small_seed.as_ptr();
+        pool.return_small(small_seed, SMALL_TIER_MAX_IDLE_BYTES, 4);
+        assert_eq!(pool.small.slabs.len(), 1);
+        for _ in 0..16 {
+            let reused = pool
+                .take_small(128 * 1024)
+                .expect("small slab must achieve reuse hits while 14 MiB large slab is retained");
+            assert_eq!(reused.as_ptr(), small_ptr);
+            pool.return_small(reused, SMALL_TIER_MAX_IDLE_BYTES, 4);
+        }
+        assert_eq!(
+            pool.large.slabs.len(),
+            1,
+            "small-slab reuse must leave the retained 14 MiB large slab intact"
+        );
+
+        // Returning an oversized slab (> tier budget) must not evict existing slabs.
+        pool.return_small(
+            Vec::with_capacity(SMALL_TIER_MAX_IDLE_BYTES + 1024),
+            SMALL_TIER_MAX_IDLE_BYTES,
+            4,
+        );
+        assert_eq!(
+            pool.small.slabs.len(),
+            1,
+            "oversized small-tier slab must not evict existing reusable slabs"
+        );
+        pool.return_large(
+            Vec::with_capacity(LARGE_TIER_MAX_IDLE_BYTES + 1024),
+            LARGE_TIER_MAX_IDLE_BYTES,
+            1,
+        );
+        assert_eq!(
+            pool.large.slabs.len(),
+            1,
+            "oversized large-tier slab must not evict existing reusable large slab"
+        );
+
+        pool.clear();
+        assert!(pool.small.slabs.is_empty());
+        assert!(pool.large.slabs.is_empty());
+        assert_eq!(pool.small.idle_bytes, 0);
+        assert_eq!(pool.large.idle_bytes, 0);
 
         let huge = DecodedBuffer::for_overwrite(MAX_LARGE_POOLED_DECODE_BUFFER_BYTES + 4096);
         assert!(
             matches!(huge, DecodedBuffer::System(_)),
-            ">24 MiB decodes must use SystemBuffer so pages return directly to the OS"
+            ">16 MiB decodes must use SystemBuffer so pages return directly to the OS"
         );
     }
 
@@ -7385,5 +7698,132 @@ mod tests {
             "non-owner-only root must disable private_staging fast path and retain stamps"
         );
         assert!(tree.files.iter().all(|f| f.source_stamp.is_some()));
+    }
+
+    #[test]
+    fn gnu_longname_regular_file_whose_100_byte_prefix_ends_in_slash_unpacks_as_file() {
+        // Craft a GNU LongName entry whose first 100 bytes end exactly on `/`:
+        // 99 chars + '/' = 100 bytes in the raw tar header, followed by `index.js`.
+        let dir_prefix = format!("{}/{}/", "a".repeat(50), "b".repeat(48));
+        assert_eq!(dir_prefix.len(), 100);
+        assert!(dir_prefix.ends_with('/'));
+        let full_path = format!("{dir_prefix}index.js");
+        let payload = b"module.exports = 42;\n";
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            // Emit GNU LongName metadata record containing the full path + NUL.
+            let mut longname_bytes = full_path.as_bytes().to_vec();
+            longname_bytes.push(0);
+            let mut longname_hdr = tar::Header::new_gnu();
+            longname_hdr.set_entry_type(tar::EntryType::GNULongName);
+            longname_hdr.set_size(longname_bytes.len() as u64);
+            longname_hdr.set_mode(0o644);
+            longname_hdr.set_cksum();
+            builder
+                .append_data(&mut longname_hdr, "././@LongLink", &longname_bytes[..])
+                .unwrap();
+
+            // Emit the regular file header with its raw 100-byte name field ending in '/'.
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.as_mut_bytes()[..100].copy_from_slice(dir_prefix.as_bytes());
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder.append(&file_hdr, &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let limits = TarArchiveLimits::new(16);
+        visit_tar_archive(&tar_bytes[..], limits, |mut entry| {
+            let rel = entry.path().to_path_buf();
+            assert_eq!(rel, Path::new(&full_path));
+            let target = dest.path().join(&rel);
+            entry.unpack(&target).map_err(LpmError::Io)?;
+            Ok(ControlFlow::<()>::Continue(()))
+        })
+        .unwrap();
+
+        let unpacked = dest.path().join(&full_path);
+        let meta = std::fs::symlink_metadata(&unpacked).unwrap();
+        assert!(
+            meta.is_file(),
+            "GNU LongName regular file must unpack as a regular file, not a directory"
+        );
+        assert_eq!(std::fs::read(&unpacked).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_tar_unpack_masks_group_and_world_write_bits_on_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o777);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "pkg/dir/", std::io::empty())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let dest = tempfile::tempdir().unwrap();
+        let limits = TarArchiveLimits::new(16);
+        visit_tar_archive(&tar_bytes[..], limits, |mut entry| {
+            let target = dest.path().join(entry.path());
+            entry.unpack(&target).map_err(LpmError::Io)?;
+            Ok(ControlFlow::<()>::Continue(()))
+        })
+        .unwrap();
+
+        let dir_meta = std::fs::symlink_metadata(dest.path().join("pkg/dir")).unwrap();
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o022, 0);
+    }
+
+    #[test]
+    fn find_case_fold_path_collision_detects_case_only_duplicates_and_ignores_exact_duplicates() {
+        assert_eq!(
+            find_case_fold_path_collision(["index.js", "Foo.js", "foo.js"]),
+            Some((PathBuf::from("Foo.js"), PathBuf::from("foo.js")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["src/Index.js", "SRC/index.js"]),
+            Some((PathBuf::from("src/Index.js"), PathBuf::from("SRC/index.js")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["index.js", "index.js", "other.js"]),
+            None
+        );
+        assert_eq!(
+            case_fold_archive_path_key(Path::new("Src/Foo.js")),
+            "src/foo.js"
+        );
+        // File-vs-directory prefix collisions (in either order and with differing case).
+        assert_eq!(
+            find_case_fold_path_collision(["LICENSE", "LICENSE/info.txt"]),
+            Some((PathBuf::from("LICENSE"), PathBuf::from("LICENSE/info.txt")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["license/info.txt", "LICENSE"]),
+            Some((PathBuf::from("license/info.txt"), PathBuf::from("LICENSE")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["src/lib", "SRC/LIB/index.js"]),
+            Some((PathBuf::from("src/lib"), PathBuf::from("SRC/LIB/index.js")))
+        );
     }
 }

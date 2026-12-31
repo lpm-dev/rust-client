@@ -1,0 +1,29 @@
+---
+source: tests/workflows/tests/global_and_dlx.rs
+expression: "redact_paths(&parsed, &project)"
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error_code": "security_approval_required",
+  "error": {
+    "code": "SECURITY_APPROVAL_REQUIRED",
+    "message": "trust-bulk-approve requires an interactive approval terminal",
+    "requested_scopes": [
+      "trust-bulk-approve"
+    ],
+    "project_root": "<PROJECT>/child",
+    "suggested_command": "lpm security unlock trust-bulk-approve --project <PROJECT>/child --ttl 1h --package esbuild"
+  },
+  "next_steps": [
+    {
+      "description": "Approve the requested security change",
+      "command": "lpm security unlock trust-bulk-approve --project <PROJECT>/child --ttl 1h --package esbuild"
+    }
+  ],
+  "remediation": {
+    "actor": "human",
+    "summary": "Human security approval is required to weaken this posture.",
+    "command": "lpm security unlock trust-bulk-approve --project <PROJECT>/child --ttl 1h --package esbuild"
+  }
+}

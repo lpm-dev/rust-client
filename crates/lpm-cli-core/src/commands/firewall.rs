@@ -816,8 +816,8 @@ fn refuse_where_additions_are_off(
     global: &crate::commands::config::GlobalConfig,
     effective: &security_approval::EffectiveAuthorizedPosture,
 ) -> Result<(), AddRefusal> {
-    if let Some(reason) = security_approval::local_firewall_bypass_inactive_reason(effective) {
-        return Err(LpmError::SecurityFloor(reason).into());
+    if let Some(err) = security_approval::local_firewall_bypass_managed_denied_error(effective) {
+        return Err(err.into());
     }
     if forced_floor_refuses_additions(global, effective).map_err(AddRefusal::settings_unreadable)? {
         return Err(LpmError::SecurityFloor(
@@ -1382,6 +1382,13 @@ mod tests {
             check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, false).unwrap_err();
 
         assert!(error.to_string().contains("--allow-malware"), "{error}");
+        let help = miette::Diagnostic::help(&error)
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        assert!(
+            !help.contains("force-security-floor"),
+            "malware bypass preview refusal must not blame force-security-floor: {help}"
+        );
         assert!(check_previews(&refs(&specs(&["foldrun@32.8.2"])), &previews, true).is_ok());
     }
 

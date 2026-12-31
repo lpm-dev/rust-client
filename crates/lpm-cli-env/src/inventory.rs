@@ -19,6 +19,9 @@ struct InitActionResult {
     outcome: Option<InitActionOutcome>,
     /// Each imported value that holds characters that are hard to see, by key.
     characters: Vec<(String, lpm_env::ValueCharacters)>,
+    /// Keys from `default` that stopped being inherited on this first write to
+    /// an empty named environment.
+    fallback_dropped_keys: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -93,7 +96,15 @@ fn perform_init_actions(
     actions: &[InitAction],
     force: bool,
     snapshot: lpm_vault::EnvironmentInitializationSnapshot,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
 ) -> Result<Vec<InitActionResult>, LpmError> {
+    let manifest_snapshot = super::write_validation::ManifestWriteSnapshot::from_config(config);
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config);
+    let check = lpm_vault::SchemaWriteCheck {
+        schema: config.and_then(|c| c.env_schema.as_ref()),
+        verify_snapshot: Some(&verify_snapshot),
+        expected_payload_digest: None,
+    };
     let initializations = actions
         .iter()
         .map(|action| lpm_vault::EnvironmentFileInitialization {
@@ -103,14 +114,17 @@ fn perform_init_actions(
             create_if_missing: !action.vault_exists && action.canonical != "default",
         })
         .collect::<Vec<_>>();
-    lpm_vault::initialize_environments_from_files_with_snapshot(
+    lpm_vault::initialize_environments_from_files_with_snapshot_and_schema(
         project_dir,
         &initializations,
         force,
         snapshot,
+        &check,
         &lpm_vault::history::Source::new(lpm_vault::history::Action::InitFromFiles),
     )
-    .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))
+    .map_err(|err| {
+        super::write_validation::map_validated_write_error(err.error, &err.environment, false)
+    })
     .map(|results| {
         results
             .into_iter()
@@ -126,6 +140,7 @@ fn perform_init_actions(
                             .then_some(InitActionOutcome::CreatedEmpty)
                     }),
                 characters: result.characters,
+                fallback_dropped_keys: result.fallback_dropped_keys,
             })
             .collect()
     })
@@ -148,7 +163,10 @@ pub(super) fn vars_init(
         .vault_id()
         .map_err(LpmError::Env)?
         .map(str::to_owned);
-    let config = manifest.config;
+    let contract_config =
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+            .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
+    let config = contract_config.or(manifest.config);
 
     let empty_env_map = HashMap::new();
     let env_map = config.as_ref().map_or(&empty_env_map, |c| &c.env);
@@ -196,7 +214,8 @@ pub(super) fn vars_init(
             vault_var_count,
         });
     }
-    let action_results = perform_init_actions(project_dir, &actions, force, snapshot)?;
+    let action_results =
+        perform_init_actions(project_dir, &actions, force, snapshot, config.as_ref())?;
     let mut warnings = Vec::new();
     for (action, result) in actions.iter().zip(&action_results) {
         if result.file_exists {
@@ -285,12 +304,19 @@ pub(super) fn vars_init(
             .iter()
             .zip(&action_results)
             .filter_map(|(action, result)| match result.outcome.as_ref() {
-                Some(InitActionOutcome::Imported(count)) => Some(serde_json::json!({
-                    "environment": action.canonical,
-                    "action": "imported",
-                    "count": count,
-                    "value_warnings": super::characters::json_list(&result.characters),
-                })),
+                Some(InitActionOutcome::Imported(count)) => {
+                    let mut entry = serde_json::json!({
+                        "environment": action.canonical,
+                        "action": "imported",
+                        "count": count,
+                        "value_warnings": super::characters::json_list(&result.characters),
+                    });
+                    if !result.fallback_dropped_keys.is_empty() {
+                        entry["fallback_dropped_keys"] =
+                            serde_json::json!(result.fallback_dropped_keys);
+                    }
+                    Some(entry)
+                }
                 Some(InitActionOutcome::CreatedEmpty) => Some(serde_json::json!({
                     "environment": action.canonical,
                     "action": "created_empty",
@@ -328,6 +354,10 @@ pub(super) fn vars_init(
             for (key, found) in &result.characters {
                 super::characters::warn_stored(key, found);
             }
+            super::write_validation::warn_fallback_dropped(
+                &action.canonical,
+                &result.fallback_dropped_keys,
+            );
             imported_count += 1;
         } else if result.file_exists && action.vault_exists {
             println!(
@@ -707,8 +737,8 @@ pub(super) fn vars_copy(
     overwrite: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
     let empty = HashMap::new();
     let env_map = config.as_ref().map_or(&empty, |c| &c.env);
     let environments = config.as_ref().and_then(|c| c.environments.as_ref());
@@ -736,15 +766,26 @@ pub(super) fn vars_copy(
                 .collect()
         })
         .unwrap_or_default();
-    let copy = lpm_vault::copy_environment_with_schema_secrets(
+    let manifest_snapshot =
+        super::write_validation::ManifestWriteSnapshot::from_config(config.as_ref());
+    let verify_snapshot = || manifest_snapshot.verify(project_dir, config.as_ref());
+    let check = lpm_vault::SchemaWriteCheck {
+        schema: config.as_ref().and_then(|c| c.env_schema.as_ref()),
+        verify_snapshot: Some(&verify_snapshot),
+        expected_payload_digest: None,
+    };
+    let copy = lpm_vault::copy_environment_with_schema(
         project_dir,
         &resolved_src.storage_key,
         &resolved_dst.storage_key,
         overwrite,
         &schema_secret_keys,
+        &check,
         &lpm_vault::history::Source::new(lpm_vault::history::Action::CopyEnvironment),
     )
-    .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    .map_err(|err| {
+        super::write_validation::map_validated_write_error(err, &resolved_dst.canonical, false)
+    })?;
     let Some(copy) = copy else {
         return Err(LpmError::Env(format!(
             "no secrets in source environment \"{}\"",
@@ -777,16 +818,17 @@ pub(super) fn vars_copy(
     }
 
     if json_output {
-        println!(
-            "{}",
-            super::history::with_history_field(serde_json::json!({
-                "success": true,
-                "copied": copy.copied,
-                "skipped": copy.skipped,
-                "source": resolved_src.canonical,
-                "target": resolved_dst.canonical,
-            }))
-        );
+        let mut envelope = super::history::with_history_field(serde_json::json!({
+            "success": true,
+            "copied": copy.copied,
+            "skipped": copy.skipped,
+            "source": resolved_src.canonical,
+            "target": resolved_dst.canonical,
+        }));
+        if !copy.fallback_dropped_keys.is_empty() {
+            envelope["fallback_dropped_keys"] = serde_json::json!(copy.fallback_dropped_keys);
+        }
+        println!("{envelope}");
     } else {
         super::history::report_write();
         let message = if copy.skipped == 0 {
@@ -809,6 +851,10 @@ pub(super) fn vars_copy(
             )
         };
         output::success_line(message);
+        super::write_validation::warn_fallback_dropped(
+            &resolved_dst.canonical,
+            &copy.fallback_dropped_keys,
+        );
     }
 
     Ok(())

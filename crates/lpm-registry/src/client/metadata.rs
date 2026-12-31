@@ -7,6 +7,18 @@ use super::*;
 mod preferred;
 pub(super) mod version_selection;
 
+/// Encode a scoped npm package name (`@scope/name`) as `@scope%2fname` for
+/// registry HTTP packument requests and cache keys.
+pub(super) fn npm_packument_url(base_url: &str, name: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    if name.starts_with('@') && name.contains('/') {
+        let encoded = name.replacen('/', "%2f", 1);
+        format!("{base_url}/{encoded}")
+    } else {
+        format!("{base_url}/{name}")
+    }
+}
+
 /// Caller-supplied hints from an already-validated abbreviated packument that
 /// allow public npm age-only release-time hydration to fetch just the tail
 /// (`206 Partial Content`) of multi-MB full packuments with fail-closed checks.
@@ -791,8 +803,7 @@ impl RegistryClient {
         name: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Option<String> {
-        let base_url = base_url.trim_end_matches('/');
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}")).ok()?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name)).ok()?;
         let url = destination.as_str();
         Some(format!(
             "npm-full-resolver:{}:{url}",
@@ -2372,7 +2383,7 @@ impl RegistryClient {
             return finish!(Ok(cached));
         }
         let direct_cache_validator = self.read_cache_validator_async(&direct_cache_key).await;
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         tracing::debug!("fetching {name} from npm registry");
         let req = self
             .http
@@ -2482,6 +2493,154 @@ impl RegistryClient {
             )
             .await
         })
+    }
+
+    /// Revalidate full direct npm metadata (`Accept: application/json`) so
+    /// display commands like `lpm info` receive `description`, `time`,
+    /// `devDependencies`, `license`, `homepage`, and `bin`.
+    pub fn revalidate_npm_metadata_direct_full_with_timings<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<FullPackageMetadataOutcome, LpmError>> {
+        Box::pin(async move {
+            self.revalidate_npm_metadata_direct_full_inner(name, PublicNpmAccess::ANONYMOUS)
+                .await
+        })
+    }
+
+    async fn revalidate_npm_metadata_direct_full_inner(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<FullPackageMetadataOutcome, LpmError> {
+        crate::timing::record_metadata_request(name);
+        // Separate namespace from earlier full-metadata cache entries so stale
+        // cached documents lacking display fields are never served on 304.
+        let cache_key = self.npm_access_cache_key("npm-direct-full-display", name, access);
+        let mut timings = PackageMetadataFetchTimings::default();
+        let flight_token = metadata_fetch_flight_token(&cache_key);
+        let _flight = flight_token.lock().await;
+
+        let rpc_start = std::time::Instant::now();
+        macro_rules! finish {
+            ($expr:expr) => {{
+                let r = $expr;
+                crate::timing::record_rpc(rpc_start.elapsed());
+                r
+            }};
+        }
+
+        let validator_start = std::time::Instant::now();
+        let cache_validator = self.read_cache_validator_async(&cache_key).await;
+        timings.validator_read_ms = validator_start.elapsed().as_millis();
+        timings.cache_age_seconds = cache_validator
+            .as_ref()
+            .and_then(|validator| validator.age_seconds);
+
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
+        tracing::debug!("fetching full metadata for {name} direct from npm registry");
+        let req = self
+            .npm_registry_get(&npm_url, "application/json", access)
+            .await?;
+        let req = Self::apply_cached_etag(req, cache_validator.as_ref());
+        let http_start = std::time::Instant::now();
+        let mut response = match self
+            .send_package_metadata_request_with_npmrc_auth(req, access.auth())
+            .await
+        {
+            Ok(r) => {
+                timings.http_ms = timings
+                    .http_ms
+                    .saturating_add(http_start.elapsed().as_millis());
+                r
+            }
+            Err(e) => {
+                return finish!(Err(Self::identify_empty_metadata_not_found(name, e)));
+            }
+        };
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            timings.not_modified = true;
+            let cache_304_start = std::time::Instant::now();
+            if let Some(cached) = self
+                .cached_metadata_after_304(
+                    &cache_key,
+                    &response,
+                    cache_validator.as_ref(),
+                    |metadata| batch_metadata_entry_matches_name(name, metadata),
+                )
+                .await
+            {
+                timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+                return finish!(Ok(FullPackageMetadataOutcome::Full(Box::new(
+                    TimedPackageMetadata {
+                        metadata: cached.value,
+                        timings,
+                    }
+                ))));
+            }
+            timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+            timings.not_modified = false;
+            let req = self
+                .npm_registry_get(&npm_url, "application/json", access)
+                .await?;
+            let retry_http_start = std::time::Instant::now();
+            response = match self
+                .send_package_metadata_request_with_npmrc_auth(req, access.auth())
+                .await
+            {
+                Ok(r) => {
+                    timings.http_ms = timings
+                        .http_ms
+                        .saturating_add(retry_http_start.elapsed().as_millis());
+                    r
+                }
+                Err(e) => {
+                    return finish!(Err(Self::identify_empty_metadata_not_found(name, e)));
+                }
+            };
+        }
+        let etag = Self::response_etag(&response);
+        let cache_directive = Self::metadata_cache_directive(response.headers());
+        let (parsed, body_timings) = super::body::parse_capped_metadata_attempt(
+            response,
+            MAX_METADATA_BYTES,
+            &format!("revalidate_npm_metadata_direct_full {name}"),
+            |buf| serde_json::from_slice::<PackageMetadata>(buf),
+        )
+        .await;
+        if body_timings.cap_exceeded {
+            return finish!(Ok(FullPackageMetadataOutcome::ExceededSizeCap));
+        }
+        let metadata = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return finish!(Err(e)),
+        };
+        let metadata =
+            match Self::validate_package_metadata_identity(name, metadata, "direct npm registry") {
+                Ok(metadata) => metadata,
+                Err(error) => return finish!(Err(error)),
+            };
+        timings.body_read_ms = body_timings.body_read_ms;
+        timings.json_decode_ms = body_timings.json_parse_ms;
+        timings.body_bytes = body_timings.body_bytes;
+        let cache_write_start = std::time::Instant::now();
+        let (metadata, _written) = match self
+            .write_metadata_cache_entry_async(
+                &cache_key,
+                metadata,
+                etag.as_deref(),
+                cache_directive,
+                None,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return finish!(Err(error)),
+        };
+        timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
+        finish!(Ok(FullPackageMetadataOutcome::Full(Box::new(
+            TimedPackageMetadata { metadata, timings }
+        ))))
     }
 
     async fn get_npm_metadata_direct_inner(
@@ -2616,7 +2775,7 @@ impl RegistryClient {
             .as_ref()
             .and_then(|validator| validator.age_seconds);
 
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         tracing::debug!("fetching {name} direct from npm registry");
         let req = self
             .npm_registry_get(&npm_url, "application/vnd.npm.install-v1+json", access)
@@ -3260,9 +3419,13 @@ impl RegistryClient {
             }
 
             let npm_url = if from_history {
-                format!("{}/{}", self.npm_registry_url, name)
+                npm_packument_url(&self.npm_registry_url, name)
             } else {
-                format!("{}/{}/{}", self.npm_registry_url, name, version)
+                format!(
+                    "{}/{}",
+                    npm_packument_url(&self.npm_registry_url, name),
+                    version
+                )
             };
             tracing::debug!("fetching {name}@{version} direct from npm registry");
             let req = self
@@ -3610,7 +3773,7 @@ impl RegistryClient {
             return finish!(Ok(cached));
         }
         let direct_cache_validator = self.read_cache_validator_async(&direct_cache_key).await;
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .http
             .for_url_inner(&npm_url)
@@ -3805,7 +3968,7 @@ impl RegistryClient {
         } else {
             None
         };
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
             .await?;
@@ -3922,7 +4085,7 @@ impl RegistryClient {
         } else {
             None
         };
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .http
             .for_url_inner(&npm_url)
@@ -4150,6 +4313,172 @@ impl RegistryClient {
                     )
                     .await
                     .map(|result| result.metadata),
+            }
+        })
+    }
+
+    /// Fetch a single exact-version full display document (`/{name}/{version}`)
+    /// on any supported route without projecting from abbreviated packument
+    /// caches that omit `description`, `license`, `homepage`, `bin`, and
+    /// `devDependencies`.
+    pub fn get_npm_version_metadata_full_routed<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        route: crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            let encoded_version = urlencoding::encode(version);
+            let (response, safe_base_url) = match &route {
+                crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => {
+                    let npm_url = format!(
+                        "{}/{}",
+                        npm_packument_url(&self.npm_registry_url, name),
+                        encoded_version
+                    );
+                    let request = self
+                        .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
+                        .await?;
+                    let response = self
+                        .send_package_metadata_request_with_npmrc_auth(request, None)
+                        .await?;
+                    (
+                        response,
+                        lpm_common::safe_url_origin(&self.npm_registry_url),
+                    )
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    if self.is_npm_registry(&target.base_url) {
+                        let npm_url = format!(
+                            "{}/{}",
+                            npm_packument_url(&self.npm_registry_url, name),
+                            encoded_version
+                        );
+                        let request = self
+                            .npm_registry_get(
+                                &npm_url,
+                                "application/json",
+                                PublicNpmAccess::with_auth(auth.as_deref()),
+                            )
+                            .await?;
+                        let response = self
+                            .send_package_metadata_request_with_npmrc_auth(request, auth.as_deref())
+                            .await?;
+                        (
+                            response,
+                            lpm_common::safe_url_origin(&self.npm_registry_url),
+                        )
+                    } else {
+                        let destination = RequestDestination::parse(&format!(
+                            "{}/{encoded_version}",
+                            npm_packument_url(&target.base_url, name)
+                        ))?;
+                        let request = Self::build_direct_get_request(
+                            &destination,
+                            "application/json",
+                            auth.as_deref(),
+                            None,
+                        )?;
+                        let response = self
+                            .send_metadata_request_with_npmrc_auth(request, auth.as_deref())
+                            .await?;
+                        (response, lpm_common::safe_url_origin(&target.base_url))
+                    }
+                }
+            };
+            let status = response.status();
+            if !status.is_success() {
+                return Err(match status.as_u16() {
+                    404 | 410 => {
+                        LpmError::NotFound(format!("{name}@{version} not found at {safe_base_url}"))
+                    }
+                    401 => LpmError::AuthRequired,
+                    403 => LpmError::Forbidden(format!(
+                        "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
+                    )),
+                    _ => LpmError::Registry(format!(
+                        "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
+                    )),
+                });
+            }
+            let (manifest, _) = super::body::parse_capped_metadata_with_timing_limit::<
+                VersionMetadata,
+            >(
+                response,
+                MAX_VERSION_METADATA_BYTES,
+                &format!("get_npm_version_metadata_full_routed {name}@{version} @ {safe_base_url}"),
+            )
+            .await?;
+            package_metadata_from_version_doc(name, version, manifest)
+        })
+    }
+
+    /// Fetch a single exact-version document (`/{name}/{version}`) on any
+    /// supported route (including custom mirrors), bypassing stale packument
+    /// listings when a locked version is missing from the package listing.
+    pub fn get_npm_version_metadata_routed<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        route: crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => self
+                    .get_npm_version_metadata_direct_with_timings(name, version)
+                    .await
+                    .map(|result| result.metadata),
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    if self.is_npm_registry(&target.base_url) {
+                        return self
+                            .get_npm_version_metadata_direct_attempt(
+                                name,
+                                version,
+                                PublicNpmAccess::with_auth(auth.as_deref()),
+                            )
+                            .await
+                            .map(|result| result.metadata)
+                            .map_err(|failure| failure.error);
+                    }
+                    let encoded_version = urlencoding::encode(version);
+                    let base = target.base_url.trim_end_matches('/');
+                    let destination =
+                        RequestDestination::parse(&format!("{base}/{name}/{encoded_version}"))?;
+                    let request = Self::build_direct_get_request(
+                        &destination,
+                        "application/json",
+                        auth.as_deref(),
+                        None,
+                    )?;
+                    let response = self
+                        .send_metadata_request_with_npmrc_auth(request, auth.as_deref())
+                        .await?;
+                    let status = response.status();
+                    if !status.is_success() {
+                        let safe_base_url = lpm_common::safe_url_origin(&target.base_url);
+                        return Err(match status.as_u16() {
+                            404 | 410 => LpmError::NotFound(format!(
+                                "{name}@{version} not found at {safe_base_url}"
+                            )),
+                            401 => LpmError::AuthRequired,
+                            403 => LpmError::Forbidden(format!(
+                                "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
+                            )),
+                            _ => LpmError::Registry(format!(
+                                "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
+                            )),
+                        });
+                    }
+                    let safe_base_url = lpm_common::safe_url_origin(&target.base_url);
+                    let (manifest, _) = parse_capped_metadata_with_timing::<VersionMetadata>(
+                        response,
+                        &format!(
+                            "get_npm_version_metadata_routed {name}@{version} @ {safe_base_url}"
+                        ),
+                    )
+                    .await?;
+                    package_metadata_from_version_doc(name, version, manifest)
+                }
             }
         })
     }
@@ -4782,7 +5111,7 @@ impl RegistryClient {
             }};
         }
 
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let lane = self.http.next_policy_lane();
 
         // Fast path for public npm age-only hydration: npm's CDN honours suffix
@@ -5085,9 +5414,9 @@ impl RegistryClient {
         };
         let cache_write_start = std::time::Instant::now();
         let (metadata, _written) = match self
-            .write_metadata_cache_entry_async(
+            .write_metadata_cache_entry_arc_async(
                 &cache_key,
-                metadata,
+                Arc::new(metadata),
                 etag.as_deref(),
                 cache_directive,
                 None,
@@ -5098,7 +5427,6 @@ impl RegistryClient {
             Err(error) => return finish!(Err(error)),
         };
         timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
-        let metadata = Arc::new(metadata);
         self.remember_release_times_for_command(
             &memory_cache_key,
             Arc::clone(&metadata),
@@ -5125,7 +5453,7 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
         Box::pin(async move {
             crate::timing::record_metadata_request(name);
-            let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+            let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
             let url = destination.as_str();
             let principal =
                 principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination));
@@ -5873,7 +6201,7 @@ impl RegistryClient {
                 .await;
         }
         crate::timing::record_metadata_request(name);
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let url = destination.as_str();
         let mut timings = PackageMetadataFetchTimings::default();
 
@@ -6143,6 +6471,149 @@ impl RegistryClient {
         })
     }
 
+    /// Revalidate a full packument from a configured custom registry with cache timings.
+    pub fn revalidate_npm_metadata_from_full_with_timings<'fut>(
+        &'fut self,
+        base_url: &'fut str,
+        name: &'fut str,
+        auth: Option<&'fut crate::npmrc::RegistryAuth>,
+    ) -> lpm_common::BoxFuture<'fut, Result<FullPackageMetadataOutcome, LpmError>> {
+        Box::pin(async move {
+            self.revalidate_npm_metadata_from_full_display_inner(base_url, name, auth)
+                .await
+        })
+    }
+
+    async fn revalidate_npm_metadata_from_full_display_inner(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+    ) -> Result<FullPackageMetadataOutcome, LpmError> {
+        if self.is_npm_registry(base_url) {
+            return self
+                .revalidate_npm_metadata_direct_full_inner(name, PublicNpmAccess::with_auth(auth))
+                .await;
+        }
+        crate::timing::record_metadata_request(name);
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
+        let url = destination.as_str();
+        let cache_key = format!(
+            "npm-full-display:{}:{url}",
+            principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
+        );
+        let mut timings = PackageMetadataFetchTimings::default();
+        crate::timing::record_metadata_cache_miss();
+
+        let validator_start = std::time::Instant::now();
+        let cache_validator = self.read_cache_validator_async(&cache_key).await;
+        timings.validator_read_ms = validator_start.elapsed().as_millis();
+        timings.cache_age_seconds = cache_validator
+            .as_ref()
+            .and_then(|validator| validator.age_seconds);
+        let rpc_start = std::time::Instant::now();
+        macro_rules! finish {
+            ($expr:expr) => {{
+                let r = $expr;
+                crate::timing::record_rpc(rpc_start.elapsed());
+                r
+            }};
+        }
+
+        let request = Self::build_direct_get_request(
+            &destination,
+            "application/json",
+            auth,
+            cache_validator.as_ref(),
+        )?;
+        let http_start = std::time::Instant::now();
+        let mut response = match self
+            .send_metadata_request_with_npmrc_auth(request, auth)
+            .await
+        {
+            Ok(r) => {
+                timings.http_ms = http_start.elapsed().as_millis();
+                r
+            }
+            Err(e) => return finish!(Err(e)),
+        };
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            timings.not_modified = true;
+            let cache_304_start = std::time::Instant::now();
+            if let Some(cached) = self
+                .cached_metadata_after_304(
+                    &cache_key,
+                    &response,
+                    cache_validator.as_ref(),
+                    |metadata| batch_metadata_entry_matches_name(name, metadata),
+                )
+                .await
+            {
+                timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+                tracing::debug!("metadata cache revalidated (custom full display 304)");
+                return finish!(Ok(FullPackageMetadataOutcome::Full(Box::new(
+                    TimedPackageMetadata {
+                        metadata: cached.value,
+                        timings,
+                    }
+                ))));
+            }
+            timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+            timings.not_modified = false;
+            let request =
+                Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+            let retry_http_start = std::time::Instant::now();
+            response = match self
+                .send_metadata_request_with_npmrc_auth(request, auth)
+                .await
+            {
+                Ok(r) => {
+                    timings.http_ms = timings
+                        .http_ms
+                        .saturating_add(retry_http_start.elapsed().as_millis());
+                    r
+                }
+                Err(e) => return finish!(Err(e)),
+            };
+        }
+        let etag = Self::response_etag(&response);
+        let cache_directive = Self::metadata_cache_directive(response.headers());
+        let (parsed, body_timings) = super::body::parse_capped_metadata_attempt(
+            response,
+            MAX_METADATA_BYTES,
+            &format!(
+                "revalidate_npm_metadata_from_full_display {name} @ {}",
+                super::config::safe_url_for_diagnostic(base_url)
+            ),
+            |buf| serde_json::from_slice::<PackageMetadata>(buf),
+        )
+        .await;
+        if body_timings.cap_exceeded {
+            return finish!(Ok(FullPackageMetadataOutcome::ExceededSizeCap));
+        }
+        let metadata = match parsed {
+            Ok(m) => m,
+            Err(e) => return finish!(Err(e)),
+        };
+        let metadata =
+            match Self::validate_package_metadata_identity(name, metadata, "custom npm registry") {
+                Ok(metadata) => metadata,
+                Err(error) => return finish!(Err(error)),
+            };
+        timings.body_read_ms = body_timings.body_read_ms;
+        timings.json_decode_ms = body_timings.json_parse_ms;
+        timings.body_bytes = body_timings.body_bytes;
+        self.write_metadata_cache_with_directive(
+            &cache_key,
+            &metadata,
+            etag.as_deref(),
+            cache_directive,
+        );
+        finish!(Ok(FullPackageMetadataOutcome::Full(Box::new(
+            TimedPackageMetadata { metadata, timings }
+        ))))
+    }
+
     async fn get_npm_metadata_from_full_for_resolver_inner(
         &self,
         base_url: &str,
@@ -6152,7 +6623,7 @@ impl RegistryClient {
     ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
         crate::timing::record_metadata_request(name);
         let base_url = base_url.trim_end_matches('/');
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let cache_key = self
             .npm_custom_full_resolver_metadata_cache_key(base_url, name, auth)
             .ok_or_else(|| {
@@ -6324,26 +6795,48 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         use_cache: bool,
     ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_metadata_from_full_inner_with_timings(base_url, name, auth, use_cache)
+            .await
+            .map(|timed| timed.metadata)
+    }
+
+    async fn get_npm_metadata_from_full_inner_with_timings(
+        &self,
+        base_url: &str,
+        name: &str,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        use_cache: bool,
+    ) -> Result<TimedPackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let url = destination.as_str();
         let cache_key = format!(
             "npm-full:{}:{url}",
             principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination))
         );
+        let mut timings = PackageMetadataFetchTimings::default();
 
         if use_cache && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
         {
             if batch_metadata_entry_matches_name(name, &cached) {
                 crate::timing::record_metadata_cache_hit();
+                timings.cache_hit = true;
                 tracing::debug!("metadata cache hit (custom full)");
-                return Ok(cached);
+                return Ok(TimedPackageMetadata {
+                    metadata: cached,
+                    timings,
+                });
             }
             self.invalidate_metadata_cache_key(&cache_key);
         }
         crate::timing::record_metadata_cache_miss();
 
+        let validator_start = std::time::Instant::now();
         let cache_validator = self.read_cache_validator_async(&cache_key).await;
+        timings.validator_read_ms = validator_start.elapsed().as_millis();
+        timings.cache_age_seconds = cache_validator
+            .as_ref()
+            .and_then(|validator| validator.age_seconds);
         let rpc_start = std::time::Instant::now();
         macro_rules! finish {
             ($expr:expr) => {{
@@ -6359,14 +6852,20 @@ impl RegistryClient {
             auth,
             cache_validator.as_ref(),
         )?;
+        let http_start = std::time::Instant::now();
         let mut response = match self
             .send_metadata_request_with_npmrc_auth(request, auth)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                timings.http_ms = http_start.elapsed().as_millis();
+                r
+            }
             Err(e) => return finish!(Err(e)),
         };
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            timings.not_modified = true;
+            let cache_304_start = std::time::Instant::now();
             if let Some(cached) = self
                 .cached_metadata_after_304(
                     &cache_key,
@@ -6376,22 +6875,34 @@ impl RegistryClient {
                 )
                 .await
             {
+                timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
                 tracing::debug!("metadata cache revalidated (custom full 304)");
-                return finish!(Ok(cached.value));
+                return finish!(Ok(TimedPackageMetadata {
+                    metadata: cached.value,
+                    timings,
+                }));
             }
+            timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
+            timings.not_modified = false;
             let request =
                 Self::build_direct_get_request(&destination, "application/json", auth, None)?;
+            let retry_http_start = std::time::Instant::now();
             response = match self
                 .send_metadata_request_with_npmrc_auth(request, auth)
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    timings.http_ms = timings
+                        .http_ms
+                        .saturating_add(retry_http_start.elapsed().as_millis());
+                    r
+                }
                 Err(e) => return finish!(Err(e)),
             };
         }
         let etag = Self::response_etag(&response);
         let cache_directive = Self::metadata_cache_directive(response.headers());
-        let metadata = match parse_capped_metadata::<PackageMetadata>(
+        let (metadata, body_timings) = match parse_capped_metadata_with_timing::<PackageMetadata>(
             response,
             &format!(
                 "get_npm_metadata_from_full {name} @ {}",
@@ -6408,13 +6919,16 @@ impl RegistryClient {
                 Ok(metadata) => metadata,
                 Err(error) => return finish!(Err(error)),
             };
+        timings.body_read_ms = body_timings.body_read_ms;
+        timings.json_decode_ms = body_timings.json_parse_ms;
+        timings.body_bytes = body_timings.body_bytes;
         self.write_metadata_cache_with_directive(
             &cache_key,
             &metadata,
             etag.as_deref(),
             cache_directive,
         );
-        finish!(Ok(metadata))
+        finish!(Ok(TimedPackageMetadata { metadata, timings }))
     }
 
     pub fn get_registry_signing_keys<'fut>(
@@ -6861,6 +7375,8 @@ fn package_metadata_from_version_doc(
     Ok(PackageMetadata {
         name: expected_name.to_string(),
         description: None,
+        license: None,
+        homepage: None,
         modified: None,
         dist_tags: std::collections::HashMap::new(),
         versions,

@@ -879,6 +879,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -953,6 +954,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -994,6 +996,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(".".into(), ImporterSnapshot::default())]),
             packages: vec![registry_package("react", "19.2.8")],
@@ -1031,6 +1034,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(".".into(), ImporterSnapshot::default())]),
             packages: vec![registry_package("react", "19.2.8")],
@@ -1051,6 +1055,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -1097,6 +1102,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -1239,6 +1245,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -1304,6 +1311,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             ..Lockfile::default()
         };
@@ -1322,6 +1330,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),
@@ -1346,6 +1355,7 @@ mod tests {
                 lockfile_version: 7,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: BTreeMap::from([(
                 ".".into(),

@@ -362,9 +362,31 @@ mod tests {
     }
 
     #[test]
-    fn exact_directory_outputs_do_not_prune_matching_descendants() {
+    fn bare_directory_inputs_match_descendants_and_bare_directory_outputs_exclude_descendants() {
         let root = tempfile::tempdir().unwrap();
-        let filter = filter(root.path(), &["dist/**/*.ts"], &["dist", "dist/**/*.js"]);
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        let bare_filter = filter(root.path(), &["src"], &["src/generated"]);
+        let mut snapshot = Reconciler::default();
+        snapshot.baseline(&bare_filter, &|| false);
+        fs::create_dir_all(root.path().join("src/generated")).unwrap();
+        fs::write(root.path().join("src/generated/out.ts"), "generated").unwrap();
+        assert!(!scan(&mut snapshot, &bare_filter));
+        fs::write(root.path().join("src/index.js"), "input").unwrap();
+        assert!(scan(&mut snapshot, &bare_filter));
+
+        let glob_filter = filter(root.path(), &["src/**"], &["src/generated"]);
+        let mut glob_snapshot = Reconciler::default();
+        glob_snapshot.baseline(&glob_filter, &|| false);
+        fs::write(root.path().join("src/generated/out.ts"), "updated").unwrap();
+        assert!(!scan(&mut glob_snapshot, &glob_filter));
+        fs::write(root.path().join("src/index.js"), "updated").unwrap();
+        assert!(scan(&mut glob_snapshot, &glob_filter));
+    }
+
+    #[test]
+    fn file_glob_outputs_do_not_prune_matching_sibling_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let filter = filter(root.path(), &["dist/**/*.ts"], &["dist/**/*.js"]);
         let mut snapshot = Reconciler::default();
         snapshot.baseline(&filter, &|| false);
         fs::create_dir_all(root.path().join("dist/nested")).unwrap();

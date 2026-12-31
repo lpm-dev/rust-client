@@ -615,9 +615,27 @@ impl AppContainerSandbox {
         let secret_policy_error = |error| SandboxError::InvalidSpec {
             reason: format!("AppContainer secret-read policy preparation failed: {error}"),
         };
+        let sibling_dirs: Vec<PathBuf> = self
+            .spec
+            .source_read_dirs
+            .iter()
+            .filter(|dir| dir.as_path() != self.spec.project_dir.as_path())
+            .cloned()
+            .collect();
         let mut secret_read_denied_paths =
-            crate::linux_secret_overlay::enumerate_source_secrets(&self.spec.source_read_dirs)
+            crate::linux_secret_overlay::enumerate_source_secrets(&sibling_dirs)
                 .map_err(secret_policy_error)?;
+        if self.spec.read_project_full {
+            secret_read_denied_paths.retain(|p| !p.starts_with(&self.spec.project_dir));
+        } else if !self.spec.secret_read_allow.is_empty() {
+            let allow_set: std::collections::HashSet<&std::path::Path> = self
+                .spec
+                .secret_read_allow
+                .iter()
+                .map(PathBuf::as_path)
+                .collect();
+            secret_read_denied_paths.retain(|p| !allow_set.contains(p.as_path()));
+        }
         if !self.spec.read_project_full {
             secret_read_denied_paths.extend(
                 crate::linux_secret_overlay::enumerate_project_secrets(
@@ -627,6 +645,8 @@ impl AppContainerSandbox {
                 .map_err(secret_policy_error)?,
             );
         }
+        secret_read_denied_paths.sort();
+        secret_read_denied_paths.dedup();
 
         let mut helper_cmd = Command::new(&self.helper_path);
 

@@ -12,9 +12,10 @@ pub(crate) mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ProjectMaskingFailClosedKind, ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
-    load_script_child_env_with_config, load_script_child_env_with_config_opts, load_script_env,
-    load_script_env_with_config,
+    ProjectMaskingFailClosedKind, ProjectMaskingState, ScriptChildEnv,
+    ScriptEnvPrevalidationTarget, load_project_mask_patterns, load_script_child_env_with_config,
+    load_script_child_env_with_config_opts, load_script_env, load_script_env_with_config,
+    resolve_script_env_for_prevalidation,
 };
 
 use crate::bin_path;
@@ -41,6 +42,7 @@ pub const LPM_VERIFY_ACTIVE_ENV: &str = "LPM_VERIFY_ACTIVE";
 pub const LPM_DEPS_VERIFIED_ENV: &str = "LPM_DEPS_VERIFIED";
 pub const LPM_PM_POLICY_WARNED_ENV: &str = "LPM_PM_POLICY_WARNED";
 pub const LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV: &str = "LPM_INTERNAL_NESTED_PM_TRANSLATED";
+pub const PNPM_VERIFY_DEPS_BEFORE_RUN_ENV: &str = "pnpm_config_verify_deps_before_run";
 
 static VERIFY_ACTIVE_ROOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static VERIFIED_DEPS_MARKER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -50,6 +52,14 @@ pub fn set_verify_active_root(root: Option<String>) {
     if let Ok(mut guard) = VERIFY_ACTIVE_ROOT.lock() {
         *guard = root;
     }
+}
+
+pub(crate) fn is_verify_active() -> bool {
+    VERIFY_ACTIVE_ROOT
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+        || std::env::var_os(LPM_VERIFY_ACTIVE_ENV).is_some_and(|value| !value.is_empty())
 }
 
 pub fn verify_active_matches_root(root_dir: &Path) -> bool {
@@ -134,6 +144,35 @@ pub fn hidden_script_direct_invocation_allowed() -> bool {
     std::env::var_os(LPM_SCRIPT_CHILD_ENV).is_some()
 }
 
+fn process_env_has_key(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+fn disable_pnpm_verify_deps_if_unset_with_outer(
+    env_vars: &mut dotenv::ChildEnv,
+    outer_env_has_key: bool,
+) {
+    if dotenv::env_map_get(env_vars.vars(), PNPM_VERIFY_DEPS_BEFORE_RUN_ENV).is_some()
+        || outer_env_has_key
+    {
+        return;
+    }
+    env_vars.insert_runtime(
+        PNPM_VERIFY_DEPS_BEFORE_RUN_ENV.to_string(),
+        "false".to_string(),
+    );
+}
+
+/// Prevent pnpm 11+'s default `verifyDepsBeforeRun` check from overwriting
+/// LPM's `node_modules` when a package script invokes `pnpm`, while still
+/// honoring any explicit user override in the project env or outer shell.
+pub(crate) fn disable_pnpm_verify_deps_if_unset(env_vars: &mut dotenv::ChildEnv) {
+    disable_pnpm_verify_deps_if_unset_with_outer(
+        env_vars,
+        process_env_has_key(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV),
+    );
+}
+
 fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = verified_deps_marker() {
         env_vars.insert_runtime(LPM_DEPS_VERIFIED_ENV.to_string(), marker);
@@ -141,6 +180,7 @@ fn mark_verified_deps_env(env_vars: &mut dotenv::ChildEnv) {
     if let Some(marker) = pm_warned_marker() {
         env_vars.insert_runtime(LPM_PM_POLICY_WARNED_ENV.to_string(), marker);
     }
+    disable_pnpm_verify_deps_if_unset(env_vars);
 }
 
 fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
@@ -150,7 +190,37 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
     {
         env_vars.insert_runtime(LPM_VERIFY_ACTIVE_ENV.to_string(), root.clone());
     }
+    if let Some(active_run_ids) = crate::override_marker::current_child_active_run_ids() {
+        env_vars.insert_runtime(
+            crate::override_marker::ACTIVE_TASK_RUN_IDS_ENV.to_string(),
+            active_run_ids,
+        );
+    }
     mark_verified_deps_env(env_vars);
+}
+
+/// Resolve hidden-fallback `NODE_PATH` once per script run (bounded to
+/// `boundary` or the owning workspace/project root) and scope it on the
+/// current thread so `pre<script>`, `<script>`, and `post<script>` reuse it
+/// losslessly (preserving non-UTF-8 `OsString` entries) without re-walking the
+/// filesystem or leaking outer LPM-injected hidden fallback entries.
+fn scope_hidden_node_path_for_child_env(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+    env_vars: &dotenv::ChildEnv,
+) -> shell::ScopedResolvedNodePath {
+    let preserve_inherited = !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+        "NODE_PATH",
+        shell::active_child_env_policy(),
+    );
+    let remove_envs = env_vars.removed_env_keys();
+    let resolved = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        boundary,
+        &remove_envs,
+        preserve_inherited,
+    );
+    shell::scope_resolved_node_path(resolved)
 }
 
 /// Append `arg` to `command` in single quotes, so `sh -c` takes it as data.
@@ -1113,18 +1183,19 @@ pub fn run_script_with_envs_config_and_package(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
     print_env_context(&loaded);
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
@@ -1141,7 +1212,15 @@ pub fn run_script_with_envs_config_and_package(
         Some(&script_cmd),
         env_vars.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, script_name);
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, script_name) {
+        let hook_policy = hooks::HookPolicy::resolve_with_package(project_dir, package);
+        (
+            hook_policy.find_pre_hook(&scripts, script_name),
+            hook_policy.find_post_hook(&scripts, script_name),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1172,7 +1251,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         })?;
 
         if !status.success() {
@@ -1213,7 +1292,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         &script_cmd,
         extra_args,
@@ -1225,7 +1304,7 @@ pub fn run_script_with_envs_config_and_package(
     }
 
     // Run post-hook if it exists
-    if let Some(post_cmd) = hooks::find_post_hook(&scripts, script_name) {
+    if let Some(post_cmd) = post_command {
         let post_name = hooks::post_hook_name(script_name);
         env_vars.apply_npm_context_with_path(&context, &post_name, post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
@@ -1243,7 +1322,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         })?;
 
         if !status.success() {
@@ -1264,6 +1343,9 @@ pub struct DevScriptEndpointOptions {
     /// Low-precedence fallback `PORT` exported only when neither CLI flags,
     /// `.env`/vault layers, nor the inherited shell environment set `PORT`.
     pub default_port: Option<u16>,
+    /// Low-precedence fallback environment variables exported only when neither
+    /// `.env`/vault layers, `extra_envs`, nor the inherited shell environment set them.
+    pub default_envs: Vec<(String, String)>,
     pub discovery: shell::EndpointDiscovery,
     pub stop_requested: Arc<AtomicBool>,
     pub on_endpoint: shell::EndpointResultCallback,
@@ -1343,12 +1425,13 @@ pub fn run_dev_script_with_envs_and_config(
         .filter(|_| validate_schema)
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::Development,
         service: None,
     };
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     if let Some(on_environment_loaded) = endpoint_options.on_environment_loaded {
         on_environment_loaded(DevEnvironmentSummary {
             environment: loaded.env_name.clone(),
@@ -1358,6 +1441,13 @@ pub fn run_dev_script_with_envs_and_config(
     }
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
+    }
+    for (key, value) in &endpoint_options.default_envs {
+        let already_set = env_vars_contains_key(env_vars.vars(), key, cfg!(windows))
+            || std::env::var_os(key).is_some_and(|v| !v.is_empty());
+        if !already_set {
+            env_vars.insert_runtime(key.clone(), value.clone());
+        }
     }
     if let Some(default_port) = endpoint_options.default_port
         && should_apply_dev_default_port(
@@ -1371,6 +1461,7 @@ pub fn run_dev_script_with_envs_and_config(
         env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
@@ -1386,7 +1477,15 @@ pub fn run_dev_script_with_envs_and_config(
         Some(&script_cmd),
         env_vars.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, "dev");
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, "dev") {
+        let hook_policy = hooks::HookPolicy::resolve(project_dir);
+        (
+            hook_policy.find_pre_hook(&scripts, "dev"),
+            hook_policy.find_post_hook(&scripts, "dev"),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1420,7 +1519,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
-                remove_envs: env_vars.stripped_vault_keys(),
+                remove_envs: &env_vars.removed_env_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1457,7 +1556,7 @@ pub fn run_dev_script_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         endpoint_options.requested_port,
         endpoint_options.discovery,
@@ -1475,7 +1574,7 @@ pub fn run_dev_script_with_envs_and_config(
         return Err(LpmError::ExitCode(shell::exit_code(&status)));
     }
 
-    if let Some(post_cmd) = hooks::find_post_hook(&scripts, "dev") {
+    if let Some(post_cmd) = post_command {
         env_vars.apply_npm_context_with_path(&context, "postdev", post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
@@ -1491,7 +1590,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
-                remove_envs: env_vars.stripped_vault_keys(),
+                remove_envs: &env_vars.removed_env_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1563,6 +1662,7 @@ fn script_phase_error(
     LpmError::ScriptPhase {
         phase: phase.to_string(),
         code: shell::exit_code(status),
+        package: None,
         stdout,
         stderr,
     }
@@ -1574,9 +1674,21 @@ pub struct ScriptOutput {
     pub stdout: String,
     /// Captured stderr (also displayed to terminal in real-time).
     pub stderr: String,
-    /// True when live stdout capture stopped early (such as on `BrokenPipe`),
-    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    /// True when live stdout capture stopped early (such as on `BrokenPipe`
+    /// or an orphaned post-exit pipe), leaving `stdout` incomplete and
+    /// unsuitable for task-cache storage.
     pub stdout_truncated: bool,
+    /// True when stderr capture stopped early (such as an orphaned post-exit
+    /// pipe), leaving `stderr` incomplete and unsuitable for task-cache storage.
+    pub stderr_truncated: bool,
+}
+
+impl ScriptOutput {
+    /// True when either stdout or stderr capture is incomplete and must not be
+    /// stored in the task cache.
+    pub const fn output_truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
 }
 
 /// Run a script with tee-captured stdout/stderr.
@@ -1625,9 +1737,15 @@ pub fn run_script_captured_with_reserved_stdout(
 
 fn without_echoed_output(error: LpmError) -> LpmError {
     match error {
-        LpmError::ScriptPhase { phase, code, .. } => LpmError::ScriptPhase {
+        LpmError::ScriptPhase {
             phase,
             code,
+            package,
+            ..
+        } => LpmError::ScriptPhase {
+            phase,
+            code,
+            package,
             stdout: String::new(),
             stderr: String::new(),
         },
@@ -1695,8 +1813,9 @@ pub fn run_package_script_bounded(
 ) -> Result<ScriptOutput, LpmError> {
     let mut capture_session = lpm_common::process_output::CaptureSession::default();
     let path = bin_path::build_path_with_bins_bounded(project_dir, boundary, bin_hint)?;
-    run_script_with_output_at_path(
+    run_script_with_output_at_path_bounded(
         project_dir,
+        Some(boundary),
         script_name,
         extra_args,
         None,
@@ -1714,6 +1833,7 @@ pub fn run_package_script_bounded(
                     stdout: String::new(),
                     stderr: String::new(),
                     stdout_truncated: false,
+                    stderr_truncated: false,
                 })
             }
         },
@@ -1732,10 +1852,40 @@ fn run_script_with_output_at_path(
         Option<crate::passive_session::PassiveSessionConfig>,
     ) -> Result<shell::CapturedOutput, LpmError>,
 ) -> Result<ScriptOutput, LpmError> {
+    run_script_with_output_at_path_bounded(
+        project_dir,
+        None,
+        script_name,
+        extra_args,
+        env_mode,
+        path,
+        observe_passive,
+        spawn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards bounded directory along with script execution inputs"
+)]
+fn run_script_with_output_at_path_bounded(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+    script_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    path: &str,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
+) -> Result<ScriptOutput, LpmError> {
     let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
         .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
-    run_script_with_output_at_path_and_config(
+    run_script_with_output_at_path_and_config_bounded(
         project_dir,
+        boundary,
         script_name,
         extra_args,
         env_mode,
@@ -1752,6 +1902,37 @@ fn run_script_with_output_at_path(
 )]
 fn run_script_with_output_at_path_and_config(
     project_dir: &Path,
+    script_name: &str,
+    extra_args: &[String],
+    env_mode: Option<&str>,
+    path: &str,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    observe_passive: bool,
+    spawn: impl FnMut(
+        &ShellCommand<'_>,
+        Option<crate::passive_session::PassiveSessionConfig>,
+    ) -> Result<shell::CapturedOutput, LpmError>,
+) -> Result<ScriptOutput, LpmError> {
+    run_script_with_output_at_path_and_config_bounded(
+        project_dir,
+        None,
+        script_name,
+        extra_args,
+        env_mode,
+        path,
+        config,
+        observe_passive,
+        spawn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries script arguments, optional boundary, resolved config, and passive observation flag"
+)]
+fn run_script_with_output_at_path_and_config_bounded(
+    project_dir: &Path,
+    boundary: Option<&Path>,
     script_name: &str,
     extra_args: &[String],
     env_mode: Option<&str>,
@@ -1787,18 +1968,20 @@ fn run_script_with_output_at_path_and_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut environment = loaded.layers.take_child_env()?;
+    let mut environment = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(
         &environment,
         loaded.env_name.as_deref().unwrap_or("default"),
     );
     mark_script_child_env(&mut environment);
+    let _node_path_guard =
+        scope_hidden_node_path_for_child_env(project_dir, boundary, &environment);
     environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
     dotenv::prevalidate_non_brokered_env(
         &environment,
@@ -1815,7 +1998,15 @@ fn run_script_with_output_at_path_and_config(
         Some(&command),
         environment.vars(),
     )?;
-    let pre_command = hooks::find_pre_hook(&scripts, script_name);
+    let (pre_command, post_command) = if hooks::has_any_hook(&scripts, script_name) {
+        let hook_policy = hooks::HookPolicy::resolve(project_dir);
+        (
+            hook_policy.find_pre_hook(&scripts, script_name),
+            hook_policy.find_post_hook(&scripts, script_name),
+        )
+    } else {
+        (None, None)
+    };
     if pre_command.is_some() {
         environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
         dotenv::validate_child_env_with_trusted(
@@ -1832,15 +2023,13 @@ fn run_script_with_output_at_path_and_config(
     let phases = [
         (pre_name.as_str(), pre_command),
         (script_name, Some(command.as_str())),
-        (
-            post_name.as_str(),
-            hooks::find_post_hook(&scripts, script_name),
-        ),
+        (post_name.as_str(), post_command),
     ];
     let mut output = ScriptOutput {
         stdout: String::new(),
         stderr: String::new(),
         stdout_truncated: false,
+        stderr_truncated: false,
     };
     for (phase, declared_command) in phases {
         let Some(declared_command) = declared_command else {
@@ -1887,7 +2076,7 @@ fn run_script_with_output_at_path_and_config(
                 cwd: project_dir,
                 path,
                 envs: &environment.vars_for(project_dir, project_dir, command),
-                remove_envs: environment.stripped_vault_keys(),
+                remove_envs: &environment.removed_env_keys(),
             },
             passive_session,
         ) {
@@ -1896,6 +2085,7 @@ fn run_script_with_output_at_path_and_config(
                 return Err(LpmError::ScriptPhase {
                     phase: phase.to_string(),
                     code,
+                    package: None,
                     stdout: output.stdout,
                     stderr: output.stderr,
                 });
@@ -1903,6 +2093,7 @@ fn run_script_with_output_at_path_and_config(
             Err(error) => return Err(error),
         };
         output.stdout_truncated |= captured.stdout_truncated;
+        output.stderr_truncated |= captured.stderr_truncated;
         shell::append_capped_output(&mut output.stdout, &captured.stdout);
         shell::append_capped_output(&mut output.stderr, &captured.stderr);
         if !captured.status.success() {
@@ -2027,13 +2218,13 @@ fn run_command_buffered_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
@@ -2047,6 +2238,7 @@ fn run_command_buffered_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2093,7 +2285,7 @@ fn run_command_buffered_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         passive_session,
     )?;
@@ -2110,6 +2302,7 @@ fn run_command_buffered_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -2241,13 +2434,13 @@ fn run_command_prefixed_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context_with_path(
@@ -2258,6 +2451,7 @@ fn run_command_prefixed_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2304,7 +2498,7 @@ fn run_command_prefixed_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         prefix,
         color,
@@ -2323,6 +2517,7 @@ fn run_command_prefixed_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -2441,13 +2636,13 @@ fn run_command_named_with_envs_and_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
@@ -2461,6 +2656,7 @@ fn run_command_named_with_envs_and_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -2507,7 +2703,7 @@ fn run_command_named_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         command,
         extra_args,
@@ -2526,6 +2722,7 @@ fn run_command_named_with_envs_and_config(
 pub struct BuiltLocalBinCommand {
     pub command: Command,
     _mask_guard: lpm_common::secret_mask::ActiveMaskGuard,
+    _extra_mask_guard: Option<lpm_common::secret_mask::ActiveMaskGuard>,
     _broker_guard: crate::broker_session::BrokerRuntimeGuard,
 }
 
@@ -2572,6 +2769,7 @@ pub fn build_local_bin_command(
     let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
     build_configured_local_bin_command(
         project_dir,
+        None,
         bin_path,
         extra_args,
         env_mode,
@@ -2655,6 +2853,7 @@ pub fn build_runtime_bin_command_bounded_for_script(
         })?;
     build_configured_local_bin_command(
         project_dir,
+        Some(boundary),
         bin_path,
         extra_args,
         env_mode,
@@ -2741,6 +2940,7 @@ pub fn build_local_bin_command_bounded_for_script(
     let path = bin_path::build_path_from_bin_dirs(project_dir, &bin_dirs, bin_hint)?;
     build_configured_local_bin_command(
         project_dir,
+        Some(boundary),
         bin_path,
         extra_args,
         env_mode,
@@ -2754,6 +2954,7 @@ pub fn build_local_bin_command_bounded_for_script(
 #[expect(clippy::too_many_arguments)]
 fn build_configured_local_bin_command(
     project_dir: &Path,
+    boundary: Option<&Path>,
     bin_path: PathBuf,
     extra_args: &[String],
     env_mode: Option<&str>,
@@ -2764,57 +2965,66 @@ fn build_configured_local_bin_command(
 ) -> Result<BuiltLocalBinCommand, LpmError> {
     let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
         .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
-    let explicit_mode = env_mode.or_else(|| {
-        config
-            .as_ref()?
-            .tasks
-            .get(script_name?)
-            .and_then(|task| task.env.as_deref())
-    });
-    let resolved = if explicit_mode.is_some() {
-        dotenv::resolve_project_environment(explicit_mode, config.as_ref())?
-    } else if let Some(resolved) = config.as_ref().and_then(|config| {
-        lpm_env::resolver::resolve_from_script(
-            script_name?,
-            &config.env,
-            config.environments.as_ref(),
-        )
-    }) {
-        lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
-            LpmError::EnvValidation(lpm_env::resolver::invalid_identity_message(
-                &resolved.canonical,
-                resolved.alias.as_deref(),
-            ))
-        })?;
-        resolved
-    } else {
-        dotenv::resolve_project_environment(None, config.as_ref())?
-    };
-
-    let vault_env = config
-        .as_ref()
-        .and_then(|config| config.tasks.get(script_name?))
-        .and_then(|task| task.vault_env.as_deref());
+    let environment::ResolvedScriptEnv {
+        resolved,
+        vault_env,
+        inherited_outer,
+        requested_label,
+        ..
+    } = environment::resolve_env_for_script_in_project(
+        Some(project_dir),
+        script_name,
+        env_mode,
+        config.as_ref(),
+    )?;
     let load_mode = dotenv::resolved_load_mode(&resolved);
-    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+    let mut layers = dotenv::load_project_env_layers_with_vault_env_and_metadata(
         project_dir,
         load_mode,
         resolved.file_path.as_deref(),
+        requested_label.as_deref(),
         config.as_ref(),
         dotenv::OverridePolicy::Apply,
         vault_env,
+        inherited_outer.then_some(true),
     )?;
-    let classification = layers.classify_hidden_values(
+    let mut classification = layers.classify_hidden_values(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
         config
             .as_ref()
             .and_then(|config| config.env_schema.as_ref()),
     );
+    if !layers.protection().is_protected() && environment::cron_log_policy_is_full() {
+        classification.pattern_set = None;
+    }
     let mask_guard = classification.pattern_set.map_or_else(
         lpm_common::secret_mask::ActiveMaskGuard::inactive,
         lpm_common::secret_mask::activate_for_session,
     );
+    let extra_mask_context = environment::known_secret_masking_active().then(|| {
+        (
+            layers.protection().is_protected(),
+            layers.vault_values().clone(),
+            layers.overrides().set.clone(),
+            environment::schema_secret_partition(
+                config.as_ref().and_then(|c| c.env_schema.as_ref()),
+            ),
+        )
+    });
     let mut env_vars = layers.take_child_env()?;
+    let extra_mask_guard = extra_mask_context.and_then(
+        |(is_protected, vault_values, overrides, (declared_secrets, declared_non_secrets))| {
+            environment::activate_known_secret_masking_if_needed(
+                &vault_values,
+                &overrides,
+                &env_vars,
+                is_protected,
+                &classification.hidden_keys,
+                &declared_secrets,
+                &declared_non_secrets,
+            )
+        },
+    );
     mark_verified_deps_env(&mut env_vars);
     let validator = config
         .as_ref()
@@ -2874,7 +3084,7 @@ fn build_configured_local_bin_command(
         !no_env_check,
         broker_guard.trusted_env(),
     )?;
-    let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
+    let stripped_vault_keys = env_vars.removed_env_keys().into_owned();
     let mut command_line = bin_label.to_owned();
     for argument in extra_args {
         command_line.push(' ');
@@ -2886,6 +3096,7 @@ fn build_configured_local_bin_command(
 
     let mut command = Command::new(&bin_path);
     shell::strip_inherited_env_hooks(&mut command);
+    command.env_remove(dotenv::LPM_INJECTED_ENV_MANIFEST);
     shell::strip_command_env_keys(&mut command, &stripped_vault_keys);
     command
         .args(extra_args)
@@ -2894,10 +3105,23 @@ fn build_configured_local_bin_command(
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }
+    let preserve_inherited_node_path =
+        !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+            "NODE_PATH",
+            shell::active_child_env_policy(),
+        );
+    let resolved_node_path = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        boundary,
+        &stripped_vault_keys,
+        preserve_inherited_node_path,
+    );
+    resolved_node_path.apply_to_command(&mut command);
 
     Ok(BuiltLocalBinCommand {
         command,
         _mask_guard: mask_guard,
+        _extra_mask_guard: extra_mask_guard,
         _broker_guard: broker_guard,
     })
 }
@@ -3165,13 +3389,13 @@ fn run_command_captured_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context_with_path(
@@ -3182,6 +3406,7 @@ fn run_command_captured_named_with_config(
         );
     }
     mark_script_child_env(&mut env_vars);
+    let _node_path_guard = scope_hidden_node_path_for_child_env(project_dir, None, &env_vars);
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -3228,7 +3453,7 @@ fn run_command_captured_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         reserve_stdout,
         passive_session,
@@ -3250,12 +3475,13 @@ fn run_command_captured_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
 /// Resolve a development command, preferring an explicit lpm.json task command.
 pub fn script_command(project_dir: &Path, script_name: &str) -> Result<String, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let config = lpm_json::read_lpm_json_for_task(project_dir)?;
     script_command_with_config(project_dir, script_name, config.as_ref())
 }
 
@@ -3440,7 +3666,7 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<ListedScript>, LpmError> {
             )));
         }
     };
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let config = lpm_json::read_lpm_json_for_task(project_dir)?;
     let tasks = config.as_ref().map(|config| &config.tasks);
 
     let mut listed: HashMap<String, ListedScript> =
@@ -3858,6 +4084,7 @@ mod tests {
         DevScriptEndpointOptions {
             requested_port: None,
             default_port: None,
+            default_envs: Vec::new(),
             discovery: shell::EndpointDiscovery::required(false),
             stop_requested: Arc::new(AtomicBool::new(stop_requested)),
             on_endpoint: Box::new(move |_| endpoint_reported.store(true, Ordering::Release)),
@@ -4411,6 +4638,7 @@ mod tests {
                         stdout: "PRE_LOG\n".into(),
                         stderr: "PRE_ERROR\n".into(),
                         stdout_truncated: false,
+                        stderr_truncated: false,
                     })
                 } else {
                     Err(LpmError::ExitCode(143))
@@ -5357,5 +5585,87 @@ mod tests {
         run_task_command(dir.path(), "build", &direct_cmd, &[], None, &Unknown)
             .expect("direct task runner");
         assert_eq!(fs::read_to_string(&out_file).unwrap().trim(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_script_default_envs_do_not_override_dotenv_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("vite_hosts.out");
+        fs::write(
+            dir.path().join(".env"),
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=custom.from.dotenv\n",
+        )
+        .unwrap();
+        write_package_scripts(
+            dir.path(),
+            &[(
+                "dev",
+                &format!(
+                    "printf '%s|%s' \"$__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS\" \"$LPM_TEST_DEFAULT_ONLY\" > \"{}\"",
+                    out_file.display()
+                ),
+            )],
+        );
+        let endpoint_reported = Arc::new(AtomicBool::new(false));
+        let mut opts = dev_endpoint_options(false, &endpoint_reported);
+        opts.default_envs = vec![
+            (
+                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+                "shop.test".to_string(),
+            ),
+            ("LPM_TEST_DEFAULT_ONLY".to_string(), "fallback".to_string()),
+        ];
+        run_dev_script_with_envs_and_config(
+            dir.path(),
+            &[],
+            None,
+            &[],
+            &ManagedRuntimeHint::Unknown,
+            None,
+            opts,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "custom.from.dotenv|fallback"
+        );
+    }
+
+    #[test]
+    fn script_child_env_disables_pnpm_verify_deps_before_run_unless_overridden() {
+        let mut unset = dotenv::ChildEnv::default();
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut unset, false);
+        assert_eq!(
+            unset
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let mut outer_present = dotenv::ChildEnv::default();
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut outer_present, true);
+        assert!(
+            outer_present
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .is_none(),
+            "must not inject false when outer process environment already defines the variable"
+        );
+
+        let mut overridden = dotenv::ChildEnv::default();
+        overridden.insert_runtime(
+            PNPM_VERIFY_DEPS_BEFORE_RUN_ENV.to_string(),
+            "error".to_string(),
+        );
+        disable_pnpm_verify_deps_if_unset_with_outer(&mut overridden, false);
+        assert_eq!(
+            overridden
+                .vars()
+                .get(PNPM_VERIFY_DEPS_BEFORE_RUN_ENV)
+                .map(String::as_str),
+            Some("error")
+        );
     }
 }

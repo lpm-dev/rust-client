@@ -20,9 +20,81 @@ pub const MAX_FOLDERS_WITHOUT_ENV_PROJECT: usize = 4096;
 /// takes its name starts (see `lpm_common::atomic_write`).
 const UNFINISHED_ENTRY: &str = ".lpm-";
 
+/// Subdirectory inside a task marker where nested child `lpm run` processes
+/// record outputs they created, restored, or verified so the enclosing task
+/// recognizes them as its own outputs.
+pub const CHILD_OUTPUTS_DIR: &str = "task-outputs";
+
+/// Environment variable propagating active enclosing task run IDs across
+/// nested `lpm run` invocations regardless of whether caching is enabled.
+pub const ACTIVE_TASK_RUN_IDS_ENV: &str = "LPM_ACTIVE_TASK_RUN_IDS";
+
+const MAX_PROPAGATED_RUN_IDS: usize = 256;
+
+static NEXT_ACTIVE_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 thread_local! {
     /// The marker list the task this thread starts gets, while it's watched.
     static WATCHED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Active task run IDs currently executing on this thread, propagated to
+    /// spawned child processes via `ACTIVE_TASK_RUN_IDS_ENV`.
+    static ACTIVE_RUN_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard that pushes an active task run ID onto the current thread's
+/// child-propagation stack and pops it on drop.
+#[must_use]
+pub struct ActiveTaskRunIdGuard {
+    run_id: Option<String>,
+}
+
+impl Drop for ActiveTaskRunIdGuard {
+    fn drop(&mut self) {
+        if let Some(target) = self.run_id.take() {
+            ACTIVE_RUN_STACK.with_borrow_mut(|stack| {
+                if let Some(idx) = stack.iter().rposition(|id| id == &target) {
+                    stack.remove(idx);
+                }
+            });
+        }
+    }
+}
+
+fn sanitize_active_run_id(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Generates a process-unique active task run identifier using only characters
+/// valid in `.active/` coordination filenames.
+pub fn generate_active_run_id() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let seq = NEXT_ACTIVE_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("run-{}-{seq}-{random:016x}", std::process::id())
+}
+
+/// Registers `run_id` on the current thread so child processes spawned during
+/// this guard's lifetime inherit it via [`ACTIVE_TASK_RUN_IDS_ENV`].
+pub fn enter_active_task_run_id(run_id: &str) -> ActiveTaskRunIdGuard {
+    if let Some(id) = sanitize_active_run_id(run_id) {
+        ACTIVE_RUN_STACK.with_borrow_mut(|stack| stack.push(id.clone()));
+        ActiveTaskRunIdGuard { run_id: Some(id) }
+    } else {
+        ActiveTaskRunIdGuard { run_id: None }
+    }
 }
 
 /// A task's own marker, watched until it's dropped: the processes the task
@@ -81,6 +153,15 @@ impl TaskMarker {
             previous,
             read: RefCell::default(),
         })
+    }
+
+    /// Directory where nested child `lpm run` executions record outputs
+    /// claimed on behalf of this task.
+    pub fn child_outputs_dir(&self) -> Option<PathBuf> {
+        self.directory
+            .as_ref()
+            .ok()
+            .map(|dir| dir.join(CHILD_OUTPUTS_DIR))
     }
 
     /// Why the task has no marker of its own, when it has none.
@@ -175,6 +256,9 @@ fn judge(
             Ok(entry) => {
                 let name = entry.file_name();
                 match name.to_str() {
+                    Some(CHILD_OUTPUTS_DIR) if entry.file_type().is_ok_and(|t| t.is_dir()) => {
+                        continue;
+                    }
                     Some(name) if keyed.iter().any(|keyed| keyed == name) => continue,
                     Some(name) if name.starts_with(UNFINISHED_ENTRY) => {
                         Unkeyed::Unfinished(name.to_owned())
@@ -241,6 +325,86 @@ impl Drop for TaskMarker {
         let previous = self.previous.take();
         WATCHED.with_borrow_mut(|watched| *watched = previous);
     }
+}
+
+/// Child-output claim directories for every enclosing `lpm` task above this
+/// process.
+pub fn inherited_child_outputs_dirs() -> Vec<PathBuf> {
+    lpm_vault::override_marker::inherited()
+        .iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(CHILD_OUTPUTS_DIR))
+        .collect()
+}
+
+/// Active run identifiers for every enclosing `lpm` task above this process,
+/// combining [`ACTIVE_TASK_RUN_IDS_ENV`] and inherited `MARKER_ENV` directories.
+pub fn inherited_run_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(raw) = std::env::var(ACTIVE_TASK_RUN_IDS_ENV) {
+        for part in raw.split(',') {
+            if ids.len() >= MAX_PROPAGATED_RUN_IDS {
+                break;
+            }
+            if let Some(id) = sanitize_active_run_id(part.trim())
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+    for dir in lpm_vault::override_marker::inherited() {
+        if ids.len() >= MAX_PROPAGATED_RUN_IDS {
+            break;
+        }
+        if dir.is_absolute()
+            && let Some(name) = dir.file_name().and_then(|n| n.to_str())
+            && let Some(id) = sanitize_active_run_id(name)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Comma-separated active task run IDs to inject into child processes spawned
+/// from the current thread.
+pub(crate) fn current_child_active_run_ids() -> Option<String> {
+    let mut ids = inherited_run_ids();
+    ACTIVE_RUN_STACK.with_borrow(|stack| {
+        for id in stack {
+            if ids.len() >= MAX_PROPAGATED_RUN_IDS {
+                break;
+            }
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    });
+    if let Some(watched_id) = current_watched_run_id()
+        && let Some(id) = sanitize_active_run_id(&watched_id)
+        && ids.len() < MAX_PROPAGATED_RUN_IDS
+        && !ids.contains(&id)
+    {
+        ids.push(id);
+    }
+    (!ids.is_empty()).then(|| ids.join(","))
+}
+
+/// Active run identifier of the currently watched task on this thread, if any.
+pub fn current_watched_run_id() -> Option<String> {
+    WATCHED.with_borrow(|watched| {
+        let list = watched.as_ref()?;
+        std::env::split_paths(list)
+            .last()
+            .filter(|dir| dir.is_absolute())
+            .and_then(|dir| {
+                dir.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(ToOwned::to_owned)
+            })
+    })
 }
 
 /// The marker list the processes this thread starts get: the watched

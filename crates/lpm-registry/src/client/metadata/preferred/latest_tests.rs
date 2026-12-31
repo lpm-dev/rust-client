@@ -1662,3 +1662,60 @@ async fn stale_resolver_view_refuses_an_entry_naming_another_package() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn fast_history_skips_hedged_latest_request_while_slow_history_fires_hedge() {
+    let fast_server = MockServer::start().await;
+    let fast_body = downloadable_history(&fast_server);
+    mount_history(&fast_server, &fast_body).await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&fast_body["versions"]["2.0.0"]))
+        .mount(&fast_server)
+        .await;
+    let fast_cache = tempfile::tempdir().unwrap();
+    let fast_client = preferred_test_client(&fast_server, fast_cache.path()).await;
+    let fast_res = fast_client
+        .get_npm_preferred_resolution_metadata_with_timings(
+            "pkg",
+            PublicNpmAccess::ANONYMOUS,
+            |_| true,
+        )
+        .await
+        .unwrap();
+    assert!(fast_res.fetched.metadata.versions.contains_key("2.0.0"));
+    let (fast_latest, fast_history) = request_counts(&fast_server).await;
+    assert_eq!(
+        fast_latest, 0,
+        "fast packument response (<80ms) must not fire hedged /latest request"
+    );
+    assert_eq!(fast_history, 1);
+
+    let slow_server = MockServer::start().await;
+    let slow_body = downloadable_history(&slow_server);
+    mount_gated_history(&slow_server, &slow_body).await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&slow_body["versions"]["2.0.0"]))
+        .mount(&slow_server)
+        .await;
+    let slow_cache = tempfile::tempdir().unwrap();
+    let slow_client = preferred_test_client(&slow_server, slow_cache.path()).await;
+    let slow_res = within_deadline(
+        slow_client.get_npm_preferred_resolution_metadata_with_timings(
+            "pkg",
+            PublicNpmAccess::ANONYMOUS,
+            |_| true,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!slow_res.versions_complete);
+    assert!(slow_res.fetched.metadata.versions.contains_key("2.0.0"));
+    let (slow_latest, slow_history) = request_counts(&slow_server).await;
+    assert_eq!(
+        slow_latest, 1,
+        "slow packument (>80ms) must trigger /latest hedge"
+    );
+    assert_eq!(slow_history, 1);
+}

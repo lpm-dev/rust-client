@@ -3345,3 +3345,233 @@ async fn upgrade_single_package_reuses_unchanged_locked_subgraphs() {
         );
     }
 }
+
+#[test]
+fn upgrade_distinguishes_recorded_custom_registry_from_missing_source() {
+    let project = TempProject::empty(
+        r#"{"name":"custom-upgrade","version":"1.0.0","dependencies":{"@corp/internal":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 4
+
+[root_resolutions."@corp/internal"]
+package = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+
+[[packages]]
+name = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+"#,
+    );
+
+    let dry_run = support::lpm(&project)
+        .args(["upgrade", "--dry-run", "--json"])
+        .output()
+        .expect("run upgrade --dry-run --json");
+    assert!(
+        dry_run.status.success(),
+        "upgrade --dry-run --json failed:\n{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(
+        json["skipped_private"],
+        serde_json::json!(["@corp/internal"])
+    );
+    let reason = json["skipped_private_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("custom or private registry") && !reason.contains("Run `lpm install`"),
+        "expected custom-registry guidance: {reason}"
+    );
+
+    let targeted = support::lpm(&project)
+        .args(["upgrade", "@corp/internal"])
+        .output()
+        .expect("run upgrade @corp/internal");
+    assert!(!targeted.status.success());
+    let stderr = String::from_utf8_lossy(&targeted.stderr);
+    assert!(
+        stderr.contains("custom or private registry") && !stderr.contains("Run `lpm install`"),
+        "targeted upgrade error must distinguish custom registry from missing source:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_json_reports_a_dependent_whose_peer_range_the_target_breaks() {
+    let mock = MockRegistry::start().await;
+    let react_18 = make_tarball("react", "18.2.0");
+    let react_19 = make_tarball("react", "19.0.0");
+    let dom_18 = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "react-dom",
+            "version": "18.2.0",
+            "peerDependencies": { "react": "^18.0.0" }
+        }),
+        &[],
+    );
+    let react_meta = mock
+        .mount_package_manifest_routes(
+            "react",
+            "19.0.0",
+            &[
+                ("18.2.0", serde_json::json!({}), Some(react_18)),
+                ("19.0.0", serde_json::json!({}), Some(react_19)),
+            ],
+        )
+        .await;
+    let dom_meta = mock
+        .mount_package_manifest_routes(
+            "react-dom",
+            "18.2.0",
+            &[(
+                "18.2.0",
+                serde_json::json!({ "peerDependencies": { "react": "^18.0.0" } }),
+                Some(dom_18),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![react_meta, dom_meta]).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-dependent-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  }
+}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["upgrade", "react", "--major", "-y", "--dry-run", "--json"])
+        .output()
+        .expect("run lpm upgrade react --major --dry-run --json");
+    assert!(
+        out.status.success(),
+        "upgrade --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_stdout_json(&out.stdout, &out.stderr);
+    let peer_impact = &json["packages"][0]["peer_impact"];
+    assert_eq!(peer_impact["ok"], serde_json::json!(false), "{json:#}");
+    assert_eq!(
+        peer_impact["basis"],
+        serde_json::json!("current_lockfile"),
+        "{json:#}"
+    );
+    assert_eq!(
+        peer_impact["dependents"],
+        serde_json::json!([{
+            "name": "react-dom",
+            "version": "18.2.0",
+            "range": "^18.0.0"
+        }]),
+        "{json:#}"
+    );
+
+    insta::with_settings!({ filters => vec![
+        (r"http://127\.0\.0\.1:\d+", "[MOCK_URL]"),
+        (r#""/[^"]+/package\.json""#, r#""[MANIFEST]""#),
+        (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "[TIMESTAMP]"),
+    ]}, {
+        insta::assert_json_snapshot!("upgrade_json_envelope_dependent_peer_conflict", json);
+    });
+}
+
+#[tokio::test]
+async fn upgrade_json_reports_no_conflict_when_the_dependent_is_upgraded_too() {
+    let mock = MockRegistry::start().await;
+    let react_18 = make_tarball("react", "18.2.0");
+    let react_19 = make_tarball("react", "19.0.0");
+    let dom_18 = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "react-dom",
+            "version": "18.2.0",
+            "peerDependencies": { "react": "^18.0.0" }
+        }),
+        &[],
+    );
+    let dom_19 = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "react-dom",
+            "version": "19.0.0",
+            "peerDependencies": { "react": "^19.0.0" }
+        }),
+        &[],
+    );
+    let react_meta = mock
+        .mount_package_manifest_routes(
+            "react",
+            "19.0.0",
+            &[
+                ("18.2.0", serde_json::json!({}), Some(react_18)),
+                ("19.0.0", serde_json::json!({}), Some(react_19)),
+            ],
+        )
+        .await;
+    let dom_meta = mock
+        .mount_package_manifest_routes(
+            "react-dom",
+            "19.0.0",
+            &[
+                (
+                    "18.2.0",
+                    serde_json::json!({ "peerDependencies": { "react": "^18.0.0" } }),
+                    Some(dom_18),
+                ),
+                (
+                    "19.0.0",
+                    serde_json::json!({ "peerDependencies": { "react": "^19.0.0" } }),
+                    Some(dom_19),
+                ),
+            ],
+        )
+        .await;
+    mock.with_batch_metadata(vec![react_meta, dom_meta]).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "peer-planned-set-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  }
+}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["upgrade", "--major", "-y", "--dry-run", "--json"])
+        .output()
+        .expect("run lpm upgrade --major --dry-run --json");
+    assert!(
+        out.status.success(),
+        "upgrade --latest --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_stdout_json(&out.stdout, &out.stderr);
+    let pkgs = json["packages"].as_array().expect("packages array");
+    assert_eq!(pkgs.len(), 2, "{json:#}");
+    for pkg in pkgs {
+        assert_eq!(pkg["peer_impact"]["ok"], serde_json::json!(true), "{pkg:#}");
+        assert!(
+            pkg["peer_impact"].get("dependents").is_none(),
+            "planned set upgrade must have no dependent conflict: {pkg:#}"
+        );
+    }
+}

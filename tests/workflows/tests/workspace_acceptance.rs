@@ -331,7 +331,7 @@ async fn optional_peer_is_not_invented_for_a_member_that_does_not_provide_it() {
     let mock = standard_registry().await;
     package(&mock,"optional-plugin",&[("1.0.0",json!({"peerDependencies":{"runtime-core":"*"},"peerDependenciesMeta":{"runtime-core":{"optional":true}}}),"try {module.exports = require('runtime-core')} catch(e) {if(e.code !== 'MODULE_NOT_FOUND') throw e; module.exports = 'absent'}")]).await;
     let project = project(
-        json!({}),
+        json!({"lpm":{"dedupePeerDependents":false}}),
         &[
             (
                 "with",

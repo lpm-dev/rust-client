@@ -2,9 +2,7 @@ use super::super::global_util::short_name;
 use super::prepare::PrepResult;
 use crate::{install_ui, output};
 use lpm_common::{LpmError, LpmRoot, sanitize_for_terminal};
-use lpm_global::{
-    CommandCollision, InstallRootStatus, find_command_collisions, read_for, validate_install_root,
-};
+use lpm_global::{CommandCollision, find_command_collisions, read_for};
 use std::collections::{BTreeMap, HashSet};
 
 /// user-supplied resolutions for command-name collisions.
@@ -171,7 +169,11 @@ pub(super) fn format_collisions(collisions: &[CommandCollision]) -> String {
 /// user can paste without substitution. The alias-target names use a
 /// `<package>-<command>` pattern as a safe default (real command names
 /// that won't collide with the existing owners, even on a repeat run).
-pub(super) fn collision_error(installing_pkg: &str, collisions: &[CommandCollision]) -> LpmError {
+pub(super) fn collision_error(
+    installing_pkg: &str,
+    retry_spec: &str,
+    collisions: &[CommandCollision],
+) -> LpmError {
     let plural_s = if collisions.len() == 1 { "" } else { "s" };
     let plural_verb = if collisions.len() == 1 { "is" } else { "are" };
 
@@ -181,6 +183,13 @@ pub(super) fn collision_error(installing_pkg: &str, collisions: &[CommandCollisi
     // package being installed, so the user gets a reasonable default
     // they can tweak.
     let installing_pkg_safe = sanitize_for_terminal(installing_pkg);
+    let effective_spec = if retry_spec.is_empty() {
+        installing_pkg
+    } else {
+        retry_spec
+    };
+    let retry_spec_safe =
+        crate::security_approval::quote_shell_arg(&sanitize_for_terminal(effective_spec));
     let short_pkg = sanitize_for_terminal(short_name(installing_pkg));
     let replace_flags = collisions
         .iter()
@@ -202,8 +211,8 @@ pub(super) fn collision_error(installing_pkg: &str, collisions: &[CommandCollisi
     LpmError::Global(format!(
         "'{installing_pkg_safe}' would expose command{plural_s} that {plural_verb} already \
          taken on this host:\n{}\n\nTo resolve, re-run with one of the following per \
-         colliding command:\n\n    lpm install -g {installing_pkg_safe} {replace_flags}\n    \
-         lpm install -g {installing_pkg_safe} {alias_flags}\n\n--replace-bin transfers ownership to \
+         colliding command:\n\n    lpm install -g {retry_spec_safe} {replace_flags}\n    \
+         lpm install -g {retry_spec_safe} {alias_flags}\n\n--replace-bin transfers ownership to \
          '{installing_pkg_safe}'; --alias installs the declared bin under a different PATH name. \
          Mix both as needed.",
         format_collisions(collisions),
@@ -242,11 +251,15 @@ enum CollisionChoice {
 pub(super) fn maybe_prompt_for_collisions(
     root: &LpmRoot,
     prep: &PrepResult,
-    resolution: CollisionResolution,
+    discovered_commands: &[String],
+    mut resolution: CollisionResolution,
+    has_explicit_cli_flags: bool,
     json_output: bool,
 ) -> Result<CollisionResolution, LpmError> {
-    // Early exits.
-    if !resolution.is_empty() {
+    // Early exits. Only skip interactive prompting when the user supplied
+    // explicit CLI flags; saved pending-review choices from a prior install
+    // must still prompt for any NEW uncovered collisions.
+    if has_explicit_cli_flags {
         return Ok(resolution);
     }
     if json_output {
@@ -263,26 +276,45 @@ pub(super) fn maybe_prompt_for_collisions(
         return Ok(resolution);
     }
 
-    // Unlocked read of the current manifest + install root validation.
-    // Same shape as the very first step of commit_locked so the
-    // collision set we prompt about matches what commit_locked will
-    // re-check under the lock (modulo drift).
+    // Unlocked read of the current manifest. Exclude bins already resolved by
+    // existing owned aliases or saved pending-review choices so we only prompt
+    // for genuinely uncovered collisions.
     let manifest = read_for(root)?;
-    let status = validate_install_root(&prep.install_root, None)?;
-    let marker_commands = match status {
-        InstallRootStatus::Ready { commands } => commands,
-        // If the marker isn't ready yet we can't enumerate the
-        // commands to prompt about. Fall through; commit_locked will
-        // surface the validate error.
-        _ => return Ok(resolution),
-    };
-    let collisions = find_command_collisions(&manifest, &prep.name, &marker_commands);
+    let candidate_commands =
+        commands_requiring_collision_prompt(prep, discovered_commands, &resolution);
+    let collisions = find_command_collisions(&manifest, &prep.name, &candidate_commands);
     if collisions.is_empty() {
         return Ok(resolution);
     }
 
-    // Run the prompt.
-    prompt_collisions(&prep.name, &collisions)
+    // Run the prompt and merge newly chosen resolutions into any saved ones.
+    let prompted = prompt_collisions(&prep.name, &collisions)?;
+    resolution.replace.extend(prompted.replace);
+    resolution.alias.extend(prompted.alias);
+    Ok(resolution)
+}
+
+fn commands_requiring_collision_prompt(
+    prep: &PrepResult,
+    discovered_commands: &[String],
+    saved_resolution: &CollisionResolution,
+) -> Vec<String> {
+    let mut covered: HashSet<&str> = saved_resolution
+        .replace
+        .iter()
+        .map(String::as_str)
+        .chain(saved_resolution.alias.keys().map(String::as_str))
+        .collect();
+    if let Some(ref prior) = prep.prior_upgrade {
+        for entry in prior.aliases.values() {
+            covered.insert(entry.bin.as_str());
+        }
+    }
+    discovered_commands
+        .iter()
+        .filter(|cmd| !covered.contains(cmd.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// The interactive prompt itself. One cliclack `select` per colliding
@@ -494,7 +526,7 @@ mod tests {
             current_owner: "eslint".into(),
             via_alias: false,
         }];
-        let err = collision_error("alt-eslint", &collisions);
+        let err = collision_error("alt-eslint", "alt-eslint", &collisions);
         let msg = format!("{err}");
         assert!(msg.contains("eslint (owned by eslint)"));
         assert!(msg.contains("lpm install -g alt-eslint"));
@@ -507,7 +539,7 @@ mod tests {
             current_owner: "a".into(),
             via_alias: false,
         }];
-        assert!(format!("{}", collision_error("c", &one)).contains("command that is"));
+        assert!(format!("{}", collision_error("c", "c", &one)).contains("command that is"));
         let two = vec![
             CommandCollision {
                 command: "foo".into(),
@@ -520,7 +552,7 @@ mod tests {
                 via_alias: false,
             },
         ];
-        assert!(format!("{}", collision_error("c", &two)).contains("commands that are"));
+        assert!(format!("{}", collision_error("c", "c", &two)).contains("commands that are"));
     }
 
     // ─── CollisionResolution flag parsing ──────────────────────
@@ -686,7 +718,7 @@ mod tests {
     /// context can recover. Pins the remediation contract.
     #[test]
     fn collision_error_mentions_both_override_flags() {
-        let e = collision_error("foo", &[single_collision("serve", "http-server")]);
+        let e = collision_error("foo", "foo", &[single_collision("serve", "http-server")]);
         let msg = e.to_string();
         assert!(
             msg.contains("--replace-bin"),
@@ -699,15 +731,19 @@ mod tests {
     /// user can paste without substitution.
     #[test]
     fn collision_error_emits_copy_pasteable_example_with_real_command_names() {
-        let e = collision_error("foo", &[single_collision("serve", "http-server")]);
+        let e = collision_error(
+            "foo",
+            "foo@1.0.0",
+            &[single_collision("serve", "http-server")],
+        );
         let msg = e.to_string();
         assert!(
-            msg.contains("lpm install -g foo --replace-bin serve"),
-            "error must include the tailored --replace-bin example: {msg}"
+            msg.contains("lpm install -g foo@1.0.0 --replace-bin serve"),
+            "error must preserve the requested version pin in --replace-bin example: {msg}"
         );
         assert!(
-            msg.contains("--alias serve=foo-serve"),
-            "error must include the tailored --alias example with the short package name: {msg}"
+            msg.contains("lpm install -g foo@1.0.0 --alias serve=foo-serve"),
+            "error must preserve the requested version pin in --alias example: {msg}"
         );
     }
 
@@ -716,6 +752,7 @@ mod tests {
     #[test]
     fn collision_error_multi_collision_covers_every_command() {
         let e = collision_error(
+            "foo",
             "foo",
             &[
                 single_collision("serve", "http-server"),
@@ -738,18 +775,22 @@ mod tests {
     /// is a valid shell token.
     #[test]
     fn collision_error_alias_default_uses_short_name_for_scoped_pkg() {
-        let e = collision_error("@lpm.dev/owner.tool", &[single_collision("run", "other")]);
+        let e = collision_error(
+            "@lpm.dev/owner.tool",
+            "@lpm.dev/owner.tool@2.0.0",
+            &[single_collision("run", "other")],
+        );
         let msg = e.to_string();
         assert!(
-            msg.contains("--alias run=owner.tool-run"),
-            "scoped-package alias target must strip the scope: {msg}"
+            msg.contains("lpm install -g @lpm.dev/owner.tool@2.0.0 --alias run=owner.tool-run"),
+            "scoped-package alias target must strip the scope while keeping version pin: {msg}"
         );
     }
 
     /// Error must not reference stale placeholder wording.
     #[test]
     fn collision_error_does_not_reference_old_placeholder_wording() {
-        let e = collision_error("foo", &[single_collision("serve", "x")]);
+        let e = collision_error("foo", "foo", &[single_collision("serve", "x")]);
         let msg = e.to_string();
         assert!(!msg.to_lowercase().contains("wait for"));
         assert!(
@@ -841,5 +882,35 @@ mod tests {
         // invariant should hold).
         let r = fold_choices_into_resolution(&[]).unwrap();
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn commands_requiring_collision_prompt_excludes_saved_choices_and_keeps_new_uncovered_bins() {
+        let prep = PrepResult {
+            tx_id: "tx-prompt".into(),
+            name: "pkg".into(),
+            requested_spec: "pkg@latest".into(),
+            version: lpm_semver::Version::parse("2.0.0").unwrap(),
+            saved_spec: "^2.0.0".into(),
+            integrity: "sha512-x".into(),
+            source: lpm_global::PackageSource::UpstreamNpm,
+            install_root: std::path::PathBuf::from("/tmp/pkg"),
+            install_root_relative: "installs/pkg@2.0.0".into(),
+            prior_upgrade: None,
+        };
+        let saved = CollisionResolution {
+            replace: ["already-replaced".into()].into_iter().collect(),
+            alias: BTreeMap::from([("already-aliased".into(), "safe-name".into())]),
+        };
+        let uncovered = commands_requiring_collision_prompt(
+            &prep,
+            &[
+                "already-replaced".into(),
+                "already-aliased".into(),
+                "new-cmd".into(),
+            ],
+            &saved,
+        );
+        assert_eq!(uncovered, vec!["new-cmd".to_string()]);
     }
 }

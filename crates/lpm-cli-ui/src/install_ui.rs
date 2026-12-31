@@ -598,6 +598,18 @@ pub fn settle_spinner() {
     settle_any_active_spinner();
 }
 
+/// Stops and erases any active spinner and live region without settling them
+/// to a persisted transcript row. Used on signal cancellation so progress UI
+/// cannot redraw beneath the cancellation notice.
+pub fn clear_active_progress() {
+    if let Some(spinner) = take_active_spinner(None) {
+        spinner.stop.store(true, Ordering::Release);
+        let _ = spinner.thread.join();
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), b"\r\x1b[2K");
+    }
+    let _ = crate::live_region::clear_active();
+}
+
 fn emit_line(kind: LineKind, msg: &str) {
     settle_any_active_spinner();
     crate::live_region::print_line(&format_line(kind, msg));
@@ -684,6 +696,30 @@ pub fn phase(msg: &'static str) {
 pub fn phase_untrusted(msg: &str) {
     let safe = mask_then_sanitize_inline(msg);
     emit_line(LineKind::Phase, &safe);
+}
+
+/// Emits a structured multiline notice whose individual lines are owned by LPM.
+/// Each line has active secrets masked and is sanitized inline so untrusted
+/// content embedded in a line cannot forge extra terminal lines or escape codes.
+pub fn phase_untrusted_lines(lines: &[&str]) {
+    let rendered = format_phase_untrusted_lines(lines);
+    if let Some((first, rest)) = rendered.split_first() {
+        emit_line(LineKind::Phase, first);
+        for line in rest {
+            settle_any_active_spinner();
+            crate::live_region::print_line(&format!("{}{}", reset_prefix(), line));
+        }
+    }
+}
+
+fn format_phase_untrusted_lines(lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            mask_then_sanitize_inline(trimmed).into_owned()
+        })
+        .collect()
 }
 
 /// Emits a typed LPM-owned phase row.
@@ -1531,5 +1567,28 @@ mod tests {
             super::format_hyperlink("https://example.test/?k=alpha\tsecret_token_99", true);
         assert!(rendered_link.contains("[hidden:TAB_SECRET]"));
         assert!(!rendered_link.contains("secret_token_99"));
+    }
+
+    #[test]
+    fn trust_change_notice_preserves_line_breaks_and_sanitizes_package_names() {
+        let notice = "Manifest trust bindings changed since last install:\r\n    + okpost@1.0.0\r\n    + evil\x1b[2J@2.0.0\n  Run `lpm trust diff` to inspect before scripts run.";
+        let raw_lines: Vec<&str> = notice.lines().collect();
+        let lines = super::format_phase_untrusted_lines(&raw_lines);
+        assert_eq!(
+            lines,
+            vec![
+                "Manifest trust bindings changed since last install:",
+                "    + okpost@1.0.0",
+                "    + evil@2.0.0",
+                "  Run `lpm trust diff` to inspect before scripts run.",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains('?')));
+        assert!(lines.iter().all(|line| !line.contains("\x1b[2J")));
+
+        // Single-line helper must continue collapsing embedded newlines to prevent line spoofing.
+        let inline = super::mask_then_sanitize_inline("first\nforged second line");
+        assert!(!inline.contains('\n'));
+        assert!(!inline.contains('\r'));
     }
 }

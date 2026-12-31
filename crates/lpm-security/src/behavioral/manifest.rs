@@ -21,29 +21,6 @@ pub struct ManifestTags {
     pub custom_license: bool,
 }
 
-/// Known copyleft license identifiers (case-insensitive matching).
-/// Covers SPDX identifiers and common variations.
-const COPYLEFT_IDENTIFIERS: &[&str] = &[
-    "gpl",
-    "agpl",
-    "lgpl",
-    "mpl",
-    "eupl",
-    "sspl",
-    "cpal",
-    "osl",
-    "cc-by-sa",
-    "artistic-2.0",
-    "cecill",
-    "ofl",
-    "sleepycat",
-    "watcom",
-    "rpsl",
-    "rpl",
-    "ms-rl",
-    "reciprocal",
-];
-
 /// Analyze a parsed package.json for manifest tags.
 ///
 /// Takes individual fields rather than a full struct to avoid coupling
@@ -81,7 +58,8 @@ pub fn analyze_manifest_with_privacy(
 
     // ── License checks ────────────────────────────────────────
 
-    let lower = license.map(|lic| lic.trim().to_lowercase());
+    let trimmed = license.map(str::trim);
+    let lower = trimmed.map(str::to_lowercase);
     match lower.as_deref() {
         None | Some("" | "unlicensed" | "none" | "proprietary") => {
             tags.no_license = !private_package;
@@ -89,8 +67,8 @@ pub fn analyze_manifest_with_privacy(
         Some(lic) if lic.starts_with("see license in") => {
             tags.custom_license = !private_package;
         }
-        Some(lic) => {
-            tags.copyleft_license = license_expression_is_copyleft_lower(lic);
+        Some(_) => {
+            tags.copyleft_license = license_expression_is_copyleft(trimmed.unwrap_or_default());
         }
     }
 
@@ -295,33 +273,9 @@ fn is_repo_shorthand(spec: &str) -> bool {
             .any(|byte| matches!(byte, b':' | b'@') || byte.is_ascii_whitespace())
 }
 
-/// Check if a license SPDX expression contains a copyleft identifier.
-///
-/// Handles compound expressions: "MIT OR GPL-3.0" → copyleft present.
-/// Case-insensitive. Scans for any copyleft identifier as a substring
-/// within the SPDX tokens.
+/// Check if a license SPDX expression requires accepting a copyleft license.
 pub fn license_expression_is_copyleft(license: &str) -> bool {
-    let license_lower = license.to_lowercase();
-    license_expression_is_copyleft_lower(&license_lower)
-}
-
-fn license_expression_is_copyleft_lower(license_lower: &str) -> bool {
-    // Split on SPDX operators to get individual license identifiers
-    // Operators: OR, AND, WITH (case-insensitive, already lowered)
-    let tokens: Vec<&str> = license_lower
-        .split(['(', ')', ' '])
-        .filter(|t| !t.is_empty() && *t != "or" && *t != "and" && *t != "with")
-        .collect();
-
-    for token in tokens {
-        for copyleft in COPYLEFT_IDENTIFIERS {
-            if token.contains(copyleft) {
-                return true;
-            }
-        }
-    }
-
-    false
+    crate::license::license_expression_is_copyleft(license)
 }
 
 #[cfg(test)]
@@ -450,8 +404,11 @@ mod tests {
 
     #[test]
     fn copyleft_in_compound_expression() {
-        let tags = analyze_manifest(Some("MIT OR GPL-3.0"), None, None, None);
-        assert!(tags.copyleft_license);
+        let permissive_or = analyze_manifest(Some("MIT OR GPL-3.0"), None, None, None);
+        assert!(!permissive_or.copyleft_license);
+
+        let conjunctive = analyze_manifest(Some("MIT AND GPL-3.0"), None, None, None);
+        assert!(conjunctive.copyleft_license);
     }
 
     #[test]

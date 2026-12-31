@@ -26,7 +26,10 @@ pub(super) fn run_install(
     let listener_flags_explicit =
         http_port.is_some() || http_redirect_port.is_some() || tls_port.is_some();
     if privileged_ports && !listener_flags_explicit {
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Proxy)?;
+        let config = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(
+            project_dir,
+            LpmError::Proxy,
+        )?;
         let redirect = config
             .as_ref()
             .and_then(|config| config.proxy.as_ref())

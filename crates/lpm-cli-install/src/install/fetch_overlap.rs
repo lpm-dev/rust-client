@@ -52,6 +52,7 @@ struct WorkspaceFetchRequestContext {
     fetch_extract_limiter: FetchExtractLimiter,
     install_accounting: ManagedInstallAccounting,
     streaming_fetch: bool,
+    artifact_selection: ArtifactSelection,
 }
 
 struct WorkspaceFetchPool {
@@ -224,7 +225,7 @@ async fn run_workspace_fetch_overlap_hub(
                         shared_pool.fetch_extract_limiter.clone(),
                         context.install_accounting,
                         context.streaming_fetch,
-                        ArtifactSelection::FreshResolution,
+                        context.artifact_selection,
                         None,
                     ),
                 )
@@ -462,6 +463,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
     min_selected: usize,
 ) -> FetchOverlapJoin {
     let mut streaming_lane = streaming_lane;
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(&project_dir);
     let task = async move {
         let mut seen = HashSet::new();
         let mut buffered = Vec::new();
@@ -522,6 +524,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                                     dependency_engine_policy.as_ref(),
                                     omit_optional,
                                     streaming_fetch,
+                                    artifact_selection,
                                     &mut seen,
                                     &mut tasks,
                                     &mut stats,
@@ -546,6 +549,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                         dependency_engine_policy.as_ref(),
                         omit_optional,
                         streaming_fetch,
+                        artifact_selection,
                         &mut seen,
                         &mut tasks,
                         &mut stats,
@@ -594,6 +598,7 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
     omit_optional: bool,
     streaming_fetch: bool,
 ) -> FetchOverlapJoin {
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(&project_dir);
     let context = Arc::new(WorkspaceFetchRequestContext {
         client,
         route_table,
@@ -606,6 +611,7 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
         fetch_extract_limiter,
         install_accounting,
         streaming_fetch,
+        artifact_selection,
     });
     let task = async move {
         let mut seen = HashSet::new();
@@ -738,7 +744,11 @@ fn object_already_stored(
         return false;
     };
     let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-    store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
+    store_v2.has_object_or_adopted_for_package(
+        checked.as_deref().unwrap_or(integrity),
+        &package.name,
+        &package.version,
+    )
 }
 
 /// How a prefetch uses the streaming lane.
@@ -904,6 +914,7 @@ pub(super) fn spawn_fetch_overlap_for_packages_with_fused_specs(
             }
             if !admit(
                 &package,
+                artifact_selection,
                 &mut seen,
                 &route_table,
                 &client,
@@ -994,6 +1005,7 @@ fn dispatch_selected_event(
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     omit_optional: bool,
     streaming_fetch: bool,
+    artifact_selection: ArtifactSelection,
     seen: &mut HashSet<String>,
     tasks: &mut tokio::task::JoinSet<FetchOverlapTaskStatus>,
     stats: &mut FetchOverlapStats,
@@ -1019,6 +1031,7 @@ fn dispatch_selected_event(
     }
     if !admit(
         &package,
+        artifact_selection,
         seen,
         route_table,
         client,
@@ -1054,7 +1067,7 @@ fn dispatch_selected_event(
         fetch_extract_limiter,
         install_accounting,
         streaming_fetch,
-        ArtifactSelection::FreshResolution,
+        artifact_selection,
         None,
         tasks,
         stats,
@@ -1069,12 +1082,17 @@ fn dispatch_selected_event(
 /// first.
 fn admit(
     package: &InstallPackage,
+    _artifact_selection: ArtifactSelection,
     seen: &mut HashSet<String>,
     route_table: &RouteTable,
     client: &RegistryClient,
     store_v2: Option<&lpm_store::v2::Store>,
     stats: &mut FetchOverlapStats,
 ) -> bool {
+    if !super::manifest::install_package_is_registry_source(package) || package.integrity.is_none()
+    {
+        return false;
+    }
     if !seen.insert(install_pkg_key(package)) {
         return false;
     }
@@ -1189,6 +1207,8 @@ fn install_package_from_selected_event(
         unpacked_size: event.unpacked_size,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: event.platform,
         node_engine: event.node_engine,
         optional: event.optional,
@@ -1227,7 +1247,14 @@ async fn fetch_selected_package(
         let key_lock = fetch_coord.lock_for(key.clone()).await;
         let _key_guard = key_lock.lock().await;
 
-        if package.store_has_for_install_layout(&store, store_v2_handle.as_deref(), &project_dir)
+        if fetch_coord
+            .prefetched_sri_for_pin(&key, package.integrity.as_deref())
+            .is_some()
+            || package.store_has_for_install_layout(
+                &store,
+                store_v2_handle.as_deref(),
+                &project_dir,
+            )
             || object_already_stored(&package, store_v2_handle.as_deref())
         {
             return Ok(FetchOverlapTaskStatus::CacheHit);
@@ -1259,16 +1286,68 @@ async fn fetch_selected_package(
             None,
             fused_spec.clone(),
             None,
+            &[],
         )
         .await;
-        let (computed_sri, timings, final_url, extracted_object, fused_link_entry, _) =
-            fetched.map_err(|error| package_fetch_error(error, &package))?;
+        let (computed_sri, timings, final_url, mut extracted_object, fused_link_entry, _) =
+            match fetched {
+                Ok(values) => values,
+                Err(error) => {
+                    if package.optional
+                        && super::fetch::is_skippable_optional_download_error(&error)
+                    {
+                        fetch_coord
+                            .failed_optional_downloads
+                            .insert(key.clone(), error.to_string());
+                    }
+                    return Err(package_fetch_error(error, &package));
+                }
+            };
+        fetch_coord.record_prefetched_sri(
+            key.clone(),
+            computed_sri.clone(),
+            package.integrity.as_deref(),
+        );
+        if let Some(store_v2_arc) = store_v2_handle.as_ref() {
+            let already_listed = extracted_object
+                .as_ref()
+                .is_some_and(|obj| obj.has_verified_for(&package.name, &package.version));
+            if !already_listed {
+                let store_v2_bind = Arc::clone(store_v2_arc);
+                let sri_bind = computed_sri.clone();
+                let name_bind = package.name.clone();
+                let version_bind = package.version.clone();
+                let (persisted, new_identity) = tokio::task::spawn_blocking(move || {
+                    store_v2_bind.record_verified_for_with_identity(
+                        &sri_bind,
+                        &name_bind,
+                        &version_bind,
+                    )
+                })
+                .await
+                .unwrap_or((false, None));
+                if let Some(extracted) = extracted_object.as_mut() {
+                    if persisted {
+                        extracted.refresh_published_record_identity(new_identity);
+                    }
+                    extracted.record_verified_for_in_memory(&package.name, &package.version);
+                }
+            }
+        }
         let fused_pkg_dir = if let (Some(store_v2), Some(spec), Some(entry)) = (
             store_v2_handle.as_deref(),
             fused_spec.as_ref(),
             fused_link_entry.as_ref(),
         ) {
-            fetch_coord.record_fused_v2_link(store_v2, &spec.graph_key, entry);
+            let fused_identity = extracted_object.as_ref().map_or_else(
+                lpm_store::v2::WarmManifestIdentity::default,
+                |extracted| lpm_store::v2::WarmManifestIdentity {
+                    manifest_name: extracted.manifest_name().map(str::to_string),
+                    manifest_version: extracted.manifest_version().map(str::to_string),
+                    verified_for: extracted.verified_for().to_vec(),
+                },
+            );
+            fetch_coord.record_fused_v2_link(store_v2, &spec.graph_key, entry, fused_identity);
             Some(store_v2.paths().link_package_dir(&spec.graph_key))
         } else {
             None
@@ -1367,6 +1446,8 @@ mod tests {
             unpacked_size: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,
@@ -1466,7 +1547,9 @@ mod tests {
                         None,
                         ManagedInstallAccounting,
                         true,
-                        ArtifactSelection::FreshResolution,
+                        ArtifactSelection::FreshResolution {
+                            lockfiles_preserved: false,
+                        },
                         None,
                         None,
                     )
@@ -1554,7 +1637,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             Some(Arc::clone(&lane)),
             None,
         )
@@ -1613,7 +1698,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             None,
             None,
         )
@@ -1650,7 +1737,9 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let stored = workspace_fetch_package(&integrity, &format!("{}/stored.tgz", server.uri()));
+        let mut stored =
+            workspace_fetch_package(&integrity, &format!("{}/stored.tgz", server.uri()));
+        stored.name = "stored-package".to_string();
         let mut foreign =
             workspace_fetch_package("sha512-foreign", &format!("{}/foreign.tgz", server.uri()));
         foreign.name = "foreign-package".to_string();
@@ -1676,7 +1765,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             None,
             None,
         )
@@ -1882,7 +1973,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/huge-unverified.tgz"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(unverified_body))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -1941,11 +2032,12 @@ mod tests {
         drop(tx);
 
         let result = join.drain().await.unwrap();
-        assert_eq!(result.stats.completed_count, 1);
+        assert_eq!(result.stats.dispatched_count, 0);
+        assert_eq!(result.stats.completed_count, 0);
         assert_eq!(
             lane.claims_count(),
             0,
-            "packages without integrity metadata must not claim the streaming lane"
+            "packages without integrity metadata must not be prefetched or claim the streaming lane"
         );
     }
 
@@ -2145,6 +2237,9 @@ mod tests {
             fetch_extract_limiter: None,
             install_accounting: ManagedInstallAccounting,
             streaming_fetch: false,
+            artifact_selection: ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
         });
         let make = |seq: u64, size: u64, name: &str| {
             let mut package = workspace_fetch_package(

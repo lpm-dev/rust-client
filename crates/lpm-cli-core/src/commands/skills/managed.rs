@@ -550,13 +550,10 @@ fn plan_install_against_state(
             if let Some(root) = &source_root {
                 ensure_source_does_not_hold(root, &target)?;
             }
-            let existing_target = existing
-                .and_then(|record| record.targets.get(agent))
-                .filter(|record| same_entry(&store.resolve_target_path(&record.path), &target));
-            if target.symlink_metadata().is_ok()
-                && existing_target
-                    .is_none_or(|record| !target_is_owned(&target, record, &existing_canonical))
-            {
+            let existing_target = existing.and_then(|record| {
+                find_owned_target_record(store, record, *agent, &target, &existing_canonical)
+            });
+            if target.symlink_metadata().is_ok() && existing_target.is_none() {
                 return Err(foreign_target_error(store, &target));
             }
             changes.push(PlannedChange {
@@ -705,10 +702,15 @@ fn apply_install_batch(
                 .expected_record
                 .as_ref()
                 .and_then(|previous| {
-                    let recorded = previous.targets.get(&target.agent).filter(|recorded| {
-                        same_entry(&store.resolve_target_path(&recorded.path), &target.path)
-                    })?;
-                    Some((recorded.clone(), store.root.join(&previous.canonical_dir)))
+                    let previous_canonical = store.root.join(&previous.canonical_dir);
+                    let recorded = find_owned_target_record(
+                        store,
+                        previous,
+                        target.agent,
+                        &target.path,
+                        &previous_canonical,
+                    )?;
+                    Some((recorded.clone(), previous_canonical))
                 });
             let stage = stage_target(
                 store,
@@ -782,6 +784,33 @@ fn foreign_target_error(store: &Store, target: &Path) -> LpmError {
     ))
 }
 
+/// Locate the existing target record that owns `target` for `agent`.
+///
+/// Checks `agent`'s own record first (when it resolves to the same physical
+/// directory and owns `target` on disk), then falls back to any **enabled**
+/// target record at the same physical path passing `target_is_owned`. Skipping
+/// disabled sibling records prevents an older disabled entry on a shared
+/// directory from shadowing an active owner or claiming an external file.
+fn find_owned_target_record<'a>(
+    store: &Store,
+    record: &'a ManagedSkillRecord,
+    agent: AgentTarget,
+    target: &Path,
+    canonical: &Path,
+) -> Option<&'a TargetRecord> {
+    if let Some(own) = record.targets.get(&agent)
+        && same_entry(&store.resolve_target_path(&own.path), target)
+        && target_is_owned(target, own, canonical)
+    {
+        return Some(own);
+    }
+    record.targets.values().find(|recorded| {
+        recorded.enabled
+            && same_entry(&store.resolve_target_path(&recorded.path), target)
+            && target_is_owned(target, recorded, canonical)
+    })
+}
+
 fn preflight_install_operations(
     store: &Store,
     state: &ManagedState,
@@ -810,22 +839,37 @@ fn preflight_install_operations(
             let Some(previous_record) = previous else {
                 return Err(foreign_target_error(store, &target.path));
             };
-            let Some(previous_target) =
-                previous_record
-                    .targets
-                    .get(&target.agent)
-                    .filter(|recorded| {
-                        same_entry(&store.resolve_target_path(&recorded.path), &target.path)
-                    })
-            else {
-                return Err(foreign_target_error(store, &target.path));
-            };
             let previous_canonical = store.root.join(&previous_record.canonical_dir);
-            if !target_is_owned(&target.path, previous_target, &previous_canonical) {
-                return Err(LpmError::Skills(format!(
-                    "refusing to replace a target that is no longer LPM-managed: {}",
-                    target.path.display()
-                )));
+            if find_owned_target_record(
+                store,
+                previous_record,
+                target.agent,
+                &target.path,
+                &previous_canonical,
+            )
+            .is_none()
+            {
+                let was_recorded =
+                    previous_record
+                        .targets
+                        .get(&target.agent)
+                        .is_some_and(|recorded| {
+                            same_entry(&store.resolve_target_path(&recorded.path), &target.path)
+                        })
+                        || previous_record.targets.values().any(|recorded| {
+                            recorded.enabled
+                                && same_entry(
+                                    &store.resolve_target_path(&recorded.path),
+                                    &target.path,
+                                )
+                        });
+                if was_recorded {
+                    return Err(LpmError::Skills(format!(
+                        "refusing to replace a target that is no longer LPM-managed: {}",
+                        target.path.display()
+                    )));
+                }
+                return Err(foreign_target_error(store, &target.path));
             }
         }
     }
@@ -1505,16 +1549,42 @@ pub fn inventory(
 
 fn inventory_scope(store: &Store) -> Result<Vec<ManagedInventory>, LpmError> {
     let state = load_state(store)?;
+    let agent_folders: Vec<(AgentTarget, PathBuf)> = AgentTarget::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            let folder = store.target_root(agent).ok()?;
+            Some((
+                agent,
+                crate::project_fs::resolve_links_with_missing_tail(&folder),
+            ))
+        })
+        .collect();
     Ok(state
         .skills
         .values()
         .map(|record| {
             let canonical = store.root.join(&record.canonical_dir);
-            let agents: Vec<_> = record
-                .targets
-                .iter()
-                .filter_map(|(agent, target)| target.enabled.then_some(*agent))
-                .collect();
+            let mut agent_set = BTreeSet::new();
+            let mut target_folders = Vec::new();
+            for (agent, target) in &record.targets {
+                if !target.enabled {
+                    continue;
+                }
+                agent_set.insert(*agent);
+                let resolved_target = store.resolve_target_path(&target.path);
+                if let Some(parent) = resolved_target.parent() {
+                    target_folders.push(crate::project_fs::resolve_links_with_missing_tail(parent));
+                }
+            }
+            for (agent, folder) in &agent_folders {
+                if target_folders
+                    .iter()
+                    .any(|target_folder| target_folder == folder)
+                {
+                    agent_set.insert(*agent);
+                }
+            }
+            let agents: Vec<_> = agent_set.into_iter().collect();
             let healthy =
                 record.targets.iter().all(|(agent, target)| {
                     diagnose_target(store, *agent, target, &canonical).healthy
@@ -3213,7 +3283,19 @@ where
         })?;
         let input = record.source.update_source();
         if !sources.contains_key(&input) {
-            let tree = load(input.clone()).await?;
+            let tree = load(input.clone()).await.map_err(|error| {
+                if matches!(input, source::UpdateSource::Local(_)) {
+                    let scope_flag = if args.global { " --global" } else { "" };
+                    LpmError::Skills(format!(
+                        "could not update managed skill `{}` from {}: {error}. Restore the source path or remove the skill with `lpm skills remove {}{scope_flag}`",
+                        record.name,
+                        record.source.display(),
+                        record.name,
+                    ))
+                } else {
+                    error
+                }
+            })?;
             let discovered = source::discover(&tree, true)?
                 .into_iter()
                 .map(|skill| (skill.name.clone(), skill))
@@ -3375,6 +3457,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::Tunnel(message)
         | LpmError::Proxy(message)
         | LpmError::Store(message)
+        | LpmError::StoreObjectIdentityUnverified(message)
         | LpmError::ProjectFile(message)
         | LpmError::ProjectLayout(message)
         | LpmError::Task(message)
@@ -3432,6 +3515,8 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         LpmError::EnvHidden(context) => context.message.clone(),
         LpmError::EnvBroker(context) => context.message.clone(),
         LpmError::EnvWriteValidation(context) => context.message.clone(),
+        LpmError::ManagedPolicyDenied(context) => context.message.clone(),
+        LpmError::ReleaseAgeUnverifiable(context) => context.reason.clone(),
         LpmError::Io(error) => error.to_string(),
         LpmError::Json(error) => error.to_string(),
         error @ (LpmError::InvalidPackageName(_)
@@ -3468,6 +3553,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::ScriptWithOutput { .. }
         | LpmError::ScriptPhase { .. }
         | LpmError::ExitCode(_)
+        | LpmError::Interrupted { .. }
         | LpmError::StdoutBrokenPipe
         | LpmError::CatalogEntryInvalidRecursiveDefinition { .. }
         | LpmError::EnvGeneration { .. }
@@ -3476,7 +3562,12 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::StandaloneSelfUpdate { .. }
         | LpmError::SecurityApprovalRequired(_)
         | LpmError::FocusExcludesTarget(_)
-        | LpmError::Cron { .. }) => error.to_string(),
+        | LpmError::AffectedBaseNotFound { .. }
+        | LpmError::EnvNotFound(_)
+        | LpmError::FmtPrettierConfigConflict(_)
+        | LpmError::Cron { .. }
+        | LpmError::UnknownConfigKey(_)
+        | LpmError::InvalidCacheEnv(_)) => error.to_string(),
     }
 }
 
@@ -6754,5 +6845,127 @@ mod tests {
         assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
         let state = load_state(&store).unwrap();
         assert_eq!(state.skills["release-notes"].targets.len(), 1);
+    }
+
+    #[test]
+    fn shared_folder_disabled_target_does_not_shadow_enabled_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let shared_claude = home.path().join(".claude");
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("CODEX_HOME", shared_claude.as_os_str().to_owned()),
+        ]);
+        let store = Store::for_scope(Scope::Global, project.path()).unwrap();
+        let tree = source_tree();
+        let skill = discovered_skill();
+
+        // Install an enabled ClaudeCode link target in `$HOME/.claude/skills/release-notes`.
+        let plan =
+            plan_install(&store, &tree, &[&skill], &[AgentTarget::ClaudeCode], false).unwrap();
+        apply_install(&store, &tree, &[&skill], plan).unwrap();
+
+        // Record a disabled Codex Copy entry pointing to the same physical
+        // `$CODEX_HOME/skills/release-notes` path (Codex sorts before ClaudeCode).
+        let mut state = load_state(&store).unwrap();
+        let claude_id = state.skills["release-notes"].targets[&AgentTarget::ClaudeCode]
+            .id
+            .clone();
+        let codex_path = store.recorded_target_path(
+            &store
+                .target_path(AgentTarget::Codex, "release-notes")
+                .unwrap(),
+        );
+        state
+            .skills
+            .get_mut("release-notes")
+            .unwrap()
+            .targets
+            .insert(
+                AgentTarget::Codex,
+                TargetRecord {
+                    id: claude_id,
+                    path: codex_path,
+                    materialization: Materialization::Copy,
+                    enabled: false,
+                },
+            );
+        write_state(&store, &state).unwrap();
+
+        // Verify the shared helper skips disabled Codex and finds enabled ClaudeCode.
+        let reloaded = load_state(&store).unwrap();
+        let record = &reloaded.skills["release-notes"];
+        let target_path = store
+            .target_path(AgentTarget::ClaudeCode, "release-notes")
+            .unwrap();
+        let canonical = store.root.join(&record.canonical_dir);
+        let found_for_cursor = find_owned_target_record(
+            &store,
+            record,
+            AgentTarget::Cursor,
+            &target_path,
+            &canonical,
+        )
+        .expect("fallback must skip disabled Codex and find enabled ClaudeCode");
+        assert!(found_for_cursor.enabled);
+        assert_eq!(found_for_cursor.materialization, Materialization::Link);
+
+        let updated_tree = source_tree_with(
+            "release-notes",
+            &"b".repeat(64),
+            "Updated release notes instructions.",
+        );
+        let updated_skill = source::discover(&updated_tree, false).unwrap().remove(0);
+
+        // Re-enabling/updating Codex on the shared path must recognize enabled
+        // ClaudeCode as the owner instead of letting disabled Codex shadow it.
+        let refresh_plan = plan_install(
+            &store,
+            &updated_tree,
+            &[&updated_skill],
+            &[AgentTarget::Codex],
+            false,
+        )
+        .expect("disabled own record must not shadow enabled sibling owner");
+        apply_install(&store, &updated_tree, &[&updated_skill], refresh_plan)
+            .expect("refreshing shared target must succeed");
+    }
+
+    #[tokio::test]
+    async fn skills_update_preserves_typed_remote_errors() {
+        let project = tempfile::tempdir().unwrap();
+        let store = Store::for_scope(Scope::Project, project.path()).unwrap();
+        let mut tree = source_tree();
+        tree.descriptor = SourceDescriptor::Github {
+            repository: "acme/skills".into(),
+            reference: "main".into(),
+            commit: "a".repeat(40),
+            subpath: "skills/release-notes".into(),
+        };
+        let skill = source::discover(&tree, false).unwrap().remove(0);
+        let plan = plan_install(&store, &tree, &[&skill], &[AgentTarget::Codex], false).unwrap();
+        apply_install(&store, &tree, &[&skill], plan).unwrap();
+
+        let args = UpdateArgs {
+            selectors: vec!["release-notes".into()],
+            all: false,
+            global: false,
+            dry_run: false,
+            yes: true,
+        };
+        let err = plan_update_with_loader(project.path(), args, |_input| async {
+            Err(LpmError::RateLimited {
+                retry_after_secs: 60,
+            })
+        })
+        .await
+        .err()
+        .expect("remote update failure must fail");
+
+        assert!(
+            matches!(err, LpmError::RateLimited { .. }),
+            "remote update must preserve RateLimited error variant, got: {err:?}"
+        );
+        assert_eq!(err.error_code(), "rate_limited");
     }
 }

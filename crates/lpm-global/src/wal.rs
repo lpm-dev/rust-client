@@ -346,7 +346,7 @@ impl WalWriter {
         // through `as_extended_path` for consistency. No-op on POSIX.
         let extended = as_extended_path(&path);
         if let Some(parent) = extended.parent() {
-            std::fs::create_dir_all(parent)?;
+            lpm_common::ensure_owner_only_dir(parent)?;
         }
         let mut open_opts = std::fs::OpenOptions::new();
         open_opts

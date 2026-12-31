@@ -13,6 +13,11 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     let context = prepare_direct_read_context(client, project_dir, query, json_output)?;
     let route = context.route_table.route_for_search(query);
+    if is_builtin_jsr_npm_compat_route(&route) {
+        return Err(LpmError::Registry(
+            "searching JSR packages via `lpm search` is not supported: the built-in JSR npm-compatibility endpoint (https://npm.jsr.io) does not implement npm's /-/v1/search API. Browse packages at https://jsr.io or inspect a known package with `lpm info @jsr/<scope>__<name>`.".to_string(),
+        ));
+    }
     if !json_output {
         let registry_label = search_registry_label(&context.client, &route);
         let query_safe = sanitize_for_terminal(query);
@@ -80,6 +85,22 @@ pub async fn run(
     ));
 
     Ok(())
+}
+
+fn is_builtin_jsr_npm_compat_route(route: &lpm_registry::UpstreamRoute) -> bool {
+    let lpm_registry::UpstreamRoute::Custom { target, .. } = route else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(target.base_url.as_ref()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("npm.jsr.io")
+        })
+        && parsed.port_or_known_default() == Some(443)
+        && parsed.path().trim_end_matches('/').is_empty()
 }
 
 fn search_registry_label(client: &RegistryClient, route: &lpm_registry::UpstreamRoute) -> String {
@@ -174,5 +195,23 @@ mod tests {
             search_registry_label(&client, &lpm_registry::UpstreamRoute::NpmDirect),
             "npmjs.org"
         );
+    }
+
+    #[test]
+    fn builtin_jsr_search_route_is_detected_while_custom_jsr_mirror_is_preserved() {
+        let default_table =
+            lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let builtin_jsr_route = default_table.route_for_search("@jsr/std");
+        assert!(super::is_builtin_jsr_npm_compat_route(&builtin_jsr_route));
+
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            "@jsr:registry=https://mirror.corp.example/jsr/\n",
+            "test",
+            &|_| None,
+        );
+        let custom_table =
+            lpm_registry::RouteTable::new(lpm_registry::RouteMode::Direct, npmrc).unwrap();
+        let custom_jsr_route = custom_table.route_for_search("@jsr/std");
+        assert!(!super::is_builtin_jsr_npm_compat_route(&custom_jsr_route));
     }
 }

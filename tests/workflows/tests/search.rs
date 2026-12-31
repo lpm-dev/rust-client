@@ -523,3 +523,54 @@ async fn search_enforces_limit_when_registry_returns_extra_results() {
         assert_eq!(json["packages"].as_array().unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn search_jsr_builtin_endpoint_fails_actionably_while_custom_jsr_mirror_works() {
+    let project = TempProject::empty(r#"{"name":"jsr-search","version":"1.0.0"}"#);
+
+    let unsupported = support::lpm(&project)
+        .args(["search", "@jsr/std"])
+        .output()
+        .expect("run lpm search @jsr/std");
+    assert!(!unsupported.status.success());
+    let stderr = String::from_utf8_lossy(&unsupported.stderr);
+    assert!(
+        stderr.contains("npm.jsr.io") && stderr.contains("lpm info"),
+        "expected actionable JSR search error, got:\n{stderr}"
+    );
+
+    // Custom @jsr mirror in .npmrc must still be allowed to handle search.
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let mock = MockRegistry::start().await;
+    project.write_file(".npmrc", &format!("@jsr:registry={}/\n", mock.url()));
+    Mock::given(method("GET"))
+        .and(path("/-/v1/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "objects": [
+                {
+                    "package": {
+                        "name": "@jsr/std__path",
+                        "version": "1.0.8",
+                        "description": "Path helpers"
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+
+    let custom = lpm_with_registry(&project, &mock.url())
+        .args(["search", "@jsr/std", "--json"])
+        .output()
+        .expect("run lpm search @jsr/std against custom mirror");
+    assert!(
+        custom.status.success(),
+        "custom @jsr mirror search failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&custom.stdout),
+        String::from_utf8_lossy(&custom.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&custom.stdout).unwrap();
+    assert_eq!(json["count"], 1);
+}

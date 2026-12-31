@@ -615,6 +615,25 @@ rm -rf "$CLEAN_PATH_DIR"
 build_clean_path
 pass "Linux ARM64 musl does not select the GNU artifact"
 
+# ── Case 3b: fail-closed with actionable message when curl is missing ──
+no_curl_bin="$(mktemp -d)"
+for tool in sh id uname mktemp rm basename grep awk sed cat tr sha256sum shasum; do
+  src="$(command -v "$tool" 2>/dev/null || true)"
+  if [ -n "$src" ]; then
+    ln -s "$src" "$no_curl_bin/$tool"
+  fi
+done
+actual_exit=0
+out="$(PATH="$no_curl_bin" LPM_INSTALL_VERSION="v0.91.0" sh "$INSTALL_SH" 2>&1)" || actual_exit=$?
+[ "$actual_exit" -ne 0 ] || fail "install.sh exited 0 when curl missing; expected non-zero"
+echo "$out" | grep -q "'curl' is required" \
+  || fail "install.sh did not name missing curl: $out"
+if echo "$out" | grep -q "does not ship a signed checksums manifest"; then
+  fail "install.sh falsely blamed missing checksums manifest when curl was absent: $out"
+fi
+rm -rf "$no_curl_bin"
+pass "fail-closed with curl preflight when curl is missing"
+
 # ── Case 4: fail-closed when sha256sum/shasum missing ──────────
 empty_bin="$(mktemp -d)"
 for tool in sh id uname mktemp rm basename grep awk curl sed cat tr; do

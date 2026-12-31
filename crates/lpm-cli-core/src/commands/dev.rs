@@ -1286,16 +1286,17 @@ fn primary_proxy_hosts(
 /// - The callback errors on decline so `lpm dev --https` aborts cleanly instead
 ///   of silently continuing with an untrusted cert (which would make the dev
 ///   server's HTTPS effectively useless).
-fn build_consent(yes: bool) -> lpm_cert::TrustStoreConsent<'static> {
+fn build_consent(yes: bool, non_interactive: bool) -> lpm_cert::TrustStoreConsent<'static> {
     if yes {
         return lpm_cert::TrustStoreConsent::PreApproved;
     }
-    lpm_cert::TrustStoreConsent::Prompt(Box::new(|req| {
-        if !std::io::stdin().is_terminal() {
+    lpm_cert::TrustStoreConsent::Prompt(Box::new(move |req| {
+        if non_interactive || !std::io::stdin().is_terminal() {
             return Err(LpmError::ConfirmationRequired {
                 command: "lpm dev",
                 change: "install the LPM local development CA in your system trust store".into(),
                 help: "Run `lpm cert trust` first, or run it again with `--yes`. It asks only in an interactive terminal.",
+                agent_command: None,
             });
         }
         eprintln!();
@@ -1438,6 +1439,9 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     let mut extra_env: Vec<(String, String)> = Vec::new();
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    validate_dev_host_flag(host, https)?;
+    let detected_runtimes =
+        super::run::inherit_workspace_root_runtimes(project_dir, detected_runtimes)?;
 
     let lpm_config = if let Some(cfg) = pre_parsed_config {
         lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, Some(cfg), None)
@@ -1503,6 +1507,12 @@ pub async fn run(
         }
     }
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
+    if dashboard && has_services {
+        ensure_dashboard_tty(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )?;
+    }
     let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
         tunnel,
         tunnel_explicit: tunnel && deps_flags.tunnel_explicit,
@@ -1582,23 +1592,29 @@ pub async fn run(
         .map_err(LpmError::Task)?
         .map(|entries| lpm_cert::name_constraints::dns_subtrees_from_entries(&entries))
         .unwrap_or_default();
-    let mut startup_proxy_lines = lpm_config
+    let startup_proxy_lines = lpm_config
         .as_ref()
         .map(|config| startup_proxy_lines_from_config(config))
         .unwrap_or_default();
-    let proxy_port = if !local_domain_hostnames.is_empty() {
+
+    // Validate any already-running proxy daemon before certificate trust-store
+    // installation, without starting a new daemon prior to consent.
+    if !local_domain_hostnames.is_empty() {
         let config = lpm_config.as_ref().ok_or_else(|| {
             LpmError::Internal("local domains require an lpm.json configuration".to_string())
         })?;
-        Some(ensure_local_proxy_running(project_dir, config).await?)
-    } else {
-        None
-    };
-    if let Some(port) = proxy_port {
-        for line in &mut startup_proxy_lines {
-            line.port = port;
-        }
+        preflight_running_local_proxy_contract(config).await?;
     }
+    let hosts_consent_confirmed = if !local_domain_hostnames.is_empty() {
+        preflight_hosts_file_consent(
+            project_dir,
+            &local_domain_hostnames,
+            yes,
+            deps_flags.json_output,
+        )?
+    } else {
+        false
+    };
 
     // ── Collect startup info for banner ─────────────────────────────
     let mut startup = StartupInfo {
@@ -1621,15 +1637,18 @@ pub async fn run(
     let host_owned = host.map(|h| h.to_string());
     let local_display_host = host.unwrap_or("localhost").to_string();
 
-    // Pre-compute network info once (used for both cert SANs and display)
+    // Pre-compute network info and machine mDNS hostname once (used for cert SANs,
+    // Vite allowed hosts, frontend Host guard, and display).
     let network_info = if network {
         Some(lpm_network::get_network_info(port, https)?)
     } else {
         None
     };
+    let mdns_local_hostname = network.then(machine_mdns_local_hostname).flatten();
 
-    // Clone for the spawn_blocking closure (cert SANs need the IP list)
+    // Clone for the spawn_blocking closure (cert SANs need the IP list and .local host)
     let network_info_for_cert = network_info.clone();
+    let mdns_local_hostname_for_cert = mdns_local_hostname.clone();
     let local_domain_hostnames_for_cert = local_domain_hostnames.clone();
     let cert_extra_permitted_dns_for_cert = cert_extra_permitted_dns.clone();
 
@@ -1651,7 +1670,9 @@ pub async fn run(
                 let dir = https_dir.clone();
                 let host_clone = host_owned.clone();
                 let net_info = network_info_for_cert;
+                let mdns_host_clone = mdns_local_hostname_for_cert;
                 let yes_local = yes;
+                let json_output_local = deps_flags.json_output;
                 let inject_env = false;
                 let setup = tokio::task::spawn_blocking(move || {
                     let mut extra_hostnames: Vec<String> = Vec::new();
@@ -1660,15 +1681,11 @@ pub async fn run(
                     }
                     extend_unique_hostnames(&mut extra_hostnames, local_domain_hostnames_for_cert);
                     if let Some(ref info) = net_info {
-                        let addresses = info
-                            .addresses
-                            .iter()
-                            .filter(|addr| !addr.is_ipv6)
-                            .map(|addr| addr.ip.clone())
-                            .collect::<Vec<_>>();
-                        // An address the CA may not sign, such as a public
-                        // one, is left out rather than failing the session.
-                        let refused = lpm_cert::names_the_root_would_refuse(&addresses)?;
+                        let network_names =
+                            collect_network_cert_san_candidates(info, https, mdns_host_clone);
+                        // Names the CA may not sign, such as a public IP, are
+                        // left out rather than failing the session.
+                        let refused = lpm_cert::names_the_root_would_refuse(&network_names)?;
                         if !refused.is_empty() {
                             tracing::warn!(
                                 "not naming {} in the certificate: the local CA signs only local \
@@ -1677,13 +1694,13 @@ pub async fn run(
                                 refused.join(", ")
                             );
                         }
-                        for address in addresses {
-                            if !refused.contains(&address) {
-                                push_unique_hostname(&mut extra_hostnames, address);
+                        for name in network_names {
+                            if !refused.contains(&name) {
+                                push_unique_hostname(&mut extra_hostnames, name);
                             }
                         }
                     }
-                    let consent = build_consent(yes_local);
+                    let consent = build_consent(yes_local, json_output_local);
                     lpm_cert::ensure_https_with_consent_and_permitted_dns(
                         &dir,
                         &extra_hostnames,
@@ -1936,14 +1953,84 @@ pub async fn run(
     };
     startup.https_active = https;
 
-    // The public HMR hostname can differ from the loopback child endpoint.
-    if let Some(ref net_info) = network_info
-        && let Some(ref primary) = net_info.primary
-    {
-        let framework = lpm_cert::framework::detect_framework(project_dir);
-        if framework == lpm_cert::framework::Framework::Vite {
+    let proxy_port = if !local_domain_hostnames.is_empty() {
+        let config = lpm_config.as_ref().ok_or_else(|| {
+            LpmError::Internal("local domains require an lpm.json configuration".to_string())
+        })?;
+        Some(ensure_local_proxy_running(project_dir, config, deps_flags.json_output).await?)
+    } else {
+        None
+    };
+    if let Some(port) = proxy_port {
+        for line in &mut startup.proxy_lines {
+            line.port = port;
+        }
+    }
+
+    let mut project_port_planner: Option<lpm_cert::framework::CommandPortPlanner> = None;
+    let mut script_default_env: Vec<(String, String)> = Vec::new();
+    let mut service_default_envs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let custom_hosts = custom_non_localhost_non_ip_hosts(host, &local_domain_hostnames);
+    let needs_framework_check = network || !custom_hosts.is_empty();
+    if needs_framework_check {
+        let planner = lpm_cert::framework::CommandPortPlanner::load(project_dir);
+        let framework = planner.framework().clone();
+        if framework == lpm_cert::framework::Framework::Vite
+            && let Some(ref net_info) = network_info
+            && let Some(ref primary) = net_info.primary
+        {
             extra_env.push(("VITE_HMR_HOST".to_string(), primary.ip.clone()));
         }
+        let mut uncovered_vite_hosts: Vec<String> = Vec::new();
+        if has_services {
+            if let Some(cfg) = lpm_config.as_deref() {
+                let (planned_envs, uncovered) = plan_services_vite_allowed_hosts(
+                    project_dir,
+                    &planner,
+                    cfg,
+                    host,
+                    mdns_local_hostname.as_deref(),
+                );
+                service_default_envs = planned_envs;
+                uncovered_vite_hosts = uncovered;
+            }
+        } else {
+            let (injected, uncovered) = plan_single_service_vite_allowed_hosts(
+                project_dir,
+                &planner,
+                single_dev_command.as_deref(),
+                host,
+                &local_domain_hostnames,
+                mdns_local_hostname.as_deref(),
+            );
+            if let Some(val) = injected {
+                script_default_env.push((VITE_ALLOWED_HOSTS_ENV.to_string(), val));
+            }
+            uncovered_vite_hosts = uncovered;
+        }
+        if !deps_flags.json_output && !quiet {
+            if let Some(hint) = vite_uncovered_hosts_hint(&uncovered_vite_hosts) {
+                dev_ui::warn(&hint);
+            }
+            if let Some(hint) = framework_origin_host_hint(
+                &framework,
+                network_info.as_ref(),
+                host,
+                &local_domain_hostnames,
+            ) {
+                dev_ui::warn(&hint);
+            }
+        }
+        project_port_planner = Some(planner);
+    }
+
+    let mut frontend_allowed_hosts: Vec<String> = Vec::new();
+    if let Some(h) = host {
+        push_unique_hostname(&mut frontend_allowed_hosts, h.to_string());
+    }
+    extend_unique_hostnames(&mut frontend_allowed_hosts, local_domain_hostnames.clone());
+    if let Some(mdns_host) = mdns_local_hostname {
+        push_unique_hostname(&mut frontend_allowed_hosts, mdns_host);
     }
 
     // ── Dashboard event channel ─────────────────────────────────────
@@ -2294,8 +2381,12 @@ pub async fn run(
             } else {
                 Vec::new()
             };
-            let hosts_file_lease =
-                prepare_local_hosts_file(project_dir, &local_domain_hostnames, yes)?;
+            let hosts_file_lease = prepare_local_hosts_file(
+                project_dir,
+                &local_domain_hostnames,
+                yes || hosts_consent_confirmed,
+                deps_flags.json_output,
+            )?;
             Ok::<_, LpmError>((
                 config,
                 primary_service,
@@ -2547,6 +2638,7 @@ pub async fn run(
                             https,
                             network,
                             requested_port,
+                            &frontend_allowed_hosts,
                             tls_material.as_ref(),
                         ))?;
                     let local_target = active_frontends.local_target.clone();
@@ -2882,6 +2974,7 @@ pub async fn run(
             https: false,
             filter: Vec::new(),
             extra_envs: extra_env.clone(),
+            service_default_envs,
             env_mode: env_mode.map(str::to_string),
             service_runtime_hints,
             event_tx: orchestrator_event_tx,
@@ -2940,7 +3033,7 @@ pub async fn run(
                 )
                 .map(|_| ());
                 drop(dashboard_terminal);
-                result.map_err(LpmError::Io)
+                result.map_err(map_dashboard_io_error)
             } else {
                 Ok(())
             };
@@ -3020,15 +3113,23 @@ pub async fn run(
     }
     let mut script_args = extra_args.to_vec();
     if let Some(requested_port) = child_requested_port {
-        script_args.extend(single_service_managed_port_args(
-            project_dir,
-            &dev_command,
-            requested_port,
-        )?);
+        let managed = if let Some(planner) = project_port_planner.as_ref() {
+            planner
+                .managed_port_args(&dev_command, requested_port)
+                .map_err(LpmError::Script)?
+        } else {
+            single_service_managed_port_args(project_dir, &dev_command, requested_port)?
+        };
+        script_args.extend(managed);
     }
     // Every early return above happens before the hosts file changes, so a
     // rejected port can't leave the session's entries behind.
-    let hosts_file_lease = prepare_local_hosts_file(project_dir, &local_domain_hostnames, yes)?;
+    let hosts_file_lease = prepare_local_hosts_file(
+        project_dir,
+        &local_domain_hostnames,
+        yes || hosts_consent_confirmed,
+        deps_flags.json_output,
+    )?;
 
     let endpoint_required = https
         || network
@@ -3066,6 +3167,7 @@ pub async fn run(
                 lpm_runner::script::DevScriptEndpointOptions {
                     requested_port: child_requested_port,
                     default_port: Some(child_port_hint),
+                    default_envs: script_default_env,
                     discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
                     stop_requested: script_stop_for_runner,
                     on_endpoint: Box::new(move |result| {
@@ -3134,6 +3236,7 @@ pub async fn run(
                 https,
                 network,
                 requested_port,
+                &frontend_allowed_hosts,
                 tls_material.as_ref(),
             )
             .await?;
@@ -3472,6 +3575,26 @@ fn startup_proxy_lines_from_config(
     lines
 }
 
+fn ensure_dashboard_tty(stdin_is_tty: bool, stdout_is_tty: bool) -> Result<(), LpmError> {
+    if stdin_is_tty && stdout_is_tty {
+        Ok(())
+    } else {
+        Err(LpmError::Dev(
+            lpm_dashboard::NON_TTY_DASHBOARD_ERROR.to_string(),
+        ))
+    }
+}
+
+fn map_dashboard_io_error(error: std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::NotConnected
+        && error.to_string() == lpm_dashboard::NON_TTY_DASHBOARD_ERROR
+    {
+        LpmError::Dev(lpm_dashboard::NON_TTY_DASHBOARD_ERROR.to_string())
+    } else {
+        LpmError::Io(error)
+    }
+}
+
 fn run_dashboard_orchestrator(
     terminal_tx: Option<std::sync::mpsc::SyncSender<lpm_dashboard::DashboardEvent>>,
     run: impl FnOnce() -> Result<(), LpmError>,
@@ -3587,9 +3710,33 @@ fn push_startup_proxy_line(lines: &mut Vec<StartupProxyLine>, host: &str, servic
     });
 }
 
+async fn preflight_running_local_proxy_contract(
+    config: &lpm_runner::lpm_json::LpmJsonConfig,
+) -> Result<(), LpmError> {
+    match lpm_proxy::status().await {
+        Ok(status) if status.running => {
+            validate_local_proxy_listener_contract(config, &status).map_err(|error| {
+                LpmError::Proxy(format!(
+                    "local proxy listener contract does not match lpm.json: {error}. Restart it with `{}` before using `host` in lpm.json.",
+                    local_proxy_https_start_command()
+                ))
+            })?;
+            status.https_port().ok_or_else(|| {
+                LpmError::Proxy("local proxy did not report a valid HTTPS endpoint".into())
+            })?;
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(err) => Err(LpmError::Proxy(format!(
+            "local proxy status check failed: {err}"
+        ))),
+    }
+}
+
 async fn ensure_local_proxy_running(
     project_dir: &Path,
     config: &lpm_runner::lpm_json::LpmJsonConfig,
+    json_output: bool,
 ) -> Result<u16, LpmError> {
     let status = match lpm_proxy::status().await {
         Ok(status) if status.running => status,
@@ -3608,7 +3755,7 @@ async fn ensure_local_proxy_running(
                             ))
                         }
                     })?;
-            if start.started {
+            if start.started && !json_output {
                 dev_ui::done("local proxy control daemon started in the background");
             }
             start.status
@@ -3684,10 +3831,26 @@ fn validate_local_proxy_listener_contract(
     Ok(())
 }
 
+fn preflight_hosts_file_consent(
+    project_dir: &Path,
+    hostnames: &[String],
+    yes: bool,
+    non_interactive: bool,
+) -> Result<bool, LpmError> {
+    let Some(plan) = lpm_runner::local_domains::plan_hosts_file_update(project_dir, hostnames)
+        .map_err(|err| LpmError::Hosts(format!("local hosts file planning failed: {err}")))?
+    else {
+        return Ok(false);
+    };
+    confirm_hosts_file_update(&plan, yes, non_interactive)?;
+    Ok(true)
+}
+
 fn prepare_local_hosts_file(
     project_dir: &Path,
     hostnames: &[String],
     yes: bool,
+    non_interactive: bool,
 ) -> Result<Option<lpm_runner::local_domains::ManagedHostsFile>, LpmError> {
     let Some(plan) = lpm_runner::local_domains::plan_hosts_file_update(project_dir, hostnames)
         .map_err(|err| LpmError::Hosts(format!("local hosts file planning failed: {err}")))?
@@ -3695,14 +3858,14 @@ fn prepare_local_hosts_file(
         return Ok(None);
     };
 
-    confirm_hosts_file_update(&plan, yes)?;
+    confirm_hosts_file_update(&plan, yes, non_interactive)?;
     let lease = crate::commands::hosts::apply_hosts_file_plan_with_permission(&plan).map_err(|error| {
         error.into_error(|reason| LpmError::Hosts(format!(
             "local hosts file update failed for {}: {reason}. Run `lpm dev` with permission to edit the hosts file (sudo on Unix, Administrator on Windows), or use `.localhost` hosts that do not need a hosts-file entry.",
             plan.path.display()
         )))
     })?;
-    if lease.changed() {
+    if lease.changed() && !non_interactive {
         dev_ui::done("hosts file updated for local domains");
     }
     Ok(Some(lease))
@@ -3711,15 +3874,17 @@ fn prepare_local_hosts_file(
 fn confirm_hosts_file_update(
     plan: &lpm_runner::local_domains::HostsFilePlan,
     yes: bool,
+    non_interactive: bool,
 ) -> Result<(), LpmError> {
     if yes {
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() {
+    if non_interactive || !std::io::stdin().is_terminal() {
         return Err(LpmError::ConfirmationRequired {
             command: "lpm dev",
             change: format!("add {} to the hosts file", plan.hosts.join(", ")),
             help: "Use `.localhost` hosts, which need no hosts file entry, or run it again with `--yes`. It asks only in an interactive terminal.",
+            agent_command: None,
         });
     }
 
@@ -3870,13 +4035,17 @@ async fn prepare_proxy_routes(
                         route.host
                     ))
                 })?;
-            let bridge = lpm_proxy::start_http_bridge_on_listener(listener, route.upstream.clone())
-                .map_err(|error| {
-                    LpmError::Dev(format!(
-                        "start local proxy bridge for `{}`: {error}",
-                        route.host
-                    ))
-                })?;
+            let bridge = lpm_proxy::start_http_bridge_on_listener_for_host(
+                listener,
+                route.upstream.clone(),
+                &route.host,
+            )
+            .map_err(|error| {
+                LpmError::Dev(format!(
+                    "start local proxy bridge for `{}`: {error}",
+                    route.host
+                ))
+            })?;
             let port = bridge.port();
             bridges.push(bridge);
             port
@@ -4553,7 +4722,9 @@ fn dev_deps_freshness(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) {
-        let global = crate::verify_deps_config::load_global_config_lenient();
+        let Ok(global) = lpm_cli_config::GlobalConfig::load_checked() else {
+            return (true, crate::commands::install::InstallOmitPolicy::default());
+        };
         let target =
             lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
                 .target;
@@ -4758,7 +4929,7 @@ fn auto_install_failure(error: LpmError) -> LpmError {
         LpmError::ProjectFile(message) => LpmError::ProjectFile(format!(
             "auto-install failed: {message}\n    Use --no-install to skip dependency installation."
         )),
-        cancelled @ LpmError::ExitCode(_) => cancelled,
+        cancelled @ (LpmError::ExitCode(_) | LpmError::Interrupted { .. }) => cancelled,
         error => {
             let (error, unreported) = error
                 .with_note("auto-install failed; use --no-install to skip dependency installation");
@@ -5083,6 +5254,556 @@ fn find_internal_dev_port_excluding(
         .ok_or_else(|| LpmError::Dev("no available internal dev-server port found".to_string()))
 }
 
+fn validate_dev_host_flag(host: Option<&str>, https: bool) -> Result<(), LpmError> {
+    let Some(host) = host else {
+        return Ok(());
+    };
+    if lpm_cert::validate_hostname(host).is_err() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: format!("`--host` value `{host}` is not a valid host name or IP address"),
+        });
+    }
+    if !https {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::MissingRequiredArgument,
+            message: "`--host` sets the HTTPS certificate hostname and requires `--https`. Use `--network` to listen on the LAN, or pass `-- --host ...` to forward `--host` to the dev script.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn is_loopback_or_localhost_origin(host: &str) -> bool {
+    let bare = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+const VITE_ALLOWED_HOSTS_ENV: &str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS";
+
+fn is_vite_family_framework(framework: &lpm_cert::framework::Framework) -> bool {
+    matches!(
+        framework,
+        lpm_cert::framework::Framework::Vite
+            | lpm_cert::framework::Framework::SvelteKit
+            | lpm_cert::framework::Framework::Remix
+            | lpm_cert::framework::Framework::Astro
+            | lpm_cert::framework::Framework::Nuxt
+    )
+}
+
+fn normalize_vite_allowed_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.parse::<IpAddr>().is_ok()
+        || is_loopback_or_localhost_origin(&trimmed)
+    {
+        return None;
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return None;
+        }
+        return Some(format!(".{suffix}"));
+    }
+    Some(trimmed)
+}
+
+fn vite_version_supports_comma_allowed_hosts(version: &str) -> bool {
+    let core = version.trim().split(['-', '+']).next().unwrap_or_default();
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch)) = (
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return false;
+    };
+    (major, minor, patch) >= (8, 1, 0)
+}
+
+fn installed_vite_supports_comma_allowed_hosts(
+    service_dir: &Path,
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> bool {
+    let mut candidates = vec![service_dir.join("node_modules/vite/package.json")];
+    if service_dir != project_dir {
+        candidates.push(project_dir.join("node_modules/vite/package.json"));
+    }
+    if let Some(ws_root) = workspace_root
+        && ws_root != project_dir
+        && ws_root != service_dir
+    {
+        candidates.push(ws_root.join("node_modules/vite/package.json"));
+    }
+    for path in candidates {
+        let Ok(contents) =
+            lpm_common::read_text_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&contents)
+            && let Some(version) = pkg.get("version").and_then(serde_json::Value::as_str)
+        {
+            return vite_version_supports_comma_allowed_hosts(version);
+        }
+    }
+    false
+}
+
+fn plan_vite_allowed_hosts(
+    raw_hosts: &[String],
+    supports_comma: bool,
+) -> (Option<String>, Vec<String>) {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in raw_hosts {
+        let Some(host) = normalize_vite_allowed_host(raw) else {
+            continue;
+        };
+        if !normalized.iter().any(|existing| existing == &host) {
+            normalized.push(host);
+        }
+    }
+    match normalized.len() {
+        0 => (None, Vec::new()),
+        1 => (Some(normalized.remove(0)), Vec::new()),
+        _ if supports_comma => (Some(normalized.join(",")), Vec::new()),
+        _ => {
+            let primary = normalized.remove(0);
+            (Some(primary), normalized)
+        }
+    }
+}
+
+fn command_or_manifest_is_vite_family(
+    planner: &lpm_cert::framework::CommandPortPlanner,
+    command: Option<&str>,
+    fallback_planners: &[&lpm_cert::framework::CommandPortPlanner],
+) -> bool {
+    if let Some(cmd) = command
+        && let Some(cmd_fw) = planner.command_framework(cmd)
+    {
+        return is_vite_family_framework(&cmd_fw);
+    }
+    if is_vite_family_framework(planner.framework()) {
+        return true;
+    }
+    if let Some(cmd) = command
+        && !planner.defines_command_script(cmd)
+    {
+        for fallback in fallback_planners {
+            if let Some(cmd_fw) = fallback.command_framework(cmd) {
+                return is_vite_family_framework(&cmd_fw);
+            }
+        }
+    }
+    false
+}
+
+fn plan_single_service_vite_allowed_hosts(
+    project_dir: &Path,
+    project_planner: &lpm_cert::framework::CommandPortPlanner,
+    dev_command: Option<&str>,
+    cli_host: Option<&str>,
+    local_domain_hostnames: &[String],
+    mdns_local_hostname: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .filter(|ws| ws != project_dir);
+    let ws_planner = workspace_root
+        .as_deref()
+        .map(lpm_cert::framework::CommandPortPlanner::load);
+    let fallbacks: Vec<&lpm_cert::framework::CommandPortPlanner> = ws_planner.iter().collect();
+    if !command_or_manifest_is_vite_family(project_planner, dev_command, &fallbacks) {
+        return (None, Vec::new());
+    }
+    let supports_comma = installed_vite_supports_comma_allowed_hosts(
+        project_dir,
+        project_dir,
+        workspace_root.as_deref(),
+    );
+    let mut raw_hosts = Vec::new();
+    if let Some(h) = cli_host {
+        raw_hosts.push(h.to_string());
+    }
+    raw_hosts.extend(local_domain_hostnames.iter().cloned());
+    if let Some(mdns) = mdns_local_hostname {
+        raw_hosts.push(mdns.to_string());
+    }
+    plan_vite_allowed_hosts(&raw_hosts, supports_comma)
+}
+
+type ServiceDefaultEnvMap = HashMap<String, Vec<(String, String)>>;
+
+fn plan_services_vite_allowed_hosts(
+    project_dir: &Path,
+    root_planner: &lpm_cert::framework::CommandPortPlanner,
+    config: &lpm_runner::lpm_json::LpmJsonConfig,
+    cli_host: Option<&str>,
+    mdns_local_hostname: Option<&str>,
+) -> (ServiceDefaultEnvMap, Vec<String>) {
+    let primary_service = lpm_runner::service_graph::primary_service_name(&config.services)
+        .ok()
+        .flatten();
+    let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .filter(|ws| ws != project_dir);
+    let ws_planner = workspace_root
+        .as_deref()
+        .map(lpm_cert::framework::CommandPortPlanner::load);
+
+    let mut service_names: Vec<&String> = config.services.keys().collect();
+    service_names.sort_unstable();
+
+    let mut planners_by_dir: HashMap<std::path::PathBuf, lpm_cert::framework::CommandPortPlanner> =
+        HashMap::new();
+    planners_by_dir.insert(project_dir.to_path_buf(), root_planner.clone());
+
+    let mut per_service_defaults: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut uncovered: Vec<String> = Vec::new();
+
+    for name in service_names {
+        let service = &config.services[name];
+        let service_dir = service
+            .cwd
+            .as_deref()
+            .and_then(|cwd| lpm_runner::orchestrator::safe_resolve_cwd(project_dir, cwd).ok())
+            .unwrap_or_else(|| project_dir.to_path_buf());
+        let service_planner = planners_by_dir
+            .entry(service_dir.clone())
+            .or_insert_with(|| lpm_cert::framework::CommandPortPlanner::load(&service_dir));
+        let mut fallbacks: Vec<&lpm_cert::framework::CommandPortPlanner> = Vec::new();
+        if service_dir != project_dir {
+            fallbacks.push(root_planner);
+        }
+        if let Some(ref ws) = ws_planner {
+            fallbacks.push(ws);
+        }
+        if !command_or_manifest_is_vite_family(service_planner, Some(&service.command), &fallbacks)
+        {
+            continue;
+        }
+        let mut raw_hosts = Vec::new();
+        let is_primary = primary_service == Some(name.as_str());
+        if is_primary {
+            if let Some(h) = cli_host {
+                raw_hosts.push(h.to_string());
+            }
+            if let Some(h) = config.proxy.as_ref().and_then(|p| p.host.as_deref()) {
+                raw_hosts.push(h.to_string());
+            }
+        }
+        if let Some(h) = service.host.as_deref() {
+            raw_hosts.push(h.to_string());
+        }
+        if is_primary && let Some(mdns) = mdns_local_hostname {
+            raw_hosts.push(mdns.to_string());
+        }
+        let supports_comma = installed_vite_supports_comma_allowed_hosts(
+            &service_dir,
+            project_dir,
+            workspace_root.as_deref(),
+        );
+        let (injected, extra_uncovered) = plan_vite_allowed_hosts(&raw_hosts, supports_comma);
+        if let Some(value) = injected {
+            per_service_defaults
+                .entry(name.clone())
+                .or_default()
+                .push((VITE_ALLOWED_HOSTS_ENV.to_string(), value));
+        }
+        for host in extra_uncovered {
+            if !uncovered.iter().any(|existing| existing == &host) {
+                uncovered.push(host);
+            }
+        }
+    }
+
+    (per_service_defaults, uncovered)
+}
+
+fn vite_uncovered_hosts_hint(uncovered: &[String]) -> Option<String> {
+    if uncovered.is_empty() {
+        return None;
+    }
+    let quoted = uncovered
+        .iter()
+        .map(|origin| format!("\"{origin}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Vite < 8.1.0 only accepts one host via `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`; add [{quoted}] to `server.allowedHosts` in vite.config.* if requests to those hosts return 403."
+    ))
+}
+
+fn custom_non_localhost_non_ip_hosts(
+    host: Option<&str>,
+    local_domain_hostnames: &[String],
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut push_custom = |raw: &str| {
+        let trimmed = raw.trim().trim_end_matches('.');
+        if trimmed.is_empty()
+            || trimmed.parse::<IpAddr>().is_ok()
+            || is_loopback_or_localhost_origin(trimmed)
+        {
+            return;
+        }
+        if !hosts
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            hosts.push(trimmed.to_string());
+        }
+    };
+    if let Some(h) = host {
+        push_custom(h);
+    }
+    for h in local_domain_hostnames {
+        push_custom(h);
+    }
+    hosts
+}
+
+fn collect_network_cert_san_candidates(
+    info: &lpm_network::NetworkInfo,
+    https: bool,
+    mdns_local_hostname: Option<String>,
+) -> Vec<String> {
+    let mut network_names: Vec<String> = info
+        .addresses
+        .iter()
+        .filter(|addr| !addr.is_ipv6)
+        .map(|addr| addr.ip.clone())
+        .collect();
+    if https && let Some(mdns_host) = mdns_local_hostname {
+        push_unique_hostname(&mut network_names, mdns_host);
+    }
+    network_names
+}
+
+fn machine_mdns_local_hostname() -> Option<String> {
+    #[cfg(unix)]
+    let raw = {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a writable stack buffer of length `buf.len()`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) } != 0 {
+            return None;
+        }
+        buf[buf.len() - 1] = 0;
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..len]).ok()?.trim().to_string()
+    };
+    #[cfg(windows)]
+    let raw = std::env::var("COMPUTERNAME").ok()?.trim().to_string();
+    #[cfg(not(any(unix, windows)))]
+    let raw = String::new();
+
+    let base = raw.trim_end_matches('.');
+    if base.is_empty() {
+        return None;
+    }
+    let lowered = base.to_ascii_lowercase();
+    let local_name = if lowered.ends_with(".local") {
+        lowered
+    } else if !lowered.contains('.') {
+        format!("{lowered}.local")
+    } else {
+        format!("{}.local", lowered.split('.').next().unwrap_or(&lowered))
+    };
+    lpm_cert::validate_hostname(&local_name)
+        .ok()
+        .map(|()| local_name)
+}
+
+fn framework_origin_host_hint(
+    framework: &lpm_cert::framework::Framework,
+    network_info: Option<&lpm_network::NetworkInfo>,
+    host: Option<&str>,
+    local_domain_hostnames: &[String],
+) -> Option<String> {
+    match framework {
+        lpm_cert::framework::Framework::NextJs => {
+            nextjs_allowed_dev_origins_hint(network_info, host, local_domain_hostnames)
+        }
+        lpm_cert::framework::Framework::CreateReactApp => {
+            let custom = custom_non_localhost_non_ip_hosts(host, local_domain_hostnames);
+            if custom.is_empty() {
+                return None;
+            }
+            let quoted = custom
+                .iter()
+                .map(|origin| format!("\"{origin}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "webpack-dev-server may reject custom hostnames; if requests return 403, add [{quoted}] to `allowedHosts` (or use a `*.localhost` host)."
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn nextjs_allowed_dev_origins_hint(
+    network_info: Option<&lpm_network::NetworkInfo>,
+    host: Option<&str>,
+    local_domain_hostnames: &[String],
+) -> Option<String> {
+    let mut origins = Vec::new();
+    let mut push_unique = |origin: &str| {
+        if !is_loopback_or_localhost_origin(origin)
+            && !origins
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(origin))
+        {
+            origins.push(origin.to_string());
+        }
+    };
+    if let Some(info) = network_info
+        && let Some(primary) = info.primary.as_ref()
+    {
+        push_unique(&primary.ip);
+    }
+    if let Some(h) = host {
+        push_unique(h);
+    }
+    for h in local_domain_hostnames {
+        push_unique(h);
+    }
+    if origins.is_empty() {
+        return None;
+    }
+    let quoted = origins
+        .iter()
+        .map(|origin| format!("\"{origin}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Next.js blocks HMR and interactive pages from non-localhost origins by default; add [{quoted}] to `allowedDevOrigins` in next.config.* (or use a `*.localhost` host)."
+    ))
+}
+
+fn ipv6_bind_fallback_allowed(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        return false;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+    ) || lpm_runner::ports::address_family_missing(error)
+        || error
+            .raw_os_error()
+            .is_some_and(|code| matches!(code, 10043 | 10046 | 10047 | 10049))
+}
+
+async fn bind_https_frontend_listeners(
+    public_port: u16,
+    network: bool,
+) -> Result<(u16, Vec<tokio::net::TcpListener>), LpmError> {
+    let v4_addr = if network {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let v6_loopback = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    bind_https_frontend_listeners_with(
+        public_port,
+        v4_addr,
+        |addr, port| async move {
+            let listener = tokio::net::TcpListener::bind((addr, port)).await?;
+            let bound = listener.local_addr()?.port();
+            Ok((bound, listener))
+        },
+        |port| async move { tokio::net::TcpListener::bind((v6_loopback, port)).await },
+    )
+    .await
+}
+
+async fn bind_https_frontend_listeners_with<L, F4, Fut4, F6, Fut6>(
+    public_port: u16,
+    v4_addr: IpAddr,
+    mut bind_v4: F4,
+    mut bind_v6: F6,
+) -> Result<(u16, Vec<L>), LpmError>
+where
+    F4: FnMut(IpAddr, u16) -> Fut4,
+    Fut4: std::future::Future<Output = std::io::Result<(u16, L)>>,
+    F6: FnMut(u16) -> Fut6,
+    Fut6: std::future::Future<Output = std::io::Result<L>>,
+{
+    if public_port != 0 {
+        let (bound_port, v4_listener) =
+            bind_v4(v4_addr, public_port).await.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    LpmError::Dev(format!(
+                        "bind LPM HTTPS frontend on {v4_addr}:{public_port}: port {public_port} is already in use"
+                    ))
+                } else {
+                    LpmError::Dev(format!(
+                        "bind LPM HTTPS frontend on {v4_addr}:{public_port}: {error}"
+                    ))
+                }
+            })?;
+        match bind_v6(bound_port).await {
+            Ok(v6_listener) => return Ok((bound_port, vec![v4_listener, v6_listener])),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(LpmError::Dev(format!(
+                    "bind LPM HTTPS frontend on [::1]:{bound_port}: port {bound_port} is already in use (another process is listening on IPv6 loopback)"
+                )));
+            }
+            Err(error) if ipv6_bind_fallback_allowed(&error) => {
+                tracing::debug!(
+                    %error,
+                    port = bound_port,
+                    "IPv6 loopback unavailable for HTTPS frontend; falling back to IPv4"
+                );
+                return Ok((bound_port, vec![v4_listener]));
+            }
+            Err(error) => {
+                return Err(LpmError::Dev(format!(
+                    "bind LPM HTTPS frontend on [::1]:{bound_port}: {error}"
+                )));
+            }
+        }
+    }
+
+    for _ in 0..8 {
+        let (chosen_port, v4_listener) = bind_v4(v4_addr, 0).await.map_err(|error| {
+            LpmError::Dev(format!("bind LPM HTTPS frontend on {v4_addr}:0: {error}"))
+        })?;
+        match bind_v6(chosen_port).await {
+            Ok(v6_listener) => return Ok((chosen_port, vec![v4_listener, v6_listener])),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                continue;
+            }
+            Err(error) if ipv6_bind_fallback_allowed(&error) => {
+                tracing::debug!(
+                    %error,
+                    port = chosen_port,
+                    "IPv6 loopback unavailable for HTTPS frontend; falling back to IPv4"
+                );
+                return Ok((chosen_port, vec![v4_listener]));
+            }
+            Err(error) => {
+                return Err(LpmError::Dev(format!(
+                    "bind LPM HTTPS frontend on [::1]:{chosen_port}: {error}"
+                )));
+            }
+        }
+    }
+    Err(LpmError::Dev(
+        "bind LPM HTTPS frontend: could not find a free port available on both 127.0.0.1 and [::1]"
+            .to_string(),
+    ))
+}
+
+#[expect(clippy::too_many_arguments)]
 async fn start_single_service_frontends(
     _project_dir: &Path,
     child_target: LocalTarget,
@@ -5090,6 +5811,7 @@ async fn start_single_service_frontends(
     https: bool,
     network: bool,
     requested_port: Option<u16>,
+    allowed_hosts: &[String],
     tls_material: Option<&DevTlsMaterial>,
 ) -> Result<DevFrontends, LpmError> {
     if child_target.scheme == LocalScheme::Https {
@@ -5121,6 +5843,8 @@ async fn start_single_service_frontends(
         });
     }
 
+    let allowed_hosts = allowed_hosts.to_vec();
+
     if https {
         let tls_material = tls_material.ok_or_else(|| {
             LpmError::Internal(
@@ -5128,42 +5852,39 @@ async fn start_single_service_frontends(
             )
         })?;
         let public_port = requested_port.unwrap_or(0);
-        let bind_address = if network {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        };
-        let listener = tokio::net::TcpListener::bind((bind_address, public_port))
-            .await
-            .map_err(|error| {
-                LpmError::Dev(format!(
-                    "bind LPM HTTPS frontend on {bind_address}:{public_port}: {error}"
-                ))
-            })?;
+        let (bound_port, listeners) = bind_https_frontend_listeners(public_port, network).await?;
         let upstream = lpm_proxy::FrontendUpstream::new(child_target.clone())
-            .map_err(|error| LpmError::Dev(format!("prepare LPM HTTPS frontend: {error}")))?;
-        let handle = lpm_proxy::start_tls_frontend_on_listener_with_pem_and_upstream(
-            listener,
-            &tls_material.cert_pem,
-            &tls_material.key_pem,
-            upstream.clone(),
-        )
-        .await
-        .map_err(|error| LpmError::Dev(format!("start LPM HTTPS frontend: {error}")))?;
+            .map_err(|error| LpmError::Dev(format!("prepare LPM HTTPS frontend: {error}")))?
+            .with_allowed_hosts(allowed_hosts);
+        let mut handles = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            let handle = lpm_proxy::start_tls_frontend_on_listener_with_pem_and_upstream(
+                listener,
+                &tls_material.cert_pem,
+                &tls_material.key_pem,
+                upstream.clone(),
+            )
+            .await
+            .map_err(|error| LpmError::Dev(format!("start LPM HTTPS frontend: {error}")))?;
+            handles.push(handle);
+        }
         return Ok(DevFrontends {
             child_target: child_target.clone(),
-            local_target: LocalTarget::loopback(LocalScheme::Https, handle.port())
+            local_target: LocalTarget::loopback(LocalScheme::Https, bound_port)
                 .with_base_path(child_target.base_path.clone()),
-            network_port: network.then_some(handle.port()),
+            network_port: network.then_some(bound_port),
             lan_served: network,
             browser_frontend: true,
             upstream: Some(upstream),
-            handles: vec![handle],
+            handles,
         });
     }
 
     let upstream = network
-        .then(|| lpm_proxy::FrontendUpstream::new(child_target.clone()))
+        .then(|| {
+            lpm_proxy::FrontendUpstream::new(child_target.clone())
+                .map(|u| u.with_allowed_hosts(allowed_hosts))
+        })
         .transpose()
         .map_err(|error| LpmError::Network(format!("prepare LPM network frontend: {error}")))?;
     let (handles, lan_served) = match upstream.as_ref() {
@@ -5222,7 +5943,23 @@ async fn start_lan_frontends(
                     ip,
                     child_target.port,
                     child_owner_pid,
-                );
+                ) || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        ip.is_ipv4()
+                            && error.kind() == std::io::ErrorKind::AddrInUse
+                            && child_owner_pid.is_some_and(|pid| {
+                                lpm_runner::ports::linux_dual_stack_ipv6_wildcard_owned_by_pid(
+                                    child_target.port,
+                                    pid,
+                                )
+                            })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
                 let reachable = tokio::time::timeout(
                     std::time::Duration::from_millis(300),
                     tokio::net::TcpStream::connect((ip, child_target.port)),
@@ -6250,6 +6987,10 @@ mod tests {
     fn a_failed_auto_install_keeps_the_install_error_code_and_names_the_step() {
         let failed = auto_install_failure(LpmError::Network("registry unreachable".to_string()));
         let cancelled = auto_install_failure(LpmError::ExitCode(130));
+        let interrupted = auto_install_failure(LpmError::Interrupted {
+            message: "Install interrupted".to_string(),
+            exit_code: 143,
+        });
 
         assert_eq!(failed.error_code(), "network", "{failed:?}");
         assert_eq!(
@@ -6260,6 +7001,16 @@ mod tests {
         assert!(
             matches!(cancelled, LpmError::ExitCode(130)),
             "{cancelled:?}"
+        );
+        assert!(
+            matches!(
+                interrupted,
+                LpmError::Interrupted {
+                    ref message,
+                    exit_code: 143
+                } if message == "Install interrupted"
+            ),
+            "{interrupted:?}"
         );
     }
 
@@ -6791,6 +7542,7 @@ mod tests {
             true,
             false,
             Some(4000),
+            &[],
             None,
         )
         .await;
@@ -6808,9 +7560,17 @@ mod tests {
         let project = TempDir::new().unwrap();
         let child = LocalTarget::loopback(LocalScheme::Https, 5173);
 
-        let result =
-            start_single_service_frontends(project.path(), child, None, true, false, None, None)
-                .await;
+        let result = start_single_service_frontends(
+            project.path(),
+            child,
+            None,
+            true,
+            false,
+            None,
+            &[],
+            None,
+        )
+        .await;
         let Err(error) = result else {
             panic!("LPM TLS termination requires a plain HTTP child");
         };
@@ -6825,9 +7585,17 @@ mod tests {
         let project = TempDir::new().unwrap();
         let child = LocalTarget::loopback(LocalScheme::Https, 5173);
 
-        let result =
-            start_single_service_frontends(project.path(), child, None, false, true, None, None)
-                .await;
+        let result = start_single_service_frontends(
+            project.path(),
+            child,
+            None,
+            false,
+            true,
+            None,
+            &[],
+            None,
+        )
+        .await;
         let Err(error) = result else {
             panic!("an HTTPS loopback child cannot be advertised on the LAN without forwarding");
         };
@@ -6852,6 +7620,456 @@ mod tests {
         assert_eq!(error.error_code(), "dev");
         assert!(error.to_string().contains("requires a plain HTTP child"));
         assert!(error.to_string().contains("https://127.0.0.1:5173/"));
+    }
+
+    #[tokio::test]
+    async fn https_frontend_fails_when_requested_port_is_already_bound_on_ipv6_loopback() {
+        let Ok(ipv6_occupant) =
+            tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await
+        else {
+            return;
+        };
+        let occupied_port = ipv6_occupant.local_addr().unwrap().port();
+
+        let (ca_cert, ca_key) = lpm_cert::ca::generate_ca().unwrap();
+        let (cert_pem, key_pem) =
+            lpm_cert::cert::generate_project_cert(&ca_cert, &ca_key, &[]).unwrap();
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "LPM_HOME",
+            std::ffi::OsString::from(home.path().as_os_str()),
+        )]);
+        let setup = lpm_cert::ensure_https_with_consent(
+            project.path(),
+            &[],
+            lpm_cert::TrustStoreConsent::Decline,
+        )
+        .unwrap();
+        let tls_material = DevTlsMaterial {
+            cert_pem: cert_pem.into_bytes().into(),
+            key_pem: key_pem.into_bytes().into(),
+            _runtime_lease: setup.runtime_lease,
+        };
+        let child = LocalTarget::loopback(LocalScheme::Http, 5173);
+
+        let result = start_single_service_frontends(
+            project.path(),
+            child,
+            None,
+            true,
+            false,
+            Some(occupied_port),
+            &[],
+            Some(&tls_material),
+        )
+        .await;
+        drop(ipv6_occupant);
+
+        let Err(error) = result else {
+            panic!(
+                "HTTPS frontend must fail when requested port {occupied_port} is already taken on [::1]"
+            );
+        };
+        let msg = error.to_string();
+        assert!(
+            msg.contains("bind LPM HTTPS frontend")
+                && msg.contains(&occupied_port.to_string())
+                && msg.contains("in use"),
+            "expected port-in-use error naming {occupied_port}, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn vite_allowed_hosts_normalizes_casing_wildcards_versions_and_per_service_scope() {
+        assert_eq!(
+            normalize_vite_allowed_host("Shop.TEST."),
+            Some("shop.test".to_string())
+        );
+        assert_eq!(
+            normalize_vite_allowed_host("*.App.Test"),
+            Some(".app.test".to_string())
+        );
+        assert_eq!(normalize_vite_allowed_host("app.localhost"), None);
+        assert_eq!(normalize_vite_allowed_host("127.0.0.1"), None);
+
+        assert!(!vite_version_supports_comma_allowed_hosts("6.3.1"));
+        assert!(!vite_version_supports_comma_allowed_hosts("7.0.0"));
+        assert!(!vite_version_supports_comma_allowed_hosts("8.0.16"));
+        assert!(vite_version_supports_comma_allowed_hosts("8.1.0"));
+        assert!(vite_version_supports_comma_allowed_hosts("8.1.6"));
+        assert!(vite_version_supports_comma_allowed_hosts("8.1.7"));
+        assert!(vite_version_supports_comma_allowed_hosts("8.2.0-beta.1"));
+
+        // Vite < 8.1.0 injects only the primary host and reports extras for a hint.
+        let (injected, uncovered) = plan_vite_allowed_hosts(
+            &[
+                "Shop.TEST".to_string(),
+                "app.localhost".to_string(),
+                "*.Api.Test".to_string(),
+                "shop.test".to_string(),
+            ],
+            false,
+        );
+        assert_eq!(injected.as_deref(), Some("shop.test"));
+        assert_eq!(uncovered, vec![".api.test".to_string()]);
+        let hint = vite_uncovered_hosts_hint(&uncovered).expect("uncovered hint");
+        assert!(
+            hint.contains("8.1.0") && hint.contains("\".api.test\""),
+            "{hint}"
+        );
+
+        // Vite >= 8.1.0 supports comma-joined hosts with no uncovered extras.
+        let (injected_v8, uncovered_v8) =
+            plan_vite_allowed_hosts(&["Shop.TEST".to_string(), "*.Api.Test".to_string()], true);
+        assert_eq!(injected_v8.as_deref(), Some("shop.test,.api.test"));
+        assert!(uncovered_v8.is_empty());
+
+        // Single-service --network with no explicit --host injects the mDNS .local host.
+        let single_dir = TempDir::new().unwrap();
+        std::fs::write(
+            single_dir.path().join("package.json"),
+            r#"{"devDependencies":{"vite":"^7.0.0"},"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let single_planner = lpm_cert::framework::CommandPortPlanner::load(single_dir.path());
+        let (mdns_only, mdns_uncovered) = plan_single_service_vite_allowed_hosts(
+            single_dir.path(),
+            &single_planner,
+            Some("vite"),
+            None,
+            &[],
+            Some("workstation.local"),
+        );
+        assert_eq!(mdns_only.as_deref(), Some("workstation.local"));
+        assert!(mdns_uncovered.is_empty());
+
+        // Explicit --host takes precedence over .local on Vite < 8.1.0, and .local appears in hint.
+        let (explicit_first, extra_mdns) = plan_single_service_vite_allowed_hosts(
+            single_dir.path(),
+            &single_planner,
+            Some("vite"),
+            Some("shop.test"),
+            &[],
+            Some("workstation.local"),
+        );
+        assert_eq!(explicit_first.as_deref(), Some("shop.test"));
+        assert_eq!(extra_mdns, vec!["workstation.local".to_string()]);
+
+        // Multi-service projects scope each Vite service to its own host only,
+        // and detect workspace-root-installed Vite services running from a subdirectory cwd.
+        let dir = TempDir::new().unwrap();
+        let web_dir = dir.path().join("web");
+        let admin_dir = dir.path().join("admin");
+        let api_dir = dir.path().join("api");
+        let root_vite_pkg = dir.path().join("node_modules/vite");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::create_dir_all(&root_vite_pkg).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"mono","workspaces":["web","admin","api"],"scripts":{"dev":"vite"},"devDependencies":{"vite":"^8.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root_vite_pkg.join("package.json"),
+            r#"{"name":"vite","version":"8.1.0"}"#,
+        )
+        .unwrap();
+        // `web` has no `vite` dependency of its own — it inherits Vite from the workspace root.
+        std::fs::write(
+            web_dir.join("package.json"),
+            r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            admin_dir.join("package.json"),
+            r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
+        )
+        .unwrap();
+        // `api` defines its own non-Vite `dev` script, so root `"dev": "vite"` must not leak into it.
+        std::fs::write(
+            api_dir.join("package.json"),
+            r#"{"dependencies":{"express":"^4.0.0"},"scripts":{"dev":"node server.js"}}"#,
+        )
+        .unwrap();
+
+        let mut services = HashMap::new();
+        services.insert(
+            "web".to_string(),
+            lpm_runner::lpm_json::ServiceConfig {
+                command: "npm run dev".to_string(),
+                cwd: Some("web".to_string()),
+                host: Some("Web.TEST".to_string()),
+                primary: true,
+                ..Default::default()
+            },
+        );
+        services.insert(
+            "admin".to_string(),
+            lpm_runner::lpm_json::ServiceConfig {
+                command: "vite".to_string(),
+                cwd: Some("admin".to_string()),
+                host: Some("*.Admin.TEST".to_string()),
+                ..Default::default()
+            },
+        );
+        services.insert(
+            "api".to_string(),
+            lpm_runner::lpm_json::ServiceConfig {
+                command: "npm run dev".to_string(),
+                cwd: Some("api".to_string()),
+                host: Some("api.test".to_string()),
+                ..Default::default()
+            },
+        );
+        let cfg = lpm_runner::lpm_json::LpmJsonConfig {
+            services,
+            ..Default::default()
+        };
+        let root_planner = lpm_cert::framework::CommandPortPlanner::load(dir.path());
+        let (per_service, svc_uncovered) = plan_services_vite_allowed_hosts(
+            dir.path(),
+            &root_planner,
+            &cfg,
+            None,
+            Some("workstation.local"),
+        );
+        assert!(svc_uncovered.is_empty());
+        assert_eq!(
+            per_service.get("web"),
+            Some(&vec![(
+                VITE_ALLOWED_HOSTS_ENV.to_string(),
+                "web.test,workstation.local".to_string()
+            )]),
+            "workspace-root Vite 8.1.0 service in subdir cwd must receive its own host plus primary mDNS host"
+        );
+        assert_eq!(
+            per_service.get("admin"),
+            Some(&vec![(
+                VITE_ALLOWED_HOSTS_ENV.to_string(),
+                ".admin.test".to_string()
+            )])
+        );
+        assert!(
+            !per_service.contains_key("api"),
+            "non-Vite sibling service must not be misdetected as Vite via workspace root"
+        );
+
+        // HTTPS + --network cert SAN planning includes the .local mDNS hostname alongside LAN IPs.
+        let net_info = lpm_network::NetworkInfo {
+            addresses: vec![lpm_network::NetworkAddress {
+                ip: "192.168.1.42".to_string(),
+                interface_name: "en0".to_string(),
+                interface_type: lpm_network::InterfaceType::WiFi,
+                is_preferred: true,
+                is_ipv6: false,
+            }],
+            primary: None,
+            qr_code: String::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            collect_network_cert_san_candidates(
+                &net_info,
+                true,
+                Some("workstation.local".to_string())
+            ),
+            vec!["192.168.1.42".to_string(), "workstation.local".to_string()]
+        );
+
+        // Unknown and Vite frameworks do not emit generic allowedHosts warnings.
+        assert!(
+            framework_origin_host_hint(
+                &lpm_cert::framework::Framework::Unknown,
+                None,
+                Some("shop.test"),
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            framework_origin_host_hint(
+                &lpm_cert::framework::Framework::Vite,
+                None,
+                Some("shop.test"),
+                &[]
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn https_frontend_propagates_unexpected_ipv6_bind_error_in_explicit_and_auto_port_modes()
+    {
+        let explicit_err = bind_https_frontend_listeners_with(
+            8443,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            |_addr, port| async move { Ok((port, port)) },
+            |_port| async move { Err(std::io::Error::other("too many open files")) },
+        )
+        .await
+        .expect_err("unexpected IPv6 bind error must fail in explicit-port mode");
+        assert!(
+            explicit_err.to_string().contains("too many open files"),
+            "{explicit_err}"
+        );
+
+        let auto_err = bind_https_frontend_listeners_with(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            |_addr, _port| async move { Ok((41_000u16, 41_000u16)) },
+            |_port| async move { Err(std::io::Error::other("too many open files")) },
+        )
+        .await
+        .expect_err("unexpected IPv6 bind error must fail in auto-port mode");
+        assert!(
+            auto_err.to_string().contains("too many open files"),
+            "{auto_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn https_frontend_auto_port_fails_when_ipv6_retries_exhaust_with_addr_in_use() {
+        let mut next_port = 40_000u16;
+        let err = bind_https_frontend_listeners_with(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            |_addr, _port| {
+                let p = next_port;
+                next_port += 1;
+                async move { Ok((p, p)) }
+            },
+            |_port| async move { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) },
+        )
+        .await
+        .expect_err("exhausted IPv6 AddrInUse retries must fail rather than returning a contested IPv4-only listener");
+        assert!(
+            err.to_string().contains("bind LPM HTTPS frontend"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ipv6_bind_fallback_allows_unavailable_family_and_permission_denied_but_not_addr_in_use() {
+        assert!(!ipv6_bind_fallback_allowed(&std::io::Error::from(
+            std::io::ErrorKind::AddrInUse
+        )));
+        assert!(ipv6_bind_fallback_allowed(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        assert!(ipv6_bind_fallback_allowed(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        for winsock_code in [10043, 10046, 10047, 10049] {
+            assert!(
+                ipv6_bind_fallback_allowed(&std::io::Error::from_raw_os_error(winsock_code)),
+                "Winsock code {winsock_code} must allow IPv4 fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_host_flag_requires_https_and_rejects_invalid_hostnames() {
+        assert!(validate_dev_host_flag(None, false).is_ok());
+        assert!(validate_dev_host_flag(Some("shop.test"), true).is_ok());
+        assert!(validate_dev_host_flag(Some("app.localhost"), true).is_ok());
+
+        for bad in ["", "bad host", "http://x"] {
+            let err = validate_dev_host_flag(Some(bad), true).unwrap_err();
+            assert!(
+                err.to_string().contains("not a valid host name"),
+                "expected invalid host error for `{bad}`, got: {err}"
+            );
+        }
+
+        let err = validate_dev_host_flag(Some("shop.test"), false).unwrap_err();
+        assert!(
+            err.to_string().contains("requires `--https`"),
+            "expected --https requirement error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nextjs_allowed_dev_origins_hint_names_lan_and_custom_hosts_but_skips_localhost() {
+        assert!(
+            nextjs_allowed_dev_origins_hint(None, Some("app.localhost"), &[]).is_none(),
+            "*.localhost needs no allowedDevOrigins config"
+        );
+        let hint =
+            nextjs_allowed_dev_origins_hint(None, Some("shop.test"), &["api.test".to_string()])
+                .expect("custom hosts should produce allowedDevOrigins hint");
+        assert!(hint.contains("allowedDevOrigins"), "{hint}");
+        assert!(hint.contains("\"shop.test\""), "{hint}");
+        assert!(hint.contains("\"api.test\""), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn dev_with_untrusted_ca_and_proxy_host_does_not_start_proxy_daemon_before_consent() {
+        let home = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0","scripts":{"dev":"node -e \"\""}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"proxy":{"host":"app.localhost","port":42977,"httpRedirect":false}}"#,
+        )
+        .unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+        ]);
+        let client = lpm_registry::RegistryClient::new();
+
+        let err = run(
+            &client,
+            project.path(),
+            Vec::new(),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            true,
+            DevDepsCheckFlags {
+                no_install: true,
+                no_verify_deps: true,
+                no_env_check: true,
+                json_output: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            false,
+            true,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("non-TTY untrusted CA without --yes must fail before starting proxy");
+
+        assert_eq!(
+            err.error_code(),
+            "confirmation_required",
+            "unexpected error: {err}"
+        );
+        let status = lpm_proxy::status().await.unwrap();
+        assert!(
+            !status.running,
+            "proxy daemon must not be left running when dev fails before starting"
+        );
     }
 
     #[test]
@@ -8076,6 +9294,14 @@ mod tests {
     #[test]
     fn needs_install_no_package_json() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         assert!(!needs_install(dir.path()).0);
     }
@@ -8083,6 +9309,14 @@ mod tests {
     #[test]
     fn needs_install_no_hash_file() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("package.json"), r#"{"name":"test"}"#).unwrap();
         assert!(needs_install(dir.path()).0);
@@ -8091,6 +9325,14 @@ mod tests {
     #[test]
     fn needs_install_hash_matches_but_no_node_modules() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8106,6 +9348,14 @@ mod tests {
     #[test]
     fn needs_install_hash_matches_with_node_modules() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8117,7 +9367,7 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nh:fallback\nvs:.:none\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\ny:1\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES,
@@ -8131,6 +9381,14 @@ mod tests {
     #[test]
     fn needs_install_hash_mismatch() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join("package.json"),
@@ -8149,6 +9407,14 @@ mod tests {
     #[test]
     fn needs_install_missing_lockfile() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         // the unified predicate now requires lockfile existence
         // (stronger semantics from install.rs). A missing lockfile means
         // deps aren't properly installed, so needs_install returns true.
@@ -8167,6 +9433,14 @@ mod tests {
     #[test]
     fn needs_install_lockfile_changed() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8281,11 +9555,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 18 } else { 17 };
+        let expected_lines = if cfg!(any(unix, windows)) { 23 } else { 22 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + y: + h: + im: + vs: + u: + d: + om: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -8296,26 +9570,42 @@ mod tests {
             ],
             "the record ends with the store generation and automatic install's deny script policy"
         );
+        assert_eq!(lines[12], "y:1", "line 13 must record layout epoch");
         assert!(
-            lines[12].starts_with("h:"),
-            "line 13 must record hoist mode, got {:?}",
-            lines[12]
-        );
-        assert!(
-            lines[13].starts_with("vs:"),
-            "line 14 must record virtual store identity, got {:?}",
+            lines[13].starts_with("h:"),
+            "line 14 must record hoist mode, got {:?}",
             lines[13]
         );
         assert!(
-            lines[14].starts_with("u:"),
-            "line 15 must record unshared packages, got {:?}",
+            lines[14].starts_with("im:"),
+            "line 15 must record install mode, got {:?}",
             lines[14]
+        );
+        assert!(
+            lines[15].starts_with("vs:"),
+            "line 16 must record virtual store identity, got {:?}",
+            lines[15]
+        );
+        assert!(
+            lines[16].starts_with("u:"),
+            "line 17 must record unshared packages, got {:?}",
+            lines[16]
+        );
+        assert!(
+            lines[17].starts_with("d:"),
+            "line 18 must record directory stamps, got {:?}",
+            lines[17]
+        );
+        assert!(
+            lines[18].starts_with("om:"),
+            "line 19 must record ownership manifest stamp, got {:?}",
+            lines[18]
         );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[15].starts_with("t:"),
-                "line 16 must record verified descriptor stamps, got {:?}",
-                lines[15]
+                lines[19].starts_with("t:"),
+                "line 20 must record verified descriptor stamps, got {:?}",
+                lines[19]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");
@@ -8595,5 +9885,17 @@ mod tests {
             }
             _ => panic!("expected WebhookCaptured"),
         }
+    }
+
+    #[test]
+    fn dashboard_tty_preflight_requires_both_stdin_and_stdout_terminals() {
+        for (stdin_tty, stdout_tty) in [(false, false), (false, true), (true, false)] {
+            let err = ensure_dashboard_tty(stdin_tty, stdout_tty).unwrap_err();
+            assert!(
+                matches!(err, LpmError::Dev(ref msg) if msg == lpm_dashboard::NON_TTY_DASHBOARD_ERROR),
+                "unexpected error for ({stdin_tty}, {stdout_tty}): {err:?}"
+            );
+        }
+        assert!(ensure_dashboard_tty(true, true).is_ok());
     }
 }

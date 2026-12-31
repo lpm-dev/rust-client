@@ -86,6 +86,7 @@ impl MemberClosureOptions<'_> {
             resolution_mode_override: self.resolution_mode_override,
             before_cutoff_nanos: self.before_cutoff_nanos,
             respect_focus: false,
+            suppress_phantom_warning: false,
         }
     }
 }
@@ -296,6 +297,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             global_auto_install_peers: lpm_cli_config::GlobalConfig::load_checked()
                 .ok()
                 .and_then(|config| config.get_bool("auto-install-peers")),
+            omit_policy: self.omit_policy,
             root_providers: std::cell::OnceCell::new(),
         };
         if !union.has_workspace_projections() {
@@ -401,6 +403,13 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     .lpm
                     .as_ref()
                     .and_then(|lpm| lpm.auto_install_peers)
+                    .or_else(|| {
+                        self.workspace
+                            .root_package
+                            .lpm
+                            .as_ref()
+                            .and_then(|lpm| lpm.auto_install_peers)
+                    })
                     .or(context.global_auto_install_peers)
                     .unwrap_or(true);
                 peers_hold = recorded.auto_install_peers == Some(auto_install_peers)
@@ -410,7 +419,9 @@ impl<'w> WorkspaceLinkGraph<'w> {
                         .workspace_root_peer_providers_fingerprint
                         .as_deref()
                         .is_none_or(|recorded| {
-                            context.root_providers(&self.workspace.root, self.omit_policy)
+                            context
+                                .root_providers(&self.workspace.root, recorded)
+                                .as_deref()
                                 == Some(recorded)
                         });
                 recorded.catalogs.len() != current.catalogs.len()
@@ -518,7 +529,7 @@ impl<'w> WorkspaceLinkGraph<'w> {
             if let Some(folder) = local_folder(row)
                 && let Some(project) = self.project_of(&canonicalize(&self.paths[id].join(folder)))
                 && self.package(project).name.as_deref() == Some(row.name.as_str())
-                && self.package(project).version.as_deref().unwrap_or("0.0.0") == row.version
+                && self.package(project).workspace_version() == row.version
             {
                 reached.push(project);
             }
@@ -576,13 +587,16 @@ impl<'w> WorkspaceLinkGraph<'w> {
     /// reports.
     fn resolution_settings(&self, id: usize) -> Option<ResolutionSettings<'w>> {
         let mut catalog_resolutions = Vec::new();
-        let state = super::prepare_override_resolution_state(super::OverrideResolutionInput {
-            package: self.package(id),
-            workspace_root: Some(&self.workspace.root_package),
-            workspace: Some(self.workspace),
-            project_dir: Some(self.path(id)),
-            catalog_resolutions: &mut catalog_resolutions,
-        })
+        let state = super::prepare_override_resolution_state_with_warnings(
+            super::OverrideResolutionInput {
+                package: self.package(id),
+                workspace_root: Some(&self.workspace.root_package),
+                workspace: Some(self.workspace),
+                project_dir: Some(self.path(id)),
+                catalog_resolutions: &mut catalog_resolutions,
+            },
+            false,
+        )
         .ok()?;
         Some(ResolutionSettings {
             lpm_overrides: state.lpm_overrides,
@@ -717,23 +731,26 @@ pub fn copied_workspace_peer_names(
 struct RecordedLockfile<'u> {
     union: &'u lpm_lockfile::Lockfile,
     global_auto_install_peers: Option<bool>,
+    omit_policy: InstallOmitPolicy,
     /// The workspace root's peer providers now, as a member's importer
     /// records them; found once, when an importer records any.
-    root_providers: std::cell::OnceCell<Option<String>>,
+    root_providers:
+        std::cell::OnceCell<Option<super::workspace_resolution::RootProviderFingerprintSource>>,
 }
 
 impl RecordedLockfile<'_> {
-    fn root_providers(&self, root: &Path, omit_policy: InstallOmitPolicy) -> Option<&str> {
+    fn root_providers(&self, root: &Path, locked_fingerprint: &str) -> Option<Arc<str>> {
         self.root_providers
             .get_or_init(|| {
                 let projection = self.union.project_importer(".").ok()?;
-                super::workspace_resolution::root_provider_fingerprint_from_projection(
+                super::workspace_resolution::root_provider_fingerprint_source_from_projection(
                     root,
                     &projection,
-                    omit_policy,
+                    self.omit_policy,
                 )
             })
-            .as_deref()
+            .as_ref()
+            .map(|source| source.fingerprint_matching(Some(locked_fingerprint)))
     }
 }
 
@@ -1147,7 +1164,11 @@ fn validate_frozen_project_install(
         &package,
         workspace,
         &lockfile,
-        super::setup::resolve_auto_install_peers(&package, &global_config),
+        super::setup::resolve_auto_install_peers_with_workspace_root(
+            &package,
+            workspace.map(|ws| &ws.root_package),
+            &global_config,
+        ),
         resolution_mode,
         force,
     )
@@ -1364,6 +1385,14 @@ mod frozen_preflight_tests {
 
     #[tokio::test]
     async fn a_standalone_project_is_checked_only_before_its_own_dev_preinstall() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let project = || {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(

@@ -96,8 +96,7 @@ pub(super) fn check_global_installs() -> Vec<Check> {
     out.push(check_install_root_consistency(&root, &manifest));
 
     // Global trusted-dependencies state. A malformed or future-schema
-    // trust file can break `lpm install -g` via synthetic
-    // `lpm.trustedDependencies`, and can also break
+    // trust file can break `lpm install -g`, `lpm global rebuild`, and
     // `lpm approve-scripts --global`.
     out.push(check_global_trusted_deps(&root));
 
@@ -392,9 +391,8 @@ fn check_orphaned_bin_shims(
 
 /// Read `~/.lpm/global/trusted-dependencies.json` and report presence,
 /// approval count, and parse health. A malformed or future-schema trust
-/// file breaks `lpm install -g` via the synthetic
-/// `lpm.trustedDependencies` projection used by global installs, and
-/// can also break `lpm approve-scripts --global`.
+/// file breaks `lpm install -g`, `lpm global rebuild`, and
+/// `lpm approve-scripts --global`.
 ///
 /// The check itself is small — the trust store is a few hundred
 /// bytes typically — but it covers the same diagnostic gap that the

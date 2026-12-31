@@ -75,9 +75,9 @@ fn pinned_plugin_binary(
     definition: &lpm_plugin::registry::PluginDef,
     version: &str,
 ) -> Result<Option<PathBuf>, lpm_common::LpmError> {
-    let platform = lpm_runtime::platform::Platform::detect()
-        .map_err(|unsupported| lpm_common::LpmError::Plugin(unsupported.to_string()))?
-        .to_string();
+    let detected = lpm_runtime::platform::Platform::detect()
+        .map_err(|unsupported| lpm_common::LpmError::Plugin(unsupported.to_string()))?;
+    let platform = lpm_plugin::plugin_platform_key(&detected);
     let binary = lpm_plugin::store::plugin_binary_path(
         definition.name,
         version,
@@ -369,6 +369,17 @@ pub(super) fn run_fmt_check(
 }
 
 fn run_fmt_check_with_binary(bin: &Path, project_dir: &Path) -> Check {
+    if let Err(lpm_common::LpmError::FmtPrettierConfigConflict(ctx)) =
+        crate::commands::tools::check_prettier_config_conflict(project_dir, &[], false)
+    {
+        return Check::warn(
+            &doctor_catalog::FMT_OTHER_ISSUE,
+            &format!(
+                "Prettier configuration `{}` found without `.oxfmtrc.json` — migrate to `.oxfmtrc.json` or run `lpm fmt --use-oxfmt-defaults`",
+                ctx.prettier_config
+            ),
+        );
+    }
     let output = match run_tool_output_with_timeout(
         bin,
         &["--list-different", "--no-error-on-unmatched-pattern", "."],

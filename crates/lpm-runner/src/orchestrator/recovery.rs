@@ -883,7 +883,8 @@ fn start_restart_service(
     };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::shell::strip_inherited_env_hooks(&mut command);
-    crate::shell::strip_command_env_keys(&mut command, env.stripped_vault_keys());
+    command.env_remove(crate::dotenv::LPM_INJECTED_ENV_MANIFEST);
+    crate::shell::strip_command_env_keys(&mut command, &env.removed_env_keys());
     command.envs(&*env.vars_for(context.project_dir, &cwd, &service_command));
     command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
@@ -1114,23 +1115,29 @@ fn report_restart_failure(
     error: &str,
     readiness_failure: bool,
 ) {
-    let display_error = sanitize_terminal_inline(error).into_owned();
+    let (first_line, detail_lines) = super::format_multiline_service_error(error);
+    let display_error = if detail_lines.is_empty() {
+        first_line.clone()
+    } else {
+        format!("{first_line}\n{}", detail_lines.join("\n"))
+    };
     if let Some(state) = states.get_mut(name) {
-        state.terminal_error = Some(display_error.clone());
+        state.terminal_error = Some(display_error);
     }
     ui_service_status(
         RESET,
         name,
         YELLOW,
         "!",
-        &format!("restart failed - {display_error}"),
+        &format!("restart failed - {first_line}"),
     );
+    super::ui_service_error_details(&detail_lines);
     if readiness_failure {
         send_status(
             context.event_tx,
             context.service_names,
             name,
-            ServiceStatus::ReadinessFailed(display_error),
+            ServiceStatus::ReadinessFailed(first_line),
         );
     }
     schedule_after_failure(context, states, name);

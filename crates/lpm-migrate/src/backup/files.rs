@@ -200,6 +200,110 @@ pub(super) fn remove(root: &Path, path: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveIfMatchesOutcome {
+    Removed,
+    AlreadyAbsent,
+    DigestMismatch,
+}
+
+/// Removes `path` only when it is a regular file (no-follow) whose SHA-256
+/// still equals `expected_sha256`. Distinguishes an already-absent path from
+/// a digest mismatch caused by a concurrent edit.
+pub(super) fn remove_if_sha256_matches(
+    root: &Path,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<RemoveIfMatchesOutcome, LpmError> {
+    let Some((directory, name)) = parent(root, path, false)? else {
+        return Ok(RemoveIfMatchesOutcome::AlreadyAbsent);
+    };
+    if !regular_exists(&directory, &name)? {
+        return Ok(RemoveIfMatchesOutcome::AlreadyAbsent);
+    }
+    let file = open_regular(&directory, &name)?;
+    if hash(file)? != expected_sha256 {
+        return Ok(RemoveIfMatchesOutcome::DigestMismatch);
+    }
+    directory.remove_file(name)?;
+    sync_directory(&directory)?;
+    Ok(RemoveIfMatchesOutcome::Removed)
+}
+
+/// Reads the stored blob `sha256` into memory after verifying its SHA-256.
+pub(super) fn read_verified_blob(
+    path: &Path,
+    blobs: &Dir,
+    sha256: &str,
+) -> Result<Vec<u8>, LpmError> {
+    use sha2::Digest as _;
+
+    let blob = OsString::from(sha256);
+    let source = open_regular(blobs, &blob)?;
+    let mut bytes = Vec::new();
+    source.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(LpmError::ProjectFile(
+            "migration file exceeds size limit".into(),
+        ));
+    }
+    let digest = hex::encode(sha2::Sha256::digest(&bytes));
+    if digest != sha256 {
+        return Err(LpmError::Migrate(format!(
+            "the backup of {} is damaged; nothing was restored from it",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Restores `path` from `blobs` using exclusive non-replacing creation
+/// (`O_CREAT | O_EXCL` / `create_new(true)`). Returns `Ok(false)` without
+/// modifying disk if a file already exists at `path`.
+pub(super) fn restore_exclusive(
+    root: &Path,
+    path: &Path,
+    blobs: &Dir,
+    sha256: &str,
+    mode: u32,
+) -> Result<bool, LpmError> {
+    let blob = OsString::from(sha256);
+    if hash(open_regular(blobs, &blob)?)? != sha256 {
+        return Err(LpmError::Migrate(format!(
+            "the backup of {} is damaged; nothing was restored from it",
+            path.display()
+        )));
+    }
+    let (directory, name) = parent(root, path, true)?.expect("created parent");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    let mut dest = match directory.open_with(&name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut source = open_regular(blobs, &blob)?;
+    let write_result = (|| -> Result<(), LpmError> {
+        copy_bounded(&mut source, &mut dest)?;
+        dest.sync_all()?;
+        Ok(())
+    })();
+    drop(dest);
+    if let Err(err) = write_result {
+        let _ = directory.remove_file(&name);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let _ = mode;
+    sync_directory(&directory)?;
+    Ok(true)
+}
+
 /// The SHA-256 and permission bits of the regular file at `path`, or
 /// `None` when it is absent.
 pub(super) fn current_state(root: &Path, path: &Path) -> Result<Option<(String, u32)>, LpmError> {

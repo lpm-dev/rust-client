@@ -239,7 +239,7 @@ pub(super) fn checked_pins_in_store(
         let Some(pin) = package.integrity.as_deref() else {
             continue;
         };
-        if pin.starts_with("sha512-") {
+        if names_stored_object(pin) {
             continue;
         }
         let key = install_pkg_key(package);
@@ -350,6 +350,446 @@ impl<'a> ProjectScopes<'a> {
     }
 }
 
+struct WorkspaceRuntimeAbiMemo {
+    heterogeneous: bool,
+    member_abi_tags: HashMap<PathBuf, Arc<str>>,
+    fingerprint: Option<String>,
+}
+
+fn workspace_runtime_abi_memo(
+    workspace: &Arc<lpm_workspace::Workspace>,
+) -> Arc<WorkspaceRuntimeAbiMemo> {
+    crate::workspace_discovery_cache::memoized(workspace, || {
+        Ok::<_, std::convert::Infallible>(compute_workspace_runtime_abi_memo(workspace))
+    })
+    .expect("infallible workspace runtime ABI memo")
+}
+
+fn compute_workspace_runtime_abi_memo(
+    workspace: &lpm_workspace::Workspace,
+) -> WorkspaceRuntimeAbiMemo {
+    if workspace.members.is_empty() {
+        return WorkspaceRuntimeAbiMemo {
+            heterogeneous: false,
+            member_abi_tags: HashMap::new(),
+            fingerprint: None,
+        };
+    }
+    let root_spec = normalized_node_selector_for_dir_with_manifest(
+        &workspace.root,
+        Some(&workspace.root_package),
+    );
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let root_override = effective_member_abi_override_key_with_env(
+        &workspace.root,
+        Some(&workspace.root_package),
+        abi_env_snapshot.as_deref(),
+    );
+    let mut distinct: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    distinct.insert((
+        root_spec.clone().unwrap_or_else(|| "<ambient>".to_string()),
+        root_override.clone(),
+    ));
+    let mut member_specs: Vec<(&Path, Option<String>, Option<String>)> =
+        Vec::with_capacity(workspace.members.len());
+    for member in &workspace.members {
+        let member_spec =
+            normalized_node_selector_for_dir_with_manifest(&member.path, Some(&member.package))
+                .or_else(|| root_spec.clone());
+        let member_override = effective_member_abi_override_key_with_env(
+            &member.path,
+            Some(&member.package),
+            abi_env_snapshot.as_deref(),
+        );
+        distinct.insert((
+            member_spec
+                .clone()
+                .unwrap_or_else(|| "<ambient>".to_string()),
+            member_override.clone(),
+        ));
+        member_specs.push((member.path.as_path(), member_spec, member_override));
+    }
+    if distinct.len() <= 1 {
+        return WorkspaceRuntimeAbiMemo {
+            heterogeneous: false,
+            member_abi_tags: HashMap::new(),
+            fingerprint: None,
+        };
+    }
+
+    // Heterogeneous workspace: list installed Node versions once and resolve
+    // each distinct `(effective_spec, approved_abi_override_key)` at most once.
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    let mut tag_by_key: HashMap<(Option<String>, Option<String>), Arc<str>> = HashMap::new();
+    let mut resolve_tag =
+        |dir: &Path, effective_spec: Option<String>, override_key: Option<String>| -> Arc<str> {
+            let cache_key = (effective_spec, override_key);
+            if let Some(tag) = tag_by_key.get(&cache_key) {
+                return Arc::clone(tag);
+            }
+            let tag_str = resolve_member_runtime_abi_tag_with_installed(
+                dir,
+                cache_key.0.as_deref(),
+                cache_key.1.as_deref(),
+                &installed_nodes,
+            );
+            let arc: Arc<str> = Arc::from(tag_str);
+            tag_by_key.insert(cache_key, Arc::clone(&arc));
+            arc
+        };
+
+    let mut member_abi_tags: HashMap<PathBuf, Arc<str>> =
+        HashMap::with_capacity((workspace.members.len() + 1) * 2);
+    let mut parts: Vec<String> = Vec::with_capacity(workspace.members.len() + 1);
+
+    let root_tag = resolve_tag(&workspace.root, root_spec, root_override);
+    parts.push(format!(".={root_tag}"));
+    member_abi_tags.insert(workspace.root.clone(), Arc::clone(&root_tag));
+    let canonical_root =
+        crate::workspace_discovery_cache::canonicalize_or_original(&workspace.root);
+    member_abi_tags.insert(canonical_root, root_tag);
+
+    for (member_path, effective_spec, override_key) in member_specs {
+        let tag = resolve_tag(member_path, effective_spec, override_key);
+        let rel = member_path
+            .strip_prefix(&workspace.root)
+            .unwrap_or(member_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        parts.push(format!("{rel}={tag}"));
+        member_abi_tags.insert(member_path.to_path_buf(), Arc::clone(&tag));
+        let canonical_member =
+            crate::workspace_discovery_cache::canonicalize_or_original(member_path);
+        member_abi_tags.insert(canonical_member, tag);
+    }
+    parts.sort_unstable();
+
+    WorkspaceRuntimeAbiMemo {
+        heterogeneous: true,
+        member_abi_tags,
+        fingerprint: Some(parts.join(";")),
+    }
+}
+
+/// Return a member-scoped runtime ABI tag ONLY when `project_dir` belongs to a
+/// workspace whose members (or root) declare heterogeneous Node.js selectors
+/// (for example root pins Node 22 while member B pins Node 24).
+///
+/// Single-package projects and uniform workspaces return `None` immediately
+/// without probing Node, guaranteeing zero graph-key churn and O(1) lookup
+/// across workspace members via [`crate::workspace_discovery_cache::memoized`].
+pub(super) fn workspace_member_runtime_abi_scope(project_dir: &Path) -> Option<Arc<str>> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten()?;
+    let memo = workspace_runtime_abi_memo(&workspace);
+    if !memo.heterogeneous {
+        return None;
+    }
+    if let Some(tag) = memo.member_abi_tags.get(project_dir) {
+        return Some(Arc::clone(tag));
+    }
+    let canonical = crate::workspace_discovery_cache::canonicalize_or_original(project_dir);
+    if let Some(tag) = memo.member_abi_tags.get(&canonical) {
+        return Some(Arc::clone(tag));
+    }
+    let effective_spec = normalized_node_selector_for_dir(project_dir)
+        .or_else(|| normalized_node_selector_for_dir(&workspace.root));
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let override_key =
+        effective_member_abi_override_key_with_env(project_dir, None, abi_env_snapshot.as_deref());
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    Some(Arc::from(resolve_member_runtime_abi_tag_with_installed(
+        project_dir,
+        effective_spec.as_deref(),
+        override_key.as_deref(),
+        &installed_nodes,
+    )))
+}
+
+/// Deterministic fingerprint of every member's Node ABI scope across a
+/// heterogeneous-Node workspace, or `None` for uniform workspaces.
+pub(super) fn workspace_heterogeneous_runtime_abi_fingerprint(
+    workspace_root: &Path,
+) -> Option<String> {
+    let workspace = crate::workspace_discovery_cache::discover_workspace(workspace_root)
+        .ok()
+        .flatten()?;
+    workspace_runtime_abi_memo(&workspace).fingerprint.clone()
+}
+
+/// Fast-lane variant of [`workspace_heterogeneous_runtime_abi_fingerprint`]
+/// that computes the fingerprint directly from known workspace target
+/// directories (e.g. `state.targets` in `workspace-sync-noop.json`) without
+/// triggering an unscoped `discover_workspace` walk.
+pub(super) fn workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+) -> Option<String> {
+    if member_dirs.is_empty() {
+        return None;
+    }
+    let abi_env_snapshot = collect_active_abi_override_env();
+    let root_spec = normalized_node_selector_for_dir(workspace_root);
+    let root_override = effective_member_abi_override_key_with_env(
+        workspace_root,
+        None,
+        abi_env_snapshot.as_deref(),
+    );
+    let mut distinct: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    distinct.insert((
+        root_spec.clone().unwrap_or_else(|| "<ambient>".to_string()),
+        root_override.clone(),
+    ));
+    let mut member_specs: Vec<(&Path, Option<String>, Option<String>)> =
+        Vec::with_capacity(member_dirs.len());
+    for member_path in member_dirs {
+        let member_spec =
+            normalized_node_selector_for_dir(member_path).or_else(|| root_spec.clone());
+        let member_override = effective_member_abi_override_key_with_env(
+            member_path,
+            None,
+            abi_env_snapshot.as_deref(),
+        );
+        distinct.insert((
+            member_spec
+                .clone()
+                .unwrap_or_else(|| "<ambient>".to_string()),
+            member_override.clone(),
+        ));
+        member_specs.push((member_path.as_path(), member_spec, member_override));
+    }
+    if distinct.len() <= 1 {
+        return None;
+    }
+    let installed_nodes = lpm_runtime::node::list_installed().unwrap_or_default();
+    let mut tag_by_key: HashMap<(Option<String>, Option<String>), String> = HashMap::new();
+    let mut resolve_tag =
+        |dir: &Path, effective_spec: Option<String>, override_key: Option<String>| -> String {
+            let cache_key = (effective_spec, override_key);
+            if let Some(tag) = tag_by_key.get(&cache_key) {
+                return tag.clone();
+            }
+            let tag = resolve_member_runtime_abi_tag_with_installed(
+                dir,
+                cache_key.0.as_deref(),
+                cache_key.1.as_deref(),
+                &installed_nodes,
+            );
+            tag_by_key.insert(cache_key, tag.clone());
+            tag
+        };
+    let mut parts: Vec<String> = Vec::with_capacity(member_specs.len() + 1);
+    let root_tag = resolve_tag(workspace_root, root_spec, root_override);
+    parts.push(format!(".={root_tag}"));
+    for (member_path, effective_spec, override_key) in member_specs {
+        let tag = resolve_tag(member_path, effective_spec, override_key);
+        let rel = member_path
+            .strip_prefix(workspace_root)
+            .unwrap_or(member_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        parts.push(format!("{rel}={tag}"));
+    }
+    parts.sort_unstable();
+    Some(parts.join(";"))
+}
+
+/// Fast zero-syscall check: returns `true` iff any ABI override environment
+/// variable (matched case-insensitively on every platform) is set to a
+/// non-empty value in the current process environment.
+pub(super) fn any_member_abi_override_env_is_set() -> bool {
+    std::env::vars_os().any(|(key, val)| {
+        !val.to_string_lossy().trim().is_empty()
+            && crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS
+                .iter()
+                .any(|abi_var| key.eq_ignore_ascii_case(abi_var))
+    })
+}
+
+fn collect_active_abi_override_env() -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, val)| {
+            !val.to_string_lossy().trim().is_empty()
+                && crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS
+                    .iter()
+                    .any(|abi_var| key.eq_ignore_ascii_case(abi_var))
+        })
+        .collect();
+    (!vars.is_empty()).then_some(vars)
+}
+
+fn validated_pass_env_from_preparsed_manifest(
+    pkg: &lpm_workspace::PackageJson,
+) -> Option<Vec<String>> {
+    let scripts = pkg.lpm.as_ref()?.scripts.as_ref()?;
+    let pass_env = scripts.get("passEnv")?;
+    let arr = pass_env.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let s = entry.as_str()?;
+        if s.is_empty() || s.contains(['=', '\0']) || crate::capability::reserved_env_name(s) {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn effective_member_abi_override_key_with_env(
+    dir: &Path,
+    preparsed_manifest: Option<&lpm_workspace::PackageJson>,
+    active_abi_env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+) -> Option<String> {
+    let active_env = active_abi_env?;
+    let pass_env: Vec<String> = match preparsed_manifest {
+        Some(pkg) => validated_pass_env_from_preparsed_manifest(pkg).unwrap_or_default(),
+        None => crate::capability::CapabilitySet::from_package_json(&dir.join("package.json"))
+            .ok()
+            .map(|caps| caps.pass_env.into_iter().collect())
+            .unwrap_or_default(),
+    };
+    if pass_env.is_empty() {
+        return None;
+    }
+    let filtered_env: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = active_env
+        .iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key_str| {
+                pass_env.iter().any(|approved| {
+                    #[cfg(windows)]
+                    {
+                        approved.eq_ignore_ascii_case(key_str)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        approved == key_str
+                    }
+                })
+            })
+        })
+        .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        .collect();
+    if filtered_env.is_empty() {
+        return None;
+    }
+    let mut records = Vec::new();
+    for &abi_var in crate::rebuild::build_cache::ABI_OVERRIDE_ENV_VARS {
+        if let Some(val) =
+            crate::rebuild::build_cache::lookup_abi_env_var(filtered_env.iter().copied(), abi_var)
+        {
+            records.push(format!("{abi_var}={val}"));
+        }
+    }
+    if records.is_empty() {
+        None
+    } else {
+        Some(records.join("&"))
+    }
+}
+
+fn dev_engine_node_download_selector_from_manifest(
+    dir: &Path,
+    pkg: &lpm_workspace::PackageJson,
+) -> Option<String> {
+    let dev_engines = pkg.dev_engines.as_deref()?;
+    if !dev_engines.invalid_fields.is_empty() {
+        // Fall back to `detect_node_version` when `devEngines` carries any
+        // validation error (such as an unrelated `devEngines.packageManager`
+        // entry) so preparsed and fast-lane readers always match.
+        return normalized_node_selector_for_dir(dir);
+    }
+    dev_engines
+        .runtime
+        .iter()
+        .find(|entry| {
+            entry.name.eq_ignore_ascii_case("node")
+                && entry.on_fail == lpm_workspace::DevEngineOnFail::Download
+        })
+        .map(|entry| {
+            entry
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_string()
+        })
+}
+
+fn normalized_node_selector_for_dir_with_manifest(
+    dir: &Path,
+    preparsed_manifest: Option<&lpm_workspace::PackageJson>,
+) -> Option<String> {
+    if let Some(pkg) = preparsed_manifest {
+        // Check `lpm.json`, `.nvmrc`, and `.node-version` first without
+        // re-reading or re-parsing `package.json`. Match `detect_node_version`
+        // semantics: on read/parse error (e.g. malformed `lpm.json`), do NOT
+        // fall through to `devEngines.runtime`.
+        match lpm_runtime::detect::detect_node_selector_without_package_json(dir) {
+            Ok(Some(det)) => {
+                return det
+                    .is_runtime_selector()
+                    .then(|| det.spec.trim().to_string())
+                    .filter(|spec| !spec.is_empty());
+            }
+            Ok(None) => return dev_engine_node_download_selector_from_manifest(dir, pkg),
+            Err(_) => return None,
+        }
+    }
+    normalized_node_selector_for_dir(dir)
+}
+
+fn normalized_node_selector_for_dir(dir: &Path) -> Option<String> {
+    lpm_runtime::detect::detect_node_version(dir)
+        .ok()
+        .flatten()
+        .filter(|det| det.is_runtime_selector())
+        .map(|det| det.spec.trim().to_string())
+        .filter(|spec| !spec.is_empty())
+}
+
+fn append_override_digest_suffix(base: String, override_key: Option<&str>) -> String {
+    let Some(ovr) = override_key.filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-abi-ovr-v1\0");
+    hasher.update(ovr.as_bytes());
+    let hex_digest = hex::encode(hasher.finalize());
+    format!("{base}+ovr:{}", &hex_digest[..12])
+}
+
+fn resolve_member_runtime_abi_tag_with_installed(
+    project_dir: &Path,
+    effective_spec: Option<&str>,
+    override_key: Option<&str>,
+    installed_nodes: &[String],
+) -> String {
+    if let Some(spec) = effective_spec
+        && lpm_runtime::find_matching_installed(
+            lpm_runtime::detect::RuntimeKind::Node,
+            spec,
+            installed_nodes,
+        )
+        .is_none()
+    {
+        // Pinned Node is not yet installed locally; still isolate this
+        // member's link entries by its selector + active override so siblings
+        // never collide.
+        return append_override_digest_suffix(format!("node-spec:{spec}"), override_key);
+    }
+    let base =
+        crate::rebuild::compute_runtime_abi_tag_for_project(project_dir).unwrap_or_else(|| {
+            effective_spec.map_or_else(
+                || "node-ambient".to_string(),
+                |spec| format!("node-spec:{spec}"),
+            )
+        });
+    append_override_digest_suffix(base, override_key)
+}
+
 pub(super) fn build_v2_targets(
     project_dir: &Path,
     packages: &[InstallPackage],
@@ -364,6 +804,7 @@ pub(super) fn build_v2_targets(
     }
 
     let scopes = ProjectScopes::new(project_dir, packages);
+    let member_runtime_abi = workspace_member_runtime_abi_scope(project_dir);
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
@@ -397,6 +838,7 @@ pub(super) fn build_v2_targets(
             dependency_targets: package.dependency_targets.clone(),
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
+            runtime_abi: member_runtime_abi.clone(),
             project_scope: scopes.scope(&instance_id, target)?,
             project_scope_writes_beside_only: scopes.writes_beside_only(&instance_id, target),
             verified_object_integrity: None,
@@ -603,6 +1045,888 @@ pub(super) fn refresh_links_after_patches(
     lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
 }
 
+pub(super) struct OmittedOptionalClosure {
+    pub(super) omitted_indices: HashSet<usize>,
+    pub(super) cascaded_warnings: Vec<crate::commands::rebuild::OptionalBuildFailure>,
+}
+
+pub(super) fn optional_failure_matches_package(
+    fail: &crate::commands::rebuild::OptionalBuildFailure,
+    pkg: &InstallPackage,
+) -> bool {
+    match (fail.instance_id, pkg.instance_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => fail.name == pkg.name && fail.version == pkg.version,
+    }
+}
+
+pub(crate) fn read_optional_dep_slots_from_pkg_dir(pkg_dir: &Path) -> Option<HashSet<String>> {
+    let manifest_path = pkg_dir.join("package.json");
+    let bytes =
+        lpm_common::read_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let val = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let obj = val.as_object()?;
+    let mut slots = HashSet::new();
+    if let Some(opt_deps) = obj
+        .get("optionalDependencies")
+        .and_then(serde_json::Value::as_object)
+    {
+        slots.extend(opt_deps.keys().cloned());
+    }
+    Some(slots)
+}
+
+/// Computes the transitive closure of exclusively-optional packages that must
+/// be omitted when one or more optional packages fail their lifecycle build:
+/// every directly failing optional package plus any optional-only parent whose
+/// *required* dependency edge points into the omitted set.
+pub(super) fn compute_omitted_optional_closure(
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    optional_failures: &[crate::commands::rebuild::OptionalBuildFailure],
+    resolve_optional_slots: impl Fn(usize) -> Option<HashSet<String>>,
+) -> OmittedOptionalClosure {
+    let mut omitted_indices: HashSet<usize> = HashSet::new();
+    let mut by_instance_id: HashMap<lpm_common::PackageInstanceId, usize> =
+        HashMap::with_capacity(packages.len());
+    let mut by_coords: HashMap<(&str, &str), Vec<usize>> = HashMap::with_capacity(packages.len());
+
+    for (idx, pkg) in packages.iter().enumerate() {
+        if let Some(id) = pkg.instance_id {
+            by_instance_id.insert(id, idx);
+        }
+        by_coords
+            .entry((pkg.name.as_str(), pkg.version.as_str()))
+            .or_default()
+            .push(idx);
+        if optional_failures
+            .iter()
+            .any(|fail| optional_failure_matches_package(fail, pkg))
+        {
+            omitted_indices.insert(idx);
+        }
+    }
+
+    let mut fallback_opt_slots_cache: HashMap<usize, Option<HashSet<String>>> = HashMap::new();
+    let mut cascaded_warnings = Vec::new();
+    loop {
+        let mut newly_omitted = Vec::new();
+        for (idx, (pkg, target)) in packages.iter().zip(link_targets.iter()).enumerate() {
+            if omitted_indices.contains(&idx) || !pkg.optional {
+                continue;
+            }
+            let recorded_opt_slots: Option<HashSet<&str>> = pkg
+                .optional_dependencies
+                .as_deref()
+                .map(|slots| slots.iter().map(String::as_str).collect());
+            let disk_opt_slots: Option<&HashSet<String>> = if recorded_opt_slots.is_none() {
+                fallback_opt_slots_cache
+                    .entry(idx)
+                    .or_insert_with(|| resolve_optional_slots(idx))
+                    .as_ref()
+            } else {
+                None
+            };
+            // When lockfile metadata does not record `optional_dependencies`
+            // (e.g. lockfile <= v14) and on-disk `package.json` is unavailable,
+            // fall back conservatively to NOT cascading rather than deleting a
+            // healthy optional parent.
+            if recorded_opt_slots.is_none() && disk_opt_slots.is_none() {
+                continue;
+            }
+            let is_optional_slot = |local: &str| {
+                if let Some(slots) = recorded_opt_slots.as_ref() {
+                    slots.contains(local)
+                } else {
+                    disk_opt_slots.is_some_and(|slots| slots.contains(local))
+                }
+            };
+
+            let mut missing_required_dep: Option<String> = None;
+            for (local, dep_id) in &pkg.dependency_targets {
+                if is_optional_slot(local.as_str()) {
+                    continue;
+                }
+                if let Some(&dep_idx) = by_instance_id.get(dep_id)
+                    && omitted_indices.contains(&dep_idx)
+                {
+                    missing_required_dep = Some(format!(
+                        "{}@{}",
+                        packages[dep_idx].name, packages[dep_idx].version
+                    ));
+                    break;
+                }
+            }
+            if missing_required_dep.is_none() {
+                for dep in &target.dependencies {
+                    if pkg.dependency_targets.contains_key(&dep.local)
+                        || is_optional_slot(dep.local.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(matches) =
+                        by_coords.get(&(dep.target_name.as_str(), dep.target_version.as_str()))
+                        && !matches.is_empty()
+                        && matches.iter().all(|m| omitted_indices.contains(m))
+                    {
+                        missing_required_dep =
+                            Some(format!("{}@{}", dep.target_name, dep.target_version));
+                        break;
+                    }
+                }
+            }
+            if let Some(dep_label) = missing_required_dep {
+                newly_omitted.push((idx, dep_label));
+            }
+        }
+        if newly_omitted.is_empty() {
+            break;
+        }
+        for (idx, dep_label) in newly_omitted {
+            omitted_indices.insert(idx);
+            let pkg = &packages[idx];
+            cascaded_warnings.push(crate::commands::rebuild::OptionalBuildFailure {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                instance_id: pkg.instance_id,
+                script: "dependencies".to_string(),
+                reason: format!("required dependency {dep_label} failed to build"),
+            });
+        }
+    }
+
+    OmittedOptionalClosure {
+        omitted_indices,
+        cascaded_warnings,
+    }
+}
+
+fn remove_materialized_node_modules_path(path: &Path) -> Result<(), LpmError> {
+    match lpm_common::symlink::remove_path_entry(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to remove failed optional dependency at {}: {err}",
+                path.display()
+            ),
+        ))),
+    }
+}
+
+pub(super) fn remove_scoped_node_modules_entry(
+    nm_dir: &Path,
+    entry_name: &str,
+) -> Result<(), LpmError> {
+    if !lpm_linker::is_safe_node_modules_entry_name(entry_name) {
+        return Ok(());
+    }
+    let entry_path = nm_dir.join(entry_name);
+    remove_materialized_node_modules_path(&entry_path)?;
+    if entry_name.starts_with('@')
+        && let Some(scope_dir) = entry_path.parent()
+        && scope_dir != nm_dir
+    {
+        let _ = std::fs::remove_dir(scope_dir);
+    }
+    Ok(())
+}
+
+fn target_root_link_names(pkg: &InstallPackage, target: &LinkTarget) -> Vec<String> {
+    if let Some(names) = target.root_link_names.as_ref() {
+        return names.clone();
+    }
+    if let Some(names) = pkg.root_link_names.as_ref() {
+        return names.clone();
+    }
+    if target.is_direct || pkg.is_direct {
+        return vec![target.name.clone()];
+    }
+    Vec::new()
+}
+
+fn collect_declared_bin_names_from_pkg_dir(pkg_dir: &Path, fallback_name: &str) -> Vec<String> {
+    let pkg_json = pkg_dir.join("package.json");
+    let Ok(content) =
+        lpm_common::read_file_capped(&pkg_json, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return Vec::new();
+    };
+    if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+        return Vec::new();
+    }
+    match lpm_workspace::parse_bin_entries_for_dir(pkg_dir, &content, fallback_name) {
+        Ok((_, entries)) => entries.into_iter().map(|(cmd, _)| cmd).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Refreshes `.bin/` shims for surviving root-linked packages after omitted
+/// optional packages have been pruned in place, without mutating surviving
+/// virtual-store graph keys or re-materializing packages.
+///
+/// Emits direct dependencies before publicly hoisted transitive dependencies so
+/// direct dependencies always supersede transitive shims while hoisted
+/// transitives can still claim unclaimed commands (including commands freed by
+/// a failed optional package).
+pub(super) fn reconcile_kept_direct_package_bins(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    omitted_indices: &HashSet<usize>,
+    is_shared_workspace_store: bool,
+) -> Result<usize, LpmError> {
+    let nm = project_dir.join("node_modules");
+    let mut direct_roots: Vec<(String, PathBuf)> = Vec::new();
+    let mut transitive_roots: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_direct: HashSet<String> = HashSet::new();
+    let mut seen_transitive: HashSet<String> = HashSet::new();
+    for (idx, (pkg, target)) in packages.iter().zip(link_targets.iter()).enumerate() {
+        if omitted_indices.contains(&idx) {
+            continue;
+        }
+        let is_direct = pkg.is_direct || target.is_direct;
+        for root_name in target_root_link_names(pkg, target) {
+            let inserted = if is_direct {
+                seen_direct.insert(root_name.clone())
+            } else {
+                !seen_direct.contains(&root_name) && seen_transitive.insert(root_name.clone())
+            };
+            if !inserted {
+                continue;
+            }
+            if let Ok(canon) = nm.join(&root_name).canonicalize()
+                && canon.is_dir()
+            {
+                if is_direct {
+                    direct_roots.push((root_name, canon));
+                } else {
+                    transitive_roots.push((root_name, canon));
+                }
+            }
+        }
+    }
+    transitive_roots.retain(|(name, _)| !seen_direct.contains(name));
+
+    // If a direct dependency declares a command currently owned by a hoisted
+    // transitive package (e.g. direct dep created its bin file in postinstall),
+    // clear that transitive shim first so the direct dependency supersedes it.
+    if !direct_roots.is_empty() && !transitive_roots.is_empty() {
+        let bin_dir = nm.join(".bin");
+        if bin_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            let canon_bin_dir = bin_dir.canonicalize().unwrap_or_else(|_| bin_dir.clone());
+            let transitive_canon_dirs: Vec<PathBuf> = transitive_roots
+                .iter()
+                .map(|(_, dir)| dir.clone())
+                .collect();
+            for (root_name, dir) in &direct_roots {
+                for cmd in collect_declared_bin_names_from_pkg_dir(dir, root_name) {
+                    if lpm_linker::validate_bin_name(&cmd, root_name).is_err() {
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    let shim_name = format!("{cmd}.cmd");
+                    #[cfg(not(windows))]
+                    let shim_name = cmd;
+                    let shim_path = canon_bin_dir.join(&shim_name);
+                    if lpm_linker::v2::bin_shim_points_into_any_dir(
+                        &canon_bin_dir,
+                        &shim_path,
+                        &transitive_canon_dirs,
+                    ) {
+                        remove_materialized_node_modules_path(&shim_path)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let direct_count = lpm_linker::v2::reconcile_rebuilt_package_bins(
+        project_dir,
+        &direct_roots,
+        is_shared_workspace_store,
+    )?;
+    let transitive_count = lpm_linker::v2::reconcile_rebuilt_package_bins(
+        project_dir,
+        &transitive_roots,
+        is_shared_workspace_store,
+    )?;
+    Ok(direct_count + transitive_count)
+}
+
+/// Surgically removes ONLY failed exclusively-optional packages (and any
+/// optional-only parent chain whose required dependency failed) without
+/// changing surviving consumers' virtual-store graph keys or re-materializing
+/// pristine copies — preserving every surviving consumer's postinstall
+/// artifacts, `.lpm-built` markers, and applied patches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prune_failed_optional_entries_in_place(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    optional_failures: &[crate::commands::rebuild::OptionalBuildFailure],
+    linker_mode: lpm_linker::LinkerMode,
+    lpm_root: &lpm_common::LpmRoot,
+    object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
+    compatibility_bin_names: &[String],
+    store_version: lpm_store::StoreVersion,
+    authoritative_peer_context: bool,
+    existing_v2_plan: Option<&lpm_linker::v2::LinkPlanV2>,
+) -> Result<OmittedOptionalClosure, LpmError> {
+    if optional_failures.is_empty() {
+        return Ok(OmittedOptionalClosure {
+            omitted_indices: HashSet::new(),
+            cascaded_warnings: Vec::new(),
+        });
+    }
+
+    let nm = project_dir.join("node_modules");
+    let use_v2_virtual_store =
+        store_version.uses_virtual_store() && linker_mode != lpm_linker::LinkerMode::Hoisted;
+    let use_v2_hoisted =
+        store_version.uses_virtual_store() && linker_mode == lpm_linker::LinkerMode::Hoisted;
+
+    let prepared_plan: Option<lpm_linker::v2::LinkPlanV2> = if use_v2_virtual_store
+        && existing_v2_plan.is_none()
+    {
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+            lpm_root,
+            store_version,
+            object_integrity_policy,
+        );
+        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
+        let base_plan = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+                    project_dir,
+                    v2_targets,
+                    &store_v2,
+                    linker_mode,
+                    compatibility_bin_names,
+                )?
+        } else {
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+                project_dir,
+                v2_targets,
+                &store_v2,
+                linker_mode,
+                compatibility_bin_names,
+            )?
+        };
+        Some(crate::linker_config::configure_link_plan_for_project(
+            project_dir,
+            base_plan,
+            true,
+        )?)
+    } else {
+        None
+    };
+    let active_v2_plan: Option<&lpm_linker::v2::LinkPlanV2> = if use_v2_virtual_store {
+        existing_v2_plan.or(prepared_plan.as_ref())
+    } else {
+        None
+    };
+
+    let mut key_by_index: Vec<Option<Arc<lpm_store::v2::GraphKey>>> = vec![None; packages.len()];
+    if let Some(plan) = active_v2_plan
+        && plan.augmented_targets.len() == packages.len()
+    {
+        for (idx, v2t) in plan.augmented_targets.iter().enumerate() {
+            if let Ok(key) = plan.graph_key_for(v2t) {
+                key_by_index[idx] = Some(key);
+            }
+        }
+    }
+
+    let mut hoisted_manifest = if use_v2_hoisted {
+        lpm_linker::v2::flat_hoist::HoistedV2Manifest::read_from(project_dir)
+    } else {
+        None
+    };
+
+    let mut closure =
+        compute_omitted_optional_closure(packages, link_targets, optional_failures, |idx| {
+            if let Some(plan) = active_v2_plan
+                && let Some(key) = key_by_index[idx].as_deref()
+            {
+                let pkg_dir = lpm_linker::v2::link_package_dir_in(&plan.virtual_store_root, key);
+                if let Some(slots) = read_optional_dep_slots_from_pkg_dir(&pkg_dir) {
+                    return Some(slots);
+                }
+            }
+            let pkg = &packages[idx];
+            let target = &link_targets[idx];
+            if let Some(manifest) = hoisted_manifest.as_ref() {
+                let pkg_id_str = pkg.instance_id.map(|id| id.to_string());
+                if let Some(entry) = manifest.entries.iter().find(|entry| {
+                    if let (Some(a), Some(b)) =
+                        (pkg_id_str.as_deref(), entry.instance_id.as_deref())
+                    {
+                        a == b
+                    } else {
+                        entry.name == pkg.name && entry.version == pkg.version
+                    }
+                }) && lpm_linker::is_valid_hoisted_rel_path(&entry.rel_path)
+                {
+                    let mut dst = nm.clone();
+                    for segment in entry.rel_path.split('/') {
+                        dst.push(segment);
+                    }
+                    if let Some(slots) = read_optional_dep_slots_from_pkg_dir(&dst) {
+                        return Some(slots);
+                    }
+                }
+            }
+            for root_name in target_root_link_names(pkg, target) {
+                if let Ok(canon) = nm.join(&root_name).canonicalize()
+                    && let Some(slots) = read_optional_dep_slots_from_pkg_dir(&canon)
+                {
+                    return Some(slots);
+                }
+            }
+            None
+        });
+    if closure.omitted_indices.is_empty() {
+        return Ok(closure);
+    }
+
+    let mut kept_root_names: HashSet<String> = HashSet::new();
+    let mut kept_coords: HashSet<(&str, &str)> = HashSet::new();
+    for (idx, (pkg, target)) in packages.iter().zip(link_targets.iter()).enumerate() {
+        if closure.omitted_indices.contains(&idx) {
+            continue;
+        }
+        kept_coords.insert((pkg.name.as_str(), pkg.version.as_str()));
+        for root_name in target_root_link_names(pkg, target) {
+            kept_root_names.insert(root_name);
+        }
+    }
+
+    let mut omitted_instance_ids: HashSet<lpm_common::PackageInstanceId> = HashSet::new();
+    let mut omitted_instance_id_strings: HashSet<String> = HashSet::new();
+    let mut omitted_coords: HashSet<(&str, &str)> = HashSet::new();
+    let mut root_names_to_remove: HashSet<String> = HashSet::new();
+    let mut omitted_bin_cmds: HashSet<String> = HashSet::new();
+    let mut omitted_canon_dirs: Vec<PathBuf> = Vec::new();
+
+    for &idx in &closure.omitted_indices {
+        let pkg = &packages[idx];
+        let target = &link_targets[idx];
+        if let Some(id) = pkg.instance_id {
+            omitted_instance_ids.insert(id);
+            omitted_instance_id_strings.insert(id.to_string());
+        }
+        omitted_coords.insert((pkg.name.as_str(), pkg.version.as_str()));
+        for root_name in target_root_link_names(pkg, target) {
+            if let Ok(canon) = nm.join(&root_name).canonicalize() {
+                for cmd in collect_declared_bin_names_from_pkg_dir(&canon, &pkg.name) {
+                    omitted_bin_cmds.insert(cmd);
+                }
+                if !kept_root_names.contains(&root_name) {
+                    omitted_canon_dirs.push(canon);
+                }
+            }
+            if !kept_root_names.contains(&root_name)
+                && lpm_linker::is_safe_node_modules_entry_name(&root_name)
+            {
+                root_names_to_remove.insert(root_name);
+            }
+        }
+    }
+
+    let mut removed_store_keys: HashSet<String> = HashSet::new();
+    let mut removed_bin_shims: HashSet<String> = HashSet::new();
+    let mut removed_hoisted_rel_paths: HashSet<String> = HashSet::new();
+    let mut standalone_shared_prunes: Vec<
+        super::workspace_materialization::DeferredSharedOptionalPrune,
+    > = Vec::new();
+
+    if let Some(plan) = active_v2_plan {
+        let mut kept_store_keys: HashSet<String> = HashSet::new();
+        let mut kept_v2_targets: Vec<Arc<lpm_linker::v2::V2Target>> = Vec::new();
+        let mut omitted_key_by_id: HashMap<lpm_common::PackageInstanceId, String> = HashMap::new();
+        let mut omitted_key_by_coord: HashMap<(&str, &str), String> = HashMap::new();
+        if plan.augmented_targets.len() == packages.len() {
+            for (idx, v2t) in plan.augmented_targets.iter().enumerate() {
+                if !closure.omitted_indices.contains(&idx) {
+                    kept_v2_targets.push(Arc::clone(v2t));
+                    if let Some(key) = key_by_index[idx].as_deref() {
+                        kept_store_keys.insert(key.dir_name().to_string());
+                    }
+                } else if let Some(key) = key_by_index[idx].as_deref() {
+                    let dir_name = key.dir_name().to_string();
+                    if let Some(id) = packages[idx].instance_id {
+                        omitted_key_by_id.insert(id, dir_name.clone());
+                    }
+                    omitted_key_by_coord.insert(
+                        (packages[idx].name.as_str(), packages[idx].version.as_str()),
+                        dir_name,
+                    );
+                }
+            }
+        }
+
+        let shared_coordinator = if plan.is_shared_workspace_store {
+            let coord = super::workspace_materialization::current();
+            if let Some(coordinator) = coord.as_ref() {
+                coordinator.note_deferred_shared_optional_prune();
+            }
+            coord
+        } else {
+            None
+        };
+
+        // 1. Remove symlinks to omitted packages inside surviving consumers'
+        //    existing `.lpm/<consumer_key>/node_modules/<local>` (or
+        //    `<consumer_pkg_dir>/node_modules/<local>` when `local == pkg.name`)
+        //    without touching the consumer's own package directory, build
+        //    outputs, `.lpm-built` marker, or applied patches.
+        //    For shared workspace stores, defer shared-store link removals
+        //    until after manifest/lockfile commit and verify no surviving
+        //    importer in the workspace still owns the provider store key.
+        for (idx, (pkg, target)) in packages.iter().zip(link_targets.iter()).enumerate() {
+            if closure.omitted_indices.contains(&idx) {
+                continue;
+            }
+            let Some(consumer_key) = key_by_index[idx].as_deref() else {
+                continue;
+            };
+            let consumer_nm = plan
+                .virtual_store_root
+                .join(consumer_key.dir_name())
+                .join("node_modules");
+            if consumer_nm.symlink_metadata().is_err() {
+                continue;
+            }
+            let mut slots_to_remove: HashMap<&str, Option<String>> = HashMap::new();
+            for (local, dep_id) in &pkg.dependency_targets {
+                if omitted_instance_ids.contains(dep_id) {
+                    slots_to_remove.insert(local.as_str(), omitted_key_by_id.get(dep_id).cloned());
+                }
+            }
+            for dep in &target.dependencies {
+                if !pkg.dependency_targets.contains_key(&dep.local)
+                    && omitted_coords
+                        .contains(&(dep.target_name.as_str(), dep.target_version.as_str()))
+                {
+                    slots_to_remove.insert(
+                        dep.local.as_str(),
+                        omitted_key_by_coord
+                            .get(&(dep.target_name.as_str(), dep.target_version.as_str()))
+                            .cloned(),
+                    );
+                }
+            }
+            for (local, peer_id) in &pkg.peer_targets {
+                if omitted_instance_ids.contains(peer_id) {
+                    slots_to_remove.insert(local.as_str(), omitted_key_by_id.get(peer_id).cloned());
+                }
+            }
+            for peer in &target.peers {
+                if !pkg.peer_targets.contains_key(&peer.local_name)
+                    && omitted_coords
+                        .contains(&(peer.target_name.as_str(), peer.target_version.as_str()))
+                {
+                    slots_to_remove.insert(
+                        peer.local_name.as_str(),
+                        omitted_key_by_coord
+                            .get(&(peer.target_name.as_str(), peer.target_version.as_str()))
+                            .cloned(),
+                    );
+                }
+            }
+            for (slot, provider_store_key) in slots_to_remove {
+                let target_nm = if slot == pkg.name {
+                    lpm_linker::v2::link_package_dir_in(&plan.virtual_store_root, consumer_key)
+                        .join("node_modules")
+                } else {
+                    consumer_nm.clone()
+                };
+                if let Some(coordinator) = shared_coordinator.as_ref() {
+                    coordinator.record_deferred_shared_optional_prune(
+                        target_nm,
+                        slot.to_string(),
+                        provider_store_key,
+                    );
+                } else if plan.is_shared_workspace_store {
+                    standalone_shared_prunes.push(
+                        super::workspace_materialization::DeferredSharedOptionalPrune {
+                            nm_dir: target_nm,
+                            slot: slot.to_string(),
+                            provider_store_key,
+                        },
+                    );
+                } else {
+                    remove_scoped_node_modules_entry(&target_nm, slot)?;
+                }
+            }
+        }
+
+        // 2. Remove each omitted package's own `.lpm/<failed_key>/` directory
+        //    (harvesting its declared bin names and canonical path first).
+        for &idx in &closure.omitted_indices {
+            let Some(failed_key) = key_by_index[idx].as_deref() else {
+                continue;
+            };
+            let dir_name = failed_key.dir_name().to_string();
+            let pkg_dir = lpm_linker::v2::link_package_dir_in(&plan.virtual_store_root, failed_key);
+            if let Ok(canon) = pkg_dir.canonicalize() {
+                omitted_canon_dirs.push(canon);
+            }
+            for cmd in collect_declared_bin_names_from_pkg_dir(&pkg_dir, &packages[idx].name) {
+                omitted_bin_cmds.insert(cmd);
+            }
+            if kept_store_keys.contains(&dir_name) {
+                continue;
+            }
+            removed_store_keys.insert(dir_name.clone());
+            if !plan.is_shared_workspace_store {
+                let entry_dir = plan.virtual_store_root.join(&dir_name);
+                remove_materialized_node_modules_path(&entry_dir)?;
+            }
+        }
+
+        // 2b. For standalone projects, reconcile `.lpm/node_modules/` over the
+        //     kept targets so surviving lower versions replace removed higher
+        //     versions instead of leaving dangling fallback links.
+        if !plan.is_shared_workspace_store && plan.augmented_targets.len() == packages.len() {
+            lpm_linker::v2::reconcile_standalone_hidden_fallback_for_kept_targets(
+                plan,
+                &kept_v2_targets,
+            )?;
+        }
+    } else if use_v2_hoisted {
+        // Flat-hoisted layouts record physical copies (root and nested) in
+        // HoistedV2Manifest; remove only entries owned by omitted instances.
+        if let Some(manifest) = hoisted_manifest.as_ref() {
+            for entry in &manifest.entries {
+                let matches_omitted = if let Some(id) = entry.instance_id.as_deref() {
+                    omitted_instance_id_strings.contains(id)
+                } else {
+                    omitted_coords.contains(&(entry.name.as_str(), entry.version.as_str()))
+                        && !kept_coords.contains(&(entry.name.as_str(), entry.version.as_str()))
+                };
+                if matches_omitted
+                    && lpm_linker::is_valid_hoisted_rel_path(&entry.rel_path)
+                    && (entry.rel_path.contains("/node_modules/")
+                        || !kept_root_names.contains(&entry.rel_path))
+                {
+                    let mut dst = nm.clone();
+                    for segment in entry.rel_path.split('/') {
+                        dst.push(segment);
+                    }
+                    if let Ok(canon) = dst.canonicalize() {
+                        omitted_canon_dirs.push(canon);
+                    }
+                    for cmd in collect_declared_bin_names_from_pkg_dir(&dst, &entry.name) {
+                        omitted_bin_cmds.insert(cmd);
+                    }
+                    remove_materialized_node_modules_path(&dst)?;
+                    if let Some(parent) = dst.parent()
+                        && parent != nm
+                        && parent
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .is_some_and(|name| name.starts_with('@'))
+                    {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    removed_hoisted_rel_paths.insert(entry.rel_path.clone());
+                }
+            }
+        }
+    } else {
+        // Legacy v1 layout: also prune nested node_modules/<slot> under kept roots.
+        for (idx, (pkg, target)) in packages.iter().zip(link_targets.iter()).enumerate() {
+            if closure.omitted_indices.contains(&idx) {
+                continue;
+            }
+            for root_name in target_root_link_names(pkg, target) {
+                let nested_nm = nm.join(&root_name).join("node_modules");
+                if !nested_nm.is_dir() {
+                    continue;
+                }
+                for dep in &target.dependencies {
+                    if omitted_coords
+                        .contains(&(dep.target_name.as_str(), dep.target_version.as_str()))
+                    {
+                        remove_scoped_node_modules_entry(&nested_nm, &dep.local)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Remove omitted packages' own root `node_modules/<root_name>` entries.
+    for root_name in &root_names_to_remove {
+        remove_scoped_node_modules_entry(&nm, root_name)?;
+    }
+
+    // 4. Remove omitted packages' own `.bin/` shims ONLY when the existing shim
+    //    points into an omitted package directory (or is now dangling), so
+    //    surviving package shims, compatibility shims, and custom user shims
+    //    are never deleted.
+    let bin_dir = nm.join(".bin");
+    if bin_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        let canon_bin_dir = bin_dir.canonicalize().unwrap_or_else(|_| bin_dir.clone());
+        for cmd in &omitted_bin_cmds {
+            if lpm_linker::validate_bin_name(cmd, cmd).is_err() {
+                continue;
+            }
+            #[cfg(windows)]
+            let shim_name = format!("{cmd}.cmd");
+            #[cfg(not(windows))]
+            let shim_name = cmd.clone();
+            let shim_path = canon_bin_dir.join(&shim_name);
+            if lpm_linker::v2::bin_shim_points_into_any_dir(
+                &canon_bin_dir,
+                &shim_path,
+                &omitted_canon_dirs,
+            ) {
+                remove_materialized_node_modules_path(&shim_path)?;
+                removed_bin_shims.insert(shim_name);
+            }
+        }
+    }
+
+    // 5. Keep `<project>/node_modules/.lpm/.manifest.json` or
+    //    `<project>/.lpm/hoisted-v2.json` consistent with the removed entries
+    //    and bin shims (never altering surviving virtual-store graph keys).
+    if use_v2_virtual_store {
+        if let Some(mut manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        {
+            let mut changed = false;
+            for root_name in &root_names_to_remove {
+                if manifest.root_entries.remove(root_name) {
+                    changed = true;
+                }
+            }
+            for key in &removed_store_keys {
+                if manifest.store_keys.remove(key) {
+                    changed = true;
+                }
+            }
+            if let Some(bin_shims) = &mut manifest.bin_shims {
+                let before = bin_shims.len();
+                bin_shims.retain(|shim| !removed_bin_shims.contains(shim));
+                if bin_shims.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                manifest.write_atomic(project_dir)?;
+            }
+        }
+        if active_v2_plan.is_some_and(|plan| plan.is_shared_workspace_store)
+            && super::workspace_materialization::current().is_none()
+        {
+            if !standalone_shared_prunes.is_empty()
+                && let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+            {
+                let importer_dirs: Vec<PathBuf> = workspace
+                    .members
+                    .iter()
+                    .map(|member| member.path.clone())
+                    .collect();
+                let scan = lpm_linker::v2::scan_shared_workspace_ownership(
+                    &workspace.root,
+                    &importer_dirs,
+                );
+                for prune in standalone_shared_prunes {
+                    let Some(provider_key) = prune.provider_store_key.as_deref() else {
+                        continue;
+                    };
+                    if !scan.key_is_unreferenced(provider_key) {
+                        continue;
+                    }
+                    remove_scoped_node_modules_entry(&prune.nm_dir, &prune.slot)?;
+                }
+            }
+            crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+                project_dir,
+                true,
+            )?;
+        }
+    } else if use_v2_hoisted && let Some(mut manifest) = hoisted_manifest.take() {
+        let mut changed = false;
+        if !removed_hoisted_rel_paths.is_empty() {
+            let before = manifest.entries.len();
+            let mut dropped_nested_ids: HashSet<String> = HashSet::new();
+            let mut dropped_nested_coords: HashSet<(String, String)> = HashSet::new();
+            manifest.entries.retain(|entry| {
+                let exact_match = removed_hoisted_rel_paths.contains(&entry.rel_path);
+                let nested_match = !exact_match
+                    && removed_hoisted_rel_paths.iter().any(|removed| {
+                        entry
+                            .rel_path
+                            .strip_prefix(removed.as_str())
+                            .is_some_and(|rest| rest.starts_with("/node_modules/"))
+                    });
+                if nested_match {
+                    if let Some(id) = entry.instance_id.as_ref() {
+                        dropped_nested_ids.insert(id.clone());
+                    } else {
+                        dropped_nested_coords.insert((entry.name.clone(), entry.version.clone()));
+                    }
+                }
+                !(exact_match || nested_match)
+            });
+            if manifest.entries.len() != before {
+                changed = true;
+            }
+            if !dropped_nested_ids.is_empty() || !dropped_nested_coords.is_empty() {
+                let remaining_ids: HashSet<&str> = manifest
+                    .entries
+                    .iter()
+                    .filter_map(|e| e.instance_id.as_deref())
+                    .collect();
+                let remaining_coords: HashSet<(&str, &str)> = manifest
+                    .entries
+                    .iter()
+                    .map(|e| (e.name.as_str(), e.version.as_str()))
+                    .collect();
+                for (idx, pkg) in packages.iter().enumerate() {
+                    if closure.omitted_indices.contains(&idx) {
+                        continue;
+                    }
+                    let dropped_without_survivor = if let Some(id) = pkg.instance_id {
+                        let id_str = id.to_string();
+                        dropped_nested_ids.contains(&id_str)
+                            && !remaining_ids.contains(id_str.as_str())
+                    } else {
+                        let key = (pkg.name.clone(), pkg.version.clone());
+                        dropped_nested_coords.contains(&key)
+                            && !remaining_coords
+                                .contains(&(pkg.name.as_str(), pkg.version.as_str()))
+                    };
+                    if dropped_without_survivor {
+                        closure.omitted_indices.insert(idx);
+                    }
+                }
+            }
+        }
+        if let Some(bin_shims) = &mut manifest.bin_shims {
+            let before = bin_shims.len();
+            bin_shims.retain(|shim| !removed_bin_shims.contains(shim));
+            if bin_shims.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            manifest.write_atomic(project_dir)?;
+        }
+    }
+
+    Ok(closure)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relink_bins_after_lifecycle_build(
     project_dir: &Path,
@@ -653,6 +1977,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
             &prepared_plan
         };
         let is_shared = plan.is_shared_workspace_store;
+        crate::install_recovery::mark_mutation_started();
         let finalized = lpm_linker::v2::finalize_existing_link_entries_with_plan(
             project_dir,
             plan,
@@ -666,13 +1991,16 @@ pub(super) fn relink_bins_after_lifecycle_build(
         finalized
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
-                project_dir,
-                &v1_targets,
-                false,
-                self_package_name,
-            )?,
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(
+                    project_dir,
+                    &v1_targets,
+                    false,
+                    self_package_name,
+                )?
+            }
             lpm_linker::LinkerMode::Isolated => {
                 lpm_linker::link_packages(project_dir, &v1_targets, false, self_package_name)?
             }
@@ -747,6 +2075,10 @@ fn cached_workspace_denied_builds(
 }
 
 pub(super) fn cached_security_policy(policy_dir: &Path) -> Arc<lpm_security::SecurityPolicy> {
+    if let Some(policy) = crate::global_trust_scope::load_scoped_global_security_policy(policy_dir)
+    {
+        return policy;
+    }
     if let Ok(Some(ws)) = crate::workspace_discovery_cache::discover_workspace(policy_dir) {
         if ws.root == policy_dir
             && let Ok(policy) = crate::workspace_discovery_cache::memoized(&ws, || {
@@ -798,7 +2130,7 @@ fn cached_public_hoist_patterns(policy_dir: &Path) -> Arc<PublicHoistPatterns> {
 pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     policy_dir: &Path,
     link_targets: &mut [Arc<LinkTarget>],
-    package_name: Option<&str>,
+    _package_name: Option<&str>,
 ) {
     let raw_patterns = cached_public_hoist_patterns(policy_dir);
     if raw_patterns.0.is_empty() {
@@ -825,9 +2157,6 @@ pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     }
 
     let mut claimed: HashSet<&str> = HashSet::new();
-    if let Some(self_name) = package_name {
-        claimed.insert(self_name);
-    }
     for lt in link_targets.iter() {
         if let Some(names) = &lt.root_link_names {
             for name in names {
@@ -904,9 +2233,11 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
+    dedupe_identical_range_overlap: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     let allow_trust_local_store = true;
-    if current_patches.is_empty()
+    if linker_mode == lpm_linker::LinkerMode::Hoisted
+        || current_patches.is_empty()
         || !v2_targets
             .iter()
             .any(|t| t.target.patch_fingerprint.is_some())
@@ -934,6 +2265,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             allow_trust_local_store,
         )?;
         let is_shared = plan.is_shared_workspace_store;
+        crate::install_recovery::mark_mutation_started();
         let link_result =
             lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, store_v2, package_name)?;
         crate::linker_config::reconcile_shared_workspace_store_if_standalone(
@@ -948,6 +2280,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         current_patches,
         current_lockfile_patches,
         require_locked_applied,
+        dedupe_identical_range_overlap,
         store_v2,
         &v2_targets,
     )?;
@@ -1168,6 +2501,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) require_locked_applied_patches: bool,
+    pub(super) dedupe_identical_overlapping_range_patches: bool,
     pub(super) unified_optional_peer_ids: &'a HashSet<lpm_common::PackageInstanceId>,
 }
 
@@ -1267,6 +2601,7 @@ pub(super) async fn run_online_link_phase(
         current_patches,
         current_lockfile_patches,
         require_locked_applied_patches,
+        dedupe_identical_overlapping_range_patches,
         unified_optional_peer_ids,
     } = input;
 
@@ -1411,14 +2746,16 @@ pub(super) async fn run_online_link_phase(
                 current_patches,
                 current_lockfile_patches,
                 require_locked_applied_patches,
+                dedupe_identical_overlapping_range_patches,
             )?;
             pre_sealed_patch_counts = sealed;
             result
         }
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => {
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
                 lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, package_name)?
             }
             lpm_linker::LinkerMode::Isolated => {
@@ -1449,7 +2786,7 @@ pub(super) async fn run_link_and_finish(
     project_dir: &Path,
     _deps: &HashMap<String, String>,
     pkg: &lpm_workspace::PackageJson,
-    packages: Vec<InstallPackage>,
+    mut packages: Vec<InstallPackage>,
     downloaded: usize,
     cached: usize,
     used_lockfile: bool,
@@ -1520,16 +2857,43 @@ pub(super) async fn run_link_and_finish(
     // matches the persisted fingerprint by the time we reach here, so
     // any read failures are an integrity bug rather than user-visible
     // drift.
-    let current_patches_for_link: HashMap<String, PatchedDependencyEntry> = pkg
-        .lpm
-        .as_ref()
-        .map(|l| l.patched_dependencies.clone())
-        .unwrap_or_default();
+    let declared_root_patches =
+        crate::workspace_discovery_cache::find_declared_member_workspace_with_root_patches(
+            project_dir,
+        );
+    let (ws_root_pkg, ws_root_dir) = match declared_root_patches.as_ref() {
+        Some(crate::workspace_discovery_cache::DeclaredMemberRootPatches::Scoped(ws)) => {
+            (Some(&ws.root_package), Some(ws.root.as_path()))
+        }
+        Some(crate::workspace_discovery_cache::DeclaredMemberRootPatches::Standalone(
+            root_dir,
+            root_pkg,
+        )) => (Some(root_pkg.as_ref()), Some(root_dir.as_path())),
+        None => (None, None),
+    };
+    let (current_patches_for_link, inherited_root_keys) =
+        validation::effective_patches_for_package(project_dir, pkg, ws_root_pkg, ws_root_dir);
+    if !inherited_root_keys.is_empty() {
+        workspace_lockfile::register_inherited_root_patches(inherited_root_keys);
+    }
+    if !current_patches_for_link.is_empty() {
+        check_unused_patches_for_lockfile(
+            &current_patches_for_link,
+            packages.iter(),
+            Some(omitted_patch_targets),
+            Some(current_lockfile_patches),
+            None,
+            false,
+            allow_unused_patches,
+            true,
+        )?;
+    }
     let patch_fingerprints = compute_patch_fingerprints(
         &current_patches_for_link,
         current_lockfile_patches,
         Some(project_dir),
         true,
+        false,
         packages
             .iter()
             .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
@@ -1577,7 +2941,7 @@ pub(super) async fn run_link_and_finish(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
-    if store_version.uses_virtual_store() {
+    if store_version.uses_virtual_store() && linker_mode != lpm_linker::LinkerMode::Hoisted {
         apply_pnpm_public_hoist_patterns_to_link_targets(
             project_dir,
             &mut link_targets,
@@ -1588,6 +2952,14 @@ pub(super) async fn run_link_and_finish(
     let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
     let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
+    let package_import_method = {
+        let global_cfg = lpm_cli_config::GlobalConfig::load_checked()?;
+        crate::linker_config::resolve_effective_package_import_method(
+            project_dir,
+            &global_cfg,
+            None,
+        )?
+    };
     let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
         Arc::new(
             lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
@@ -1596,7 +2968,7 @@ pub(super) async fn run_link_and_finish(
                 object_integrity_policy,
                 security_analysis_policy,
             )
-            .with_readonly_hardlink_objects(true)
+            .with_package_import_method(package_import_method)
             .with_warm_link_index_bypassed(force)
             .with_force_reverify(force),
         )
@@ -1618,18 +2990,22 @@ pub(super) async fn run_link_and_finish(
             &current_patches_for_link,
             current_lockfile_patches,
             true,
+            false,
         )?;
         pre_sealed_patch_counts = sealed;
         result
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
+        crate::install_recovery::mark_mutation_started();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
-                project_dir,
-                &v1_targets,
-                force,
-                pkg.name.as_deref(),
-            )?,
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(
+                    project_dir,
+                    &v1_targets,
+                    force,
+                    pkg.name.as_deref(),
+                )?
+            }
             lpm_linker::LinkerMode::Isolated => {
                 lpm_linker::link_packages(project_dir, &v1_targets, force, pkg.name.as_deref())?
             }
@@ -1684,6 +3060,8 @@ pub(super) async fn run_link_and_finish(
         lpm_root,
         true,
         allow_unused_patches,
+        None,
+        false,
         json_output,
     )?;
 
@@ -1793,8 +3171,9 @@ pub(super) async fn run_link_and_finish(
         &link_result.materialized,
         store_version.uses_virtual_store(),
     )?;
-    let git_prepare_warnings =
+    let mut git_prepare_warnings =
         super::lifecycle::collect_git_prepare_script_warnings(&packages, &capture_packages);
+    let mut offline_structured_warnings: Vec<serde_json::Value> = Vec::new();
     if !json_output {
         for warning in &git_prepare_warnings {
             install_ui::warn_untrusted(warning);
@@ -1813,6 +3192,7 @@ pub(super) async fn run_link_and_finish(
             registry_packages: Some(&registry_packages),
             scriptless_pkg_dirs: verified_scriptless_pkg_dirs.as_ref(),
             scriptless_store: None,
+            record_unbuilt_trusted: true,
         },
     )?;
 
@@ -1861,12 +3241,31 @@ pub(super) async fn run_link_and_finish(
         }
     }
 
-    if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages() {
-        let execution_exclusions = auto_build_report
+    if auto_build_report.covered_any_packages()
+        || auto_build_report.built_any_packages()
+        || auto_build_report.has_optional_failures()
+    {
+        let mut execution_exclusions = auto_build_report
             .covered_packages
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
+        for opt_fail in &auto_build_report.optional_failures {
+            for p in &packages {
+                let matches_failure = match (opt_fail.instance_id, p.instance_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => p.name == opt_fail.name && p.version == opt_fail.version,
+                };
+                if matches_failure {
+                    execution_exclusions.insert((
+                        p.name.clone(),
+                        p.version.clone(),
+                        p.integrity.clone(),
+                        p.instance_id,
+                    ));
+                }
+            }
+        }
         blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
             project_dir,
             &capture_packages,
@@ -1880,26 +3279,71 @@ pub(super) async fn run_link_and_finish(
                 registry_packages: Some(&registry_packages),
                 scriptless_pkg_dirs: None,
                 scriptless_store: None,
+                record_unbuilt_trusted: false,
             },
         )?;
 
-        let relinked_bins = relink_bins_after_lifecycle_build(
-            project_dir,
-            &packages,
-            &link_targets,
-            linker_mode,
-            lpm_root,
-            object_integrity_policy,
-            pkg.name.as_deref(),
-            compatibility_bin_names,
-            store_version,
-            authoritative_peer_context,
-            None,
-        )?;
-        link_result.bin_linked = relinked_bins;
-        // The relink after the build reconciled node_modules, which drops
-        // the links made after linking.
-        link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+        let mut relinked_bins = None;
+        if auto_build_report.has_optional_failures() {
+            let closure = prune_failed_optional_entries_in_place(
+                project_dir,
+                &packages,
+                &link_targets,
+                &auto_build_report.optional_failures,
+                linker_mode,
+                lpm_root,
+                object_integrity_policy,
+                compatibility_bin_names,
+                store_version,
+                authoritative_peer_context,
+                None,
+            )?;
+            let is_shared_store = store_version.uses_virtual_store()
+                && linker_mode != lpm_linker::LinkerMode::Hoisted
+                && lpm_linker::v2::resolve_installed_virtual_store_root(project_dir).1;
+            relinked_bins = Some(reconcile_kept_direct_package_bins(
+                project_dir,
+                &packages,
+                &link_targets,
+                &closure.omitted_indices,
+                is_shared_store,
+            )?);
+            let mut idx = 0usize;
+            packages.retain(|_| {
+                let keep = !closure.omitted_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+            for opt_fail in auto_build_report
+                .optional_failures
+                .iter()
+                .chain(closure.cascaded_warnings.iter())
+            {
+                git_prepare_warnings.push(opt_fail.warning_message());
+                offline_structured_warnings.push(opt_fail.structured_warning_json());
+            }
+        } else if auto_build_report.covered_any_packages() || auto_build_report.built_any_packages()
+        {
+            relinked_bins = Some(relink_bins_after_lifecycle_build(
+                project_dir,
+                &packages,
+                &link_targets,
+                linker_mode,
+                lpm_root,
+                object_integrity_policy,
+                pkg.name.as_deref(),
+                compatibility_bin_names,
+                store_version,
+                authoritative_peer_context,
+                None,
+            )?);
+        }
+        if let Some(relinked_bins) = relinked_bins {
+            link_result.bin_linked = relinked_bins;
+            // The relink after the build reconciled node_modules, which drops
+            // the links made after linking.
+            link_workspace_members(project_dir, workspace_member_deps, own_workspace_peers)?;
+        }
     }
 
     maybe_emit_post_auto_build_triage_pointer(
@@ -2004,6 +3448,9 @@ pub(super) async fn run_link_and_finish(
             "warnings": git_prepare_warnings,
             "errors": [],
         });
+        if !offline_structured_warnings.is_empty() {
+            json["warning_details"] = serde_json::Value::Array(offline_structured_warnings);
+        }
         attach_target_timing_semantics(&mut json["timing"]);
         if !emit_timing && let Some(obj) = json.as_object_mut() {
             obj.remove("timing");
@@ -2127,4 +3574,382 @@ pub(super) async fn run_link_and_finish(
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod optional_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn target_root_link_names_treats_explicit_empty_list_as_owning_no_root_slot() {
+        let pkg = InstallPackage {
+            instance_id: None,
+            name: "hidden-direct".to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            optional_dependencies: None,
+            root_link_names: Some(Vec::new()),
+            is_direct: true,
+            is_lpm: false,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional: true,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let target = LinkTarget {
+            name: "hidden-direct".to_string(),
+            version: "1.0.0".to_string(),
+            store_path: PathBuf::new(),
+            is_direct: true,
+            root_link_names: Some(Vec::new()),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            peers: Vec::new(),
+            materialization: lpm_linker::Materialization::CasBacked,
+            wrapper_id: None,
+            patch_fingerprint: None,
+        };
+        assert!(
+            target_root_link_names(&pkg, &target).is_empty(),
+            "Some([]) must mean explicitly no root link slot even when is_direct=true"
+        );
+    }
+
+    fn test_install_pkg(
+        name: &str,
+        version: &str,
+        optional: bool,
+        optional_dependencies: Option<Vec<String>>,
+    ) -> (InstallPackage, Arc<LinkTarget>) {
+        let pkg = InstallPackage {
+            instance_id: None,
+            name: name.to_string(),
+            version: version.to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            optional_dependencies,
+            root_link_names: None,
+            is_direct: false,
+            is_lpm: false,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: None,
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: None,
+            node_engine: None,
+            optional,
+            tarball_url: None,
+            metadata_checked_for_tarball: false,
+            manifest_fingerprint: None,
+        };
+        let target = Arc::new(LinkTarget {
+            name: name.to_string(),
+            version: version.to_string(),
+            store_path: PathBuf::new(),
+            is_direct: false,
+            root_link_names: None,
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            peers: Vec::new(),
+            materialization: lpm_linker::Materialization::CasBacked,
+            wrapper_id: None,
+            patch_fingerprint: None,
+        });
+        (pkg, target)
+    }
+
+    #[test]
+    fn compute_omitted_optional_closure_preserves_optional_parent_when_lockfile_optional_edges_unknown()
+     {
+        let (parent_pkg, mut parent_target) = test_install_pkg("opt-parent", "1.0.0", true, None);
+        Arc::make_mut(&mut parent_target)
+            .dependencies
+            .push(lpm_linker::LinkDependency {
+                local: "bad-opt".to_string(),
+                target_name: "bad-opt".to_string(),
+                target_version: "1.0.0".to_string(),
+                target_wrapper_id: None,
+            });
+        let (bad_pkg, bad_target) = test_install_pkg("bad-opt", "1.0.0", true, Some(Vec::new()));
+        let packages = vec![parent_pkg, bad_pkg];
+        let targets = vec![parent_target, bad_target];
+        let failures = vec![crate::commands::rebuild::OptionalBuildFailure {
+            name: "bad-opt".to_string(),
+            version: "1.0.0".to_string(),
+            instance_id: None,
+            script: "postinstall".to_string(),
+            reason: "exit code 1".to_string(),
+        }];
+
+        // Unknown optional slots (resolver returns None) must conservatively NOT cascade.
+        let conservative =
+            compute_omitted_optional_closure(&packages, &targets, &failures, |_| None);
+        assert!(conservative.omitted_indices.contains(&1));
+        assert!(
+            !conservative.omitted_indices.contains(&0),
+            "unknown optional_dependencies metadata must not cascade-delete opt-parent"
+        );
+
+        // Disk fallback identifying bad-opt as optional must also preserve opt-parent.
+        let from_disk = compute_omitted_optional_closure(&packages, &targets, &failures, |idx| {
+            (idx == 0).then(|| HashSet::from(["bad-opt".to_string()]))
+        });
+        assert!(from_disk.omitted_indices.contains(&1));
+        assert!(
+            !from_disk.omitted_indices.contains(&0),
+            "disk-resolved optionalDependencies must preserve opt-parent"
+        );
+
+        // Disk fallback confirming bad-opt is required DOES cascade-omit opt-parent.
+        let required_on_disk =
+            compute_omitted_optional_closure(&packages, &targets, &failures, |idx| {
+                (idx == 0).then(HashSet::new)
+            });
+        assert!(required_on_disk.omitted_indices.contains(&0));
+        assert!(required_on_disk.omitted_indices.contains(&1));
+    }
+}
+
+#[cfg(test)]
+mod runtime_abi_scope_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_with_root_selector_and_different_member_selector_is_heterogeneous() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(member.join(".nvmrc"), "24\n").unwrap();
+
+        let ws = Arc::new(
+            lpm_workspace::discover_workspace(dir.path())
+                .unwrap()
+                .expect("workspace"),
+        );
+        assert!(
+            workspace_runtime_abi_memo(&ws).heterogeneous,
+            "root=Node 22 + member=Node 24 must be classified as heterogeneous"
+        );
+        let root_scope = workspace_member_runtime_abi_scope(dir.path());
+        let member_scope = workspace_member_runtime_abi_scope(&member);
+        assert!(root_scope.is_some());
+        assert!(member_scope.is_some());
+        assert_ne!(root_scope, member_scope);
+    }
+
+    #[test]
+    fn uniform_workspace_returns_none_runtime_abi_scope_and_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_a = dir.path().join("packages/a");
+        let member_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        std::fs::write(member_a.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(member_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+
+        assert_eq!(workspace_member_runtime_abi_scope(dir.path()), None);
+        assert_eq!(workspace_member_runtime_abi_scope(&member_a), None);
+        assert_eq!(
+            workspace_heterogeneous_runtime_abi_fingerprint(dir.path()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn single_package_under_active_none_workspace_scope_skips_parent_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+        let nested = dir.path().join("packages/standalone");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("package.json"), r#"{"name":"standalone"}"#).unwrap();
+        std::fs::write(nested.join(".nvmrc"), "24\n").unwrap();
+
+        // When the caller's workspace discovery scope has already recorded
+        // "no workspace" for this directory, `workspace_member_runtime_abi_scope`
+        // must honor it without walking ancestor directories.
+        let scope_result =
+            crate::workspace_discovery_cache::scope_discovery(&nested, None, async {
+                workspace_member_runtime_abi_scope(&nested)
+            })
+            .await;
+        assert_eq!(scope_result, None);
+    }
+
+    #[test]
+    fn preparsed_and_fast_lane_runtime_abi_fingerprints_match_for_versionless_dev_engines() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([("LPM_HOME", home.path().into())]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_a = dir.path().join("packages/a");
+        let member_b = dir.path().join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+        std::fs::write(
+            member_a.join("package.json"),
+            r#"{"name":"a","devEngines":{"runtime":{"name":"node","onFail":"download"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(member_b.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        std::fs::write(member_b.join(".nvmrc"), "24\n").unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let writer_fp = compute_workspace_runtime_abi_memo(&ws).fingerprint;
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[member_a, member_b],
+        );
+        assert!(writer_fp.is_some());
+        assert_eq!(
+            writer_fp, reader_fp,
+            "writer memo and fast-lane reader must agree on versionless devEngines.runtime download entries"
+        );
+    }
+
+    #[test]
+    fn uppercase_abi_override_env_and_uninstalled_node_produce_distinct_member_tags() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().into()),
+            ("NPM_CONFIG_TARGET", "30.0.0".into()),
+            ("npm_config_runtime", "electron".into()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let electron_member = dir.path().join("packages/electron-app");
+        let plain_member = dir.path().join("packages/plain-app");
+        std::fs::create_dir_all(&electron_member).unwrap();
+        std::fs::create_dir_all(&plain_member).unwrap();
+        std::fs::write(
+            electron_member.join("package.json"),
+            r#"{"name":"electron-app","lpm":{"scripts":{"passEnv":["npm_config_runtime","NPM_CONFIG_TARGET"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(plain_member.join("package.json"), r#"{"name":"plain-app"}"#).unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let memo = compute_workspace_runtime_abi_memo(&ws);
+        assert!(memo.heterogeneous);
+        let electron_tag = memo.member_abi_tags.get(&electron_member).unwrap();
+        let plain_tag = memo.member_abi_tags.get(&plain_member).unwrap();
+        assert_ne!(
+            electron_tag, plain_tag,
+            "approved Electron ABI overrides must isolate fallback tags even when Node 22 is not installed"
+        );
+        assert!(
+            electron_tag.contains("+ovr:"),
+            "fallback tag should encode override digest: {electron_tag}"
+        );
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[electron_member, plain_member],
+        );
+        assert_eq!(memo.fingerprint, reader_fp);
+    }
+
+    #[test]
+    fn invalid_package_manager_dev_engines_and_invalid_pass_env_match_between_writer_and_reader() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().into()),
+            ("npm_config_runtime", "electron".into()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+
+        let member_pm = dir.path().join("packages/pm-invalid");
+        let member_bad_pass_env = dir.path().join("packages/bad-pass-env");
+        std::fs::create_dir_all(&member_pm).unwrap();
+        std::fs::create_dir_all(&member_bad_pass_env).unwrap();
+        // Valid `devEngines.runtime` alongside an invalid `devEngines.packageManager`.
+        std::fs::write(
+            member_pm.join("package.json"),
+            r#"{"name":"pm-invalid","devEngines":{"packageManager":{"name":"","onFail":"error"},"runtime":{"name":"node","version":"24","onFail":"download"}}}"#,
+        )
+        .unwrap();
+        // Invalid `passEnv` entry (contains reserved env name) must fail closed on both paths.
+        std::fs::write(
+            member_bad_pass_env.join("package.json"),
+            r#"{"name":"bad-pass-env","lpm":{"scripts":{"passEnv":["npm_config_runtime","LD_PRELOAD"]}}}"#,
+        )
+        .unwrap();
+
+        let ws = lpm_workspace::discover_workspace(dir.path())
+            .unwrap()
+            .expect("workspace");
+        let memo = compute_workspace_runtime_abi_memo(&ws);
+        let reader_fp = workspace_heterogeneous_runtime_abi_fingerprint_for_dirs(
+            dir.path(),
+            &[member_pm, member_bad_pass_env.clone()],
+        );
+        assert!(memo.heterogeneous);
+        assert_eq!(memo.fingerprint, reader_fp);
+        assert_eq!(
+            memo.member_abi_tags
+                .get(&member_bad_pass_env)
+                .map(|s| s.as_ref()),
+            memo.member_abi_tags.get(dir.path()).map(|s| s.as_ref()),
+            "invalid passEnv must fail closed identically to CapabilitySet::from_package_json"
+        );
+    }
 }

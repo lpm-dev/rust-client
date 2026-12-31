@@ -10,6 +10,8 @@ const ROLLBACK_DIR_PREFIX: &str = ".workspace-install-rollback-";
 const PROJECT_STATE_FILES: &[&str] = &[
     ".gitignore",
     ".lpm/install-hash",
+    ".lpm/hoisted-v2.json",
+    ".lpm/hoisted-v2.id",
     ".lpm/install-omit-state.json",
     ".lpm/overrides-state.json",
     ".lpm/patch-state.json",
@@ -29,6 +31,20 @@ impl WorkspaceProjectStateCoordinator {
                 .map(|_| std::sync::Mutex::new(None))
                 .collect(),
         }
+    }
+
+    /// Begin a rollback transaction for target `index` directly without
+    /// entering a per-target task-local scope.
+    pub(super) fn enter_target(&self, index: usize, project_dir: &Path) -> std::io::Result<()> {
+        let mut slot = self.transactions[index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return Ok(());
+        }
+        let transaction = WorkspaceProjectStateTransaction::begin(project_dir)?;
+        *slot = Some(transaction);
+        Ok(())
     }
 
     /// Whether any target began changing its project state, which an
@@ -215,7 +231,30 @@ impl WorkspaceProjectStateTransaction {
                     .is_file()
                     && layout.hoisted_legacy_metadata_path().exists()
                     && nm_dot_lpm.join("nested").exists()));
-        let manifest_snapshot = if nm_dot_lpm_is_real_dir && !legacy_nm_dot_lpm {
+        // When switching an existing virtual-store project to flat `--linker=hoisted`,
+        // move `node_modules/.lpm` into the transaction rollback backup so a failed
+        // install rolls back cleanly to the working virtual store.
+        let switching_to_flat_hoisted = nm_dot_lpm_is_real_dir
+            && std::str::from_utf8(file_snapshots[0].original.as_deref().unwrap_or_default())
+                .ok()
+                .and_then(|pkg_raw| {
+                    let cfg = lpm_cli_config::GlobalConfig::load();
+                    crate::linker_config::resolve_effective_linker_from_bytes(
+                        crate::linker_config::current_linker_override(),
+                        pkg_raw,
+                        &cfg,
+                        project_dir,
+                    )
+                    .ok()
+                })
+                == Some(lpm_linker::LinkerMode::Hoisted);
+        let backup_nm_dot_lpm = legacy_nm_dot_lpm
+            || (switching_to_flat_hoisted
+                && !lpm_linker::v2::workspace_members_reference_shared_store(
+                    project_dir,
+                    &nm_dot_lpm,
+                ));
+        let manifest_snapshot = if nm_dot_lpm_is_real_dir && !backup_nm_dot_lpm {
             let manifest_path = nm_dot_lpm.join(lpm_linker::v2::PROJECT_MANIFEST_FILENAME);
             let original = match lpm_common::read_file_capped_nofollow(
                 &manifest_path,
@@ -236,7 +275,7 @@ impl WorkspaceProjectStateTransaction {
             moved_nm_entries: Vec::new(),
             preserved_nm_entries: std::collections::HashSet::new(),
             nm_existed_before,
-            dot_lpm_nm_existed_before: dot_lpm_nm_existed_before && !legacy_nm_dot_lpm,
+            dot_lpm_nm_existed_before: dot_lpm_nm_existed_before && !backup_nm_dot_lpm,
             backup_completed: false,
             file_snapshots,
             manifest_snapshot,
@@ -245,11 +284,10 @@ impl WorkspaceProjectStateTransaction {
         };
         match nm_meta {
             Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {
-                // Always preserve a live project-local `<project>/node_modules/.lpm/`
-                // virtual store and unknown user-owned directories in place, backing
-                // up LPM-owned, legacy `.lpm` wrapper/hoisted trees, and foreign
-                // package-manager entries.
-                transaction.backup_owned_node_modules_entries(legacy_nm_dot_lpm)?;
+                // Preserve a live project-local `<project>/node_modules/.lpm/`
+                // virtual store in place unless migrating/switching to flat hoisted,
+                // and preserve unknown user-owned directories in place.
+                transaction.backup_owned_node_modules_entries(backup_nm_dot_lpm)?;
             }
             Ok(_) => {
                 let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
@@ -287,6 +325,21 @@ impl WorkspaceProjectStateTransaction {
             Err(error) => return Err(error),
         };
         let manifest = lpm_linker::v2::ProjectOwnershipManifest::read_from(&self.project_dir);
+        let hoisted_v2 = lpm_linker::v2::HoistedV2Manifest::read_from(&self.project_dir);
+        let hoisted_top_slots = hoisted_v2
+            .as_ref()
+            .map(lpm_linker::v2::HoistedV2Manifest::top_level_slots)
+            .unwrap_or_default();
+        let has_any_lpm_manifest = manifest.is_some() || hoisted_v2.is_some();
+        let self_package_name = self
+            .file_snapshots
+            .first()
+            .and_then(|snap| snap.original.as_deref())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(raw)).ok()
+            })
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string));
         let foreign_manager = lpm_linker::v2::detect_foreign_package_manager(&self.project_dir);
         let workspace_root = lpm_workspace::find_workspace_location(&self.project_dir)
             .ok()
@@ -305,7 +358,8 @@ impl WorkspaceProjectStateTransaction {
             let Ok(meta) = src.symlink_metadata() else {
                 continue;
             };
-            let is_real_dir = meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta);
+            let is_link = lpm_common::is_symlink_or_junction(&meta);
+            let is_real_dir = meta.is_dir() && !is_link;
             if name_str.starts_with('@') && is_real_dir {
                 let Ok(children) = std::fs::read_dir(&src) else {
                     continue;
@@ -315,18 +369,31 @@ impl WorkspaceProjectStateTransaction {
                     let child_str = child_name.to_string_lossy();
                     let full_name = format!("{name_str}/{child_str}");
                     let child_src = child.path();
-                    let child_is_real_dir = child_src
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+                    let child_meta = child_src.symlink_metadata().ok();
+                    let child_is_link = child_meta
+                        .as_ref()
+                        .is_some_and(lpm_common::is_symlink_or_junction);
+                    let child_is_real_dir = child_meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(m));
+                    if self_package_name.as_deref() == Some(full_name.as_str())
+                        && !child_is_link
+                        && !hoisted_top_slots.contains(&full_name)
+                    {
+                        self.preserved_nm_entries.insert(child_src);
+                        continue;
+                    }
                     let should_backup = foreign_manager.is_some()
-                        || manifest
-                            .as_ref()
-                            .is_some_and(|m| m.root_entries.contains(&full_name))
+                        || hoisted_top_slots.contains(&full_name)
+                        || (child_is_link
+                            && manifest
+                                .as_ref()
+                                .is_some_and(|m| m.root_entries.contains(&full_name)))
                         || lpm_linker::v2::is_lpm_managed_symlink(
                             &child_src,
                             workspace_root.as_deref(),
                         )
-                        || (manifest.is_none()
+                        || (!has_any_lpm_manifest
                             && child_is_real_dir
                             && child_src.join("package.json").is_file());
                     if !should_backup {
@@ -353,11 +420,19 @@ impl WorkspaceProjectStateTransaction {
                 }
                 continue;
             }
+            if self_package_name.as_deref() == Some(name_str.as_ref())
+                && !is_link
+                && !hoisted_top_slots.contains(name_str.as_ref())
+            {
+                self.preserved_nm_entries.insert(src);
+                continue;
+            }
             let is_dot_entry = name_str.starts_with('.');
             let should_backup = (backup_legacy_dot_lpm
                 && name_str == lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR)
                 || name_str == ".bin"
                 || name_str == ".lpm-metadata.json"
+                || name_str == lpm_linker::v2::HOISTED_V2_NM_ID_FILENAME
                 || (foreign_manager.is_some() && !is_dot_entry)
                 || matches!(
                     name_str.as_ref(),
@@ -368,11 +443,13 @@ impl WorkspaceProjectStateTransaction {
                         | ".yarn-state.yml"
                         | ".bun"
                 )
-                || manifest
-                    .as_ref()
-                    .is_some_and(|m| m.root_entries.contains(name_str.as_ref()))
+                || hoisted_top_slots.contains(name_str.as_ref())
+                || (is_link
+                    && manifest
+                        .as_ref()
+                        .is_some_and(|m| m.root_entries.contains(name_str.as_ref())))
                 || lpm_linker::v2::is_lpm_managed_symlink(&src, workspace_root.as_deref())
-                || (manifest.is_none()
+                || (!has_any_lpm_manifest
                     && !is_dot_entry
                     && is_real_dir
                     && src.join("package.json").is_file());
@@ -887,6 +964,7 @@ mod tests {
             store_keys: std::collections::BTreeSet::from([
                 "old-pkg@1.0.0+1111111111111111".to_string()
             ]),
+            bin_shims: Some(Vec::new()),
         };
         original_manifest.write_atomic(project).unwrap();
 

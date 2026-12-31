@@ -24,7 +24,9 @@ pub use dlx::{DlxOptions, dlx, initializer_package};
 pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
-    load_locked_runtimes_for_project, validate_dev_engine_runtime_constraints,
+    inherit_workspace_root_runtimes, load_locked_runtimes_for_project,
+    prepare_runtime_with_context, try_prepare_runtime_sync_with_context,
+    validate_dev_engine_runtime_constraints,
     validate_runtime_requirements_with_cache_and_root_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };
@@ -36,6 +38,44 @@ pub use workspace::run_workspace;
 use parallel::{TaskStart, run_tasks_parallel};
 use sequential::run_tasks_sequential;
 use task::reject_direct_hidden_scripts;
+
+/// Shared pre-link cron approval guard for all sync and async run/exec/file
+/// entry points: records the explicit CLI `--env`, enforces the metadata-only
+/// cron Vault approval gate before key storage is touched, and skips
+/// `ensure_folder_linked` when running inside a cron child process.
+pub(crate) fn ensure_folder_linked_for_run(
+    project_dir: &Path,
+    explicit_env_mode: Option<&str>,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    lpm_runner::dotenv::set_cron_cli_explicit_env(explicit_env_mode);
+    let owned_config;
+    let effective_config = match lpm_config {
+        Some(cfg) => Some(cfg),
+        None if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") => {
+            owned_config =
+                lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+                    .ok()
+                    .flatten();
+            owned_config.as_ref()
+        }
+        None => None,
+    };
+    lpm_runner::dotenv::check_cron_env_approval_for_run(
+        project_dir,
+        explicit_env_mode,
+        effective_config,
+    )?;
+    if lpm_runner::dotenv::cron_preloaded_covers_run(
+        project_dir,
+        explicit_env_mode,
+        effective_config,
+    ) {
+        return Ok(());
+    }
+    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)
+}
 
 /// Run scripts in a single package, with task dependency enforcement.
 ///
@@ -71,11 +111,24 @@ pub fn try_run_multi_sync(
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
         reject_direct_hidden_scripts(scripts)?;
-        let (pkg_content, package) = read_optional_package_with_content(project_dir);
-        let (lpm_config, workspace_root) =
-            read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
-        let plan =
-            prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
+        let loaded_pkg = read_optional_package_with_content(project_dir);
+        let pkg_content = loaded_pkg.content;
+        let package = loaded_pkg.package;
+        let pkg_confirmed_absent = loaded_pkg.confirmed_absent;
+        let (lpm_config, discovered_ws) =
+            read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
+        let plan = prepare_single_package_task_plan_with_loaded(
+            project_dir,
+            scripts,
+            lpm_config,
+            package,
+        )?;
+        lpm_runner::dotenv::set_cron_cli_explicit_env(env_mode);
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            project_dir,
+            env_mode,
+            plan.config.as_ref(),
+        )?;
         // Remote task cache requires an authenticated SessionManager and async
         // background-upload drain (`finish_background_work`); fall back before
         // probing runtimes so engine warnings are never emitted twice.
@@ -84,26 +137,44 @@ pub fn try_run_multi_sync(
             return Ok(None);
         }
         // Refreshing injected copies installs, which runs async.
-        if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
+        if sync_injected::may_follow(
+            discovered_ws.as_ref().map(|ws| &ws.root_package),
+            &plan.task_names(),
+        ) {
             return Ok(None);
         }
         // Authorize the project folder before probing project-local `node_modules/.bin/node`
         // or running dependency freshness checks.
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
-        let preloaded = pkg_content.as_deref().zip(package.as_ref());
+        ensure_folder_linked_for_run(project_dir, env_mode, plan.config.as_ref(), json_output)?;
+        let preloaded = pkg_content.as_deref().zip(plan.package.as_ref());
+        let preloaded_ws = Some(
+            discovered_ws
+                .as_ref()
+                .map(DiscoveredWorkspaceRoot::as_verify_info),
+        );
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 no_verify_deps,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+        let runtime_ctx = build_preloaded_project_context(
+            pkg_content.as_deref(),
+            plan.package.as_ref(),
+            pkg_confirmed_absent,
+            discovered_ws.as_ref(),
+            Some(plan.config.as_ref()),
+        );
+        let Some(bin_hint) =
+            try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+        else {
             return Ok(None);
         };
         on_commit()?;
@@ -144,10 +215,23 @@ pub async fn run_multi(
         return list_scripts(project_dir, json_output);
     }
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let bin_hint = prepare_runtime(project_dir, json_output).await?;
+    let loaded_pkg = read_optional_package_with_content(project_dir);
+    let pkg_content = loaded_pkg.content;
+    let package = loaded_pkg.package;
+    let (lpm_config, discovered_ws) =
+        read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
+    let runtime_ctx = build_preloaded_project_context(
+        pkg_content.as_deref(),
+        package.as_ref(),
+        loaded_pkg.confirmed_absent,
+        discovered_ws.as_ref(),
+        Some(lpm_config.as_ref()),
+    );
+    let bin_hint = prepare_runtime_with_context(project_dir, json_output, runtime_ctx).await?;
     reject_direct_hidden_scripts(scripts)?;
 
-    let plan = prepare_single_package_task_plan(project_dir, scripts)?;
+    let plan =
+        prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)?;
     let run = run_single_package_plan_sync(
         project_dir,
         scripts,
@@ -234,6 +318,150 @@ fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct InheritedTaskPrevalidationKey {
+    storage_key: String,
+    file_path: Option<String>,
+    requested_label: Option<String>,
+    inherited_outer: bool,
+    root_inherited: bool,
+}
+
+fn prevalidate_inherited_workspace_task_envs<'a>(
+    project_dir: &Path,
+    task_names: impl IntoIterator<Item = &'a str>,
+    env_mode: Option<&str>,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<Option<lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs>, LpmError> {
+    if env_mode.is_some() || lpm_runner::dotenv::is_cron_env_preloaded() {
+        return Ok(None);
+    }
+    let Some(config) = lpm_config else {
+        return Ok(None);
+    };
+    let Some(workspace_root) = config.inherited_from_workspace_root.as_deref() else {
+        return Ok(None);
+    };
+
+    let mut root_inherited_tasks: Vec<(&str, &str)> = Vec::new();
+    let mut non_inherited_tasks: Vec<&str> = Vec::new();
+    for task_name in task_names {
+        let member_set_env = config
+            .task_fields_set
+            .get(task_name)
+            .is_some_and(|fields| fields.env);
+        if !member_set_env
+            && let Some(inherited_env) = config
+                .tasks
+                .get(task_name)
+                .and_then(|task| task.env.as_deref())
+        {
+            root_inherited_tasks.push((task_name, inherited_env));
+        } else {
+            non_inherited_tasks.push(task_name);
+        }
+    }
+
+    if root_inherited_tasks.is_empty() {
+        return Ok(None);
+    }
+
+    let global_allow_missing = lpm_runner::dotenv::allow_missing_env();
+    let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+    let mut checked_keys: HashSet<InheritedTaskPrevalidationKey> = HashSet::new();
+    let mut verified_root_envs: HashSet<(String, bool)> = HashSet::new();
+    let mut allowed_pairs: Vec<(std::path::PathBuf, String)> = Vec::new();
+
+    // 1. Validate root-inherited tasks: enforce this member's configured files first,
+    //    then check whether the current member already knows the env BEFORE scanning
+    //    workspace siblings (still validating root configured files).
+    for (task_name, inherited_env) in root_inherited_tasks {
+        let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+            project_dir,
+            task_name,
+            None,
+            Some(config),
+        )?;
+        let key = InheritedTaskPrevalidationKey {
+            storage_key: target.resolved.storage_key.clone(),
+            file_path: target.resolved.file_path.clone(),
+            requested_label: target.requested_label.clone(),
+            inherited_outer: target.inherited_outer,
+            root_inherited: true,
+        };
+        if !checked_keys.insert(key) {
+            continue;
+        }
+        // Enforce this member's configured files first (even with `--allow-missing-env`).
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            project_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            Some(config),
+            Some(true),
+            &mut cache,
+        )?;
+        let member_knows_env = lpm_runner::dotenv::project_knows_environment(
+            project_dir,
+            &target.resolved,
+            Some(config),
+        )?;
+        let needs_workspace_existence = !global_allow_missing && !member_knows_env;
+        if verified_root_envs.insert((inherited_env.to_owned(), needs_workspace_existence)) {
+            workspace::validate_workspace_root_inherited_env(
+                workspace_root,
+                inherited_env,
+                needs_workspace_existence,
+            )?;
+        }
+        if needs_workspace_existence
+            && !target.resolved.implicit_default
+            && target.resolved.storage_key != lpm_env::DEFAULT_ENVIRONMENT
+        {
+            allowed_pairs.push((project_dir.to_path_buf(), target.resolved.storage_key));
+        }
+    }
+
+    // 2. BEFORE activating `ScopedWorkspaceAllowedMissingEnvs::allow`, strictly
+    //    pre-validate every non-inherited task in the plan so a member-own
+    //    `tasks.<name>.env` or `env.<script>` cannot ride on a sibling task's
+    //    root-inherited allowance.
+    for task_name in non_inherited_tasks {
+        let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+            project_dir,
+            task_name,
+            None,
+            Some(config),
+        )?;
+        let key = InheritedTaskPrevalidationKey {
+            storage_key: target.resolved.storage_key.clone(),
+            file_path: target.resolved.file_path.clone(),
+            requested_label: target.requested_label.clone(),
+            inherited_outer: target.inherited_outer,
+            root_inherited: false,
+        };
+        if !checked_keys.insert(key) {
+            continue;
+        }
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            project_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            Some(config),
+            target.inherited_outer.then_some(true),
+            &mut cache,
+        )?;
+    }
+
+    if allowed_pairs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs::allow(allowed_pairs),
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_package_plan_sync(
     project_dir: &Path,
@@ -251,6 +479,22 @@ fn run_single_package_plan_sync(
 ) -> PlanRun {
     let tasks = plan.tasks();
     let levels = &plan.levels;
+
+    let _inherited_workspace_env_guard = match prevalidate_inherited_workspace_task_envs(
+        project_dir,
+        levels.iter().flatten().map(String::as_str),
+        env_mode,
+        plan.config.as_ref(),
+    ) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return PlanRun {
+                succeeded: Vec::new(),
+                result: Err(error),
+                json_report: None,
+            };
+        }
+    };
 
     let total_tasks: usize = levels.iter().map(|l| l.len()).sum();
 
@@ -358,6 +602,10 @@ pub(crate) fn read_workspace_root_tasks_config(
     match lpm_runner::lpm_json::read_lpm_json_detailed(workspace_root) {
         Ok(config) => Ok(config),
         Err(lpm_runner::lpm_json::ConfigReadError::Schema { config, .. }) => Ok(Some(*config)),
+        Err(
+            err @ (lpm_runner::lpm_json::ConfigReadError::UnknownKey { .. }
+            | lpm_runner::lpm_json::ConfigReadError::InvalidCacheEnv { .. }),
+        ) => Err(err.into_lpm_error()),
         Err(lpm_runner::lpm_json::ConfigReadError::Configuration(message)) => {
             Err(LpmError::Task(format!(
                 "failed to read {}: {message}",
@@ -371,25 +619,95 @@ fn read_local_and_root_tasks_lpm_json_for_project(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
-    let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let member_config = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
     merge_local_and_root_tasks_lpm_json(project_dir, member_config, package)
 }
 
-/// [`read_effective_lpm_json_for_project`], and the manifest of the root of
-/// the project's workspace, which finding the tasks reads.
-fn read_effective_lpm_json_and_root(
+pub(super) struct DiscoveredWorkspaceRoot {
+    pub root: std::path::PathBuf,
+    pub root_package: lpm_workspace::PackageJson,
+    pub is_undeclared: bool,
+}
+
+impl DiscoveredWorkspaceRoot {
+    pub(super) fn as_verify_info(&self) -> crate::verify_deps::PreloadedWorkspaceInfo<'_> {
+        crate::verify_deps::PreloadedWorkspaceInfo {
+            root: &self.root,
+            root_package: &self.root_package,
+            is_undeclared: self.is_undeclared,
+        }
+    }
+}
+
+pub(super) struct LoadedOptionalPackage {
+    pub content: Option<String>,
+    pub package: Option<lpm_workspace::PackageJson>,
+    pub confirmed_absent: bool,
+}
+
+pub(super) fn build_preloaded_project_context<'a>(
+    pkg_content: Option<&'a str>,
+    package: Option<&'a lpm_workspace::PackageJson>,
+    confirmed_absent: bool,
+    discovered_ws: Option<&'a DiscoveredWorkspaceRoot>,
+    loaded_lpm_config: Option<Option<&'a lpm_runner::lpm_json::LpmJsonConfig>>,
+) -> crate::engine_check::PreloadedProjectContext<'a> {
+    let lpm_json_runtime_specs = loaded_lpm_config.map(|cfg_opt| {
+        let node = cfg_opt.and_then(|cfg| cfg.runtime.get("node").map(String::as_str));
+        let bun = cfg_opt.and_then(|cfg| cfg.runtime.get("bun").map(String::as_str));
+        (node, bun)
+    });
+    let package_content = match pkg_content {
+        Some(raw) => Some(Some(raw)),
+        None if confirmed_absent => Some(None),
+        None => None,
+    };
+    let preloaded_package = match package {
+        Some(pkg) => crate::engine_check::PreloadedPackage::Parsed(pkg),
+        None if confirmed_absent => crate::engine_check::PreloadedPackage::Absent,
+        None => crate::engine_check::PreloadedPackage::Unprobed,
+    };
+    crate::engine_check::PreloadedProjectContext {
+        package_content,
+        package: preloaded_package,
+        workspace_root: Some(discovered_ws.map(|ws| (ws.root.as_path(), &ws.root_package))),
+        lpm_json_runtime_specs,
+    }
+}
+
+pub(super) fn discover_workspace_root_for_run(
+    project_dir: &Path,
+) -> Result<Option<DiscoveredWorkspaceRoot>, LpmError> {
+    let Some((location, root_package)) =
+        lpm_workspace::find_workspace_location_with_package(project_dir).map_err(|error| {
+            LpmError::Workspace(format!("could not discover workspace: {error}"))
+        })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(DiscoveredWorkspaceRoot {
+        root: location.root,
+        root_package,
+        is_undeclared: location.undeclared_project.is_some(),
+    }))
+}
+
+/// [`read_effective_lpm_json_for_project`], and the enclosing workspace root
+/// discovery snapshot read while resolving inherited tasks.
+fn read_effective_lpm_json_and_workspace(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<
     (
         Option<lpm_runner::lpm_json::LpmJsonConfig>,
-        Option<lpm_workspace::PackageJson>,
+        Option<DiscoveredWorkspaceRoot>,
     ),
     LpmError,
 > {
-    let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
-    let Some((location, root)) = lpm_workspace::find_workspace_location_with_package(project_dir)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    let member_config = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
+    let Some((location, root_package)) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
     else {
         return Ok((member_config, None));
     };
@@ -401,7 +719,12 @@ fn read_effective_lpm_json_and_root(
     } else {
         merged
     };
-    Ok((effective, Some(root)))
+    let discovered = DiscoveredWorkspaceRoot {
+        root: location.root,
+        root_package,
+        is_undeclared: location.undeclared_project.is_some(),
+    };
+    Ok((effective, Some(discovered)))
 }
 
 fn merge_local_and_root_tasks_lpm_json(
@@ -424,7 +747,26 @@ fn inherit_tasks(
     location: &lpm_workspace::WorkspaceLocation<'_>,
 ) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
     if lpm_workspace::is_same_directory(&location.root, project_dir) {
-        return Ok((member_config, true));
+        let adjusted = member_config.map(|mut config| {
+            for (name, task) in &mut config.tasks {
+                let effective_cmd = task.command.as_deref().or_else(|| {
+                    package
+                        .and_then(|pkg| pkg.scripts.get(name))
+                        .map(String::as_str)
+                });
+                if effective_cmd
+                    .is_some_and(crate::commands::verify::script_delegates_to_any_workspace_fanout)
+                {
+                    task.cache = false;
+                    task.outputs.clear();
+                    if task.command.is_none() {
+                        task.depends_on.retain(|dep| !dep.starts_with('^'));
+                    }
+                }
+            }
+            config
+        });
+        return Ok((adjusted, true));
     }
     let Some(member_dir) = location.member else {
         return Ok((member_config, false));
@@ -477,6 +819,7 @@ pub(super) fn merge_effective_lpm_json_for_project(
     }
 }
 
+#[cfg(test)]
 fn prepare_single_package_task_plan(
     project_dir: &Path,
     scripts: &[String],
@@ -491,23 +834,35 @@ fn prepare_single_package_task_plan(
         }
     };
     let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
-    prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)
+    prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)
 }
 
-fn read_optional_package_with_content(
-    project_dir: &Path,
-) -> (Option<String>, Option<lpm_workspace::PackageJson>) {
+pub(super) fn read_optional_package_with_content(project_dir: &Path) -> LoadedOptionalPackage {
     let pkg_json_path = project_dir.join("package.json");
-    let Ok(content) =
-        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
-    else {
-        return (None, None);
-    };
-    let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
-        lpm_common::strip_utf8_bom_str(&content),
-    )
-    .ok();
-    (Some(content), parsed)
+    match lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    {
+        Ok(content) => {
+            let parsed = serde_json::from_str::<lpm_workspace::PackageJson>(
+                lpm_common::strip_utf8_bom_str(&content),
+            )
+            .ok();
+            LoadedOptionalPackage {
+                content: Some(content),
+                package: parsed,
+                confirmed_absent: false,
+            }
+        }
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => LoadedOptionalPackage {
+            content: None,
+            package: None,
+            confirmed_absent: true,
+        },
+        Err(_) => LoadedOptionalPackage {
+            content: None,
+            package: None,
+            confirmed_absent: false,
+        },
+    }
 }
 
 fn prepare_single_package_task_plan_with_config(
@@ -523,10 +878,87 @@ fn prepare_single_package_task_plan_with_config(
             None
         }
     };
-    prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)
+    prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)
+}
+
+struct UpstreamWorkspaceLookup {
+    workspace: lpm_workspace::Workspace,
+    ws_graph: lpm_task::graph::WorkspaceGraph,
+    reachable_upstreams: Vec<usize>,
+    member_lpm_configs: HashMap<usize, Option<lpm_runner::lpm_json::LpmJsonConfig>>,
+}
+
+impl UpstreamWorkspaceLookup {
+    fn discover(project_dir: &Path) -> Result<Option<Self>, LpmError> {
+        let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+            .map_err(|e| LpmError::Workspace(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+        let Some(member_idx) = ws_graph
+            .members
+            .iter()
+            .position(|member| lpm_workspace::is_same_directory(&member.path, project_dir))
+        else {
+            return Ok(None);
+        };
+        let mut visited = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &dep_idx in &ws_graph.edges[member_idx] {
+            if visited.insert(dep_idx) {
+                queue.push_back(dep_idx);
+            }
+        }
+        let mut reachable_upstreams = Vec::new();
+        while let Some(idx) = queue.pop_front() {
+            reachable_upstreams.push(idx);
+            for &transitive_idx in &ws_graph.edges[idx] {
+                if visited.insert(transitive_idx) {
+                    queue.push_back(transitive_idx);
+                }
+            }
+        }
+        Ok(Some(Self {
+            workspace,
+            ws_graph,
+            reachable_upstreams,
+            member_lpm_configs: HashMap::new(),
+        }))
+    }
+
+    fn upstreams_defining_task(&mut self, upstream_task: &str) -> Result<Vec<String>, LpmError> {
+        let mut defining = Vec::new();
+        for &idx in &self.reachable_upstreams {
+            let upstream = &self.workspace.members[idx];
+            let has_script = upstream.package.scripts.contains_key(upstream_task);
+            let has_local_task = if has_script {
+                false
+            } else {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.member_lpm_configs.entry(idx)
+                {
+                    let cfg = lpm_runner::lpm_json::read_lpm_json_for_task(&upstream.path)?;
+                    entry.insert(cfg);
+                }
+                self.member_lpm_configs
+                    .get(&idx)
+                    .and_then(Option::as_ref)
+                    .and_then(|cfg| cfg.tasks.get(upstream_task))
+                    .is_some_and(|task| task.command.is_some() || !task.depends_on.is_empty())
+            };
+            if has_script || has_local_task {
+                defining.push(self.ws_graph.members[idx].name.clone());
+            }
+        }
+        defining.sort();
+        defining.dedup();
+        Ok(defining)
+    }
 }
 
 fn prepare_single_package_task_plan_with_loaded(
+    project_dir: &Path,
     scripts: &[String],
     lpm_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     package: Option<lpm_workspace::PackageJson>,
@@ -578,14 +1010,44 @@ fn prepare_single_package_task_plan_with_loaded(
                 }
             }
         })?;
+
+    let package_has_any_deps = package.as_ref().is_some_and(|pkg| {
+        !pkg.dependencies.is_empty()
+            || !pkg.dev_dependencies.is_empty()
+            || !pkg.optional_dependencies.is_empty()
+            || !pkg.peer_dependencies.is_empty()
+    });
+    let mut workspace_lookup: Option<Option<UpstreamWorkspaceLookup>> = None;
+
     for name in levels.iter().flatten() {
-        if let Some(task) = tasks.get(name)
-            && !task.inherited_depends_on
-            && let Some(dependency) = task.depends_on.iter().find(|dep| dep.starts_with('^'))
-        {
-            return Err(LpmError::Task(format!(
-                "task '{name}' requires workspace dependency '{dependency}'; use --filter or --all to select workspace tasks"
-            )));
+        if let Some(task) = tasks.get(name) {
+            for dependency in task.depends_on.iter().filter(|dep| dep.starts_with('^')) {
+                if !task.inherited_depends_on {
+                    return Err(LpmError::Task(format!(
+                        "task '{name}' requires workspace dependency '{dependency}'; use --filter or --all to select workspace tasks"
+                    )));
+                }
+                if !package_has_any_deps {
+                    continue;
+                }
+                let lookup = match &mut workspace_lookup {
+                    Some(existing) => existing,
+                    None => {
+                        workspace_lookup.insert(UpstreamWorkspaceLookup::discover(project_dir)?)
+                    }
+                };
+                let Some(lookup) = lookup.as_mut() else {
+                    continue;
+                };
+                let upstream_task = dependency.trim_start_matches('^');
+                let defining_upstreams = lookup.upstreams_defining_task(upstream_task)?;
+                if !defining_upstreams.is_empty() {
+                    return Err(LpmError::Task(format!(
+                        "task '{name}' requires workspace dependency '{dependency}' (defined by {}); use --filter or --all to select workspace tasks",
+                        defining_upstreams.join(", ")
+                    )));
+                }
+            }
         }
     }
 
@@ -634,6 +1096,41 @@ fn execute_single_package_task_plan(
     let lpm_config = plan.config.as_ref();
     let pkg_scripts = plan.package.as_ref().map(|p| &p.scripts);
     let levels = &plan.levels;
+    // For multi-task plans, fail closed before spawning any task if `--env` or
+    // any selected task's configured environment (`tasks.<name>.env`, `env.<script>`,
+    // or configured default) is missing (even in `--parallel` / `--stream` / `--json`).
+    // Single-task runs skip this pass because the single-task loader validates
+    // before spawning with zero duplicate file or vault reads.
+    let total_tasks: usize = levels.iter().map(Vec::len).sum();
+    if total_tasks > 1 {
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        let mut checked_envs: HashSet<(String, Option<String>, Option<String>, bool)> =
+            HashSet::new();
+        for task_name in levels.iter().flatten() {
+            let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+                project_dir,
+                task_name,
+                env_mode,
+                lpm_config,
+            )?;
+            let key = (
+                target.resolved.storage_key.clone(),
+                target.resolved.file_path.clone(),
+                target.requested_label.clone(),
+                target.inherited_outer,
+            );
+            if checked_envs.insert(key) {
+                lpm_runner::dotenv::prevalidate_resolved_environment(
+                    project_dir,
+                    &target.resolved,
+                    target.requested_label.as_deref(),
+                    lpm_config,
+                    target.inherited_outer.then_some(true),
+                    &mut cache,
+                )?;
+            }
+        }
+    }
     let mut workspace_dependency_identities = HashMap::new();
     for task_name in levels.iter().flatten() {
         if tasks
@@ -780,37 +1277,66 @@ fn try_run_external_shortcut_sync_inner(
     let in_pkg_scripts = package
         .as_ref()
         .is_some_and(|pkg| pkg.scripts.contains_key(command_name));
-    let (lpm_config, workspace_root) =
-        read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
+    let (lpm_config, discovered_ws) =
+        read_effective_lpm_json_and_workspace(project_dir, package.as_ref())?;
     let in_lpm_tasks = lpm_config
         .as_ref()
         .and_then(|config| config.tasks.get(command_name))
         .is_some_and(|task| task.command.is_some() || !task.depends_on.is_empty());
 
     let preloaded = pkg_content.as_deref().zip(package.as_ref());
+    let preloaded_ws = Some(
+        discovered_ws
+            .as_ref()
+            .map(DiscoveredWorkspaceRoot::as_verify_info),
+    );
+    let runtime_ctx = build_preloaded_project_context(
+        pkg_content.as_deref(),
+        package.as_ref(),
+        pkg_content.is_none(),
+        discovered_ws.as_ref(),
+        Some(lpm_config.as_ref()),
+    );
     if in_pkg_scripts || in_lpm_tasks {
+        lpm_runner::dotenv::set_cron_cli_explicit_env(None);
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            project_dir,
+            None,
+            lpm_config.as_ref(),
+        )?;
         if crate::commands::remote_cache::remote_cache_requested(lpm_config.as_ref()) {
             return Ok(None);
         }
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
         if matches!(
-            crate::verify_deps::verify_deps_sync(
+            crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
                 project_dir,
                 false,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
             return Ok(None);
         }
-        let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+        let Some(bin_hint) =
+            try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+        else {
             return Ok(None);
         };
         let scripts = std::slice::from_ref(command_name);
-        let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)?;
-        if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
+        let plan = prepare_single_package_task_plan_with_loaded(
+            project_dir,
+            scripts,
+            lpm_config,
+            package,
+        )?;
+        if sync_injected::may_follow(
+            discovered_ws.as_ref().map(|ws| &ws.root_package),
+            &plan.task_names(),
+        ) {
             return Ok(None);
         }
         run_single_package_plan_sync(
@@ -837,25 +1363,27 @@ fn try_run_external_shortcut_sync_inner(
             && package
                 .as_ref()
                 .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
-            && crate::verify_deps::shortcut_missing_bin_needs_install(
+            && crate::verify_deps::shortcut_missing_bin_needs_install_with_workspace(
                 project_dir,
                 preloaded,
+                preloaded_ws,
                 lpm_registry_url,
             )?
         {
-            crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+            ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
             return Ok(None);
         }
-        return Err(missing_external_shortcut_error(command_name));
+        return Err(missing_external_shortcut_error(project_dir, command_name));
     }
 
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
     if matches!(
-        crate::verify_deps::verify_deps_sync(
+        crate::verify_deps::verify_deps_sync_with_workspace(
             crate::verify_deps_config::VerifyDepsCommand::Exec,
             project_dir,
             false,
             preloaded,
+            preloaded_ws,
             lpm_registry_url,
         )?,
         crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
@@ -863,7 +1391,9 @@ fn try_run_external_shortcut_sync_inner(
         return Ok(None);
     }
 
-    let Some(bin_hint) = try_prepare_runtime_sync(project_dir, json_output)? else {
+    let Some(bin_hint) =
+        try_prepare_runtime_sync_with_context(project_dir, json_output, &runtime_ctx)?
+    else {
         return Ok(None);
     };
     install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -906,7 +1436,7 @@ pub async fn run_external_shortcut(
     };
 
     if script_or_task_exists(project_dir, command_name)? {
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, None, json_output)?;
         crate::verify_deps::verify_deps_async(
             client,
             crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -945,12 +1475,12 @@ pub async fn run_external_shortcut(
             .await?;
         }
         if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
-            return Err(missing_external_shortcut_error(command_name));
+            return Err(missing_external_shortcut_error(project_dir, command_name));
         }
     }
 
     if !verified_for_bin {
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, None, json_output)?;
         crate::verify_deps::verify_deps_async(
             client,
             crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -1019,6 +1549,13 @@ fn npm_command_suggestion(command_name: &str) -> Option<&'static str> {
         "prune" => Some("lpm install` or `lpm cache prune"),
         "x" => Some("lpm dlx` or `lpm exec"),
         "adduser" => Some("lpm login"),
+        "t" => Some("lpm test"),
+        "explain" => Some("lpm why"),
+        "import" => Some("lpm migrate"),
+        "global" => Some("lpm install -g` or `lpm global ls"),
+        "bin" => Some("lpm exec <cmd>` to run binaries in `node_modules/.bin"),
+        "root" => Some("lpm ls` to inspect installed packages in `node_modules"),
+        "node" => Some("lpm exec -- node` or `lpm use node"),
         _ => None,
     }
 }
@@ -1072,7 +1609,54 @@ fn damerau_levenshtein_chars(a: &[char], b: &[char]) -> usize {
     prev[n]
 }
 
+fn nearest_project_script_or_task(
+    project_dir: &Path,
+    command_name: &str,
+) -> Option<(usize, String)> {
+    let a_chars: Vec<char> = command_name.chars().collect();
+    if a_chars.len() < 2 {
+        return None;
+    }
+    let max_dist = if a_chars.len() <= 4 { 1 } else { 2 };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(scripts) = lpm_runner::script::list_scripts(project_dir) {
+        candidates.extend(scripts.into_iter().map(|script| script.name));
+    }
+    if let Ok(Some(cfg)) = lpm_runner::lpm_json::read_lpm_json_detailed(project_dir) {
+        for (name, task) in cfg.tasks {
+            if task.command.is_some() || !task.depends_on.is_empty() {
+                candidates.push(name);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let mut best: Option<(usize, String)> = None;
+    let mut b_chars: Vec<char> = Vec::new();
+    for name in candidates {
+        if name.starts_with('.') {
+            continue;
+        }
+        b_chars.clear();
+        b_chars.extend(name.chars());
+        if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein_chars(&a_chars, &b_chars);
+        if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
+            best = Some((dist, name));
+        }
+    }
+    best
+}
+
+#[cfg(test)]
 fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
+    nearest_cli_subcommand_with_distance(command_name).map(|(_, cmd)| cmd)
+}
+
+fn nearest_cli_subcommand_with_distance(command_name: &str) -> Option<(usize, String)> {
     use clap::CommandFactory as _;
     let a_chars: Vec<char> = command_name.chars().collect();
     if a_chars.len() < 3 || is_common_project_script_name(command_name) {
@@ -1097,13 +1681,29 @@ fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
             best = Some((dist, name.to_owned()));
         }
     }
-    best.map(|(_, name)| format!("lpm {name}"))
+    best.map(|(dist, name)| (dist, format!("lpm {name}")))
 }
 
-fn missing_external_shortcut_error(command_name: &str) -> LpmError {
+fn missing_external_shortcut_error(project_dir: &Path, command_name: &str) -> LpmError {
     let suggestion = npm_command_suggestion(command_name)
         .map(str::to_owned)
-        .or_else(|| nearest_cli_subcommand(command_name));
+        .or_else(|| {
+            let script_match = nearest_project_script_or_task(project_dir, command_name)
+                .map(|(dist, name)| (dist, format!("lpm run {name}")));
+            let cli_match = nearest_cli_subcommand_with_distance(command_name);
+            match (script_match, cli_match) {
+                (Some((sd, s)), Some((cd, c))) => {
+                    if sd <= cd {
+                        Some(s)
+                    } else {
+                        Some(c)
+                    }
+                }
+                (Some((_, s)), None) => Some(s),
+                (None, Some((_, c))) => Some(c),
+                (None, None) => None,
+            }
+        });
     let hint = match suggestion {
         Some(cmd) => format!(" Did you mean `{cmd}`?"),
         None => String::new(),

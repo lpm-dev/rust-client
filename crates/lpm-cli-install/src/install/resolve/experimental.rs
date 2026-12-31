@@ -343,6 +343,7 @@ pub(in crate::install) async fn run(
     let mut fetch_handles: HashMap<String, FetchHandle> = HashMap::new();
     let (mut install_packages, ambient_peer_installs) = match graph_source {
         ExperimentalResolverGraphSource::ResolveWorklist => {
+            let fresh_selection = ArtifactSelection::fresh_for_project_dir(project_dir);
             let mut pending: FuturesUnordered<ResolveFuture> = FuturesUnordered::new();
             let mut packages: HashMap<PackageIdentity, PackageDraft> =
                 HashMap::with_capacity(deps.len().saturating_mul(4).max(32));
@@ -390,6 +391,7 @@ pub(in crate::install) async fn run(
                             client.as_ref(),
                             &store,
                             project_dir,
+                            &resolver_policy,
                         );
                         if merge.became_required {
                             let draft = packages.get(&identity).ok_or_else(|| {
@@ -430,7 +432,7 @@ pub(in crate::install) async fn run(
                                     force,
                                     fetch_extract_limiter.clone(),
                                     install_accounting,
-                                    ArtifactSelection::FreshResolution,
+                                    fresh_selection,
                                     &mut fetch_handles,
                                     &mut stats,
                                 );
@@ -529,7 +531,7 @@ pub(in crate::install) async fn run(
                 force,
                 fetch_extract_limiter.clone(),
                 install_accounting,
-                ArtifactSelection::FreshResolution,
+                fresh_selection,
                 &mut fetch_handles,
                 &mut stats,
             )?;
@@ -569,8 +571,12 @@ pub(in crate::install) async fn run(
             ));
         }
     };
-    let mut omitted_patch_targets =
-        registered_patch_targets(current_patches, install_packages.iter())?;
+    let mut omitted_patch_targets = registered_patch_targets(
+        current_patches,
+        install_packages.iter(),
+        Some(current_lockfile_patches),
+        false,
+    )?;
     filter_dependency_engine_packages_for_install(
         &mut install_packages,
         dependency_engine_policy,
@@ -632,6 +638,7 @@ pub(in crate::install) async fn run(
         current_lockfile_patches,
         Some(project_dir),
         require_locked_applied_patches,
+        false,
         install_packages
             .iter()
             .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
@@ -798,6 +805,8 @@ pub(in crate::install) async fn run(
         lpm_root,
         require_locked_applied_patches,
         allow_unused_patches,
+        None,
+        false,
         json_output,
     )?;
     if !applied_patches.is_empty()
@@ -1140,6 +1149,10 @@ async fn compute_parity_if_requested(
                     client: client.as_ref(),
                     gate_stats: &gate_stats,
                     accept_unsafe_sources: true,
+                    allow_cold_unverified_empty_tarball: true,
+                    overrides: None,
+                    auto_install_peers: true,
+                    store_context: None,
                     linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                 },
             )
@@ -1254,12 +1267,13 @@ fn link_experimental_targets(
             current_patches,
             current_lockfile_patches,
             require_locked_applied_patches,
+            false,
         );
     }
 
     let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
     let result = match linker_mode {
-        lpm_linker::LinkerMode::Hoisted => {
+        lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
             lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, self_package_name)?
         }
         lpm_linker::LinkerMode::Isolated => {

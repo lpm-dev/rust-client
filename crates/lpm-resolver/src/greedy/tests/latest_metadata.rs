@@ -92,7 +92,11 @@ async fn latest_alias_metadata_hydrates_history_for_an_older_required_peer() {
     // Peer hydration needs history even when the raced history was abandoned.
     Mock::given(method("GET"))
         .and(path("/shared"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(history))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(120))
+                .set_body_json(history),
+        )
         .expect(1..=2)
         .mount(&server)
         .await;

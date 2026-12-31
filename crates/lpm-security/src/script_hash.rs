@@ -122,8 +122,9 @@ pub fn compute_script_hash_with_phase_bodies(
 
 /// Returns `Ok(true)` iff `manifest_text` (together with `has_binding_gyp`) is
 /// valid under [`try_compute_script_hash_with_phase_bodies`] rules and produces
-/// zero executed install phases. Malformed manifests, non-object `scripts`, or
-/// non-string executed phase entries return `Err` so callers fail closed.
+/// zero executed install phases. Malformed manifests, non-object top-level JSON,
+/// or non-string executed phase entries return `Err` so callers fail closed; a
+/// non-object `scripts` field is treated as empty (`{}`).
 pub fn manifest_text_is_scriptless(
     manifest_text: &str,
     has_binding_gyp: bool,
@@ -137,12 +138,11 @@ pub fn manifest_text_is_scriptless(
         }
     })?;
     let no_scripts = serde_json::Map::new();
-    let scripts = match manifest.scripts.as_ref() {
-        Some(scripts) => scripts.as_object().ok_or_else(|| {
-            lpm_common::LpmError::Store("installed manifest has a non-object scripts field".into())
-        })?,
-        None => &no_scripts,
-    };
+    let scripts = manifest
+        .scripts
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&no_scripts);
     if crate::native_build::scripts_leave_install_to_binding_gyp(
         scripts.get("install").and_then(serde_json::Value::as_str),
         scripts
@@ -308,12 +308,11 @@ fn try_compute_script_hash_inner(
         }
     })?;
     let no_scripts = serde_json::Map::new();
-    let scripts = match manifest.scripts.as_ref() {
-        Some(scripts) => scripts
-            .as_object()
-            .ok_or_else(|| invalid("has a non-object scripts field"))?,
-        None => &no_scripts,
-    };
+    let scripts = manifest
+        .scripts
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&no_scripts);
     let implied_install = (crate::native_build::scripts_leave_install_to_binding_gyp(
         scripts.get("install").and_then(serde_json::Value::as_str),
         scripts
@@ -1614,5 +1613,51 @@ mod tests {
                 "{label}, entry {entry}"
             );
         }
+    }
+
+    #[test]
+    fn non_object_scripts_field_is_treated_as_scriptless_while_invalid_manifests_fail_closed() {
+        for scripts_json in [
+            r#"["index.js"]"#,
+            "null",
+            "123",
+            r#""node build.js""#,
+            "true",
+        ] {
+            let manifest = format!(
+                r#"{{"name":"humanize-number","version":"0.0.2","scripts":{scripts_json}}}"#
+            );
+            assert!(
+                manifest_text_is_scriptless(&manifest, false).unwrap(),
+                "non-object scripts `{scripts_json}` should be scriptless without binding.gyp"
+            );
+            assert!(
+                !manifest_text_is_scriptless(&manifest, true).unwrap(),
+                "binding.gyp must still imply a native install script when scripts is `{scripts_json}`"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), &manifest).unwrap();
+            assert!(
+                try_compute_script_hash_with_phase_bodies(dir.path())
+                    .unwrap()
+                    .is_none(),
+                "try_compute_script_hash_with_phase_bodies should treat `{scripts_json}` as empty"
+            );
+            std::fs::write(dir.path().join("binding.gyp"), "{}").unwrap();
+            let with_gyp = try_compute_script_hash_with_phase_bodies(dir.path())
+                .unwrap()
+                .expect("binding.gyp must produce an implied install script hash");
+            assert_eq!(with_gyp.phase_bodies.len(), 1);
+            assert_eq!(with_gyp.phase_bodies[0].0, "install");
+        }
+
+        // Malformed JSON and non-object top-level manifests must still fail closed.
+        assert!(manifest_text_is_scriptless("{not-json", false).is_err());
+        assert!(manifest_text_is_scriptless("[]", false).is_err());
+        assert!(
+            manifest_text_is_scriptless(r#"{"name":"x","scripts":{"postinstall":["bad"]}}"#, false)
+                .is_err()
+        );
     }
 }

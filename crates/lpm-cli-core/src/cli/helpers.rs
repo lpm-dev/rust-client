@@ -27,6 +27,20 @@ pub(super) fn maybe_emit_network_fs_warning(root: &lpm_common::LpmRoot) {
     let _ = std::fs::File::create(&marker);
 }
 
+/// Print the CLI version in JSON (`{"success":true,"version":"..."}`) or plain
+/// text with any cached update notice.
+pub(super) fn print_version_output(json: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "success": true,
+            "version": crate::build_version::version(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        print_version_with_notice();
+    }
+}
+
 /// Print `lpm <version>` followed (when applicable) by the cached
 /// "update available" notice. Replaces clap's auto `--version` handler.
 ///
@@ -85,7 +99,12 @@ fn is_valid_color_choice_str(value: &str) -> bool {
     matches!(value, "auto" | "always" | "never")
 }
 
-pub(super) fn argv_requests_top_level_version<I, S>(args: I) -> bool
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TopLevelVersionRequest {
+    pub(super) json: bool,
+}
+
+pub(super) fn argv_requests_top_level_version<I, S>(args: I) -> Option<TopLevelVersionRequest>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -94,45 +113,100 @@ where
     let _program = args.next();
 
     let mut saw_version = false;
+    let mut saw_json = false;
+    let mut saw_verbose = false;
+    let mut saw_insecure = false;
+    let mut saw_registry = false;
+    let mut saw_token = false;
     let mut saw_color = false;
     while let Some(arg) = args.next() {
-        let Some(value) = arg.as_ref().to_str() else {
-            return false;
-        };
+        let value = arg.as_ref().to_str()?;
         match value {
             "--version" | "-V" | "-v" => {
                 if saw_version {
-                    return false;
+                    return None;
                 }
                 saw_version = true;
             }
+            "--json" => {
+                if saw_json {
+                    return None;
+                }
+                saw_json = true;
+            }
+            "--verbose" => {
+                if saw_verbose {
+                    return None;
+                }
+                saw_verbose = true;
+            }
+            "--insecure" => {
+                if saw_insecure {
+                    return None;
+                }
+                saw_insecure = true;
+            }
+            "--registry" => {
+                if saw_registry {
+                    return None;
+                }
+                let next = args.next()?;
+                let next_str = next.as_ref().to_str()?;
+                if next_str.is_empty() || next_str.starts_with('-') {
+                    return None;
+                }
+                saw_registry = true;
+            }
+            "--token" => {
+                if saw_token {
+                    return None;
+                }
+                let next = args.next()?;
+                let next_str = next.as_ref().to_str()?;
+                if next_str.is_empty() || next_str.starts_with('-') {
+                    return None;
+                }
+                saw_token = true;
+            }
+            _ if value.starts_with("--registry=") => {
+                let raw = &value["--registry=".len()..];
+                if saw_registry || raw.is_empty() {
+                    return None;
+                }
+                saw_registry = true;
+            }
+            _ if value.starts_with("--token=") => {
+                let raw = &value["--token=".len()..];
+                if saw_token || raw.is_empty() {
+                    return None;
+                }
+                saw_token = true;
+            }
             "--color" => {
                 if saw_color {
-                    return false;
+                    return None;
                 }
-                let Some(choice) = args.next() else {
-                    return false;
-                };
+                let choice = args.next()?;
                 if !choice
                     .as_ref()
                     .to_str()
                     .is_some_and(is_valid_color_choice_str)
                 {
-                    return false;
+                    return None;
                 }
                 saw_color = true;
             }
             _ if value.starts_with("--color=") => {
                 if saw_color || !is_valid_color_choice_str(&value["--color=".len()..]) {
-                    return false;
+                    return None;
                 }
                 saw_color = true;
             }
-            _ => return false,
+            _ => return None,
         }
     }
 
-    saw_version
+    saw_version.then_some(TopLevelVersionRequest { json: saw_json })
 }
 
 /// Match bare `lpm internal-ts-transform [--persistent]` before clap or Tokio
@@ -223,6 +297,7 @@ where
     }
     move_leading_recursive_flag_after_install(&mut args);
     hoist_bundle_flags_before_positionals(&mut args);
+    hoist_check_flags_before_positionals(&mut args);
     insert_run_file_command_for_naked_source(&mut args);
     insert_passthrough_separator_for_child_commands(&mut args);
     args
@@ -283,6 +358,73 @@ fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
                 break;
             }
             if let Some(width) = bundle_flag_width(token)
+                && cursor + width <= args.len()
+                && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
+            {
+                let end = cursor + width;
+                hoisted.extend_from_slice(&args[cursor..end]);
+                cursor = end;
+            } else {
+                rest.push(args[cursor].clone());
+                cursor += 1;
+            }
+        }
+        args.truncate(sub_start);
+        args.extend(hoisted);
+        args.extend(rest);
+        return;
+    }
+}
+
+fn check_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--grouped" | "--json" | "-i"
+        | "--incremental" => Some(1),
+        "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--engine" => Some(2),
+        value
+            if value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--engine=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn hoist_check_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        if arg != std::ffi::OsStr::new("check") {
+            return;
+        }
+        let sub_start = index + 1;
+        let mut cursor = sub_start;
+        let mut hoisted = Vec::new();
+        let mut rest = Vec::new();
+        while cursor < args.len() {
+            let token = args[cursor].as_os_str();
+            if token == std::ffi::OsStr::new("--") {
+                rest.extend_from_slice(&args[cursor..]);
+                break;
+            }
+            if let Some(width) = check_flag_width(token)
                 && cursor + width <= args.len()
                 && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
             {
@@ -380,7 +522,12 @@ fn top_level_global_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment"
+        "--watch"
+        | "--no-env-check"
+        | "--allow-missing-env"
+        | "--no-verify-deps"
+        | "--plain-node"
+        | "--no-augment"
         | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
@@ -390,18 +537,63 @@ fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn exec_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--no-env-check" | "--no-verify-deps" | "--scrub-env" => Some(1),
+        "--no-env-check" | "--allow-missing-env" | "--no-verify-deps" | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
         _ => None,
     }
 }
 
-fn test_or_bench_flag_width(arg: &std::ffi::OsStr, is_test: bool) -> Option<usize> {
+fn run_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--json"
+        "--parallel"
+        | "-p"
+        | "--no-bail"
+        | "--stream"
+        | "--all"
+        | "--fail-if-no-match"
+        | "--affected"
+        | "--no-cache"
+        | "--no-env-check"
+        | "--allow-missing-env"
+        | "--no-verify-deps"
+        | "--scrub-env"
+        | "--watch"
+        | "--json"
+        | "--verbose"
         | "--insecure" => Some(1),
-        "--scrub-env" if is_test => Some(1),
+        "--env"
+        | "--workspace-concurrency"
+        | "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--registry"
+        | "--token"
+        | "--color" => Some(2),
+        value
+            if value.starts_with("--env=")
+                || value.starts_with("--workspace-concurrency=")
+                || value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--registry=")
+                || value.starts_with("--token=")
+                || value.starts_with("--color=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn test_or_bench_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--scrub-env"
+        | "--json" | "--insecure" => Some(1),
         "--filter"
         | "--filter-prod"
         | "--base"
@@ -447,6 +639,38 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
         };
         let mut cursor = index + 1;
         match subcommand {
+            "run" => {
+                let mut script_count = 0usize;
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    let known_width =
+                        run_flag_width(token).or_else(|| top_level_global_flag_width(token));
+                    if let Some(skip) = known_width {
+                        if skip == 2
+                            && (cursor + 1 >= args.len()
+                                || args[cursor + 1].as_os_str() == std::ffi::OsStr::new("--"))
+                        {
+                            return;
+                        }
+                        cursor += skip;
+                        continue;
+                    }
+                    if token.to_str().is_some_and(|s| s.starts_with('-')) {
+                        if script_count == 1 {
+                            args.insert(cursor, std::ffi::OsString::from("--"));
+                        }
+                        return;
+                    }
+                    script_count += 1;
+                    cursor += 1;
+                }
+                return;
+            }
             "exec" => {
                 while cursor < args.len() {
                     let token = args[cursor].as_os_str();
@@ -516,7 +740,6 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                 return;
             }
             "test" | "bench" => {
-                let is_test = subcommand == "test";
                 while cursor < args.len() {
                     let token = args[cursor].as_os_str();
                     if token == std::ffi::OsStr::new("--")
@@ -524,7 +747,7 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                     {
                         return;
                     }
-                    if let Some(skip) = test_or_bench_flag_width(token, is_test) {
+                    if let Some(skip) = test_or_bench_flag_width(token) {
                         cursor += skip;
                         continue;
                     }
@@ -568,13 +791,72 @@ pub(super) fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
         .any(|arg| arg.as_os_str() == std::ffi::OsStr::new("--json"))
 }
 
-/// The `--help` an argument error points to: the subcommand's, when the
-/// arguments name one of LPM's own.
+/// The `--help` an argument error points to: the deepest nested subcommand
+/// matched in `args`, when the arguments name one of LPM's own.
 pub(super) fn clap_help_hint_from_argv(args: &[std::ffi::OsString]) -> Option<String> {
     use clap::CommandFactory as _;
-    let cli = super::args::Cli::command();
-    subcommand_from_argv(args, |name| cli.find_subcommand(name).is_some())
-        .map(|command| format!("Run `lpm {command} --help` for command usage."))
+    let mut cli = super::args::Cli::command();
+    cli.build();
+    let path = subcommand_path_from_argv(args, &cli);
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Run `lpm {} --help` for command usage.",
+            path.join(" ")
+        ))
+    }
+}
+
+pub(super) fn subcommand_path_from_argv<'a>(
+    args: &'a [std::ffi::OsString],
+    root: &clap::Command,
+) -> Vec<&'a str> {
+    let mut current = root;
+    let mut path: Vec<&'a str> = Vec::new();
+    let mut skip_next = false;
+    let mut may_be_a_value = false;
+
+    for arg in args
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_os_str() != std::ffi::OsStr::new("--"))
+    {
+        let Some(value) = arg.to_str() else {
+            may_be_a_value = false;
+            continue;
+        };
+
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+
+        match value {
+            "--json" | "--recursive" | "-r" | "--verbose" | "--insecure" | "-V" | "-v" => {
+                may_be_a_value = false;
+            }
+            "--registry" | "--token" | "--color" => {
+                skip_next = true;
+                may_be_a_value = false;
+            }
+            _ if value.starts_with('-') => may_be_a_value = !value.contains('='),
+            token => {
+                if let Some(sub) = current.get_subcommands().find(|sub| {
+                    sub.get_name() == token || sub.get_all_aliases().any(|a| a == token)
+                }) {
+                    path.push(token);
+                    current = sub;
+                    may_be_a_value = false;
+                } else if std::mem::take(&mut may_be_a_value) {
+                    // Skip probable value of a preceding option.
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    path
 }
 
 /// The subcommand an argument list names: its first argument that isn't a
@@ -803,6 +1085,29 @@ pub(super) fn cli_script_policy_override(
         .map_err(lpm_common::LpmError::Internal)
 }
 
+pub(super) fn parse_cli_min_release_age(raw: &str) -> Result<u64, lpm_common::LpmError> {
+    crate::release_age_config::parse_duration(raw).map_err(|error| match error {
+        lpm_common::LpmError::Config(message) => lpm_common::LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message,
+        },
+        other => other,
+    })
+}
+
+pub(super) fn validate_cli_min_release_age_excludes(
+    excludes: &[String],
+) -> Result<Vec<String>, lpm_common::LpmError> {
+    crate::release_age_config::validate_release_age_excludes("--min-release-age-exclude", excludes)
+        .map_err(|error| match error {
+            lpm_common::LpmError::Config(message) => lpm_common::LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message,
+            },
+            other => other,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_install_global_overrides_with_excludes(
     allow_new: bool,
@@ -822,13 +1127,10 @@ pub(super) fn build_install_global_overrides_with_excludes(
     let resolved_policy =
         crate::script_policy_config::resolve_script_policy(cli_policy_override, &global_policy_cfg);
     let min_release_age_override = match min_release_age {
-        Some(s) => Some(crate::release_age_config::parse_duration(s)?),
+        Some(s) => Some(parse_cli_min_release_age(s)?),
         None => None,
     };
-    let min_release_age_exclude = crate::release_age_config::validate_release_age_excludes(
-        "--min-release-age-exclude",
-        &min_release_age_exclude,
-    )?;
+    let min_release_age_exclude = validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
     let drift_ignore_policy = crate::provenance_fetch::DriftIgnorePolicy::from_cli(
         ignore_provenance_drift,
         ignore_provenance_drift_all,
@@ -889,6 +1191,42 @@ pub(super) fn package_root_for(cwd: &std::path::Path, json_output: bool) -> std:
     package_root_below(cwd, dirs::home_dir().as_deref(), json_output)
 }
 
+/// Nearest JS or Swift project root for `lpm uninstall` when Swift packages may
+/// be targeted, stopping before `home`.
+pub(super) fn uninstall_project_root_for(
+    cwd: &std::path::Path,
+    json_output: bool,
+) -> std::path::PathBuf {
+    uninstall_project_root_below(cwd, dirs::home_dir().as_deref(), json_output)
+}
+
+fn uninstall_project_root_below(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+    json_output: bool,
+) -> std::path::PathBuf {
+    let Some((root, kind)) =
+        crate::swift_manifest::project::find_nearest_project_root_below(cwd, home, false, true)
+    else {
+        return cwd.to_path_buf();
+    };
+    if root != cwd && !json_output {
+        if kind == crate::swift_manifest::project::NearestProjectKind::Swift {
+            crate::install_ui::phase_untrusted(&format!(
+                "Using Swift project at {} (nearest ancestor manifest).",
+                root.display(),
+            ));
+        } else {
+            crate::install_ui::phase_untrusted(&format!(
+                "No package.json in {}; using {} (nearest ancestor manifest).",
+                cwd.display(),
+                root.display(),
+            ));
+        }
+    }
+    root
+}
+
 fn package_root_below(
     cwd: &std::path::Path,
     home: Option<&std::path::Path>,
@@ -905,6 +1243,60 @@ fn package_root_below(
     root
 }
 
+pub(super) fn ensure_install_project_state_not_in_lpm_home(
+    root: &std::path::Path,
+) -> Result<(), lpm_common::LpmError> {
+    use lpm_workspace::LpmHomeAtProjectState;
+
+    let active = lpm_common::LpmRoot::from_env().ok();
+    let user_home = dirs::home_dir();
+    let collision =
+        lpm_workspace::lpm_home_at_project_state(root, active.as_ref(), user_home.as_deref());
+    if matches!(collision, Some(LpmHomeAtProjectState::Active))
+        && lpm_workspace::is_project_config_root(root)
+    {
+        let explicit_lpm_home = std::env::var_os("LPM_HOME").is_some_and(|v| !v.is_empty());
+        // Allow container layouts like `HOME=/app` where `LPM_HOME` is unset
+        // so repeated installs in the same container work cleanly.
+        if !explicit_lpm_home {
+            return Ok(());
+        }
+    }
+    ensure_project_state_not_in_lpm_home(root)
+}
+
+pub(super) fn ensure_project_state_not_in_lpm_home(
+    root: &std::path::Path,
+) -> Result<(), lpm_common::LpmError> {
+    use lpm_workspace::LpmHomeAtProjectState;
+
+    let active = lpm_common::LpmRoot::from_env().ok();
+    let user_home = dirs::home_dir();
+    let message =
+        match lpm_workspace::lpm_home_at_project_state(root, active.as_ref(), user_home.as_deref())
+        {
+            None => return Ok(()),
+            Some(LpmHomeAtProjectState::Active) if lpm_workspace::is_project_config_root(root) => {
+                format!(
+                    "{} is LPM's own home, so the project can't keep its state there; set \
+                 LPM_HOME to a directory outside the project",
+                    lpm_common::project_state_dir(root).display()
+                )
+            }
+            Some(LpmHomeAtProjectState::Active) => format!(
+                "{} is not inside a project: its .lpm is LPM's own home. Run the command in a \
+             directory with a package.json or an lpm.json",
+                root.display()
+            ),
+            Some(LpmHomeAtProjectState::Default) => format!(
+                "{} is not inside a project: its .lpm is your default LPM home. Run the command in \
+             a directory with a package.json or an lpm.json",
+                root.display()
+            ),
+        };
+    Err(lpm_common::LpmError::ProjectFile(message))
+}
+
 /// [`project_root_for`] for a command that writes project state, which it
 /// refuses where the project's `.lpm` would be an LPM home, as
 /// [`lpm_workspace::lpm_home_at_project_state`] finds: in the home directory
@@ -913,36 +1305,9 @@ pub(super) fn project_root_for_state(
     cwd: &std::path::Path,
     json_output: bool,
 ) -> Result<std::path::PathBuf, lpm_common::LpmError> {
-    use lpm_workspace::LpmHomeAtProjectState;
-
     let root = project_root_for(cwd, json_output);
-    let active = lpm_common::LpmRoot::from_env().ok();
-    let user_home = dirs::home_dir();
-    let message = match lpm_workspace::lpm_home_at_project_state(
-        &root,
-        active.as_ref(),
-        user_home.as_deref(),
-    ) {
-        None => return Ok(root),
-        Some(LpmHomeAtProjectState::Active) if lpm_workspace::is_project_config_root(&root) => {
-            format!(
-                "{} is LPM's own home, so the project can't keep its state there; set \
-                 LPM_HOME to a directory outside the project",
-                lpm_common::project_state_dir(&root).display()
-            )
-        }
-        Some(LpmHomeAtProjectState::Active) => format!(
-            "{} is not inside a project: its .lpm is LPM's own home. Run the command in a \
-             directory with a package.json or an lpm.json",
-            root.display()
-        ),
-        Some(LpmHomeAtProjectState::Default) => format!(
-            "{} is not inside a project: its .lpm is your default LPM home. Run the command in \
-             a directory with a package.json or an lpm.json",
-            root.display()
-        ),
-    };
-    Err(lpm_common::LpmError::ProjectFile(message))
+    ensure_project_state_not_in_lpm_home(&root)?;
+    Ok(root)
 }
 
 /// The directory whose `.npmrc` installs read for `cwd`, the workspace root
@@ -995,33 +1360,43 @@ pub(super) fn remove_created_manifest(dir: &std::path::Path) {
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
+    allow_swift_discovery: bool,
     json_output: bool,
     before_creating_manifest: impl FnOnce(&std::path::Path) -> Result<(), lpm_common::LpmError>,
 ) -> Result<(std::path::PathBuf, bool), lpm_common::LpmError> {
-    if cwd.join("package.json").is_file()
-        || cwd.join("Package.swift").is_file()
-        || crate::xcode_project::find_xcodeproj_in_directory(cwd)?.is_some()
-    {
-        return Ok((cwd.to_path_buf(), false));
-    }
-    if let Some(ancestor) = lpm_workspace::find_project_root(cwd) {
-        if !json_output {
-            crate::install_ui::phase_untrusted(&format!(
-                "No package.json in {}; using {} (nearest ancestor manifest).",
-                cwd.display(),
-                ancestor.display(),
-            ));
+    if let Some((root, kind)) = crate::swift_manifest::project::find_nearest_project_root_below(
+        cwd,
+        None,
+        true,
+        allow_swift_discovery,
+    ) {
+        ensure_install_project_state_not_in_lpm_home(&root)?;
+        if root != cwd && !json_output {
+            if kind == crate::swift_manifest::project::NearestProjectKind::Swift {
+                crate::install_ui::phase_untrusted(&format!(
+                    "Using Swift project at {} (nearest ancestor manifest).",
+                    root.display(),
+                ));
+            } else {
+                crate::install_ui::phase_untrusted(&format!(
+                    "No package.json in {}; using {} (nearest ancestor manifest).",
+                    cwd.display(),
+                    root.display(),
+                ));
+            }
         }
-        return Ok((ancestor, false));
+        return Ok((root, false));
     }
+    ensure_install_project_state_not_in_lpm_home(cwd)?;
     if !adding_packages {
         return Ok((cwd.to_path_buf(), false));
     }
     before_creating_manifest(cwd)?;
-    // Auto-create a minimal manifest so `lpm i <pkg>` mirrors
-    // `npm i <pkg>` in a fresh directory. `create_new` guards against
-    // a TOCTOU race with a parallel writer — if someone else won the
-    // race, we treat the file as already-present.
+    // Defer creating package.json until ecosystem routing confirms JS packages
+    // are being installed, except when pnpm-workspace.yaml marks a JS workspace.
+    if !cwd.join("pnpm-workspace.yaml").is_file() {
+        return Ok((cwd.to_path_buf(), false));
+    }
     let pkg_json_path = cwd.join("package.json");
     let created = match std::fs::OpenOptions::new()
         .write(true)
@@ -1034,10 +1409,7 @@ pub(super) fn resolve_install_project_dir(
                 .map_err(lpm_common::LpmError::Io)?;
             true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lost the race — fall through and use the existing file.
-            false
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(lpm_common::LpmError::Io(e)),
     };
     Ok((cwd.to_path_buf(), created))
@@ -1070,6 +1442,7 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => !args.offline,
         Commands::Ci(args) => !args.offline,
+        Commands::Outdated(args) => !args.offline,
         Commands::Doctor(_)
         | Commands::Sessions(_)
         | Commands::InternalSessionTunnel(_)
@@ -1078,6 +1451,123 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         | Commands::InternalCronTick(_)
         | Commands::InternalCronRun(_) => false,
         _ => true,
+    }
+}
+
+/// Whether `command` will write `lpm.lock` when allowed to proceed, so foreign
+/// `packageManager` warnings can advise `lpm migrate --force` instead of `lpm migrate`.
+///
+/// Exhaustive without a wildcard arm so new subcommands declare lockfile writes explicitly.
+pub(super) fn command_will_write_lockfile(command: &Commands) -> bool {
+    match command {
+        Commands::Install(args) => !args.global && !args.frozen_lockfile,
+        Commands::Add(args) => !args.dry_run,
+        Commands::Uninstall(args) => !args.global,
+        Commands::Upgrade(args) => !args.dry_run,
+        Commands::Dedupe(args) => !args.check && !args.dry_run,
+        Commands::Tidy(args) => args.fix,
+        Commands::Audit(args) => {
+            (args.fix && !args.dry_run)
+                || matches!(
+                    args.action,
+                    Some(commands::audit::AuditCmd::Fix { dry_run: false, .. })
+                )
+        }
+        Commands::Remove(_)
+        | Commands::ApproveScripts(_)
+        | Commands::Ci(_)
+        | Commands::Fetch(_)
+        | Commands::Resolve(_)
+        | Commands::Outdated(_)
+        | Commands::Query(_)
+        | Commands::Graph(_)
+        | Commands::Why(_)
+        | Commands::Sbom(_)
+        | Commands::Licenses(_)
+        | Commands::Trust(_)
+        | Commands::Rebuild(_)
+        | Commands::Patch(_)
+        | Commands::PatchCommit(_)
+        | Commands::PatchRemove(_)
+        | Commands::Catalog(_)
+        | Commands::Deploy(_)
+        | Commands::Version(_)
+        | Commands::Release(_)
+        | Commands::Publish(_)
+        | Commands::Run(_)
+        | Commands::Exec(_)
+        | Commands::RunFile(_)
+        | Commands::Dev(_)
+        | Commands::Test(_)
+        | Commands::Verify(_)
+        | Commands::Bench(_)
+        | Commands::External(_)
+        | Commands::Info(_)
+        | Commands::Search(_)
+        | Commands::Quality(_)
+        | Commands::Whoami
+        | Commands::Health
+        | Commands::Download(_)
+        | Commands::Unpublish(_)
+        | Commands::Deprecate(_)
+        | Commands::Undeprecate(_)
+        | Commands::Stage(_)
+        | Commands::VerifyNpm
+        | Commands::Login(_)
+        | Commands::Logout(_)
+        | Commands::Setup(_)
+        | Commands::TokenRotate(_)
+        | Commands::Init(_)
+        | Commands::Config(_)
+        | Commands::Policy(_)
+        | Commands::Security(_)
+        | Commands::Firewall(_)
+        | Commands::Cache(_)
+        | Commands::Store(_)
+        | Commands::Global(_)
+        | Commands::Pool
+        | Commands::Skills(_)
+        | Commands::Doctor(_)
+        | Commands::SwiftRegistry(_)
+        | Commands::Mcp(_)
+        | Commands::Use(_)
+        | Commands::Env(_)
+        | Commands::Dlx(_)
+        | Commands::Create(_)
+        | Commands::Filter(_)
+        | Commands::Workspace(_)
+        | Commands::Plugin(_)
+        | Commands::Lint(_)
+        | Commands::Fmt(_)
+        | Commands::Check(_)
+        | Commands::Bundle(_)
+        | Commands::Pack(_)
+        | Commands::Cert(_)
+        | Commands::Ports(_)
+        | Commands::Sessions(_)
+        | Commands::Cron(_)
+        | Commands::Hosts(_)
+        | Commands::Proxy(_)
+        | Commands::Tunnel(_)
+        | Commands::Migrate(_)
+        | Commands::Vault(_)
+        | Commands::SelfUpdate(_)
+        | Commands::InternalUpdateCheck
+        | Commands::InternalHostsFile(_)
+        | Commands::InternalProxyService(_)
+        | Commands::InternalSecurityPolicy(_)
+        | Commands::InternalCertStore(_)
+        | Commands::InternalTsTransform(_)
+        | Commands::InternalNestedPm(_)
+        | Commands::InternalPackageSignals(_)
+        | Commands::InternalSessionsMenu
+        | Commands::InternalSessionTunnel(_)
+        | Commands::InternalProfileSnapshot(_)
+        | Commands::InternalCronTick(_)
+        | Commands::InternalCronRun(_)
+        | Commands::InternalVerifyRelease(_)
+        | Commands::Completions(_)
+        | Commands::Schema(_) => false,
     }
 }
 
@@ -1232,19 +1722,57 @@ pub(super) fn spawn_background_update_check() {
     let _ = cmd.spawn(); // fire-and-forget
 }
 
-pub(super) fn tunnel_action_requires_session(action: &str) -> bool {
-    !matches!(action, "inspect" | "replay" | "log" | "logs")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TunnelAuthMode {
+    /// Local-only, public (`domains`), or unknown actions require no auth check before dispatch.
+    None,
+    /// Registry domain management (`claim`, `unclaim`, `release`, `list`, `ls`) always requires a stored login session.
+    StoredSession,
+    /// Relay connection (`start`) requires a stored session unless a loopback relay override is active.
+    Relay,
+}
+
+pub(super) fn classify_tunnel_action(
+    action: &str,
+) -> Result<(&str, Option<u16>), lpm_common::LpmError> {
+    let digits = action.strip_prefix('+').unwrap_or(action);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let port = action
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                lpm_common::LpmError::Tunnel("port must be between 1 and 65535".to_string())
+            })?;
+        Ok(("start", Some(port)))
+    } else {
+        Ok((action, None))
+    }
+}
+
+pub(super) fn tunnel_action_auth_mode(action: &str) -> TunnelAuthMode {
+    match action {
+        "start" | "" => TunnelAuthMode::Relay,
+        "claim" | "unclaim" | "release" | "list" | "ls" => TunnelAuthMode::StoredSession,
+        _ => TunnelAuthMode::None,
+    }
 }
 
 pub(super) async fn resolve_tunnel_bearer(
     session: Option<&lpm_auth::SessionManager>,
-    relay_url: &str,
+    auth_mode: TunnelAuthMode,
+    relay_url: Option<&str>,
 ) -> Result<Option<String>, lpm_common::LpmError> {
+    if auth_mode == TunnelAuthMode::None {
+        return Ok(None);
+    }
     let Some(session) = session else {
         return Ok(None);
     };
 
-    let auth_requirement = if lpm_tunnel::client::relay_url_is_loopback(relay_url) {
+    let auth_requirement = if auth_mode == TunnelAuthMode::Relay
+        && relay_url.is_some_and(lpm_tunnel::client::relay_url_is_loopback)
+    {
         lpm_auth::AuthRequirement::TokenRequired
     } else {
         lpm_auth::AuthRequirement::SessionRequired
@@ -1257,12 +1785,12 @@ pub(super) async fn resolve_tunnel_bearer(
         .map_err(|error| match error {
             lpm_common::LpmError::AuthRequired | lpm_common::LpmError::SessionExpired => {
                 if auth_requirement == lpm_auth::AuthRequirement::TokenRequired {
-                    lpm_common::LpmError::Tunnel(
-                        "authentication required for tunnel. Run `lpm login` first.".into(),
+                    lpm_common::LpmError::CredentialRequired(
+                        "tunnel requires authentication. Run `lpm login` first.".into(),
                     )
                 } else {
-                    lpm_common::LpmError::Tunnel(
-                        "tunnel requires a refresh-backed `lpm login` session.\n  \
+                    lpm_common::LpmError::CredentialRequired(
+                        "tunnel requires a refresh-backed `lpm login` session. Run `lpm login` first.\n  \
                          `--token` / `LPM_TOKEN` / CI tokens are not accepted."
                             .into(),
                     )
@@ -1431,6 +1959,8 @@ mod tests {
             vec!["lpm", "i", "--offline"],
             vec!["lpm", "install", "--offline", "--json"],
             vec!["lpm", "ci", "--offline"],
+            vec!["lpm", "outdated", "--offline"],
+            vec!["lpm", "outdated", "--offline", "--json"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();
             assert!(
@@ -1441,6 +1971,7 @@ mod tests {
         for args in [
             vec!["lpm", "install"],
             vec!["lpm", "ci"],
+            vec!["lpm", "outdated"],
             vec!["lpm", "store", "path"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();
@@ -1453,19 +1984,31 @@ mod tests {
 
     #[test]
     fn top_level_version_flags_are_handled_before_clap() {
-        for fast in [
-            &["lpm", "--version"][..],
-            &["lpm", "-V"][..],
-            &["lpm", "-v"][..],
-            &["lpm", "--color=never", "-V"][..],
-            &["lpm", "-v", "--color", "always"][..],
-            &["lpm", "--color", "auto", "--version"][..],
-            &["lpx", "--version"][..],
-            &["lpx", "-V"][..],
-            &["lpx", "-v"][..],
+        for (fast, expected_json) in [
+            (&["lpm", "--version"][..], false),
+            (&["lpm", "-V"][..], false),
+            (&["lpm", "-v"][..], false),
+            (&["lpm", "--color=never", "-V"][..], false),
+            (&["lpm", "-v", "--color", "always"][..], false),
+            (&["lpm", "--color", "auto", "--version"][..], false),
+            (&["lpm", "--version", "--json"][..], true),
+            (&["lpm", "--json", "--version"][..], true),
+            (&["lpm", "--verbose", "--version"][..], false),
+            (&["lpm", "--insecure", "--version"][..], false),
+            (
+                &["lpm", "--registry", "https://registry.example", "--version"][..],
+                false,
+            ),
+            (&["lpm", "-V", "--json"][..], true),
+            (&["lpx", "--version"][..], false),
+            (&["lpx", "-V"][..], false),
+            (&["lpx", "-v"][..], false),
         ] {
-            assert!(
+            assert_eq!(
                 argv_requests_top_level_version(fast.iter().copied()),
+                Some(TopLevelVersionRequest {
+                    json: expected_json
+                }),
                 "expected fast version path for {fast:?}"
             );
         }
@@ -1475,11 +2018,17 @@ mod tests {
             &["lpm", "-V", "--self-update-probe-executable", "/bin/lpm"][..],
             &["lpm", "-V", "--color=invalid"][..],
             &["lpm", "-V", "-v"][..],
-            &["lpm", "-V", "--json"][..],
+            &["lpm", "--version", "--json", "--json"][..],
+            &["lpm", "--version", "--verbose", "--verbose"][..],
+            &["lpm", "--version", "--registry="][..],
+            &["lpm", "--version", "--token="][..],
+            &["lpm", "--registry", "--verbose", "--version"][..],
+            &["lpm", "--token", "--json", "--version"][..],
             &["lpx", "cowsay", "--version"][..],
         ] {
-            assert!(
-                !argv_requests_top_level_version(slow.iter().copied()),
+            assert_eq!(
+                argv_requests_top_level_version(slow.iter().copied()),
+                None,
                 "expected clap path for {slow:?}"
             );
         }
@@ -2236,17 +2785,40 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_local_actions_do_not_require_session() {
-        for action in ["inspect", "replay", "log", "logs"] {
-            assert!(
-                !tunnel_action_requires_session(action),
-                "expected {action} to stay local-only"
+    fn tunnel_actions_classify_auth_modes() {
+        for action in ["inspect", "replay", "log", "logs", "domains", "bogus"] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::None,
+                "expected {action} to require no pre-dispatch session"
             );
         }
-        for action in ["start", "claim", "unclaim", "list", "domains"] {
+        for action in ["claim", "unclaim", "release", "list", "ls"] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::StoredSession,
+                "expected {action} to require a stored login session"
+            );
+        }
+        for action in ["start", ""] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::Relay,
+                "expected {action:?} to use relay auth mode"
+            );
+        }
+
+        assert_eq!(classify_tunnel_action("80").unwrap(), ("start", Some(80)));
+        assert_eq!(classify_tunnel_action("+80").unwrap(), ("start", Some(80)));
+        assert_eq!(
+            classify_tunnel_action("domains").unwrap(),
+            ("domains", None)
+        );
+        assert_eq!(classify_tunnel_action("+").unwrap(), ("+", None));
+        for bad in ["0", "+0", "70000", "+70000"] {
             assert!(
-                tunnel_action_requires_session(action),
-                "expected {action} to require a relay-backed session"
+                classify_tunnel_action(bad).is_err(),
+                "out-of-range port {bad} must fail before auth"
             );
         }
     }
@@ -2262,12 +2834,42 @@ mod tests {
         ]);
         let session = lpm_auth::SessionManager::new("http://127.0.0.1:4873", None);
 
-        let bearer =
-            resolve_tunnel_bearer(Some(&session), "ws://127.0.0.1:54321/connect?port=3000")
-                .await
-                .expect("loopback relay should accept an env token");
+        let bearer = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("ws://127.0.0.1:54321/connect?port=3000"),
+        )
+        .await
+        .expect("loopback relay should accept an env token");
 
         assert_eq!(bearer.as_deref(), Some("loopback-smoke-token"));
+    }
+
+    #[tokio::test]
+    async fn loopback_relay_does_not_relax_domain_management_login() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+            ("LPM_TOKEN", "loopback-smoke-token".into()),
+            ("LPM_FORCE_FILE_AUTH", "1".into()),
+        ]);
+        let session = lpm_auth::SessionManager::new("http://127.0.0.1:4873", None);
+
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::StoredSession,
+            Some("ws://127.0.0.1:54321/connect?port=3000"),
+        )
+        .await
+        .expect_err("domain management must still require a stored login session");
+
+        assert_eq!(err.error_code(), "auth_required");
+        assert!(
+            err.to_string()
+                .contains("requires a refresh-backed `lpm login` session"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
@@ -2281,14 +2883,50 @@ mod tests {
         ]);
         let session = lpm_auth::SessionManager::new("https://registry.lpm.dev", None);
 
-        let err = resolve_tunnel_bearer(Some(&session), "wss://relay.lpm.fyi/connect")
-            .await
-            .expect_err("production relay should still require a stored session");
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("wss://relay.lpm.fyi/connect"),
+        )
+        .await
+        .expect_err("production relay should still require a stored session");
 
         assert!(
             err.to_string()
                 .contains("requires a refresh-backed `lpm login` session"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_out_tunnel_bearer_returns_auth_required_without_network_hint() {
+        use miette::Diagnostic as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+            ("LPM_FORCE_FILE_AUTH", "1".into()),
+        ]);
+        let session = lpm_auth::SessionManager::new("https://registry.lpm.dev", None);
+
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("wss://relay.lpm.fyi/connect"),
+        )
+        .await
+        .expect_err("signed-out tunnel must fail");
+
+        assert_eq!(
+            err.error_code(),
+            "auth_required",
+            "signed-out tunnel must report auth_required, not generic tunnel: {err}"
+        );
+        let help = err.help().map(|h| h.to_string()).unwrap_or_default();
+        assert!(
+            !help.contains("Check your network connection"),
+            "signed-out tunnel must not blame the network: {help}"
         );
     }
 
@@ -2499,5 +3137,292 @@ mod tests {
             }
             _ => panic!("expected Bundle command"),
         }
+
+        let leading_dash_after_sep = parse(&["lpm", "bundle", "--", "-entry.ts"]);
+        match leading_dash_after_sep.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["-entry.ts"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let trailing_after_sep = parse(&["lpm", "bundle", "--", "-entry.ts", "--json"]);
+        assert!(
+            !trailing_after_sep.json,
+            "`--json` after `--` must stay forwarded rather than turning on LPM JSON mode"
+        );
+        match trailing_after_sep.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["-entry.ts", "--json"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let short_flag_attached_paths = [
+            &["lpm", "bundle", "--", "-c./rolldown.config.mjs"][..],
+            &["lpm", "bundle", "--", "-o./dist/out.js"][..],
+        ];
+        for raw in short_flag_attached_paths {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Bundle(args)) => {
+                    assert_eq!(args.args, vec![raw[3]]);
+                }
+                _ => panic!("expected Bundle command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "check", "--", "-p./tsconfig.json"][..],
+            &["lpm", "check", "--", "-c.oxlintrc.json"][..],
+        ] {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Check(args)) => {
+                    assert_eq!(args.args, vec![raw[3]]);
+                }
+                _ => panic!("expected Check command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "bundle", "--entry", "-entry.ts"][..],
+            &["lpm", "bundle", "--entry=-entry.ts"][..],
+        ] {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Bundle(args)) => {
+                    assert_eq!(args.entry.as_deref(), Some("-entry.ts"));
+                }
+                _ => panic!("expected Bundle command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "bundle", "--entry", "--json"][..],
+            &["lpm", "bundle", "--entry", "--minify"][..],
+        ] {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            let err = match super::super::args::Cli::try_parse_from(argv) {
+                Ok(_) => panic!("option-like `--*` value for --entry must be rejected: {raw:?}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.exit_code(), 2, "{raw:?}: {err}");
+        }
+
+        let passthrough_flags =
+            parse(&["lpm", "bundle", "src/index.ts", "--", "--external", "react"]);
+        match passthrough_flags.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["src/index.ts", "--", "--external", "react"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+    }
+
+    #[test]
+    fn run_forwards_unknown_flags_after_single_script_while_keeping_known_lpm_flags() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let qwik = parse(&["lpm", "run", "build.types", "--pretty"]);
+        match qwik.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build.types"]);
+                assert_eq!(args.args, vec!["--pretty"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        let mixed = parse(&[
+            "lpm",
+            "run",
+            "build",
+            "--env",
+            "production",
+            "--no-cache",
+            "--pretty",
+            "--env",
+            "script-env",
+        ]);
+        match mixed.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.env.as_deref(), Some("production"));
+                assert!(args.no_cache);
+                assert_eq!(args.args, vec!["--pretty", "--env", "script-env"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+    }
+
+    #[test]
+    fn run_keeps_unknown_flags_before_script_as_usage_errors() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "run", "--pretty", "build"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let err = super::super::args::Cli::try_parse_from(argv)
+            .err()
+            .expect("unknown flag before script must remain a usage error");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn run_multiple_scripts_still_require_double_dash_for_extra_flags() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "run", "lint", "test", "--pretty"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        assert!(
+            super::super::args::Cli::try_parse_from(argv).is_err(),
+            "multiple script names must still require explicit -- before script flags"
+        );
+    }
+
+    #[test]
+    fn bench_keeps_scrub_env_as_lpm_flag_instead_of_forwarding_to_runner() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "bench", "--scrub-env", "--all"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let cli = super::super::args::Cli::try_parse_from(argv).expect("bench args should parse");
+        match cli.command {
+            Some(Commands::Bench(args)) => {
+                assert!(args.scrub_env, "--scrub-env must be parsed by lpm bench");
+                assert!(args.all, "--all after --scrub-env must stay an lpm flag");
+                assert!(args.args.is_empty(), "flags must not leak to bench runner");
+            }
+            _ => panic!("expected Bench command"),
+        }
+    }
+
+    #[test]
+    fn run_recognizes_global_version_flags_before_first_unknown_flag() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        for raw in [
+            &["lpm", "run", "-v", "build"][..],
+            &["lpm", "run", "-V", "build"][..],
+            &["lpm", "run", "build", "-v"][..],
+            &["lpm", "run", "build", "-V"][..],
+        ] {
+            let parsed = parse(raw);
+            assert!(parsed.version_flag, "{raw:?} must set global version_flag");
+            match parsed.command {
+                Some(Commands::Run(args)) => {
+                    assert_eq!(args.scripts, vec!["build"]);
+                    assert!(args.args.is_empty());
+                }
+                _ => panic!("expected Run command for {raw:?}"),
+            }
+        }
+
+        let after_unknown = parse(&["lpm", "run", "build", "--pretty", "-v", "-V"]);
+        assert!(!after_unknown.version_flag);
+        match after_unknown.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.args, vec!["--pretty", "-v", "-V"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        let after_sep = parse(&["lpm", "run", "build", "--", "-v", "-V"]);
+        assert!(!after_sep.version_flag);
+        match after_sep.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.args, vec!["-v", "-V"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+    }
+
+    #[test]
+    fn check_hoists_lpm_flags_and_supports_incremental_with_all_or_passthrough() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let parsed_all = parse(&["lpm", "check", "-i", "--all"]);
+        match parsed_all.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(args.all);
+                assert!(args.args.is_empty());
+            }
+            _ => panic!("expected Check command"),
+        }
+
+        let parsed_passthrough = parse(&["lpm", "check", "-i", "--", "-p", "tsconfig.app.json"]);
+        match parsed_passthrough.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(!args.all);
+                assert_eq!(args.args, vec!["-p", "tsconfig.app.json"]);
+            }
+            _ => panic!("expected Check command"),
+        }
+
+        let parsed_trailing_all = parse(&["lpm", "check", "src/index.ts", "--all", "-i"]);
+        match parsed_trailing_all.command {
+            Some(Commands::Check(args)) => {
+                assert!(args.incremental);
+                assert!(args.all);
+                assert_eq!(args.args, vec!["src/index.ts"]);
+            }
+            _ => panic!("expected Check command"),
+        }
+    }
+
+    #[test]
+    fn nested_subcommand_help_hint_points_to_deepest_subcommand() {
+        let args: Vec<std::ffi::OsString> = [
+            "lpm",
+            "security",
+            "protect",
+            "enable",
+            "--firewall",
+            "invalid",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        assert_eq!(
+            clap_help_hint_from_argv(&args).as_deref(),
+            Some("Run `lpm security protect enable --help` for command usage.")
+        );
+
+        let bypass_args: Vec<std::ffi::OsString> =
+            ["lpm", "firewall", "bypass", "add", "--ttl", "bad"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        assert_eq!(
+            clap_help_hint_from_argv(&bypass_args).as_deref(),
+            Some("Run `lpm firewall bypass add --help` for command usage.")
+        );
     }
 }

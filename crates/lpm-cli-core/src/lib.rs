@@ -40,6 +40,7 @@ mod sigstore_verify;
 mod swift_manifest;
 mod tool_pin_validation;
 mod tsc_status;
+mod upgrade_constraints;
 mod upgrade_engine;
 mod verify_deps;
 mod xcode_project;
@@ -161,12 +162,32 @@ pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
     cli::is_stdout_broken_pipe_message(payload)
 }
 
+/// Returns true when a panic message originated from a stderr broken-pipe write.
+pub fn is_stderr_broken_pipe_message(payload: &str) -> bool {
+    cli::is_stderr_broken_pipe_message(payload)
+}
+
 /// Returns true when a caught panic payload originated from a stdout broken-pipe write.
 pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
     cli::is_stdout_broken_pipe_payload(payload)
 }
 
+/// Returns true when a caught panic payload originated from a stderr broken-pipe write.
+pub fn is_stderr_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    cli::is_stderr_broken_pipe_payload(payload)
+}
+
 /// Returns true when a panic hook event originated from a stdout broken-pipe write.
 pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
     cli::is_stdout_broken_pipe_panic(info)
+}
+
+/// Returns true when a panic hook event originated from a stderr broken-pipe write.
+pub fn is_stderr_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    cli::is_stderr_broken_pipe_panic(info)
+}
+
+/// Exit status when a panic unwinds from writing to a closed stderr pipe.
+pub const fn stderr_broken_pipe_exit_code() -> i32 {
+    cli::stderr_broken_pipe_exit_code()
 }

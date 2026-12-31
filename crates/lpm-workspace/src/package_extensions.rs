@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +26,16 @@ pub struct PackageExtensionSpec {
     pub peer_dependencies: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_dependencies_meta: BTreeMap<String, PackageExtensionPeerMeta>,
-    // pnpm's `packageExtensions` is additive-only (`{ ...ext[field], ...manifest[field] }`):
-    // already-declared manifest keys win instead of aborting resolution.
+    // pnpm's and top-level `packageExtensions` are additive-only: already-declared
+    // manifest keys win instead of aborting resolution. Tracked per dependency/peer
+    // key so overlaying a strict `lpm.packageExtensions` key onto a lenient rule for
+    // the same selector preserves each key's own policy.
     #[serde(skip)]
     pub keep_existing_on_conflict: bool,
+    #[serde(skip)]
+    pub lenient_dependencies: BTreeSet<String>,
+    #[serde(skip)]
+    pub lenient_peer_dependencies: BTreeSet<String>,
 }
 
 impl PackageExtensionSpec {
@@ -45,6 +51,14 @@ impl PackageExtensionSpec {
             && self.optional_dependencies == other.optional_dependencies
             && self.peer_dependencies == other.peer_dependencies
             && self.peer_dependencies_meta == other.peer_dependencies_meta
+    }
+
+    pub fn dep_keeps_existing_on_conflict(&self, dep_name: &str) -> bool {
+        self.keep_existing_on_conflict || self.lenient_dependencies.contains(dep_name)
+    }
+
+    pub fn peer_keeps_existing_on_conflict(&self, peer_name: &str) -> bool {
+        self.keep_existing_on_conflict || self.lenient_peer_dependencies.contains(peer_name)
     }
 }
 
@@ -62,6 +76,13 @@ impl PackageExtensionsConfig {
     pub fn with_keep_existing_on_conflict(mut self) -> Self {
         for spec in self.entries.values_mut() {
             spec.keep_existing_on_conflict = true;
+            spec.lenient_dependencies = spec
+                .dependencies
+                .keys()
+                .chain(spec.optional_dependencies.keys())
+                .cloned()
+                .collect();
+            spec.lenient_peer_dependencies = spec.peer_dependencies.keys().cloned().collect();
         }
         self
     }
@@ -215,14 +236,81 @@ pub fn parse_package_extensions(
     Ok(PackageExtensionsConfig { entries })
 }
 
-/// Merge two parsed `packageExtensions` maps with per-selector overlay precedence.
+/// Merge two parsed `packageExtensions` maps with per-selector field-level overlay precedence.
 pub fn merge_package_extensions(
     base: &PackageExtensionsConfig,
     overlay: &PackageExtensionsConfig,
 ) -> PackageExtensionsConfig {
     let mut entries = base.entries.clone();
     for (selector, spec) in &overlay.entries {
-        entries.insert(selector.clone(), spec.clone());
+        match entries.get_mut(selector) {
+            Some(existing) => {
+                if existing.keep_existing_on_conflict {
+                    existing.lenient_dependencies.extend(
+                        existing
+                            .dependencies
+                            .keys()
+                            .chain(existing.optional_dependencies.keys())
+                            .cloned(),
+                    );
+                    existing
+                        .lenient_peer_dependencies
+                        .extend(existing.peer_dependencies.keys().cloned());
+                    existing.keep_existing_on_conflict = false;
+                }
+                for (dep, range) in &spec.dependencies {
+                    existing.optional_dependencies.remove(dep);
+                    existing.dependencies.insert(dep.clone(), range.clone());
+                    if spec.dep_keeps_existing_on_conflict(dep) {
+                        existing.lenient_dependencies.insert(dep.clone());
+                    } else {
+                        existing.lenient_dependencies.remove(dep);
+                    }
+                }
+                for (dep, range) in &spec.optional_dependencies {
+                    existing.dependencies.remove(dep);
+                    existing
+                        .optional_dependencies
+                        .insert(dep.clone(), range.clone());
+                    if spec.dep_keeps_existing_on_conflict(dep) {
+                        existing.lenient_dependencies.insert(dep.clone());
+                    } else {
+                        existing.lenient_dependencies.remove(dep);
+                    }
+                }
+                for (peer, range) in &spec.peer_dependencies {
+                    existing
+                        .peer_dependencies
+                        .insert(peer.clone(), range.clone());
+                    if spec.peer_keeps_existing_on_conflict(peer) {
+                        existing.lenient_peer_dependencies.insert(peer.clone());
+                    } else {
+                        existing.lenient_peer_dependencies.remove(peer);
+                    }
+                }
+                for (peer, meta) in &spec.peer_dependencies_meta {
+                    existing
+                        .peer_dependencies_meta
+                        .insert(peer.clone(), meta.clone());
+                }
+                let all_deps_lenient = existing
+                    .dependencies
+                    .keys()
+                    .chain(existing.optional_dependencies.keys())
+                    .all(|dep| existing.lenient_dependencies.contains(dep));
+                let all_peers_lenient = existing
+                    .peer_dependencies
+                    .keys()
+                    .all(|peer| existing.lenient_peer_dependencies.contains(peer));
+                existing.keep_existing_on_conflict = all_deps_lenient
+                    && all_peers_lenient
+                    && (!existing.lenient_dependencies.is_empty()
+                        || !existing.lenient_peer_dependencies.is_empty());
+            }
+            None => {
+                entries.insert(selector.clone(), spec.clone());
+            }
+        }
     }
     PackageExtensionsConfig { entries }
 }
@@ -242,6 +330,8 @@ pub fn resolve_package_extensions_catalogs(
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: spec.peer_dependencies_meta.clone(),
             keep_existing_on_conflict: spec.keep_existing_on_conflict,
+            lenient_dependencies: spec.lenient_dependencies.clone(),
+            lenient_peer_dependencies: spec.lenient_peer_dependencies.clone(),
         };
 
         for (dep_name, range) in &spec.dependencies {
@@ -514,5 +604,31 @@ mod tests {
             Some("^18.2.0")
         );
         assert_eq!(refs.len(), 2);
+    }
+
+    #[test]
+    fn merge_package_extensions_preserves_per_key_conflict_policy() {
+        let base = parse_package_extensions(Some(&json!({
+            "foo": {
+                "dependencies": { "a": "^1.0.0", "c": "^1.0.0" },
+                "peerDependencies": { "react": "^18.0.0" }
+            }
+        })))
+        .unwrap()
+        .with_keep_existing_on_conflict();
+        let overlay = parse_package_extensions(Some(&json!({
+            "foo": {
+                "dependencies": { "b": "^2.0.0", "c": "^3.0.0" }
+            }
+        })))
+        .unwrap();
+
+        let merged = merge_package_extensions(&base, &overlay);
+        let spec = merged.entries.get("foo").unwrap();
+        assert!(!spec.keep_existing_on_conflict);
+        assert!(spec.dep_keeps_existing_on_conflict("a"));
+        assert!(!spec.dep_keeps_existing_on_conflict("b"));
+        assert!(!spec.dep_keeps_existing_on_conflict("c"));
+        assert!(spec.peer_keeps_existing_on_conflict("react"));
     }
 }

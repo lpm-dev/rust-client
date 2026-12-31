@@ -73,6 +73,10 @@ pub(super) fn load_lockfile_graph_packages(
             client,
             gate_stats,
             accept_unsafe_sources: false,
+            allow_cold_unverified_empty_tarball: true,
+            overrides: None,
+            auto_install_peers,
+            store_context: None,
             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
         },
     )
@@ -433,6 +437,7 @@ pub(super) fn merge_node_into_packages(
     registry_client: &RegistryClient,
     store: &PackageStore,
     project_dir: &Path,
+    resolver_policy: &lpm_resolver::ResolverPolicy,
 ) -> MergeOutcome {
     let identity = (node.request.target_name.clone(), node.version.clone());
     let mut outcome = MergeOutcome {
@@ -477,6 +482,11 @@ pub(super) fn merge_node_into_packages(
                 unpacked_size: node.info.unpacked_size(&version),
                 registry_signatures: node.info.signatures(&version),
                 registry_published_at: node.info.published_at(&version).map(str::to_owned),
+                registry_publish_time_old_by_modified: matches!(
+                    resolver_policy.publish_time_evidence_for_cached(&node.info, &version),
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified
+                ),
+                packument_modified: node.info.modified.clone(),
                 platform: node.platform.clone(),
                 node_engine: node.info.node_engine(&version).map(str::to_owned),
                 optional: node.request.optional,

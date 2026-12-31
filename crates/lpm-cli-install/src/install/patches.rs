@@ -29,6 +29,7 @@ pub(super) fn applied_patch_to_state_hit(
         files_modified: a.files_modified,
         files_added: a.files_added,
         files_deleted: a.files_deleted,
+        output_digests: a.output_digests.clone(),
     }
 }
 
@@ -91,11 +92,16 @@ pub(super) fn persist_patch_state(
                     .iter()
                     .map(|a| {
                         let key = (a.selector.as_str(), a.name.as_str(), a.version.as_str());
-                        prior_by_key
-                            .get(&key)
-                            .copied()
-                            .cloned()
-                            .unwrap_or_else(|| applied_patch_to_state_hit(a, project_dir))
+                        let mut fresh = applied_patch_to_state_hit(a, project_dir);
+                        if let Some(prior) = prior_by_key.get(&key) {
+                            fresh.files_modified = prior.files_modified;
+                            fresh.files_added = prior.files_added;
+                            fresh.files_deleted = prior.files_deleted;
+                            if fresh.output_digests.is_empty() {
+                                fresh.output_digests = prior.output_digests.clone();
+                            }
+                        }
+                        fresh
                     })
                     .collect()
             };
@@ -220,11 +226,39 @@ fn parse_sorted_patch_entries(
     Ok(parsed_entries)
 }
 
+fn resolve_patch_entry<'a>(
+    patch_index: &patch_engine::PatchIndex<'a, &'a PatchedDependencyEntry>,
+    name: &str,
+    version: &str,
+    dedupe_identical_range_overlap: bool,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+) -> Result<
+    Option<(
+        &'a str,
+        &'a patch_engine::ParsedPatchKey,
+        &'a &'a PatchedDependencyEntry,
+    )>,
+    LpmError,
+> {
+    patch_index.resolve_with_overlap_dedup(name, version, |k1, e1, k2, e2| {
+        if !dedupe_identical_range_overlap {
+            return false;
+        }
+        if let Some(records) = patch_records
+            && let (Some(r1), Some(r2)) = (records.get(k1), records.get(k2))
+        {
+            return r1.sha256 == r2.sha256;
+        }
+        e1.path == e2.path
+    })
+}
+
 pub(super) fn compute_patch_fingerprints<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     patch_records: &lpm_lockfile::LockfilePatches,
     project_dir: Option<&Path>,
     require_locked_applied: bool,
+    dedupe_identical_range_overlap: bool,
     packages: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
 ) -> Result<HashMap<(String, String), String>, LpmError> {
     use sha2::{Digest, Sha256};
@@ -238,7 +272,8 @@ pub(super) fn compute_patch_fingerprints<'a>(
 
     // Validate every declared patch record binding (and on-disk checksum when
     // project_dir is provided) before the linker materializes shared v2 entries.
-    let mut verified_disk_sha256: HashMap<&str, String> = HashMap::new();
+    let patch_ctx = project_dir.map(super::workspace_lockfile::PatchBaseContext::for_project);
+    let mut verified_disk_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
     for (key, _, entry) in &parsed_entries {
         let record = patch_records.get(key).ok_or_else(|| {
             LpmError::Patch(format!(
@@ -246,13 +281,15 @@ pub(super) fn compute_patch_fingerprints<'a>(
             ))
         })?;
         validate_patch_record_binding(key, entry, record)?;
-        if let Some(dir) = project_dir {
-            let actual_sha256 = match verified_disk_sha256.get(entry.path.as_str()) {
+        if let Some(ctx) = patch_ctx.as_ref() {
+            let base_dir = ctx.patch_base_dir(key);
+            let cache_key = (base_dir.to_path_buf(), entry.path.as_str());
+            let actual_sha256 = match verified_disk_sha256.get(&cache_key) {
                 Some(sha256) => sha256.as_str(),
                 None => {
-                    let computed = crate::patch_fs::patch_artifact_sha256(dir, &entry.path)?;
-                    verified_disk_sha256.insert(entry.path.as_str(), computed);
-                    verified_disk_sha256[entry.path.as_str()].as_str()
+                    let computed = crate::patch_fs::patch_artifact_sha256(base_dir, &entry.path)?;
+                    verified_disk_sha256.insert(cache_key.clone(), computed);
+                    verified_disk_sha256[&cache_key].as_str()
                 }
             };
             validate_apply_sha256(key, entry, actual_sha256, record)?;
@@ -265,7 +302,14 @@ pub(super) fn compute_patch_fingerprints<'a>(
         if !patch_index.contains_name(name) || !seen_coords.insert((name, version)) {
             continue;
         }
-        let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+        let Some((key, parsed_key, entry)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )?
+        else {
             continue;
         };
         let record = &patch_records[key];
@@ -322,6 +366,7 @@ struct MatchedV2Patch {
     key: String,
     is_exact: bool,
     artifact_path: String,
+    base_dir: PathBuf,
     expected_integrity: Option<String>,
 }
 
@@ -329,8 +374,7 @@ struct MatchedV2Patch {
 /// matched patch against pristine store objects BEFORE linking, applies patches
 /// inside each entry's private staging directory before atomic rename, and
 /// heals any reused entry before `link_v2_finalize` touches `node_modules`.
-pub(super) struct V2PatchSealer<'a> {
-    project_dir: &'a Path,
+pub(super) struct V2PatchSealer {
     require_locked_applied: bool,
     multi_patch: bool,
     matched_by_coord: HashMap<(String, String), MatchedV2Patch>,
@@ -338,18 +382,19 @@ pub(super) struct V2PatchSealer<'a> {
     sealed: SealedV2PatchCounts,
 }
 
-impl<'a> V2PatchSealer<'a> {
+impl V2PatchSealer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
-        project_dir: &'a Path,
-        patches: &'a HashMap<String, PatchedDependencyEntry>,
-        patch_records: &'a lpm_lockfile::LockfilePatches,
+        project_dir: &Path,
+        patches: &HashMap<String, PatchedDependencyEntry>,
+        patch_records: &lpm_lockfile::LockfilePatches,
         require_locked_applied: bool,
+        dedupe_identical_range_overlap: bool,
         store_v2: &lpm_store::v2::Store,
         v2_targets: &[lpm_linker::v2::V2Target],
     ) -> Result<Self, LpmError> {
         if patches.is_empty() {
             return Ok(Self {
-                project_dir,
                 require_locked_applied,
                 multi_patch: false,
                 matched_by_coord: HashMap::new(),
@@ -378,7 +423,14 @@ impl<'a> V2PatchSealer<'a> {
             if !patch_index.contains_name(name) {
                 continue;
             }
-            let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+            let Some((key, parsed_key, entry)) = resolve_patch_entry(
+                &patch_index,
+                name,
+                version,
+                dedupe_identical_range_overlap,
+                Some(patch_records),
+            )?
+            else {
                 continue;
             };
             if !seen.insert((name, version, target.source_sri.as_str())) {
@@ -397,7 +449,6 @@ impl<'a> V2PatchSealer<'a> {
 
         if planned.is_empty() {
             return Ok(Self {
-                project_dir,
                 require_locked_applied,
                 multi_patch: false,
                 matched_by_coord: HashMap::new(),
@@ -408,6 +459,7 @@ impl<'a> V2PatchSealer<'a> {
 
         let mut loaded_artifacts: HashMap<String, crate::patch_fs::PatchArtifact> =
             HashMap::with_capacity(needed_artifact_paths.len());
+        let patch_ctx = super::workspace_lockfile::PatchBaseContext::for_project(project_dir);
         for (key, _, entry) in &parsed_entries {
             let path_key = entry.path.as_str();
             if !needed_artifact_paths.contains(path_key) {
@@ -418,11 +470,13 @@ impl<'a> V2PatchSealer<'a> {
                     "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
                 ))
             })?;
-            if !loaded_artifacts.contains_key(path_key) {
-                let artifact = crate::patch_fs::load_patch_artifact(project_dir, path_key)?;
-                loaded_artifacts.insert(path_key.to_string(), artifact);
+            let base_dir = patch_ctx.patch_base_dir(key);
+            let artifact_key = format!("{}\0{path_key}", base_dir.display());
+            if !loaded_artifacts.contains_key(&artifact_key) {
+                let artifact = crate::patch_fs::load_patch_artifact(base_dir, path_key)?;
+                loaded_artifacts.insert(artifact_key.clone(), artifact);
             }
-            let artifact = &loaded_artifacts[path_key];
+            let artifact = &loaded_artifacts[&artifact_key];
             validate_apply_artifact_checksum(key, entry, artifact, record)?;
         }
 
@@ -430,7 +484,9 @@ impl<'a> V2PatchSealer<'a> {
         let mut matched_by_coord = HashMap::with_capacity(planned.len());
         for (name, version, source_sri, key, parsed_key, entry) in planned {
             let record = &patch_records[key];
-            let artifact = &loaded_artifacts[entry.path.as_str()];
+            let base_dir = patch_ctx.patch_base_dir(key);
+            let artifact_key = format!("{}\0{}", base_dir.display(), entry.path);
+            let artifact = &loaded_artifacts[&artifact_key];
             let expected_integrity: Option<&str> = if parsed_key.is_exact() {
                 entry.original_integrity.as_deref()
             } else if let Some(locked_applied) = record.applied.get(version) {
@@ -448,7 +504,8 @@ impl<'a> V2PatchSealer<'a> {
                 .or_insert_with(|| MatchedV2Patch {
                     key: key.to_string(),
                     is_exact: parsed_key.is_exact(),
-                    artifact_path: entry.path.clone(),
+                    artifact_path: artifact_key.clone(),
+                    base_dir: base_dir.to_path_buf(),
                     expected_integrity: expected_integrity.map(str::to_string),
                 });
 
@@ -470,7 +527,7 @@ impl<'a> V2PatchSealer<'a> {
             if let Ok(object_dir) = store_v2.resolved_object_dir(source_sri)
                 && object_dir.is_dir()
             {
-                let patch_file = project_dir.join(&artifact.relative_path);
+                let patch_file = base_dir.join(&artifact.relative_path);
                 patch_engine::validate_authored_patch(
                     &object_dir,
                     &patch_file,
@@ -482,7 +539,6 @@ impl<'a> V2PatchSealer<'a> {
         }
 
         Ok(Self {
-            project_dir,
             require_locked_applied,
             multi_patch,
             matched_by_coord,
@@ -537,7 +593,7 @@ impl<'a> V2PatchSealer<'a> {
             integrity: source_sri.to_string(),
             layout: lpm_store::PackageBaselineLayout::V2,
         };
-        let patch_file = self.project_dir.join(&artifact.relative_path);
+        let patch_file = matched.base_dir.join(&artifact.relative_path);
         let locations = [&staging_mat];
         let applied = patch_engine::apply_patch_bytes_from_baseline(
             &locations,
@@ -615,7 +671,7 @@ impl<'a> V2PatchSealer<'a> {
             [location.destination.as_path()],
             lpm_root,
         )?;
-        let patch_file = self.project_dir.join(&artifact.relative_path);
+        let patch_file = matched.base_dir.join(&artifact.relative_path);
         let locations = [location];
         let mut needs_atomic_restage = false;
         let apply_result = patch_engine::apply_patch_bytes_from_baseline_with_before_write(
@@ -663,6 +719,8 @@ impl<'a> V2PatchSealer<'a> {
 pub(super) fn registered_patch_targets<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     packages: impl Iterator<Item = &'a InstallPackage>,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+    dedupe_identical_range_overlap: bool,
 ) -> Result<HashMap<(String, String), Option<String>>, LpmError> {
     if patches.is_empty() {
         return Ok(HashMap::new());
@@ -674,9 +732,14 @@ pub(super) fn registered_patch_targets<'a>(
         if !patch_index.contains_name(&package.name) {
             continue;
         }
-        if patch_index
-            .resolve(&package.name, &package.version)?
-            .is_some()
+        if resolve_patch_entry(
+            &patch_index,
+            &package.name,
+            &package.version,
+            dedupe_identical_range_overlap,
+            patch_records,
+        )?
+        .is_some()
         {
             targets
                 .entry((package.name.clone(), package.version.clone()))
@@ -686,9 +749,32 @@ pub(super) fn registered_patch_targets<'a>(
     Ok(targets)
 }
 
+fn unused_patch_error(
+    key: &str,
+    parsed: &patch_engine::ParsedPatchKey,
+    resolved_versions_by_name: &HashMap<&str, std::collections::BTreeSet<&str>>,
+) -> LpmError {
+    if let Some(versions) = resolved_versions_by_name.get(parsed.name())
+        && let Some(new_version) = versions.iter().next()
+    {
+        return LpmError::NotFound(format!(
+            "{key} declared in lpm.patchedDependencies did not match resolved version {name}@{new_version} — re-patch with `lpm patch {name}@{new_version}` or remove the stale registration with `lpm patch-remove {key}`",
+            name = parsed.name(),
+        ));
+    }
+    LpmError::NotFound(format!(
+        "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_unused_patches_for_lockfile<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     packages: impl Iterator<Item = &'a InstallPackage>,
+    omitted_patch_targets: Option<&HashMap<(String, String), Option<String>>>,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+    allow_unused_patch_selectors: Option<&HashSet<String>>,
+    dedupe_identical_range_overlap: bool,
     allow_unused_patches: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -698,16 +784,60 @@ pub(super) fn check_unused_patches_for_lockfile<'a>(
     let parsed_entries = parse_sorted_patch_entries(patches)?;
     let patch_index = patch_engine::PatchIndex::build(&parsed_entries);
     let mut matched_selectors: HashSet<&str> = HashSet::with_capacity(parsed_entries.len());
+    let mut resolved_versions_by_name: HashMap<&str, std::collections::BTreeSet<&str>> =
+        HashMap::new();
     for package in packages {
         if !patch_index.contains_name(&package.name) {
             continue;
         }
-        if let Some((selector, _, _)) = patch_index.resolve(&package.name, &package.version)? {
+        resolved_versions_by_name
+            .entry(package.name.as_str())
+            .or_default()
+            .insert(package.version.as_str());
+        if let Some((selector, _, _)) = resolve_patch_entry(
+            &patch_index,
+            &package.name,
+            &package.version,
+            dedupe_identical_range_overlap,
+            patch_records,
+        )? {
             matched_selectors.insert(selector);
+            if super::workspace_lockfile::is_active_target_root_patch_deferred(selector) {
+                super::workspace_lockfile::record_matched_root_patch(selector);
+            }
         }
     }
-    for (key, _, _) in &parsed_entries {
+    if let Some(omitted) = omitted_patch_targets {
+        for (name, version) in omitted.keys() {
+            if !patch_index.contains_name(name) {
+                continue;
+            }
+            resolved_versions_by_name
+                .entry(name.as_str())
+                .or_default()
+                .insert(version.as_str());
+            if let Some((selector, _, _)) = resolve_patch_entry(
+                &patch_index,
+                name,
+                version,
+                dedupe_identical_range_overlap,
+                patch_records,
+            )? {
+                matched_selectors.insert(selector);
+                if super::workspace_lockfile::is_active_target_root_patch_deferred(selector) {
+                    super::workspace_lockfile::record_matched_root_patch(selector);
+                }
+            }
+        }
+    }
+    for (key, parsed, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
+            continue;
+        }
+        if super::workspace_lockfile::is_active_target_root_patch_deferred(key) {
+            continue;
+        }
+        if allow_unused_patch_selectors.is_some_and(|set| set.contains(key.as_str())) {
             continue;
         }
         if allow_unused_patches {
@@ -717,9 +847,7 @@ pub(super) fn check_unused_patches_for_lockfile<'a>(
                 ));
             }
         } else {
-            return Err(LpmError::NotFound(format!(
-                "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
-            )));
+            return Err(unused_patch_error(key, parsed, &resolved_versions_by_name));
         }
     }
     Ok(())
@@ -762,6 +890,8 @@ pub(super) fn apply_patches_for_install(
     lpm_root: &lpm_common::LpmRoot,
     require_locked_applied: bool,
     allow_unused_patches: bool,
+    allow_unused_patch_selectors: Option<&HashSet<String>>,
+    dedupe_identical_range_overlap: bool,
     json_output: bool,
 ) -> Result<ApplyPatchesOutcome, LpmError> {
     if patches.is_empty() {
@@ -785,7 +915,13 @@ pub(super) fn apply_patches_for_install(
 
     let mut matched_selectors: HashSet<&str> = HashSet::with_capacity(parsed_entries.len());
     for (name, version) in omitted_targets.keys() {
-        if let Some((key, _, _)) = patch_index.resolve(name, version)? {
+        if let Some((key, _, _)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )? {
             matched_selectors.insert(key);
         }
     }
@@ -801,7 +937,14 @@ pub(super) fn apply_patches_for_install(
     let mut apply_plan: Vec<PlannedPatchApply<'_>> = Vec::new();
     let mut needed_artifact_paths: HashSet<&str> = HashSet::new();
     for ((name, version), locations) in &by_coords {
-        let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+        let Some((key, parsed_key, entry)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )?
+        else {
             continue;
         };
         matched_selectors.insert(key);
@@ -819,35 +962,49 @@ pub(super) fn apply_patches_for_install(
     // Validate every declared patch artifact (path safety + SHA-256), even when
     // unused or omitted. Deduplicate by path and stream-hash unused files so
     // unused selectors cannot multiply memory usage.
-    let mut loaded_artifacts: HashMap<&str, crate::patch_fs::PatchArtifact> =
+    let patch_ctx = super::workspace_lockfile::PatchBaseContext::for_project(project_dir);
+    let mut loaded_artifacts: HashMap<(std::path::PathBuf, &str), crate::patch_fs::PatchArtifact> =
         HashMap::with_capacity(needed_artifact_paths.len());
-    let mut verified_unused_sha256: HashMap<&str, String> = HashMap::new();
+    let mut verified_unused_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
     for (key, _, entry) in &parsed_entries {
         let record = patch_records.get(key).ok_or_else(|| {
             LpmError::Patch(format!(
                 "patch {key} has no checksum record; re-run `lpm install` to refresh lpm.lock"
             ))
         })?;
+        let base_dir = patch_ctx.patch_base_dir(key);
         let path_key = entry.path.as_str();
+        let cache_key = (base_dir.to_path_buf(), path_key);
         if needed_artifact_paths.contains(path_key) {
-            if !loaded_artifacts.contains_key(path_key) {
-                let artifact = crate::patch_fs::load_patch_artifact(project_dir, path_key)?;
-                loaded_artifacts.insert(path_key, artifact);
+            if !loaded_artifacts.contains_key(&cache_key) {
+                let artifact = crate::patch_fs::load_patch_artifact(base_dir, path_key)?;
+                loaded_artifacts.insert(cache_key.clone(), artifact);
             }
-            let artifact = &loaded_artifacts[path_key];
+            let artifact = &loaded_artifacts[&cache_key];
             validate_apply_artifact_checksum(key, entry, artifact, record)?;
         } else {
-            let actual_sha256 = match verified_unused_sha256.get(path_key) {
+            let actual_sha256 = match verified_unused_sha256.get(&cache_key) {
                 Some(sha256) => sha256.as_str(),
                 None => {
-                    let computed = crate::patch_fs::patch_artifact_sha256(project_dir, path_key)?;
-                    verified_unused_sha256.insert(path_key, computed);
-                    verified_unused_sha256[path_key].as_str()
+                    let computed = crate::patch_fs::patch_artifact_sha256(base_dir, path_key)?;
+                    verified_unused_sha256.insert(cache_key.clone(), computed);
+                    verified_unused_sha256[&cache_key].as_str()
                 }
             };
             validate_apply_sha256(key, entry, actual_sha256, record)?;
         }
     }
+
+    // Build the flat-hoisted baseline index ONCE per install run using the
+    // explicit `project_dir` (never walking ancestors inside `node_modules/`
+    // and never re-parsing `.lpm/hoisted-v2.json` per package copy).
+    let flat_baseline_index =
+        if uses_virtual_store && lpm_linker::v2::hoisted_v2_manifest_path(project_dir).is_file() {
+            let idx = lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root);
+            idx.is_flat_hoisted().then_some(idx)
+        } else {
+            None
+        };
 
     let mut results = Vec::with_capacity(apply_plan.len());
     for PlannedPatchApply {
@@ -860,7 +1017,8 @@ pub(super) fn apply_patches_for_install(
     } in apply_plan
     {
         let record = &patch_records[key];
-        let artifact = &loaded_artifacts[entry.path.as_str()];
+        let base_dir = patch_ctx.patch_base_dir(key);
+        let artifact = &loaded_artifacts[&(base_dir.to_path_buf(), entry.path.as_str())];
         let expected_integrity: Option<&str> = if parsed_key.is_exact() {
             entry.original_integrity.as_deref()
         } else if let Some(locked_applied) = record.applied.get(version) {
@@ -887,9 +1045,23 @@ pub(super) fn apply_patches_for_install(
         let baseline = if uses_virtual_store {
             let mut resolved: Option<lpm_store::InstalledPackageBaseline> = None;
             for location in locations {
-                let candidate =
-                    lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
-                        .ok_or_else(missing_baseline)?;
+                let candidate = flat_baseline_index
+                    .as_ref()
+                    .and_then(|idx| {
+                        idx.lookup_by_package_dir(&location.destination)
+                            .or_else(|| {
+                                location
+                                    .destination
+                                    .canonicalize()
+                                    .ok()
+                                    .and_then(|c| idx.lookup_by_package_dir(&c))
+                            })
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
+                    })
+                    .ok_or_else(missing_baseline)?;
                 if let Some(expected) = expected_integrity
                     && candidate.integrity != expected
                 {
@@ -944,8 +1116,16 @@ pub(super) fn apply_patches_for_install(
                 locations.to_vec()
             };
 
-        let patch_file = project_dir.join(&artifact.relative_path);
+        let patch_file = base_dir.join(&artifact.relative_path);
         let mut applied = if unsealed_locations.is_empty() {
+            let output_digests = patch_engine::expected_patch_output_digests(
+                &baseline.pristine_dir,
+                &patch_file,
+                &artifact.bytes,
+                name,
+                version,
+            )
+            .unwrap_or_default();
             patch_engine::AppliedPatch {
                 selector: key.to_string(),
                 name: name.to_string(),
@@ -956,13 +1136,24 @@ pub(super) fn apply_patches_for_install(
                 files_modified: 0,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests,
             }
         } else {
             // Hold per-link write locks across the v2 patch application so
             // concurrent installs targeting the same shared link entry serialize
-            // their mutations. Snapshots are preserved unless a file actually
-            // needs writing so idempotent warm installs skip full-package hashing.
-            let link_writes = if uses_virtual_store {
+            // their mutations. Flat-hoisted copies live inside the project
+            // (already guarded by the project install lock) and have no
+            // virtual-store `.lpm-link-meta.json` sidecars; ensure they are
+            // owner-writable before patching.
+            let is_flat_hoisted_baseline =
+                baseline.layout == lpm_store::PackageBaselineLayout::HoistedV2;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if is_flat_hoisted_baseline {
+                for loc in &unsealed_locations {
+                    lpm_store::v2::ensure_tree_regular_files_owner_writable(&loc.destination)?;
+                }
+            }
+            let link_writes = if uses_virtual_store && !is_flat_hoisted_baseline {
                 Some(lpm_store::begin_v2_link_writes_preserving_snapshots(
                     unsealed_locations
                         .iter()
@@ -1018,9 +1209,37 @@ pub(super) fn apply_patches_for_install(
         results.push(applied);
     }
 
+    let mut installed_versions_by_name: HashMap<&str, std::collections::BTreeSet<&str>> =
+        HashMap::new();
+    for location in &link_result.materialized {
+        if patch_index.contains_name(&location.name) {
+            installed_versions_by_name
+                .entry(location.name.as_str())
+                .or_default()
+                .insert(location.version.as_str());
+        }
+    }
+    for (name, version) in omitted_targets.keys() {
+        if patch_index.contains_name(name) {
+            installed_versions_by_name
+                .entry(name.as_str())
+                .or_default()
+                .insert(version.as_str());
+        }
+    }
     let mut unused = Vec::new();
-    for (key, _, _) in &parsed_entries {
+    for (key, parsed, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
+            if patch_ctx.is_deferred(key) {
+                super::workspace_lockfile::record_matched_root_patch(key);
+            }
+            continue;
+        }
+        if patch_ctx.is_deferred(key) {
+            continue;
+        }
+        if allow_unused_patch_selectors.is_some_and(|set| set.contains(key.as_str())) {
+            unused.push(key.clone());
             continue;
         }
         if allow_unused_patches {
@@ -1031,9 +1250,7 @@ pub(super) fn apply_patches_for_install(
             }
             unused.push(key.clone());
         } else {
-            return Err(LpmError::NotFound(format!(
-                "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
-            )));
+            return Err(unused_patch_error(key, parsed, &installed_versions_by_name));
         }
     }
 
@@ -1050,20 +1267,26 @@ pub(super) fn record_applied_range_patch_integrities(
     patch_records: &mut lpm_lockfile::LockfilePatches,
     applied: &[patch_engine::AppliedPatch],
     omitted_targets: &HashMap<(String, String), Option<String>>,
+    dedupe_identical_overlapping_range_patches: bool,
 ) {
-    let parsed_records: Vec<(String, patch_engine::ParsedPatchKey, ())> = patch_records
-        .keys()
-        .filter_map(|selector| {
+    let parsed_records: Vec<(String, patch_engine::ParsedPatchKey, String)> = patch_records
+        .iter()
+        .filter_map(|(selector, record)| {
             patch_engine::parse_persisted_patch_key(selector)
                 .ok()
-                .map(|parsed| (selector.clone(), parsed, ()))
+                .map(|parsed| (selector.clone(), parsed, record.sha256.clone()))
         })
         .collect();
     let patch_index = patch_engine::PatchIndex::build(&parsed_records);
 
     let mut omitted_by_selector: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     for ((name, version), integrity) in omitted_targets {
-        if let Ok(Some((selector, parsed, _))) = patch_index.resolve(name, version)
+        let resolved = if dedupe_identical_overlapping_range_patches {
+            patch_index.resolve_with_overlap_dedup(name, version, |_, left, _, right| left == right)
+        } else {
+            patch_index.resolve(name, version)
+        };
+        if let Ok(Some((selector, parsed, _))) = resolved
             && !parsed.is_exact()
         {
             omitted_by_selector
@@ -1190,6 +1413,7 @@ mod tests {
             &records,
             Some(project.path()),
             false,
+            false,
             [("pkg", "1.0.0", Some("sha512-baseline"))],
         )
         .unwrap();
@@ -1231,6 +1455,7 @@ mod tests {
             &patches,
             &records,
             None,
+            false,
             false,
             [("pkg", "1.0.0", Some("sha512-baseline"))],
         )
@@ -1275,6 +1500,10 @@ mod tests {
         let err = check_unused_patches_for_lockfile(
             &exact_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             false,
             true,
         )
@@ -1284,9 +1513,39 @@ mod tests {
             "stale exact patch must fail before mutating lockfile: {err}"
         );
 
+        let omitted = HashMap::from([(("foo".to_string(), "1.0.0".to_string()), None)]);
+        check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::empty(),
+            Some(&omitted),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .expect("omitted patch target must satisfy check_unused_patches_for_lockfile");
+
+        let allowed_selectors = HashSet::from(["foo@1.0.0".to_string()]);
         check_unused_patches_for_lockfile(
             &exact_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            Some(&allowed_selectors),
+            false,
+            false,
+            true,
+        )
+        .expect("explicitly allowed selector must pass check_unused_patches_for_lockfile");
+
+        check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             true,
             true,
         )
@@ -1298,6 +1557,10 @@ mod tests {
         check_unused_patches_for_lockfile(
             &range_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             false,
             true,
         )

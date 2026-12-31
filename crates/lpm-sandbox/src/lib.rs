@@ -268,6 +268,87 @@ mod report_stream_tests {
     }
 }
 pub use config::{load_sandbox_read_allow, load_sandbox_write_dirs, resolve_sandbox_read_allow};
+#[cfg(any(target_os = "linux", test))]
+fn status_has_cap_sys_admin(status: &str) -> bool {
+    const CAP_SYS_ADMIN_BIT: u64 = 1u64 << 21;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("CapEff:")
+            && let Ok(mask) = u64::from_str_radix(rest.trim(), 16)
+        {
+            return (mask & CAP_SYS_ADMIN_BIT) != 0;
+        }
+    }
+    false
+}
+
+/// Returns `true` on Linux when unprivileged user namespaces appear blocked by
+/// sysctl, AppArmor (`apparmor_restrict_unprivileged_userns`), or a seccomp
+/// filter (such as default Docker containers), so callers can avoid adding
+/// optional unrelated directories that contain secret files.
+pub fn linux_user_namespaces_likely_blocked() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(sysctl) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            && sysctl.trim() == "0"
+        {
+            return true;
+        }
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        // SAFETY: geteuid() is always safe to call and has no preconditions.
+        let has_root_sys_admin = unsafe { libc::geteuid() == 0 }
+            && status.as_deref().is_some_and(status_has_cap_sys_admin);
+        if !has_root_sys_admin
+            && let Ok(apparmor) =
+                std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            && apparmor.trim() == "1"
+        {
+            return true;
+        }
+        if let Some(status) = status {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Seccomp:")
+                    && rest.trim() == "2"
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod userns_status_tests {
+    use super::status_has_cap_sys_admin;
+
+    #[test]
+    fn cap_eff_parser_distinguishes_cap_sys_admin_from_unprivileged_root() {
+        assert!(status_has_cap_sys_admin("CapEff:\t000001ffffffffff\n"));
+        assert!(status_has_cap_sys_admin("CapEff:\t0000000000200000\n"));
+        assert!(!status_has_cap_sys_admin("CapEff:\t00000000a80425fb\n"));
+        assert!(!status_has_cap_sys_admin("Seccomp:\t0\n"));
+    }
+}
+
+/// Returns `true` on Linux if `dir` contains any secret files that would
+/// require a bind-mount overlay (failing closed on scan errors).
+pub fn directory_contains_secret_files(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_secret_overlay::enumerate_project_secrets(dir, &[])
+            .map_or(true, |secrets| !secrets.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 pub use project_reads::project_reads;
 
 /// Inputs the sandbox backend needs to render its containment profile
@@ -814,6 +895,22 @@ pub enum SandboxError {
         /// `uname -r` output or parsed equivalent.
         detected: String,
         /// Minimum kernel version the backend requires, e.g. `"5.13"`.
+        required: String,
+        /// User-facing next-step.
+        remediation: String,
+    },
+
+    /// Linux kernel version meets the minimum floor, but the Landlock LSM
+    /// probe failed (disabled in the kernel, unavailable under emulation,
+    /// or restricted by the runtime environment).
+    #[error(
+        "Linux Landlock sandbox is unavailable on kernel {detected} (requires Landlock ABI for {required}+) — \
+         {remediation}"
+    )]
+    LandlockUnavailable {
+        /// `uname -r` output or parsed equivalent.
+        detected: String,
+        /// Minimum kernel version corresponding to the probed Landlock ABI, e.g. `"5.13"` or `"6.7"`.
         required: String,
         /// User-facing next-step.
         remediation: String,
@@ -2906,8 +3003,11 @@ mod tests {
                 // V1 with filesystem rules only, no AccessNet.
                 assert_eq!(sb.posture(), SandboxPosture::Default);
             }
-            Err(SandboxError::KernelTooOld { required, .. }) => {
-                // Landlock LSM disabled entirely; V1 probe failed.
+            Err(
+                SandboxError::KernelTooOld { required, .. }
+                | SandboxError::LandlockUnavailable { required, .. },
+            ) => {
+                // Landlock LSM disabled or kernel below V1 floor; V1 probe failed.
                 assert_eq!(required, "5.13");
             }
             Err(other) => panic!("unexpected factory error: {other:?}"),

@@ -8,26 +8,373 @@ pub(crate) use runtime::{
 
 use crate::{
     auth, auth_storage_notice, color_policy, commands, engine_check, install_state,
-    lpm_skills_config, output, privilege, provenance_fetch, release_age_config, save_spec,
-    script_policy_config, security_approval, tool_pin_validation, update_check,
+    lpm_skills_config, output, privilege, provenance_fetch, save_spec, script_policy_config,
+    security_approval, tool_pin_validation, update_check,
 };
+
+type LockedPackagesSet = std::sync::Arc<std::collections::HashSet<(String, String)>>;
+type LockedIntegritiesSet = std::sync::Arc<std::collections::HashSet<(String, String, String)>>;
+
+fn redact_registry_url_for_notice(raw: &str) -> String {
+    let sanitized = commands::npm_auth::sanitized_registry_url(raw);
+    lpm_common::sanitize_terminal_inline(sanitized.trim_end_matches('/')).into_owned()
+}
+
+fn is_windows_drive_path(spec: &str) -> bool {
+    let bytes = spec.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn npm_target_name_from_alias_rest(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.starts_with("@lpm.dev/") {
+        return None;
+    }
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let pkg = match after_at.find('@') {
+            Some(idx) => &trimmed[..idx + 1],
+            None => trimmed,
+        };
+        let (scope, name) = pkg.split_once('/')?;
+        if scope.len() <= 1 || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some(pkg.to_string())
+    } else {
+        let pkg = trimmed.split_once('@').map_or(trimmed, |(name, _)| name);
+        if pkg.is_empty() || pkg.contains('/') || pkg.contains(':') {
+            return None;
+        }
+        Some(pkg.to_string())
+    }
+}
+
+fn npm_package_name_from_cli_spec(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("@lpm.dev/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || is_windows_drive_path(trimmed)
+        || trimmed.starts_with("git@")
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("npm:") {
+        return npm_target_name_from_alias_rest(rest);
+    }
+    if let Some((_, rest)) = trimmed.split_once("@npm:") {
+        return npm_target_name_from_alias_rest(rest);
+    }
+    if let Some((prefix, _)) = trimmed.split_once(':')
+        && matches!(
+            prefix,
+            "file"
+                | "link"
+                | "workspace"
+                | "catalog"
+                | "jsr"
+                | "git+https"
+                | "git+http"
+                | "git+ssh"
+                | "git"
+                | "github"
+                | "http"
+                | "https"
+        )
+    {
+        return None;
+    }
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let pkg = match after_at.find('@') {
+            Some(idx) => &trimmed[..idx + 1],
+            None => trimmed,
+        };
+        let (scope, name) = pkg.split_once('/')?;
+        if scope.len() <= 1 || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        return Some(pkg.to_string());
+    }
+    let pkg = trimmed.split_once('@').map_or(trimmed, |(name, _)| name);
+    let lower = trimmed.to_ascii_lowercase();
+    if pkg.is_empty()
+        || pkg.contains('/')
+        || pkg.contains(':')
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.gz")
+    {
+        return None;
+    }
+    Some(pkg.to_string())
+}
+
+fn npm_package_name_from_manifest_dep(name: &str, spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix("npm:") {
+        return npm_target_name_from_alias_rest(rest);
+    }
+    if name.starts_with("@lpm.dev/") || trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || is_windows_drive_path(trimmed)
+        || trimmed.starts_with("git@")
+        || trimmed.contains("://")
+        || matches!(
+            trimmed.split_once(':').map(|(prefix, _)| prefix),
+            Some(
+                "file"
+                    | "link"
+                    | "workspace"
+                    | "jsr"
+                    | "git+https"
+                    | "git+http"
+                    | "git+ssh"
+                    | "git"
+                    | "github"
+                    | "http"
+                    | "https"
+            )
+        )
+        || (!trimmed.starts_with('@') && trimmed.contains('/'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn collect_npm_packages_from_package_json(
+    pkg: &lpm_workspace::PackageJson,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for (name, spec) in pkg
+        .dependencies
+        .iter()
+        .chain(pkg.dev_dependencies.iter())
+        .chain(pkg.optional_dependencies.iter())
+        .chain(pkg.peer_dependencies.iter())
+    {
+        if let Some(target) = npm_package_name_from_manifest_dep(name, spec) {
+            out.insert(target);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ManifestNoticeScope<'a> {
+    filters: &'a [String],
+    filter_prod: &'a [String],
+    changed_files_ignore_pattern: &'a [String],
+    test_pattern: &'a [String],
+    omit_policy: commands::install::InstallOmitPolicy,
+    no_recursive: bool,
+    recursive: bool,
+}
+
+fn collect_manifest_npm_packages(
+    cwd: &std::path::Path,
+    scope: &ManifestNoticeScope<'_>,
+) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    if !scope.filters.is_empty() || !scope.filter_prod.is_empty() {
+        let Ok(Some(ws)) = lpm_workspace::discover_workspace(cwd) else {
+            return Vec::new();
+        };
+        let ws = std::sync::Arc::new(ws);
+        let Ok(selected) = commands::install::select_filtered_workspace_project_mask(
+            &ws,
+            scope.filters,
+            scope.filter_prod,
+            scope.changed_files_ignore_pattern,
+            scope.test_pattern,
+            scope.omit_policy,
+        ) else {
+            return Vec::new();
+        };
+        if selected.first().copied().unwrap_or(false) {
+            collect_npm_packages_from_package_json(&ws.root_package, &mut found);
+        }
+        for (idx, member) in ws.members.iter().enumerate() {
+            if selected.get(idx + 1).copied().unwrap_or(false) {
+                collect_npm_packages_from_package_json(&member.package, &mut found);
+            }
+        }
+        return found.into_iter().collect();
+    }
+    if !scope.no_recursive
+        && let Ok(Some(ws)) = lpm_workspace::discover_workspace(cwd)
+        && (scope.recursive || lpm_workspace::is_same_directory(&ws.root, cwd))
+    {
+        collect_npm_packages_from_package_json(&ws.root_package, &mut found);
+        for member in &ws.members {
+            collect_npm_packages_from_package_json(&member.package, &mut found);
+        }
+        return found.into_iter().collect();
+    }
+    let root = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    if let Ok(pkg) = lpm_workspace::read_package_json(&root.join("package.json")) {
+        collect_npm_packages_from_package_json(&pkg, &mut found);
+    }
+    found.into_iter().collect()
+}
+
+fn build_cli_registry_lpm_only_notice_at(
+    cwd: &std::path::Path,
+    command: &Commands,
+    registry_from_cli: bool,
+    session_registry_url: &str,
+    npm_transport_url: Option<&str>,
+    client: &lpm_registry::RegistryClient,
+) -> Option<commands::install::CliRegistryLpmOnlyNotice> {
+    if !registry_from_cli {
+        return None;
+    }
+    let npm_config_registry_set = std::env::var_os("NPM_CONFIG_REGISTRY")
+        .or_else(|| std::env::var_os("npm_config_registry"))
+        .is_some_and(|v| !v.is_empty());
+    if npm_config_registry_set {
+        return None;
+    }
+    let npm_packages: Vec<String> = match command {
+        Commands::Install(args) => {
+            if args.packages.is_empty() {
+                collect_manifest_npm_packages(
+                    cwd,
+                    &ManifestNoticeScope {
+                        filters: &args.filter,
+                        filter_prod: &args.filter_prod,
+                        changed_files_ignore_pattern: &args.changed_files_ignore_pattern,
+                        test_pattern: &args.test_pattern,
+                        omit_policy: commands::install::InstallOmitPolicy {
+                            dev: args.prod || args.omit.contains(&super::args::InstallOmitCli::Dev),
+                            optional: args.omit.contains(&super::args::InstallOmitCli::Optional),
+                        },
+                        no_recursive: args.no_recursive,
+                        recursive: args.recursive,
+                    },
+                )
+            } else {
+                args.packages
+                    .iter()
+                    .filter_map(|spec| npm_package_name_from_cli_spec(spec))
+                    .collect()
+            }
+        }
+        Commands::Ci(_) => collect_manifest_npm_packages(cwd, &ManifestNoticeScope::default()),
+        Commands::Dlx(args) => npm_package_name_from_cli_spec(&args.package)
+            .into_iter()
+            .collect(),
+        Commands::Add(args) => {
+            if args.packages.is_empty() {
+                collect_manifest_npm_packages(cwd, &ManifestNoticeScope::default())
+            } else {
+                args.packages
+                    .iter()
+                    .filter_map(|spec| npm_package_name_from_cli_spec(spec))
+                    .collect()
+            }
+        }
+        _ => Vec::new(),
+    };
+    if npm_packages.is_empty() {
+        return None;
+    }
+    let normalized_cli = session_registry_url.trim_end_matches('/');
+    if npm_transport_url.is_some_and(|url| url.trim_end_matches('/') == normalized_cli) {
+        return None;
+    }
+    let home = lpm_common::npm_home_dir();
+    let route_root =
+        lpm_workspace::find_package_root(cwd, home.as_deref()).unwrap_or_else(|| cwd.to_path_buf());
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        &route_root,
+        Some(session_registry_url),
+    )
+    .ok();
+    let default_npm_registry = client.npm_registry_url().to_string();
+    let mut differing_registries: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for pkg in &npm_packages {
+        let routed = route_table
+            .as_ref()
+            .and_then(|table| match table.route_for_package(pkg) {
+                lpm_registry::UpstreamRoute::Custom { target, .. } => {
+                    Some(target.base_url.to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| default_npm_registry.clone());
+        if routed.trim_end_matches('/') == normalized_cli {
+            continue;
+        }
+        differing_registries.insert(redact_registry_url_for_notice(&routed));
+    }
+    if differing_registries.is_empty() {
+        return None;
+    }
+    let registry = redact_registry_url_for_notice(session_registry_url);
+    let npm_registry = differing_registries
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "--registry {registry} configures the LPM.dev registry only; npm packages use {npm_registry} (set NPM_CONFIG_REGISTRY or .npmrc to override the npm registry)"
+    );
+    Some(commands::install::CliRegistryLpmOnlyNotice {
+        registry,
+        npm_registry,
+        message,
+    })
+}
+
+fn build_cli_registry_lpm_only_notice(
+    command: &Commands,
+    registry_from_cli: bool,
+    session_registry_url: &str,
+    npm_transport_url: Option<&str>,
+    client: &lpm_registry::RegistryClient,
+) -> Option<commands::install::CliRegistryLpmOnlyNotice> {
+    let cwd = std::env::current_dir().ok()?;
+    build_cli_registry_lpm_only_notice_at(
+        &cwd,
+        command,
+        registry_from_cli,
+        session_registry_url,
+        npm_transport_url,
+        client,
+    )
+}
 
 fn collect_lockfile_integrities(
     lockfile: &lpm_lockfile::Lockfile,
-) -> std::sync::Arc<std::collections::HashSet<(String, String, String)>> {
-    let mut locked = std::collections::HashSet::with_capacity(
-        lockfile.packages.len() + lockfile.workspace_packages.len(),
-    );
+) -> (LockedPackagesSet, LockedIntegritiesSet) {
+    let capacity = lockfile.packages.len() + lockfile.workspace_packages.len();
+    let mut locked_packages = std::collections::HashSet::with_capacity(capacity);
+    let mut locked_integrities = std::collections::HashSet::with_capacity(capacity);
     for pkg in lockfile
         .packages
         .iter()
         .chain(lockfile.workspace_packages.values())
     {
+        locked_packages.insert((pkg.name.clone(), pkg.version.clone()));
         if let Some(integrity) = pkg.integrity.as_ref() {
-            locked.insert((pkg.name.clone(), pkg.version.clone(), integrity.clone()));
+            locked_integrities.insert((pkg.name.clone(), pkg.version.clone(), integrity.clone()));
         }
     }
-    std::sync::Arc::new(locked)
+    (
+        std::sync::Arc::new(locked_packages),
+        std::sync::Arc::new(locked_integrities),
+    )
 }
 
 fn build_committed_approval_scope(
@@ -61,13 +408,14 @@ fn build_committed_approval_scope(
             )));
         }
     };
-    let locked_integrities = collect_lockfile_integrities(&lockfile);
+    let (locked_packages, locked_integrities) = collect_lockfile_integrities(&lockfile);
 
     Ok(Some(security_approval::CommittedApprovalScope {
         explicit_cli_opt_in,
         expected_manifest_hash,
         managed_policy_allowed,
         locked_integrities,
+        locked_packages: Some(locked_packages),
         prevalidated_workspace_dirs: None,
     }))
 }
@@ -111,16 +459,18 @@ use super::format::{
     parse_cli_or_exit,
 };
 use super::helpers::{
-    adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
+    TunnelAuthMode, adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
     argv_fast_internal_sessions_menu, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    cli_script_policy_override, command_allows_background_update,
+    classify_tunnel_action, cli_script_policy_override, command_allows_background_update,
     command_enforces_package_manager_check, command_may_exchange_for_reads,
-    command_needs_global_state, install_omit_policy_from_cli, maybe_emit_network_fs_warning,
-    npmrc_project_dir, package_root_for, print_version_with_notice, project_relative_path,
-    project_root_for, project_root_for_state, remove_created_manifest, resolve_install_project_dir,
-    resolve_tunnel_bearer, should_suppress_update_banner, spawn_background_update_check,
-    tunnel_action_requires_session,
+    command_needs_global_state, command_will_write_lockfile,
+    ensure_install_project_state_not_in_lpm_home, install_omit_policy_from_cli,
+    maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, parse_cli_min_release_age,
+    print_version_output, project_relative_path, project_root_for, project_root_for_state,
+    remove_created_manifest, resolve_install_project_dir, resolve_tunnel_bearer,
+    should_suppress_update_banner, spawn_background_update_check, tunnel_action_auth_mode,
+    uninstall_project_root_for, validate_cli_min_release_age_excludes,
 };
 
 struct CliEnvHost;
@@ -227,8 +577,8 @@ pub(crate) fn run() -> Result<()> {
         std::env::args_os(),
     ));
 
-    if argv_requests_top_level_version(std::env::args_os()) {
-        print_version_with_notice();
+    if let Some(version_req) = argv_requests_top_level_version(std::env::args_os()) {
+        print_version_output(version_req.json);
         return Ok(());
     }
 
@@ -334,6 +684,9 @@ pub(crate) fn run() -> Result<()> {
                 Ok(None) => {}
                 Err(error) => exit_with_lpm_error(&error, fast_lane.json),
             }
+            if let Err(error) = ensure_install_project_state_not_in_lpm_home(&cwd) {
+                exit_with_lpm_error(&error, fast_lane.json);
+            }
 
             let is_ci_subcommand = std::env::args_os()
                 .skip(1)
@@ -375,7 +728,11 @@ pub(crate) fn run() -> Result<()> {
                         let elapsed_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         commands::install::sync_noop::emit_workspace_sync_noop_report(
-                            &cwd, &hit, &fast_lane, elapsed_ms,
+                            &cwd,
+                            &hit,
+                            &fast_lane,
+                            elapsed_ms,
+                            pkg_content_opt.as_deref(),
                         );
                         std::process::exit(0);
                     }
@@ -402,31 +759,121 @@ pub(crate) fn run() -> Result<()> {
                         }
                         register_known_project_if_missing(&cwd);
                         let elapsed_ms = start.elapsed().as_millis();
+                        let node_env_prod_warn = commands::install::is_node_env_production()
+                            && commands::install::manifest_content_has_dev_dependencies(
+                                pkg_content,
+                            );
+                        if node_env_prod_warn {
+                            commands::install::maybe_warn_node_env_production_ignored(
+                                commands::install::InstallOmitPolicy::default(),
+                                true,
+                                fast_lane.json,
+                            );
+                        }
                         if fast_lane.json {
                             let schema_version = crate::json_contract::INSTALL_JSON_SCHEMA_VERSION;
                             let timing_requested =
                                 crate::json_contract::install_timing_requested(fast_lane.timing);
-                            // Hand-formatted to match `serde_json::to_string_pretty`
-                            // output for the `install.rs` up-to-date object —
-                            // avoids constructing a `serde_json::Value` on the
-                            // hot path.
-                            if timing_requested {
-                                println!(
-                                    "{{\n  \"schema_version\": {schema_version},\n  \
-                                         \"success\": true,\n  \"up_to_date\": true,\n  \
-                                         \"duration_ms\": {elapsed_ms},\n  \"timing\": {{\n    \
-                                         \"resolve_ms\": 0,\n    \"fetch_ms\": 0,\n    \
-                                         \"link_ms\": 0,\n    \"total_ms\": {elapsed_ms}\n  \
-                                         }}\n}}"
-                                );
+                            let override_warnings = if pkg_content.contains("\"resolutions\"")
+                                || pkg_content.contains("\"overrides\"")
+                            {
+                                serde_json::from_str::<lpm_workspace::PackageJson>(
+                                    lpm_common::strip_utf8_bom_str(pkg_content),
+                                )
+                                .ok()
+                                .map(|pkg| {
+                                    commands::install::collect_unsupported_override_warnings_for_manifest_with_lazy_workspace(
+                                        &pkg,
+                                        None,
+                                        &cwd,
+                                    )
+                                })
+                                .unwrap_or_default()
                             } else {
-                                println!(
-                                    "{{\n  \"schema_version\": {schema_version},\n  \
-                                         \"success\": true,\n  \"up_to_date\": true,\n  \
-                                         \"duration_ms\": {elapsed_ms}\n}}"
+                                Vec::new()
+                            };
+                            if node_env_prod_warn {
+                                let mut report = serde_json::json!({
+                                    "schema_version": schema_version,
+                                    "success": true,
+                                    "up_to_date": true,
+                                    "duration_ms": elapsed_ms,
+                                });
+                                if timing_requested {
+                                    report["timing"] = serde_json::json!({
+                                        "resolve_ms": 0,
+                                        "fetch_ms": 0,
+                                        "link_ms": 0,
+                                        "total_ms": elapsed_ms,
+                                    });
+                                }
+                                commands::install::report_capture::attach_security_warnings(
+                                    &mut report,
                                 );
+                                if !override_warnings.is_empty() {
+                                    if let Some(arr) = report
+                                        .get_mut("warnings")
+                                        .and_then(serde_json::Value::as_array_mut)
+                                    {
+                                        for warning in override_warnings {
+                                            arr.push(serde_json::Value::String(warning));
+                                        }
+                                    } else {
+                                        report["warnings"] = serde_json::json!(override_warnings);
+                                    }
+                                }
+                                commands::install::report_capture::attach_pending_structured_warnings(
+                                    &mut report,
+                                );
+                                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                            } else {
+                                let security_warnings =
+                                    crate::security_approval::take_security_warnings();
+                                if !security_warnings.is_empty() || !override_warnings.is_empty() {
+                                    let mut warnings: Vec<String> = security_warnings
+                                        .into_iter()
+                                        .map(|warning| warning.message)
+                                        .collect();
+                                    warnings.extend(override_warnings);
+                                    let mut report = serde_json::json!({
+                                        "schema_version": schema_version,
+                                        "success": true,
+                                        "up_to_date": true,
+                                        "duration_ms": elapsed_ms,
+                                        "warnings": warnings,
+                                    });
+                                    if timing_requested {
+                                        report["timing"] = serde_json::json!({
+                                            "resolve_ms": 0,
+                                            "fetch_ms": 0,
+                                            "link_ms": 0,
+                                            "total_ms": elapsed_ms,
+                                        });
+                                    }
+                                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                                } else if timing_requested {
+                                    // Hand-formatted to match `serde_json::to_string_pretty`
+                                    // output for the `install.rs` up-to-date object —
+                                    // avoids constructing a `serde_json::Value` on the
+                                    // hot path.
+                                    println!(
+                                        "{{\n  \"schema_version\": {schema_version},\n  \
+                                             \"success\": true,\n  \"up_to_date\": true,\n  \
+                                             \"duration_ms\": {elapsed_ms},\n  \"timing\": {{\n    \
+                                             \"resolve_ms\": 0,\n    \"fetch_ms\": 0,\n    \
+                                             \"link_ms\": 0,\n    \"total_ms\": {elapsed_ms}\n  \
+                                             }}\n}}"
+                                    );
+                                } else {
+                                    println!(
+                                        "{{\n  \"schema_version\": {schema_version},\n  \
+                                             \"success\": true,\n  \"up_to_date\": true,\n  \
+                                             \"duration_ms\": {elapsed_ms}\n}}"
+                                    );
+                                }
                             }
                         } else {
+                            let _ = crate::security_approval::take_security_warnings();
                             output::success(&format!("up to date ({elapsed_ms}ms)"));
                         }
                         std::process::exit(0);
@@ -453,6 +900,7 @@ fn command_requests_offline(command: &Commands) -> bool {
     match command {
         Commands::Install(args) => args.offline,
         Commands::Ci(args) => args.offline,
+        Commands::Outdated(args) => args.offline,
         _ => false,
     }
 }
@@ -725,7 +1173,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
             return SyncDispatch::Handled(Ok(()));
         }
-        print_version_with_notice();
+        print_version_output(cli.json);
         return SyncDispatch::Handled(Ok(()));
     }
 
@@ -819,7 +1267,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     }
 
     if let Commands::InternalCronRun(args) = command {
-        if let Err(error) = commands::cron::run_internal_run(args.clone()) {
+        if let Err(error) = commands::cron::run_internal_run(args.as_ref().clone()) {
             exit_with_lpm_error(&error, cli.json);
         }
         return SyncDispatch::Handled(Ok(()));
@@ -859,6 +1307,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             &cwd,
             command_requests_offline(command),
             cli.json,
+            command_will_write_lockfile(command),
         ) {
             Ok(Some(switch_req)) => handle_package_manager_switch(&switch_req),
             Ok(None) => {}
@@ -872,8 +1321,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         | Commands::Exec(_)
         | Commands::External(_)
         | Commands::Sessions(_)
-        | Commands::Cron(_) => true,
-        Commands::Env(args) => !commands::env::is_account_action(&args.extra),
+        | Commands::Cron(_)
+        | Commands::Why(_) => true,
+        Commands::Graph(args) => args.query.is_none(),
+        Commands::Env(args) => {
+            commands::env::is_help_request(&args.extra)
+                || !commands::env::is_account_action(&args.extra)
+        }
         Commands::RunFile(args) => !args.watch,
         Commands::Run(args) => {
             !args.watch
@@ -971,11 +1425,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
                 Some(network_args::SessionsAction::Wait {
                     worktree,
+                    all,
                     service,
                     session,
                     timeout,
                 }) => commands::sessions::Request::Wait(commands::sessions::WaitOptions {
                     worktree: *worktree,
+                    all: *all,
                     service: service.as_deref(),
                     session: session.as_deref(),
                     timeout_secs: *timeout,
@@ -1010,21 +1466,81 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             };
             Some(commands::sessions::run(request, cli.json))
         }
+        Commands::Graph(args) if args.query.is_none() => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let why_path_limit = lifecycle_args::WhyPathLimitArgs {
+                limit: args.limit,
+                all_paths: args.all_paths,
+            }
+            .limit();
+            Some(commands::graph::run_local_sync(
+                &cwd,
+                args.package.as_deref(),
+                args.why.as_deref(),
+                why_path_limit,
+                args.format,
+                args.depth.map(std::num::NonZeroUsize::get),
+                args.filter.as_deref(),
+                args.prod,
+                args.dev,
+                cli.json,
+                args.no_open,
+            ))
+        }
+        Commands::Why(args) => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            Some(commands::graph::run_local_sync(
+                &cwd,
+                None,
+                Some(args.package.as_str()),
+                args.paths.limit(),
+                commands::graph::GraphFormat::Tree,
+                args.depth.map(std::num::NonZeroUsize::get),
+                None,
+                false,
+                false,
+                cli.json,
+                false,
+            ))
+        }
         Commands::Cron(args) => Some(commands::cron::run((**args).clone(), cli.json)),
         Commands::Env(args) => {
             let json = cli.json;
-            commands::env::try_run_local_sync(
-                || {
-                    let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-                    project_root_for_state(&cwd, json)
-                },
-                &args.extra,
-                json,
-                &CliEnvHost,
-            )
+            let cron_gate = if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+                && let Ok(cwd_path) = std::env::current_dir()
+                && let Ok(project_dir) = project_root_for_state(&cwd_path, json)
+            {
+                check_cron_env_subcommand_approval(&project_dir, &args.extra).err()
+            } else {
+                None
+            };
+            if let Some(err) = cron_gate {
+                Some(Err(err))
+            } else {
+                commands::env::try_run_local_sync(
+                    || {
+                        let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+                        project_root_for_state(&cwd, json)
+                    },
+                    &args.extra,
+                    json,
+                    &CliEnvHost,
+                )
+            }
         }
         Commands::Run(args) => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             if !args.scripts.is_empty() {
                 announce_stripped_inherited_env_once(cli.json);
             }
@@ -1069,6 +1585,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         }
         Commands::Exec(args) => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -1094,6 +1611,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         }
         Commands::RunFile(args) if !args.watch => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -1161,7 +1679,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
             };
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
-            match commands::tools::try_fmt_sync(&cwd, &args.args, args.check, cli.json) {
+            match commands::tools::try_fmt_sync(
+                &cwd,
+                &args.args,
+                args.check,
+                args.use_oxfmt_defaults,
+                cli.json,
+            ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -1175,7 +1699,15 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
             };
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
-            match commands::check::try_check_sync(&cwd, &args.args, args.engine, cli.json) {
+            let mut forwarded = args.args.clone();
+            if args.incremental
+                && !forwarded
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-i" | "--incremental"))
+            {
+                forwarded.push("--incremental".to_string());
+            }
+            match commands::check::try_check_sync(&cwd, &forwarded, args.engine, cli.json) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -1366,12 +1898,33 @@ async fn async_main(
         .with_base_url(session_registry_url.to_string())
         .with_insecure(cli.insecure);
     #[cfg(debug_assertions)]
-    if let Some(npm_transport_url) = std::env::var("LPM_INTERNAL_TEST_NPM_REGISTRY_URL")
+    let npm_transport_url = std::env::var("LPM_INTERNAL_TEST_NPM_REGISTRY_URL")
         .ok()
-        .filter(|url| !url.is_empty())
-    {
+        .filter(|url| !url.is_empty());
+    #[cfg(not(debug_assertions))]
+    let npm_transport_url: Option<String> = None;
+
+    #[cfg(debug_assertions)]
+    if let Some(npm_transport_url) = npm_transport_url.as_deref() {
         client = client.with_npm_transport_url(npm_transport_url);
     }
+    let cli_registry_lpm_only_notice = build_cli_registry_lpm_only_notice(
+        &command,
+        cli.registry_from_cli,
+        session_registry_url.as_ref(),
+        npm_transport_url.as_deref(),
+        &client,
+    );
+    let install_scoped_registry_notice = if matches!(command, Commands::Dlx(_) | Commands::Add(_)) {
+        if !cli.json
+            && let Some(notice) = cli_registry_lpm_only_notice.as_ref()
+        {
+            output::warn(&notice.message);
+        }
+        None
+    } else {
+        cli_registry_lpm_only_notice
+    };
     client = client.with_session(session.clone());
     if command_may_exchange_for_reads(&command) && crate::oidc::registry_read_exchange_available() {
         client = client.with_ci_read_exchange(
@@ -1543,14 +2096,16 @@ async fn async_main(
     // The redundant per-arm wraps from the v2 sweep (Install, Login,
     // Dlx, Use, Tunnel) were flattened alongside finding A — there is
     // no remaining defense-in-depth.
-    let result: Result<(), lpm_common::LpmError> = async {
+    let result: Result<(), lpm_common::LpmError> =
+        commands::install::scope_cli_registry_notice(install_scoped_registry_notice, async {
     match command {
         Commands::Info(args) => {
             let registry_args::InfoArgs {
                 package,
                 package_version,
+                cwd,
             } = args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let cwd = resolve_command_cwd(cwd)?;
             commands::info::run(
                 &client,
                 &cwd,
@@ -1562,11 +2117,8 @@ async fn async_main(
             .await
         }
         Commands::Search(args) => {
-            let registry_args::SearchArgs {
-                query,
-                limit,
-            } = args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let registry_args::SearchArgs { query, limit, cwd } = args;
+            let cwd = resolve_command_cwd(cwd)?;
             commands::search::run(&client, &cwd, &query, limit, cli.json).await
         }
         Commands::Quality(args) => {
@@ -1632,7 +2184,9 @@ async fn async_main(
             let before_cutoff_nanos =
                 crate::before_config::resolve_before_cutoff_nanos(before.as_deref())?;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
                 &config_dir,
                 prefer_offline,
@@ -1732,6 +2286,17 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
+                lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
+                    cli_linker,
+                    cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+            }
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
             if save_dev && omit_policy.dev {
                 return Err(lpm_common::LpmError::Usage {
@@ -1819,13 +2384,16 @@ async fn async_main(
                 let prefer_offline_client = eff_prefer_offline
                     .then(|| client.clone_with_config().with_prefer_offline(true));
                 let client = prefer_offline_client.as_ref().unwrap_or(&client);
-                return crate::trust_snapshot::scope_install(commands::install_global::run(
-                    client,
-                    package,
-                    resolution,
-                    cli.json,
-                    overrides,
-                ))
+                return lpm_cli_install::linker_config::scope_strict_hoist_override(
+                    cli_strict_hoist,
+                    crate::trust_snapshot::scope_install(commands::install_global::run(
+                        client,
+                        package,
+                        resolution,
+                        cli.json,
+                        overrides,
+                    )),
+                )
                 .await;
             }
 
@@ -1865,13 +2433,19 @@ async fn async_main(
             let refuses_frozen_specs = !packages.is_empty()
                 && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
                 && commands::install::install_running_in_ci();
-            let (cwd, created_manifest) =
-                resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json, |dir| {
+            let may_include_swift = packages.iter().any(|p| p.starts_with("@lpm.dev/"));
+            let (cwd, created_manifest) = resolve_install_project_dir(
+                &cwd,
+                !packages.is_empty(),
+                may_include_swift,
+                cli.json,
+                |dir| {
                     if refuses_frozen_specs {
                         commands::install::refuse_package_specs_when_frozen(dir)?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             // A manifest this command created changes the answer only when it
             // makes the pnpm-workspace.yaml beside it a workspace.
             if refuses_frozen_specs
@@ -1944,9 +2518,11 @@ async fn async_main(
             // resolver walks the full precedence chain inside
             // `run_with_options`.
             let min_release_age_override: Option<u64> = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
 
             // canonicalize
             // `--ignore-provenance-drift <pkg>` + `--ignore-provenance-drift-all`
@@ -2065,10 +2641,18 @@ async fn async_main(
                 before_cutoff_nanos,
             };
 
-            let installed = lpm_cli_install::linker_config::scope_strict_hoist_override(
-                cli_strict_hoist,
-                async {
+            let installed = lpm_cli_install::linker_config::scope_linker_override(
+                add_options.linker_override,
+                lpm_cli_install::linker_config::scope_strict_hoist_override(
+                    cli_strict_hoist,
+                    async {
                     if packages.is_empty() {
+                if !cwd.join("package.json").exists() {
+                    return Err(lpm_common::LpmError::NotFound(format!(
+                        "no package.json found in {} or above. Change to your project folder or run `lpm init`.",
+                        cwd.display()
+                    )));
+                }
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
                 )
@@ -2183,6 +2767,7 @@ async fn async_main(
                                     .then(commands::install::DedupeInstallOptions::for_update),
                                 before_cutoff_nanos,
                                 respect_focus: filter.is_empty() && filter_prod.is_empty(),
+                                suppress_phantom_warning: false,
                             },
                         ))
                         .await
@@ -2267,6 +2852,10 @@ async fn async_main(
                                     resolution_mode_override: resolution_mode,
                                     before_cutoff_nanos,
                                     extra_declared_deps: Vec::new(),
+                                    suppress_phantom_warning: false,
+                                    trusted_dependencies_override: None,
+                                    allow_unused_patch_selectors: std::collections::HashSet::new(),
+                                    dedupe_identical_overlapping_range_patches: false,
                                 }),
                                 lpm_root,
                             )
@@ -2356,7 +2945,7 @@ async fn async_main(
                 )
                 .await
                 }
-            })
+            }))
             .await;
             if installed.is_err() && created_manifest {
                 remove_created_manifest(&cwd);
@@ -2402,10 +2991,13 @@ async fn async_main(
                     })
                 }
             } else {
-                let cwd = package_root_for(
-                    &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
-                    cli.json,
-                );
+                let raw_cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+                let may_include_swift = packages.iter().any(|p| p.starts_with("@lpm.dev/"));
+                let cwd = if may_include_swift {
+                    uninstall_project_root_for(&raw_cwd, cli.json)
+                } else {
+                    package_root_for(&raw_cwd, cli.json)
+                };
                 if !no_frozen_lockfile && commands::install::install_running_in_ci()
                     && commands::install::package_changes_frozen(&cwd)? {
                     return Err(lpm_common::LpmError::Lockfile(
@@ -2509,6 +3101,7 @@ async fn async_main(
                 provenance,
                 min_score,
                 allow_secrets,
+                allow_ts_exports,
                 npm,
                 lpm,
                 github,
@@ -2518,6 +3111,14 @@ async fn async_main(
                 no_provenance,
                 provenance_file,
             } = *args;
+            if !cli.json
+                && cli.token.is_some()
+                && (npm || github || gitlab || publish_registry.is_some())
+            {
+                output::warn(
+                    "global --token only authenticates with the LPM registry and is ignored for npm/custom publish targets; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                );
+            }
             // Token expiry warnings.
             if !cli.json {
                 for warning in auth::check_token_expiry_warnings() {
@@ -2558,6 +3159,7 @@ async fn async_main(
                 cli.json,
                 min_score,
                 allow_secrets,
+                allow_ts_exports,
                 npm,
                 lpm,
                 github,
@@ -2573,6 +3175,7 @@ async fn async_main(
         Commands::Version(args) => {
             let registry_args::VersionArgs {
                 bump,
+                abort,
                 dry_run,
                 no_git_tag_version,
                 tag_prefix,
@@ -2582,6 +3185,15 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            if abort {
+                return commands::version::abort(&cwd, cli.json);
+            }
+            let bump = bump.ok_or_else(|| {
+                lpm_common::LpmError::Config(
+                    "missing version bump argument (or pass --abort to clear a pending transaction)"
+                        .into(),
+                )
+            })?;
             let message = commands::version::default_message(message);
             commands::version::run(
                 &cwd,
@@ -2595,7 +3207,8 @@ async fn async_main(
         }
         Commands::Release(args) => {
             let release_args::ReleaseArgs { command } = *args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let cwd = package_root_for(&invocation_dir, cli.json);
             match command {
                 ReleaseCommands::Plan { selection, bump } => {
                     let selection = release_selection(selection);
@@ -2617,6 +3230,7 @@ async fn async_main(
                     otp,
                     min_score,
                     allow_secrets,
+                    allow_ts_exports,
                     npm,
                     lpm,
                     github,
@@ -2627,10 +3241,19 @@ async fn async_main(
                     provenance_file,
                 } => {
                     if !cli.json {
+                        if cli.token.is_some()
+                            && (npm || github || gitlab || publish_registry.is_some())
+                        {
+                            output::warn(
+                                "global --token only authenticates with the LPM registry and is ignored for npm/custom publish targets; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                            );
+                        }
                         for warning in auth::check_token_expiry_warnings() {
                             output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                         }
                     }
+                    let provenance_file = provenance_file
+                        .map(|path| project_relative_path(&invocation_dir, &cwd, &path));
                     let selection = release_selection(selection);
                     let options = commands::release::ReleasePublishOptions {
                         dry_run,
@@ -2639,6 +3262,7 @@ async fn async_main(
                         otp,
                         min_score,
                         allow_secrets,
+                        allow_ts_exports,
                         npm,
                         lpm,
                         github,
@@ -2667,6 +3291,11 @@ async fn async_main(
                 });
             }
             if !cli.json {
+                if cli.token.is_some() {
+                    output::warn(
+                        "global --token only authenticates with the LPM registry and is ignored for `lpm stage`; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                    );
+                }
                 for warning in auth::check_token_expiry_warnings() {
                     output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                 }
@@ -2689,6 +3318,7 @@ async fn async_main(
                     provenance_file,
                     min_score,
                     allow_secrets,
+                    allow_ts_exports,
                     yes,
                     ignore_scripts,
                     npm_registry,
@@ -2708,6 +3338,7 @@ async fn async_main(
                             provenance_file: provenance_file.as_deref(),
                             min_score,
                             allow_secrets,
+                            allow_ts_exports,
                             yes,
                             ignore_scripts,
                             npm_registry: npm_registry.as_deref(),
@@ -2953,6 +3584,10 @@ async fn async_main(
             let lifecycle_args::OutdatedArgs {
                 registry_only,
                 sources,
+                allow_registry_env,
+                prefer_offline,
+                no_prefer_offline,
+                offline,
             } = args;
             let raw_cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             if sources {
@@ -2977,14 +3612,41 @@ async fn async_main(
                 }
                 let cwd = found_sources_root
                     .unwrap_or_else(|| package_root_for(&raw_cwd, cli.json));
-                commands::outdated::run_sources(&client, &cwd, cli.json).await
+                let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    offline,
+                    None,
+                )?;
+                let prefer_offline_client = eff_prefer_offline
+                    .then(|| client.clone_with_config().with_prefer_offline(true));
+                let effective_client = prefer_offline_client.as_ref().unwrap_or(&client);
+                commands::outdated::run_sources(
+                    effective_client,
+                    &cwd,
+                    &allow_registry_env,
+                    cli.json,
+                )
+                .await
             } else {
                 let cwd = package_root_for(&raw_cwd, cli.json);
+                let eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+                    &cwd,
+                    prefer_offline,
+                    no_prefer_offline,
+                    offline,
+                    None,
+                )?;
+                let prefer_offline_client = eff_prefer_offline
+                    .then(|| client.clone_with_config().with_prefer_offline(true));
+                let effective_client = prefer_offline_client.as_ref().unwrap_or(&client);
                 commands::outdated::run(
-                    &client,
+                    effective_client,
                     &cwd,
                     cli.json,
                     matches!(registry_only, OutdatedRegistryScope::All),
+                    offline,
                 )
                 .await
             }
@@ -3466,6 +4128,7 @@ async fn async_main(
                         // so can consult it for green-tier promotion
                         // without another signature change.
                         effective,
+                        cli_override,
                         // standalone `lpm rebuild` has no
                         // install-time advisor context — only the trust
                         // manifest authorises execution here. The ephemeral
@@ -3513,7 +4176,14 @@ async fn async_main(
             commands::swift_registry::run(&session, registry_url, cli.json, force).await
         },
         Commands::Mcp(args) => {
-            commands::mcp::run(&client, args.action, cli.json, cli.token.as_deref()).await
+            commands::mcp::run(
+                &client,
+                args.action,
+                cli.json,
+                cli.token.as_deref(),
+                cli.registry_from_cli,
+            )
+            .await
         },
         Commands::Use(args) => {
             let lifecycle_args::UseArgs {
@@ -3532,9 +4202,12 @@ async fn async_main(
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let project_dir = if commands::env::is_account_action(&extra) {
+                check_cron_env_subcommand_approval(&cwd, &extra)?;
                 cwd
             } else {
-                project_root_for_state(&cwd, cli.json)?
+                let dir = project_root_for_state(&cwd, cli.json)?;
+                check_cron_env_subcommand_approval(&dir, &extra)?;
+                dir
             };
             commands::env::run(&client, &project_dir, &extra, cli.json, &CliEnvHost).await
         },
@@ -3556,12 +4229,14 @@ async fn async_main(
                 test_pattern,
                 no_cache,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 watch,
                 args,
             } = *args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             if !scripts.is_empty() {
                 announce_stripped_inherited_env_once(cli.json);
             }
@@ -3578,7 +4253,22 @@ async fn async_main(
             };
             if !workspace_mode {
                 crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
-                commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+                commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
+            } else {
+                lpm_runner::dotenv::set_cron_cli_explicit_env(env.as_deref());
+                if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") {
+                    let ws_root = lpm_runner::dotenv::find_workspace_root_for_dir(&cwd)
+                        .unwrap_or_else(|| cwd.clone());
+                    let ws_config =
+                        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(&ws_root)
+                            .ok()
+                            .flatten();
+                    lpm_runner::dotenv::check_cron_env_approval_for_run(
+                        &ws_root,
+                        env.as_deref(),
+                        ws_config.as_ref(),
+                    )?;
+                }
             }
             debug_assert!(
                 workspace_concurrency.is_none() || workspace_mode,
@@ -3674,16 +4364,18 @@ async fn async_main(
             let network_args::ExecArgs {
                 env,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 command,
                 args,
             } = args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+            commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -3700,6 +4392,7 @@ async fn async_main(
                 env,
                 file,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 plain_node,
@@ -3707,12 +4400,13 @@ async fn async_main(
                 args,
             } = args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             lpm_runner::script::set_skip_env_validation(no_env_check);
             lpm_runner::script::set_skip_verify_deps(no_verify_deps);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::run::check_file_target_within_focus(&cwd, &file)?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+            commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -3756,7 +4450,9 @@ async fn async_main(
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = !refresh
                 && crate::prefer_offline_config::resolve_prefer_offline(
                     &config_dir,
@@ -3769,9 +4465,11 @@ async fn async_main(
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             commands::run::dlx(
                 client,
                 &cwd,
@@ -3800,7 +4498,9 @@ async fn async_main(
                 args,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let config_dir = lpm_workspace::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
             let eff_prefer_offline = !refresh
                 && crate::prefer_offline_config::resolve_prefer_offline(
                     &config_dir,
@@ -3813,9 +4513,11 @@ async fn async_main(
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             let raw_argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
             let extra_args = strip_first_double_dash_separator_if_unconsumed(&args, &raw_argv);
             commands::run::dlx(
@@ -3869,10 +4571,17 @@ async fn async_main(
                 no_optional,
                 dry_run,
                 allow_secrets,
+                trust_committed_approvals,
+                trust_manifest_hash,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let committed_scope = build_committed_approval_scope(
+                &cwd,
+                trust_committed_approvals,
+                trust_manifest_hash.as_deref(),
+            )?;
             let output_path = std::path::PathBuf::from(&output);
-            commands::deploy::run(
+            commands::deploy::run_with_committed_approvals(
                 &client,
                 &cwd,
                 &output_path,
@@ -3886,6 +4595,7 @@ async fn async_main(
                 dry_run,
                 allow_secrets,
                 cli.json,
+                committed_scope,
             )
             .await
         }
@@ -4032,6 +4742,7 @@ async fn async_main(
         Commands::Fmt(args) => {
             let build_args::FmtArgs {
                 check,
+                use_oxfmt_defaults,
                 all,
                 filter,
                 filter_prod,
@@ -4046,11 +4757,12 @@ async fn async_main(
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
             if all || affected || !filter.is_empty() || !filter_prod.is_empty() {
                 let affected_ref = if affected { Some(base.as_str()) } else { None };
-                commands::tools::tool_workspace(
+                commands::tools::tool_workspace_with_fmt_defaults(
                     &cwd,
                     "fmt",
                     &args,
                     check,
+                    use_oxfmt_defaults,
                     None,
                     &filter,
                     &filter_prod,
@@ -4063,7 +4775,7 @@ async fn async_main(
                 )
                 .await
             } else {
-                commands::tools::fmt(&cwd, &args, check, cli.json).await
+                commands::tools::fmt(&cwd, &args, check, use_oxfmt_defaults, cli.json).await
             }
         }
         Commands::Check(args) => {
@@ -4078,8 +4790,16 @@ async fn async_main(
                 fail_if_no_match,
                 engine,
                 grouped,
-                args,
+                incremental,
+                mut args,
             } = *args;
+            if incremental
+                && !args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-i" | "--incremental"))
+            {
+                args.push("--incremental".to_string());
+            }
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
             if all || affected || !filter.is_empty() || !filter_prod.is_empty() {
@@ -4370,6 +5090,17 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
+                lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
+                    cli_linker,
+                    cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+            }
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
 
             if !cli.json {
@@ -4379,7 +5110,7 @@ async fn async_main(
             }
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
+            let (cwd, _) = resolve_install_project_dir(&cwd, false, false, cli.json, |_| Ok(()))?;
             let mut committed_scope = build_committed_approval_scope(
                 &cwd,
                 trust_committed_approvals,
@@ -4417,9 +5148,11 @@ async fn async_main(
             };
 
             let min_release_age_override: Option<u64> = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             let drift_ignore_policy = provenance_fetch::DriftIgnorePolicy::from_cli(
                 ignore_provenance_drift,
                 ignore_provenance_drift_all,
@@ -4508,9 +5241,12 @@ async fn async_main(
                 }
             }
 
-            let ci_install_future = lpm_cli_install::linker_config::scope_strict_hoist_override(
-                cli_strict_hoist,
-                async {
+            let ci_install_future = commands::install::scope_ci_subcommand(
+                lpm_cli_install::linker_config::scope_linker_override(
+                    cli_linker,
+                    lpm_cli_install::linker_config::scope_strict_hoist_override(
+                        cli_strict_hoist,
+                        async {
                 if recursive_install {
                     Box::pin(commands::install::run_recursive_workspace_install(
                         client,
@@ -4553,6 +5289,7 @@ async fn async_main(
                             dedupe_options: None,
                             before_cutoff_nanos,
                             respect_focus: false,
+                            suppress_phantom_warning: false,
                         },
                     ))
                     .await
@@ -4627,7 +5364,7 @@ async fn async_main(
                     .await
                 }
             },
-            );
+            )));
             let installed = if let Some(scope) = committed_scope {
                 security_approval::scope_committed_approval_options(scope, ci_install_future).await
             } else {
@@ -4652,6 +5389,7 @@ async fn async_main(
                 no_tunnel,
                 no_https,
                 no_env_check,
+                allow_missing_env,
                 scrub_env,
                 tunnel_auth,
                 quiet,
@@ -4664,6 +5402,7 @@ async fn async_main(
                 args,
             } = *args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             if !quiet {
                 announce_stripped_inherited_env_once(cli.json);
             }
@@ -4674,8 +5413,13 @@ async fn async_main(
             )?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
-            let lpm_config = lpm_runner::lpm_json::read_lpm_json(&cwd)
-                .map_err(lpm_common::LpmError::Task)?;
+            let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_task(&cwd)?;
+            if lpm_config.is_none() && !cwd.join("package.json").exists() {
+                return Err(lpm_common::LpmError::NotFound(format!(
+                    "no package.json found in {} or above. Change to your project folder or run `lpm init`.",
+                    cwd.display()
+                )));
+            }
             let runtime_spec = |runtime| {
                 lpm_config
                     .as_ref()
@@ -4723,7 +5467,12 @@ async fn async_main(
                 None
             };
             let resolved_token = if let Some(relay_url) = tunnel_relay_url.as_deref() {
-                resolve_tunnel_bearer(client.session().map(|s| s.as_ref()), relay_url).await?
+                resolve_tunnel_bearer(
+                    client.session().map(|s| s.as_ref()),
+                    TunnelAuthMode::Relay,
+                    Some(relay_url),
+                )
+                .await?
             } else {
                 None
             };
@@ -4958,12 +5707,9 @@ async fn async_main(
             if let Some(replay_port) = replay_port {
                 args.push(format!("--port={replay_port}"));
             }
-            // Determine if action is a port number or a named action
-            let (effective_action, effective_port) = if let Ok(p) = action.parse::<u16>() {
-                ("start", Some(p))
-            } else {
-                (action.as_str(), None)
-            };
+            // Determine if action is a port number or a named action, rejecting
+            // out-of-range numeric ports before any authentication check.
+            let (effective_action, effective_port) = classify_tunnel_action(&action)?;
             let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let cwd = if matches!(
                 effective_action,
@@ -4973,19 +5719,15 @@ async fn async_main(
             } else {
                 project_root_for_state(&invocation_dir, cli.json)?
             };
-            // Only relay-facing tunnel actions need auth. Local log inspection
-            // and replay stay useful on a fresh machine and should not depend
-            // on keychain-backed auth state.
-            let tunnel_relay_url = if tunnel_action_requires_session(effective_action) {
-                Some(lpm_tunnel::resolve_relay_url())
-            } else {
-                None
-            };
-            let resolved_token = if let Some(relay_url) = tunnel_relay_url.as_deref() {
-                resolve_tunnel_bearer(client.session().map(|s| s.as_ref()), relay_url).await?
-            } else {
-                None
-            };
+            let auth_mode = tunnel_action_auth_mode(effective_action);
+            let tunnel_relay_url =
+                (auth_mode == TunnelAuthMode::Relay).then(lpm_tunnel::resolve_relay_url);
+            let resolved_token = resolve_tunnel_bearer(
+                client.session().map(|s| s.as_ref()),
+                auth_mode,
+                tunnel_relay_url.as_deref(),
+            )
+            .await?;
             commands::tunnel::run(
                 &client,
                 effective_action,
@@ -5016,6 +5758,7 @@ async fn async_main(
                 allow_registry_change,
                 force,
                 rollback,
+                update,
                 yes: _yes,
             } = args;
             // `-y` is reserved (non-interactive flag) and intentionally
@@ -5035,6 +5778,7 @@ async fn async_main(
                 allow_registry_change,
                 force,
                 rollback,
+                update,
                 cli.json,
             )
             .await
@@ -5102,6 +5846,7 @@ async fn async_main(
             let bare_verify = args.affected.is_none()
                 && args.base.is_none()
                 && args.filter.is_empty()
+                && !args.fail_if_no_match
                 && !args.no_cache
                 && !cli.json;
             if bare_verify && commands::run::script_or_task_exists(&cwd, "verify")? {
@@ -5120,6 +5865,7 @@ async fn async_main(
                         affected: args.affected.clone(),
                         base: args.base.clone(),
                         filters: args.filter.clone(),
+                        fail_if_no_match: args.fail_if_no_match,
                         no_cache: args.no_cache,
                         json: cli.json,
                         registry_url: Some(client.base_url().to_string()),
@@ -5164,7 +5910,7 @@ async fn async_main(
             .await
         }
     }
-    }
+    })
     .await;
     if let Some(reason) = client.ci_read_failure()
         && !crate::oidc::read_exchange_failure_was_shown(&reason)
@@ -5485,6 +6231,324 @@ fn preflight_focus_before_verify_deps(
     Ok(())
 }
 
+fn resolve_command_cwd(
+    explicit_cwd: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, lpm_common::LpmError> {
+    let current = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+    let Some(dir) = explicit_cwd else {
+        return Ok(current);
+    };
+    let resolved = if dir.is_absolute() {
+        dir
+    } else {
+        current.join(dir)
+    };
+    match std::fs::metadata(&resolved) {
+        Ok(metadata) if metadata.is_dir() => {
+            std::fs::canonicalize(&resolved).map_err(lpm_common::LpmError::Io)
+        }
+        Ok(_) => Err(lpm_common::LpmError::ProjectFile(format!(
+            "--cwd path is not a directory: {}",
+            resolved.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(lpm_common::LpmError::NotFound(format!(
+                "--cwd directory does not exist: {}",
+                resolved.display()
+            )))
+        }
+        Err(error) => Err(lpm_common::LpmError::Io(error)),
+    }
+}
+
+/// Enforce the metadata-only cron Vault environment approval gate on `lpm env`
+/// subcommands before `lpm-cli-env` touches folder links or key storage.
+fn check_cron_env_subcommand_approval(
+    project_dir: &std::path::Path,
+    extra: &[String],
+) -> Result<(), lpm_common::LpmError> {
+    if !std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+
+    let mut subcommand: Option<&str> = None;
+    let mut explicit_env: Option<&str> = None;
+    let mut script_target: Option<&str> = None;
+    let mut accesses_all_envs = false;
+    let mut has_cloud = false;
+    let mut has_undo = false;
+    let mut has_platform_target = false;
+    let mut after_double_dash = false;
+    let mut positionals: Vec<&str> = Vec::new();
+
+    let mut iter = extra.iter();
+    while let Some(arg) = iter.next() {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                return Ok(());
+            }
+            if arg == "--env" || arg == "-e" {
+                if let Some(val) = iter.next() {
+                    explicit_env = Some(val.as_str());
+                }
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--env=")
+                .or_else(|| arg.strip_prefix("-e="))
+            {
+                explicit_env = Some(val);
+                continue;
+            }
+            if arg == "--script" {
+                if let Some(val) = iter.next() {
+                    script_target = Some(val.as_str());
+                }
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--script=") {
+                script_target = Some(val);
+                continue;
+            }
+            if arg == "--all" || arg == "--all-envs" {
+                accesses_all_envs = true;
+                continue;
+            }
+            if arg == "--cloud" {
+                has_cloud = true;
+                continue;
+            }
+            if arg == "--undo" {
+                has_undo = true;
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--undo=") {
+                has_undo = true;
+                continue;
+            }
+            if matches!(arg.as_str(), "--to" | "--from" | "--platform") {
+                has_platform_target = true;
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--to=")
+                || arg.starts_with("--from=")
+                || arg.starts_with("--platform=")
+            {
+                has_platform_target = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                // Skip known value-taking `lpm env` flags so their values are not
+                // misinterpreted as subcommands or positional environment names.
+                if matches!(
+                    arg.as_str(),
+                    "--file"
+                        | "-f"
+                        | "--format"
+                        | "--service"
+                        | "--stage"
+                        | "--before"
+                        | "--key"
+                        | "--vault-id"
+                        | "--from-file"
+                        | "--out-dir"
+                        | "--adapter"
+                        | "--source"
+                        | "--limit"
+                ) {
+                    let _ = iter.next();
+                }
+                continue;
+            }
+        }
+        if subcommand.is_none() {
+            subcommand = Some(arg.as_str());
+        } else {
+            positionals.push(arg.as_str());
+        }
+    }
+
+    // Scope implicit-profile reuse strictly to single-profile read commands
+    // (`print`, and `inspect` without `--script`) when `--env` is absent so
+    // multi-env commands (`diff`, `copy`, `check`, `push`, `pull`, `inspect --script`)
+    // never overwrite their target environment with the preloaded cron profile.
+    if matches!(subcommand, Some("print" | "inspect"))
+        && script_target.is_none()
+        && explicit_env.is_none()
+    {
+        lpm_runner::dotenv::set_cron_cli_explicit_env(None);
+    }
+
+    // Non-Vault-value allowlist: subcommands that never read or mutate Vault secrets.
+    if matches!(
+        subcommand,
+        Some(
+            "help"
+                | "schema"
+                | "example"
+                | "generate"
+                | "links"
+                | "unpair"
+                | "pair"
+                | "list-remote"
+                | "ls-remote"
+                | "rotate-sharing-key"
+        )
+    ) {
+        return Ok(());
+    }
+
+    // Destructive cloud Vault deletion can target any remote Vault by
+    // `--vault-id` even from a directory without `lpm.json`; always fail closed
+    // under cron before the local-Vault early return.
+    if matches!(subcommand, Some("delete" | "rm" | "unset")) && has_cloud {
+        return lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+            project_dir,
+            &[],
+            &[],
+            true,
+            true,
+            None,
+        );
+    }
+
+    let config_result =
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir);
+    let config_err = config_result.is_err();
+    let config = config_result.ok().flatten();
+
+    // Non-vault projects need no Vault approval check.
+    let has_vault = config.as_ref().and_then(|c| c.vault.as_deref()).is_some()
+        || lpm_runner::dotenv::project_has_linked_vault_metadata(project_dir);
+    if !has_vault {
+        return Ok(());
+    }
+    if config_err {
+        return lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+            project_dir,
+            &[],
+            &[],
+            true,
+            false,
+            None,
+        );
+    }
+
+    let mut owned_envs: Vec<String> = Vec::new();
+    let mut literal_envs: Vec<&'static str> = Vec::new();
+    match subcommand {
+        // Single-implicit-profile reuse: when `--env` is absent, allow if the
+        // cron job has an approved profile for this project (reusing it without
+        // checking literal `"default"`); when `--env` is given, validate strictly.
+        Some("print") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else if !accesses_all_envs {
+                if lpm_runner::dotenv::cron_preloaded_env_for_project(project_dir).is_some() {
+                    return Ok(());
+                }
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        Some("inspect") if script_target.is_none() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else if !accesses_all_envs {
+                if lpm_runner::dotenv::cron_preloaded_env_for_project(project_dir).is_some() {
+                    return Ok(());
+                }
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Single literal-`"default"` commands (plus bare `lpm env`): when
+        // `--env` is explicit, validate with alias resolution; when omitted,
+        // those commands open the literal `"default"` storage key directly
+        // without resolving `env.default` aliases.
+        None | Some("get" | "list" | "export" | "set" | "validate" | "import") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        Some("delete" | "rm" | "unset") if !has_cloud => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Positional multi-env commands: validate EVERY positional env arg
+        // (including after `--` and 1-arg `diff production`).
+        Some("copy" | "cp") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+            if positionals.is_empty() {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            } else {
+                for &pos in &positionals {
+                    owned_envs.push(pos.to_owned());
+                }
+            }
+        }
+        Some("diff") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+            for &pos in &positionals {
+                owned_envs.push(pos.to_owned());
+            }
+            if owned_envs.is_empty() {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Conditionally single-env commands: require explicit `--env` (and safe
+        // scoping flags), otherwise fail closed.
+        Some("rollback") if !has_undo && explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("push" | "pull") if has_platform_target && explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("check") if explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("inspect") if explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        // All-environment / dynamic-environment commands and any unrecognized
+        // subcommand fail closed.
+        Some(_) => {
+            accesses_all_envs = true;
+        }
+    }
+
+    let refs: Vec<&str> = owned_envs.iter().map(String::as_str).collect();
+    lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+        project_dir,
+        &refs,
+        &literal_envs,
+        accesses_all_envs,
+        false,
+        config.as_ref(),
+    )
+}
+
 #[cfg(test)]
 mod log_layer_tests {
     use std::sync::{Arc, Mutex};
@@ -5771,6 +6835,83 @@ mod update_check_dispatch_tests {
     }
 
     #[test]
+    fn graph_with_query_selector_continues_async() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::graph_with_query_selector_continues_async",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), true);
+
+        let cli = crate::Cli::try_parse_from(["lpm", "graph", "--query", ":root"]).unwrap();
+        match super::try_run_sync_command(cli) {
+            super::SyncDispatch::ContinueAsync(_, pending) => assert!(pending.is_none()),
+            super::SyncDispatch::Handled(_) => {
+                panic!("graph --query must continue to the async path")
+            }
+        }
+    }
+
+    #[test]
+    fn local_graph_and_why_dispatch_synchronously() {
+        if !crate::test_env::alone_in_a_process(
+            "cli::dispatch::update_check_dispatch_tests::local_graph_and_why_dispatch_synchronously",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = isolated_update_env(home.path(), true);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"sync-graph-test","version":"1.0.0","dependencies":{"alpha":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let alpha_id = lpm_common::PackageInstanceId::derive(
+            "alpha",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "alpha",
+        );
+        lockfile.packages.push(lpm_lockfile::LockedPackage {
+            instance_id: Some(alpha_id),
+            name: "alpha".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some("registry+https://registry.npmjs.org".to_string()),
+            integrity: None,
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "alpha".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(alpha_id),
+                package: "alpha".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("registry+https://registry.npmjs.org".to_string()),
+            },
+        );
+        lockfile
+            .write_to_file(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+        let graph_cli = crate::Cli::try_parse_from(["lpm", "graph", "--format", "stats"]).unwrap();
+        let graph_dispatch = super::try_run_sync_command(graph_cli);
+        let why_cli = crate::Cli::try_parse_from(["lpm", "why", "alpha"]).unwrap();
+        let why_dispatch = super::try_run_sync_command(why_cli);
+        std::env::set_current_dir(prev_cwd).unwrap();
+
+        assert!(matches!(
+            graph_dispatch,
+            super::SyncDispatch::Handled(Ok(()))
+        ));
+        assert!(matches!(why_dispatch, super::SyncDispatch::Handled(Ok(()))));
+    }
+
+    #[test]
     fn needs_update_check_requires_visible_banner_or_background_update() {
         assert!(!super::needs_update_check(true, false, false));
         assert!(super::needs_update_check(true, false, true));
@@ -5865,5 +7006,374 @@ mod update_check_dispatch_tests {
         assert!(second_paths.contains(&canon_root));
         assert!(second_paths.contains(&canon_a));
         assert!(second_paths.contains(&canon_b));
+    }
+
+    #[test]
+    fn cli_registry_notice_redacts_secrets_filters_non_npm_specs_and_reports_scoped_routes() {
+        let _env = crate::test_env::ScopedEnv::update([
+            ("NPM_CONFIG_REGISTRY", None),
+            ("npm_config_registry", None),
+        ]);
+
+        let redacted = super::redact_registry_url_for_notice(
+            "https://user:pass@reg.example.com/api?token=SECRET#FRAG",
+        );
+        assert_eq!(redacted, "https://reg.example.com/api");
+        for secret in ["user", "pass", "SECRET", "FRAG"] {
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        }
+        let malformed =
+            super::redact_registry_url_for_notice("https://user:pass@[bad-host?token=SECRET#FRAG");
+        for secret in ["user", "pass", "SECRET", "FRAG"] {
+            assert!(
+                !malformed.contains(secret),
+                "leaked {secret} in {malformed}"
+            );
+        }
+
+        for non_npm in [
+            "./loc",
+            "../x",
+            "/abs/pkg",
+            r"C:\pkg",
+            "owner/repo",
+            "owner/repo#main",
+            "git@github.com:org/repo.git",
+            "git+https://github.com/org/repo.git",
+            "https://example.com/pkg.tgz",
+            "npm:@lpm.dev/owner.pkg@1.0.0",
+            "my-alias@npm:@lpm.dev/owner.pkg@1.0.0",
+            "@lpm.dev/owner.pkg@1.0.0",
+            "jsr:@std/path",
+            "file:./local",
+            "workspace:*",
+            "loc.tgz",
+            "archive.tar.gz",
+            "PKG.TGZ",
+        ] {
+            assert!(
+                super::npm_package_name_from_cli_spec(non_npm).is_none(),
+                "{non_npm} must not be classified as an npm registry spec"
+            );
+        }
+        assert_eq!(
+            super::npm_package_name_from_cli_spec("ms@2.1.3").as_deref(),
+            Some("ms")
+        );
+        assert_eq!(
+            super::npm_package_name_from_cli_spec("@corp/pkg@^1.0.0").as_deref(),
+            Some("@corp/pkg")
+        );
+        assert_eq!(
+            super::npm_package_name_from_cli_spec("compat@npm:react@18").as_deref(),
+            Some("react")
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let client = lpm_registry::RegistryClient::new();
+
+        // Bare install in an empty package.json emits no notice.
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"empty-app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let bare_install = super::super::format::parse_cli_from_args([
+            "lpm",
+            "--registry",
+            "https://lpm.dev",
+            "install",
+        ])
+        .unwrap();
+        assert!(
+            super::build_cli_registry_lpm_only_notice_at(
+                temp.path(),
+                bare_install.command.as_ref().unwrap(),
+                true,
+                "https://lpm.dev",
+                None,
+                &client,
+            )
+            .is_none(),
+            "empty package.json must not emit cli_registry_lpm_only notice"
+        );
+
+        // Bare install with a scoped package uses the scoped .npmrc route URL.
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"scoped-app","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join(".npmrc"),
+            "@corp:registry=https://npm.corp.example/\n",
+        )
+        .unwrap();
+        let notice = super::build_cli_registry_lpm_only_notice_at(
+            temp.path(),
+            bare_install.command.as_ref().unwrap(),
+            true,
+            "https://lpm.dev?token=SECRET#FRAG",
+            None,
+            &client,
+        )
+        .expect("scoped npm dependency should emit notice");
+        assert_eq!(notice.registry, "https://lpm.dev");
+        assert_eq!(notice.npm_registry, "https://npm.corp.example");
+        assert!(
+            notice.message.contains("https://npm.corp.example")
+                && !notice.message.contains("SECRET")
+                && !notice.message.contains("FRAG"),
+            "unexpected notice: {}",
+            notice.message
+        );
+
+        // Mixed routes (`@corp/pkg` + `ms`) must check every package route:
+        // (a) `--registry https://npm.corp.example` still warns for `ms` using registry.npmjs.org;
+        // (b) `--registry https://lpm.dev` reports both differing registries.
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"mixed-app","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0","ms":"^2.1.0"}}"#,
+        )
+        .unwrap();
+        let corp_cli_notice = super::build_cli_registry_lpm_only_notice_at(
+            temp.path(),
+            bare_install.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("mixed routes must still warn when unscoped package routes to registry.npmjs.org");
+        assert_eq!(corp_cli_notice.npm_registry, "https://registry.npmjs.org");
+        assert!(
+            corp_cli_notice
+                .message
+                .contains("https://registry.npmjs.org")
+        );
+
+        let lpm_cli_notice = super::build_cli_registry_lpm_only_notice_at(
+            temp.path(),
+            bare_install.command.as_ref().unwrap(),
+            true,
+            "https://lpm.dev",
+            None,
+            &client,
+        )
+        .expect("mixed routes with --registry https://lpm.dev must warn");
+        assert_eq!(
+            lpm_cli_notice.npm_registry,
+            "https://npm.corp.example, https://registry.npmjs.org"
+        );
+        assert!(
+            lpm_cli_notice.message.contains("https://npm.corp.example")
+                && lpm_cli_notice
+                    .message
+                    .contains("https://registry.npmjs.org")
+        );
+    }
+
+    #[test]
+    fn cli_registry_notice_respects_workspace_filter_targets() {
+        let _env = crate::test_env::ScopedEnv::update([
+            ("NPM_CONFIG_REGISTRY", None),
+            ("npm_config_registry", None),
+        ]);
+        let client = lpm_registry::RegistryClient::new();
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"devDependencies":{"ms":"^2.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join(".npmrc"),
+            "@corp:registry=https://npm.corp.example/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.path().join("packages/a")).unwrap();
+        std::fs::write(
+            ws.path().join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.path().join("packages/b")).unwrap();
+        std::fs::write(
+            ws.path().join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"ms":"^2.1.0"}}"#,
+        )
+        .unwrap();
+
+        let filter_a = super::super::format::parse_cli_from_args([
+            "lpm",
+            "install",
+            "--filter",
+            "a",
+            "--registry",
+            "https://npm.corp.example",
+        ])
+        .unwrap();
+        assert!(
+            super::build_cli_registry_lpm_only_notice_at(
+                ws.path(),
+                filter_a.command.as_ref().unwrap(),
+                true,
+                "https://npm.corp.example",
+                None,
+                &client,
+            )
+            .is_none(),
+            "--filter a selects only member `a` whose `@corp/pkg` routes to --registry"
+        );
+
+        let filter_prod_a = super::super::format::parse_cli_from_args([
+            "lpm",
+            "install",
+            "--filter-prod",
+            "a",
+            "--registry",
+            "https://npm.corp.example",
+        ])
+        .unwrap();
+        assert!(
+            super::build_cli_registry_lpm_only_notice_at(
+                ws.path(),
+                filter_prod_a.command.as_ref().unwrap(),
+                true,
+                "https://npm.corp.example",
+                None,
+                &client,
+            )
+            .is_none(),
+            "--filter-prod a selects only member `a` whose `@corp/pkg` routes to --registry"
+        );
+
+        let unfiltered = super::super::format::parse_cli_from_args([
+            "lpm",
+            "install",
+            "--registry",
+            "https://npm.corp.example",
+        ])
+        .unwrap();
+        let unfiltered_notice = super::build_cli_registry_lpm_only_notice_at(
+            ws.path(),
+            unfiltered.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("unfiltered workspace install includes public npm deps from root and member b");
+        assert_eq!(unfiltered_notice.npm_registry, "https://registry.npmjs.org");
+
+        let filter_b = super::super::format::parse_cli_from_args([
+            "lpm",
+            "install",
+            "--filter",
+            "b",
+            "--registry",
+            "https://npm.corp.example",
+        ])
+        .unwrap();
+        let filter_b_notice = super::build_cli_registry_lpm_only_notice_at(
+            ws.path(),
+            filter_b.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("--filter b selects member b whose `ms` uses public npm");
+        assert_eq!(filter_b_notice.npm_registry, "https://registry.npmjs.org");
+
+        // Link-graph edges (`file:../helper` alias, `workspace:*` to root, and
+        // dev-only edges under `--filter` vs `--filter-prod`) must match install closure.
+        let link_ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            link_ws.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"dependencies":{"leaf":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            link_ws.path().join(".npmrc"),
+            "@corp:registry=https://npm.corp.example/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(link_ws.path().join("packages/helper")).unwrap();
+        std::fs::write(
+            link_ws.path().join("packages/helper/package.json"),
+            r#"{"name":"helper","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(link_ws.path().join("packages/b")).unwrap();
+        std::fs::write(
+            link_ws.path().join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"ms":"^2.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(link_ws.path().join("packages/a")).unwrap();
+        // Case 1: aliased `file:../helper` dependency pulls in `helper`'s public npm dep `leaf`.
+        std::fs::write(
+            link_ws.path().join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0","assist":"file:../helper"}}"#,
+        )
+        .unwrap();
+        let file_alias_notice = super::build_cli_registry_lpm_only_notice_at(
+            link_ws.path(),
+            filter_a.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("--filter a must follow aliased file:../helper link to public npm dep `leaf`");
+        assert_eq!(file_alias_notice.npm_registry, "https://registry.npmjs.org");
+
+        // Case 2: `ws-root` workspace:* dependency pulls in root's public npm dep `leaf`.
+        std::fs::write(
+            link_ws.path().join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0","ws-root":"workspace:*"}}"#,
+        )
+        .unwrap();
+        let root_link_notice = super::build_cli_registry_lpm_only_notice_at(
+            link_ws.path(),
+            filter_a.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("--filter a must follow workspace:* link to root's public npm dep `leaf`");
+        assert_eq!(root_link_notice.npm_registry, "https://registry.npmjs.org");
+
+        // Case 3: dev-only edge from `a` to `b` warns under `--filter a` but NOT `--filter-prod a`.
+        std::fs::write(
+            link_ws.path().join("packages/a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"@corp/pkg":"^1.0.0"},"devDependencies":{"bee":"link:../b"}}"#,
+        )
+        .unwrap();
+        assert!(
+            super::build_cli_registry_lpm_only_notice_at(
+                link_ws.path(),
+                filter_prod_a.command.as_ref().unwrap(),
+                true,
+                "https://npm.corp.example",
+                None,
+                &client,
+            )
+            .is_none(),
+            "--filter-prod a must not follow dev-only link:../b edge to public npm"
+        );
+        let dev_link_notice = super::build_cli_registry_lpm_only_notice_at(
+            link_ws.path(),
+            filter_a.command.as_ref().unwrap(),
+            true,
+            "https://npm.corp.example",
+            None,
+            &client,
+        )
+        .expect("--filter a must follow dev-only link:../b edge to public npm");
+        assert_eq!(dev_link_notice.npm_registry, "https://registry.npmjs.org");
     }
 }

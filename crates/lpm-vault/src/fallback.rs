@@ -782,6 +782,23 @@ fn load_data_key_with_store_unlocked_for_vault(
     Ok(key)
 }
 
+fn missing_file_vault_key_message() -> String {
+    let source_hint = match lpm_common::key_storage::resolve_key_storage() {
+        Ok(resolved) if resolved.source == lpm_common::key_storage::KeyStorageSource::Env => {
+            "`LPM_KEY_STORAGE=file` is set in the environment (which overrides config). \
+             If these secrets were created with the OS keyring, unset `LPM_KEY_STORAGE` \
+             and ensure `lpm config set key-storage keyring`; otherwise set \
+             `LPM_VAULT_KEY_FILE` or restore `.vault-fallback-key`"
+        }
+        _ => {
+            "`key-storage = \"file\"` is configured. If these secrets were created with \
+             the OS keyring, switch back with `lpm config set key-storage keyring`; \
+             otherwise set `LPM_VAULT_KEY_FILE` or restore `.vault-fallback-key`"
+        }
+    };
+    format!("encrypted vault files exist without a readable file vault key: {source_hint}")
+}
+
 fn load_data_key_from_store_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     store: &dyn NativeDataKeyStore,
@@ -792,13 +809,8 @@ fn load_data_key_from_store_unlocked(
         return get_or_create_file_data_key(directory);
     }
     if crate::use_file_vault_backend_checked()? {
-        return load_explicit_file_data_key(directory, create_file_key, hint_vault_id)?.ok_or_else(
-            || {
-                "encrypted vault files exist without a readable file vault key; \
-                 set LPM_VAULT_KEY_FILE or restore .vault-fallback-key"
-                    .to_owned()
-            },
-        );
+        return load_explicit_file_data_key(directory, create_file_key, hint_vault_id)?
+            .ok_or_else(missing_file_vault_key_message);
     }
 
     match read_native_data_key(store) {
@@ -2711,5 +2723,12 @@ pub(crate) mod tests {
             }
             lpm_common::key_storage::invalidate_key_storage_cache();
         });
+    }
+
+    #[test]
+    fn missing_file_vault_key_message_explains_keyring_recovery_without_destroying_state() {
+        let msg = super::missing_file_vault_key_message();
+        assert!(msg.contains("lpm config set key-storage keyring"), "{msg}");
+        assert!(msg.contains("LPM_VAULT_KEY_FILE"), "{msg}");
     }
 }

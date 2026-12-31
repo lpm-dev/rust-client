@@ -4,8 +4,11 @@
 //! rest (certificates, tunnel captures, recovery journals, sync checkpoints)
 //! belongs to one machine. The directory ignores itself through its own
 //! `.gitignore`, as tool caches such as `.pytest_cache` do, so it stays out
-//! of git wherever the project sits in a repository and the project's own
-//! `.gitignore` is never edited. Files a team commits live outside it.
+//! of git wherever the project sits in a repository; `lpm install` never
+//! edits the project's own `.gitignore` (it only notifies when missing),
+//! while `lpm init` and `lpm migrate` add `.lpm/` to the repository's root
+//! `.gitignore` so tools like Prettier skip LPM state files. Files a team
+//! commits live outside it.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -666,31 +669,73 @@ pub fn keep_existing_project_state_ignored(project_dir: &Path) {
 /// Remove a regular file inside `<project_dir>/.lpm` without following symlinks
 /// or directory reparse points. Silently ignores missing directories/files or
 /// links so cache invalidation can never delete targets outside `.lpm`.
-pub fn remove_project_state_file_nofollow(project_dir: &Path, filename: &str) {
+pub fn try_remove_project_state_file_nofollow(
+    project_dir: &Path,
+    filename: &str,
+) -> std::io::Result<()> {
     use cap_fs_ext::DirExt as _;
 
-    let Ok(root) = cap_std::fs::Dir::open_ambient_dir(project_dir, cap_std::ambient_authority())
-    else {
-        return;
-    };
-    let Ok(directory) = root.open_dir_nofollow(PROJECT_STATE_DIR) else {
-        return;
-    };
-    let Ok(dir_meta) = directory.dir_metadata() else {
-        return;
-    };
-    if !dir_meta.is_dir() || crate::paths::capability_metadata_is_link_or_reparse(&dir_meta) {
-        return;
-    }
-    let Ok(file_meta) = directory.symlink_metadata(filename) else {
-        return;
-    };
-    if file_meta.file_type().is_file()
-        && !file_meta.file_type().is_symlink()
-        && !crate::paths::capability_metadata_is_link_or_reparse(&file_meta)
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
     {
-        let _ = directory.remove_file(filename);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project state file name must be a single path component",
+        ));
     }
+
+    let root = match cap_std::fs::Dir::open_ambient_dir(project_dir, cap_std::ambient_authority()) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let state_display = project_state_dir(project_dir);
+    let refuse_dir = |error: std::io::Error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "refusing LPM state directory that is not a real directory at {}: {error}",
+                state_display.display()
+            ),
+        )
+    };
+    let directory = match root.open_dir_nofollow(PROJECT_STATE_DIR) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(refuse_dir(error)),
+    };
+    let dir_meta = directory.dir_metadata().map_err(refuse_dir)?;
+    if !dir_meta.is_dir() || crate::paths::capability_metadata_is_link_or_reparse(&dir_meta) {
+        return Err(refuse_dir(std::io::Error::other(
+            "a link or not a directory",
+        )));
+    }
+    let file_meta = match directory.symlink_metadata(filename) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !file_meta.file_type().is_file()
+        || file_meta.file_type().is_symlink()
+        || crate::paths::capability_metadata_is_link_or_reparse(&file_meta)
+    {
+        return Err(std::io::Error::other(format!(
+            "refusing non-regular or linked LPM state file at {}",
+            state_display.join(filename).display()
+        )));
+    }
+    match directory.remove_file(filename) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn remove_project_state_file_nofollow(project_dir: &Path, filename: &str) {
+    let _ = try_remove_project_state_file_nofollow(project_dir, filename);
 }
 
 /// Makes the open state directory's `.gitignore` ignore everything in it,
@@ -1327,5 +1372,27 @@ mod tests {
                 "{mode:o}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_remove_project_state_file_nofollow_refuses_symlinked_state_dir() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("install-hash");
+        std::fs::write(&victim, "keep-me").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join(".lpm")).unwrap();
+
+        let err = try_remove_project_state_file_nofollow(project.path(), "install-hash")
+            .expect_err("symlinked .lpm must be refused instead of deleting outside target");
+        assert!(
+            err.to_string().contains("refusing LPM state directory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep-me",
+            "victim file outside project must remain untouched"
+        );
     }
 }

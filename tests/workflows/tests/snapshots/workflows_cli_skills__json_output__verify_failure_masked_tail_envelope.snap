@@ -1,0 +1,61 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: envelope
+---
+{
+  "success": false,
+  "error": "verification failed in test",
+  "error_code": "verify_failed",
+  "scope": {
+    "mode": "project",
+    "targets": [
+      "verify-stored-secret"
+    ]
+  },
+  "steps": [
+    {
+      "name": "install_freshness",
+      "status": "passed",
+      "duration_ms": "[duration_ms]"
+    },
+    {
+      "name": "typecheck",
+      "status": "skipped",
+      "reason": "no typecheck script declared",
+      "duration_ms": "[duration_ms]"
+    },
+    {
+      "name": "lint",
+      "status": "skipped",
+      "reason": "no lint script declared",
+      "duration_ms": "[duration_ms]"
+    },
+    {
+      "name": "test",
+      "status": "failed",
+      "targets_run": 1,
+      "duration_ms": "[duration_ms]"
+    }
+  ],
+  "failures": [
+    {
+      "step": "test",
+      "script": "test",
+      "exit_code": 1,
+      "failure_tail": "LEAK=[hidden:MY_VAULT_SECRET]",
+      "rerun_command": "lpm run test",
+      "rerun_argv": [
+        "lpm",
+        "run",
+        "test"
+      ]
+    }
+  ],
+  "log_path": "[log_path]",
+  "remediation": {
+    "actor": "agent",
+    "summary": "Fix the failing `test` verification step and re-run `lpm verify`.",
+    "command": "lpm run test"
+  },
+  "duration_ms": "[duration_ms]"
+}

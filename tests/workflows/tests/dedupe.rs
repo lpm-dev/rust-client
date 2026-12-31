@@ -96,10 +96,44 @@ fn assert_ok(output: &std::process::Output, context: &str) {
 /// later) plus a single-version `pinned-lib@1.0.0`, while the registry later publishes
 /// `shared@4.17.22` and `pinned-lib@1.2.0`.
 async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
-    // Build an authentic v15 lpm.lock + node_modules containing both
-    // shared@4.17.20 (under pkg-a) and shared@4.17.21 (under pkg-b), plus single-version
-    // pinned-lib@1.0.0.
+    // Step 1: install pkg-a@1.0.0 (needs shared@^4.17.0) when only shared@4.17.20 exists,
+    // plus pinned-lib@1.0.0, keeping every package tarball immutable across registry updates.
     let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "shared",
+        &[("4.17.20", serde_json::json!({}))],
+        "4.17.20",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "pinned-lib",
+        &[("1.0.0", serde_json::json!({}))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "pkg-a",
+        &[("1.0.0", serde_json::json!({ "shared": "^4.17.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"dedupe-app","version":"1.0.0","dependencies":{"pkg-a":"^1.0.0","pinned-lib":"^1.0.0"}}"#,
+    );
+    let out1 = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial install");
+    assert_ok(&out1, "initial install");
+
+    // Step 2: publish shared@4.17.21 and add pkg-b@1.0.0 (needs shared@^4.17.21) so lpm.lock
+    // naturally holds both shared@4.17.20 (locked for pkg-a) and shared@4.17.21 (for pkg-b).
+    let _ = std::fs::remove_dir_all(project.cache_dir());
+    mock.server().reset().await;
     mount_npm_package(
         &mock,
         "shared",
@@ -120,7 +154,7 @@ async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
     mount_npm_package(
         &mock,
         "pkg-a",
-        &[("1.0.0", serde_json::json!({ "shared": "4.17.20" }))],
+        &[("1.0.0", serde_json::json!({ "shared": "^4.17.0" }))],
         "1.0.0",
     )
     .await;
@@ -131,15 +165,15 @@ async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
         "1.0.0",
     )
     .await;
-
-    let project = TempProject::empty(
+    project.write_file(
+        "package.json",
         r#"{"name":"dedupe-app","version":"1.0.0","dependencies":{"pkg-a":"^1.0.0","pkg-b":"^1.0.0","pinned-lib":"^1.0.0"}}"#,
     );
-    let out1 = lpm_with_registry(&project, &mock.url())
+    let out2 = lpm_with_registry(&project, &mock.url())
         .args(["install", "--no-security-summary", "--no-skills"])
         .output()
-        .expect("initial install");
-    assert_ok(&out1, "initial install");
+        .expect("second install adding pkg-b");
+    assert_ok(&out2, "second install adding pkg-b");
 
     let versions = locked_versions_by_name(&project);
     assert_eq!(
@@ -148,9 +182,8 @@ async fn setup_duplicated_standalone_project() -> (TempProject, MockRegistry) {
         "fixture must start with duplicated shared@4.17.20 and shared@4.17.21"
     );
 
-    // Clear ephemeral HTTP metadata cache (simulating a fresh checkout / expired cache)
-    // and serve pkg-a with compatible range (^4.17.0) plus newer upstream releases
-    // shared@4.17.22 and pinned-lib@1.2.0.
+    // Step 3: clear ephemeral HTTP metadata cache and publish newer upstream releases
+    // shared@4.17.22 and pinned-lib@1.2.0 while keeping pkg-a/pkg-b immutable.
     let _ = std::fs::remove_dir_all(project.cache_dir());
     mock.server().reset().await;
     mount_npm_package(
@@ -765,6 +798,41 @@ async fn dedupe_locked_holds_dist_tag_dependency_when_upstream_tag_moves() {
     mount_npm_package(
         &mock,
         "shared",
+        &[("1.0.0", serde_json::json!({}))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "holder-a",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.0.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"tag-app","version":"1.0.0","dependencies":{"tagged-lib":"latest","holder-a":"^1.0.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial install");
+    assert_ok(&install, "initial install");
+
+    // Publish shared@1.1.0 and add holder-b (requiring shared@^1.1.0) so lpm.lock holds both
+    // shared@1.0.0 and shared@1.1.0 without mutating holder-a@1.0.0's tarball.
+    let _ = std::fs::remove_dir_all(project.cache_dir());
+    mock.server().reset().await;
+    mount_npm_package(
+        &mock,
+        "tagged-lib",
+        &[("1.0.0", serde_json::json!({}))],
+        "1.0.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "shared",
         &[
             ("1.0.0", serde_json::json!({})),
             ("1.1.0", serde_json::json!({})),
@@ -775,7 +843,7 @@ async fn dedupe_locked_holds_dist_tag_dependency_when_upstream_tag_moves() {
     mount_npm_package(
         &mock,
         "holder-a",
-        &[("1.0.0", serde_json::json!({ "shared": "1.0.0" }))],
+        &[("1.0.0", serde_json::json!({ "shared": "^1.0.0" }))],
         "1.0.0",
     )
     .await;
@@ -786,17 +854,17 @@ async fn dedupe_locked_holds_dist_tag_dependency_when_upstream_tag_moves() {
         "1.0.0",
     )
     .await;
-
-    let project = TempProject::empty(
+    project.write_file(
+        "package.json",
         r#"{"name":"tag-app","version":"1.0.0","dependencies":{"tagged-lib":"latest","holder-a":"^1.0.0","holder-b":"^1.0.0"}}"#,
     );
-    let install = lpm_with_registry(&project, &mock.url())
+    let install2 = lpm_with_registry(&project, &mock.url())
         .args(["install", "--no-security-summary", "--no-skills"])
         .output()
-        .expect("initial install");
-    assert_ok(&install, "initial install");
+        .expect("second install adding holder-b");
+    assert_ok(&install2, "second install adding holder-b");
 
-    // Upstream moves tagged-lib@latest to 2.0.0 and relaxes holder-a to shared@^1.0.0.
+    // Upstream moves tagged-lib@latest to 2.0.0 while all previously published versions remain immutable.
     let _ = std::fs::remove_dir_all(project.cache_dir());
     mock.server().reset().await;
     mount_npm_package(
@@ -1199,4 +1267,82 @@ async fn dedupe_standalone_apply_runs_root_lifecycle_hooks_while_skip_modes_do_n
         project.path().join("postinstall.log").is_file(),
         "standalone dedupe apply must run root postinstall"
     );
+}
+
+#[tokio::test]
+async fn dedupe_check_detects_cross_importer_collapse_when_member_b_declares_lower_root() {
+    // Member A depends on `consumer@^1.0.0` (which needs `shared@^1.0.0`,
+    // originally locked to `shared@1.2.0`). Member B is later added with a
+    // direct root `shared: "1.0.0"`. Because workspace resolution shares
+    // declared roots across importers, `lpm dedupe --check` must report exit 1
+    // (collapsible onto `shared@1.0.0`) rather than falsely unchanged.
+    let mock = MockRegistry::start().await;
+    mount_npm_package(
+        &mock,
+        "shared",
+        &[
+            ("1.0.0", serde_json::json!({})),
+            ("1.2.0", serde_json::json!({})),
+        ],
+        "1.2.0",
+    )
+    .await;
+    mount_npm_package(
+        &mock,
+        "consumer",
+        &[("1.0.0", serde_json::json!({ "shared": "^1.0.0" }))],
+        "1.0.0",
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-cross-root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"consumer":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0"}"#,
+    );
+
+    // Step 1: install with only member A depending on consumer -> locks shared@1.2.0.
+    let install1 = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("initial workspace install");
+    assert_ok(&install1, "initial workspace install");
+
+    // Step 2: add `shared: "1.0.0"` to member B and install -> lockfile now has
+    // both `shared@1.0.0` (member B) and `shared@1.2.0` (member A's consumer).
+    project.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"shared":"1.0.0"}}"#,
+    );
+    let install2 = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("second workspace install");
+    assert_ok(&install2, "second workspace install");
+    assert_eq!(
+        locked_versions_by_name(&project)["shared"],
+        BTreeSet::from(["1.0.0".to_string(), "1.2.0".to_string()]),
+        "setup must have both shared@1.0.0 and shared@1.2.0 locked"
+    );
+
+    // Step 3: `lpm dedupe --check` must exit 1 (changed: true), NOT exit 0.
+    let check = lpm_with_registry(&project, &mock.url())
+        .args(["dedupe", "--check", "--json"])
+        .output()
+        .expect("workspace dedupe --check");
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "cross-importer collapsible workspace must exit 1 on --check\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["changed"], true, "{report}");
 }

@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/global_and_dlx.rs
+expression: "redact_paths(&list_json, &project)"
+---
+{
+  "success": true,
+  "count": 1,
+  "packages": [
+    {
+      "name": "pending-list-tool",
+      "version": "1.0.0",
+      "saved_spec": "1.0.0",
+      "source": "upstream-npm",
+      "commands": [],
+      "status": "pending_script_review",
+      "pending_commands": [
+        "pending-bin"
+      ]
+    }
+  ]
+}

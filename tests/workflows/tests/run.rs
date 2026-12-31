@@ -1734,11 +1734,26 @@ fn bare_run_in_a_project_without_scripts_is_not_found() {
 }
 
 #[test]
-fn run_without_a_script_name_refuses_workspace_selection_and_extra_arguments() {
-    let project = TempProject::empty(r#"{"name":"needs-a-script","version":"1.0.0"}"#);
-    for args in [&["run", "--all"][..], &["run", "--", "--flag"][..]] {
-        let output = lpm(&project).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+fn run_without_a_script_name_refuses_workspace_selection_and_allows_leading_dash_script_after_double_dash()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"needs-a-script","version":"1.0.0","scripts":{"-dash":"echo DASH_OK","--flag":"echo FLAG_OK"}}"#,
+    );
+    let output = lpm(&project).args(["run", "--all"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "run --all without a script");
+
+    for (script, expected) in [("-dash", "DASH_OK"), ("--flag", "FLAG_OK")] {
+        let out = lpm(&project).args(["run", "--", script]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "lpm run -- {script} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(expected),
+            "expected {expected} for {script}"
+        );
     }
 }
 
@@ -2205,6 +2220,9 @@ fn sequential_run_reports_environment_validation_details_before_spawn() {
     project.write_file(
         "lpm.json",
         r#"{
+            "environments": {
+                "preview": {}
+            },
             "tasks": {
                 "deploy": {
                     "command": "node deploy.js"
@@ -7991,6 +8009,7 @@ fn watch_reloads_canonical_scoped_defaults_after_schema_changes() {
         serde_json::json!({"env":{"release":".env.production"},"tasks":{"build":{"env":"release","inputs":["src/**"]}},"envSchema":{"vars":{"WATCH_SCOPED_VALUE":{"requiredIn":[{"environment":["production"],"stage":["build"]}],"defaultsIn":[{"when":{"environment":["production"],"stage":["build"]},"value":value}]}}}}).to_string()
     };
     project.write_file_and_sync("lpm.json", &config("first"));
+    project.write_file(".env.production", "");
     project.write_file("src/input", "fixture");
     let mut watcher = TaskWatcher::start(&project, "build", &["--no-cache"]);
     let value = || std::fs::read_to_string(project.path().join(".lpm/value")).unwrap_or_default();
@@ -8552,6 +8571,40 @@ fn configured_remote_cache_url(project: &TempProject) -> Option<String> {
     config["remoteCache"]["url"].as_str().map(str::to_owned)
 }
 
+fn run_with_remote_cache_in_sibling_checkout(
+    project: &TempProject,
+    files: &[&str],
+    args: &[&str],
+) -> std::process::Output {
+    let sibling = tempfile::tempdir().expect("create sibling checkout");
+    for rel in files {
+        let dst = sibling.path().join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).expect("create sibling parent");
+        }
+        std::fs::copy(project.path().join(rel), &dst).expect("copy file to sibling checkout");
+    }
+    let mut command = lpm(project);
+    command.current_dir(sibling.path());
+    if let Some(url) = configured_remote_cache_url(project) {
+        command.env("LPM_REMOTE_CACHE_URL", url);
+    }
+    let output = command
+        .env("LPM_TEST_BIN", support::lpm_binary())
+        .env("LPM_REMOTE_CACHE_TOKEN", "remote-token")
+        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signing-key")
+        .args(args)
+        .output()
+        .expect("run lpm in sibling checkout");
+    assert!(
+        output.status.success(),
+        "{args:?}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
+}
+
 fn run_with_remote_cache(project: &TempProject, args: &[&str]) -> std::process::Output {
     let mut command = lpm(project);
     // LPM sends the token only to the host LPM_REMOTE_CACHE_URL names.
@@ -8708,7 +8761,11 @@ async fn another_project_read_through_lpm_keeps_the_task_out_of_every_cache_befo
     mount_stateful_remote_cache(&server, RemoteCacheState::default()).await;
     let project = cached_gen_project(
         &server,
-        &nested_lpm_script("gen", "other", &["env", "print", "--env", "staging"]),
+        &nested_lpm_script(
+            "gen",
+            "other",
+            &["env", "print", "--env", "staging", "--allow-missing-env"],
+        ),
     );
     let other = project.path().join("other");
     team_project(&project, &other, "other");
@@ -9079,7 +9136,11 @@ async fn a_relative_temporary_directory_still_reports_to_the_task_s_marker() {
     mount_stateful_remote_cache(&server, RemoteCacheState::default()).await;
     let project = cached_gen_project(
         &server,
-        &nested_lpm_script("gen", "other", &["env", "print", "--env", "staging"]),
+        &nested_lpm_script(
+            "gen",
+            "other",
+            &["env", "print", "--env", "staging", "--allow-missing-env"],
+        ),
     );
     overridden_project(&project, &project.path().join("other"), "other");
     for folder in ["tmp", "other/tmp"] {
@@ -9814,7 +9875,11 @@ fs.writeFileSync({done}, '');
         .expect("start the held run");
     wait_for_path(&project.path().join("storing-pause.storing"));
 
-    run_with_remote_cache(&project, &["run", "gen"]);
+    run_with_remote_cache_in_sibling_checkout(
+        &project,
+        &["package.json", "lpm.json", "gen.js", "late.js", "build.js"],
+        &["run", "gen"],
+    );
     std::fs::write(&go, "").expect("let the late lpm run");
     wait_for_path(&done);
     std::fs::write(project.path().join("storing-pause.go"), "").expect("release the held run");
@@ -10592,7 +10657,11 @@ fs.writeFileSync({done}, '');
         .expect("start the held run");
     wait_for_path(&project.path().join("storing-pause.storing"));
 
-    run_with_remote_cache(&project, &["run", "gen"]);
+    run_with_remote_cache_in_sibling_checkout(
+        &project,
+        &["package.json", "lpm.json", "gen.js", "late.js", "build.js"],
+        &["run", "gen"],
+    );
     std::fs::write(&go, "").expect("let the late lpm run");
     wait_for_path(&done);
     std::fs::write(project.path().join("storing-pause.go"), "").expect("release the held run");
@@ -11051,7 +11120,10 @@ fn watch_without_inputs_follows_tracked_and_env_files_but_not_ignored_ones() {
     let project = TempProject::empty(
         r#"{"name":"watch-tracked","version":"1.0.0","scripts":{"build":"node src/record.js"}}"#,
     );
-    project.write_file("lpm.json", r#"{"tasks":{"build":{"env":"development"}}}"#);
+    project.write_file(
+        "lpm.json",
+        r#"{"environments":{"development":{}},"tasks":{"build":{"env":"development"}}}"#,
+    );
     project.write_file(".gitignore", "tmp/\n.env.production\n");
     project.write_file(
         "src/record.js",
@@ -12076,4 +12148,1420 @@ console.log('outer:' + out.trim());
         "stdout: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn run_forwards_unknown_flags_after_script_and_rejects_unknown_flags_before_script() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "run-smart-forwarding",
+            "version": "1.0.0",
+            "scripts": {
+                "build.types": "node print-args.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "print-args.js",
+        "console.log(JSON.stringify({env: process.env.APP_MODE || '', argv: process.argv.slice(2)}));\n",
+    );
+    project.write_file(".env.staging", "APP_MODE=from-staging\n");
+
+    let forwarded = lpm(&project)
+        .args([
+            "run",
+            "build.types",
+            "--env",
+            "staging",
+            "--pretty",
+            "--env",
+            "script-arg",
+        ])
+        .output()
+        .expect("run script with mixed LPM and script flags");
+    assert!(
+        forwarded.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&forwarded.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&forwarded.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with('{'))
+            .expect("script should print JSON line"),
+    )
+    .expect("valid JSON");
+    assert_eq!(parsed["env"], "from-staging");
+    assert_eq!(
+        parsed["argv"],
+        serde_json::json!(["--pretty", "--env", "script-arg"])
+    );
+
+    let before_script = lpm(&project)
+        .args(["run", "--pretty", "build.types"])
+        .output()
+        .expect("run with unknown flag before script");
+    assert_eq!(
+        before_script.status.code(),
+        Some(2),
+        "unknown flag before script must exit with usage code 2"
+    );
+    let stderr = String::from_utf8_lossy(&before_script.stderr);
+    assert!(
+        !stderr.contains("suggestion"),
+        "unrelated flag suggestion must not appear:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("lpm run <script> --pretty"),
+        "hint must explain how to forward the flag:\n{stderr}"
+    );
+}
+
+#[test]
+fn run_fails_closed_on_missing_env_or_configured_env_file_with_escape_hatch() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "missing-env-fail-closed",
+            "version": "1.0.0",
+            "scripts": {
+                "show": "node -e \"console.log('DB=' + (process.env.DB || 'unset'))\""
+            }
+        }"#,
+    );
+    project.write_file(".env", "DB=dev-database\n");
+    project.write_file(".env.staging", "DB=staging-database\n");
+
+    let typo = lpm(&project)
+        .args(["run", "show", "--env", "stagng", "--json"])
+        .output()
+        .expect("run with misspelled --env");
+    assert!(!typo.status.success());
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&typo.stdout).expect("json error envelope");
+    assert_eq!(envelope["error_code"], "env_not_found");
+    assert_eq!(envelope["did_you_mean"], "staging");
+    assert!(
+        envelope["available"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "staging")),
+        "available should include staging: {envelope}"
+    );
+
+    let allowed = lpm(&project)
+        .args(["run", "show", "--env", "stagng", "--allow-missing-env"])
+        .output()
+        .expect("run with --allow-missing-env");
+    assert!(
+        allowed.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&allowed.stdout).contains("DB=dev-database"));
+
+    project.write_file("lpm.json", r#"{"env":{"migrate":".env.stagng"}}"#);
+    let missing_file = lpm(&project)
+        .args([
+            "run",
+            "show",
+            "--env",
+            "migrate",
+            "--allow-missing-env",
+            "--json",
+        ])
+        .output()
+        .expect("run with missing configured file");
+    assert!(!missing_file.status.success());
+    let configured_envelope: serde_json::Value =
+        serde_json::from_slice(&missing_file.stdout).expect("json error envelope");
+    assert_eq!(configured_envelope["error_code"], "env_not_found");
+    assert_eq!(configured_envelope["missing_file"], ".env.stagng");
+}
+
+#[test]
+fn nested_lpm_run_reloads_inner_env_and_preserves_explicit_inline_overrides() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "nested-env-reload",
+            "version": "1.0.0",
+            "scripts": {
+                "deploy": "node invoke.js --env production",
+                "deploy-override": "node invoke.js --override --env production",
+                "migrate": "node -e \"console.log('MIGRATE=' + (process.env.DATABASE_URL || '') + '|' + (process.env.DEV_ONLY || 'none'))\""
+            }
+        }"#,
+    );
+    project.write_file(
+        ".env.development",
+        "DATABASE_URL=db-of-dev\nDEV_ONLY=dev-secret\n",
+    );
+    project.write_file(".env.production", "DATABASE_URL=db-of-production\n");
+    project.write_file(
+        "invoke.js",
+        r#"
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const env = { ...process.env };
+if (args[0] === '--override') {
+  args.shift();
+  env.DATABASE_URL = 'inline-override';
+}
+const out = execFileSync(process.env.TEST_LPM_BIN, ['run', 'migrate', ...args], {
+  encoding: 'utf8',
+  env,
+});
+process.stdout.write(out);
+"#,
+    );
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+    let nested = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "deploy", "--env", "development"])
+        .output()
+        .expect("run nested deploy");
+    assert!(
+        nested.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    let nested_stdout = String::from_utf8_lossy(&nested.stdout);
+    assert!(
+        nested_stdout.contains("MIGRATE=db-of-production|none"),
+        "nested lpm run must use production env and drop outer DEV_ONLY:\n{nested_stdout}"
+    );
+
+    let overridden = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "deploy-override", "--env", "development"])
+        .output()
+        .expect("run nested deploy with inline override");
+    assert!(
+        overridden.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    let overridden_stdout = String::from_utf8_lossy(&overridden.stdout);
+    assert!(
+        overridden_stdout.contains("MIGRATE=inline-override|none"),
+        "explicit script override must still win over inner .env:\n{overridden_stdout}"
+    );
+}
+
+#[test]
+fn nested_lpm_run_inherits_outer_env_when_inner_has_no_env_flag_and_keeps_cache_hits() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "nested-env-inherit-and-cache",
+            "version": "1.0.0",
+            "scripts": {
+                "deploy": "node call-inner.js migrate",
+                "migrate": "node -e \"console.log('INHERITED=' + (process.env.DATABASE_URL || 'unset'))\"",
+                "plain": "node -e \"console.log('MANIFEST=' + (process.env.LPM_INJECTED_ENV || 'absent'))\"",
+                "outer-build": "node call-inner.js cached-step",
+                "cached-step": "node step.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "call-inner.js",
+        r#"
+const { execFileSync } = require('node:child_process');
+const out = execFileSync(process.env.TEST_LPM_BIN, ['run', ...process.argv.slice(2)], {
+  encoding: 'utf8',
+});
+process.stdout.write(out);
+"#,
+    );
+    project.write_file(
+        "step.js",
+        "const fs=require('node:fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/out.txt','ok');fs.appendFileSync('runs.log','hit\\n');",
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"cached-step":{"cache":true,"inputs":["step.js"],"outputs":["dist/**"]}}}"#,
+    );
+    project.write_file(".env", "DATABASE_URL=db-of-default\n");
+    project.write_file(".env.production", "DATABASE_URL=db-of-production\n");
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+    let inherited = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "deploy", "--env", "production"])
+        .output()
+        .expect("run outer deploy --env production calling inner migrate without --env");
+    assert!(
+        inherited.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&inherited.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&inherited.stdout).contains("INHERITED=db-of-production"),
+        "inner lpm run without --env must inherit outer --env production:\n{}",
+        String::from_utf8_lossy(&inherited.stdout)
+    );
+
+    // Nested cached runs across two outer runs must reuse the local cache (LPM_INJECTED_ENV
+    // must not split cache keys).
+    for _ in 0..2 {
+        let out = lpm(&project)
+            .env("TEST_LPM_BIN", &bin_path)
+            .args(["run", "outer-build"])
+            .output()
+            .expect("run outer-build invoking cached-step");
+        assert!(
+            out.status.success(),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        project.read_file("runs.log").lines().count(),
+        1,
+        "second nested cached-step run must hit the cache"
+    );
+
+    // Ordinary project with no .env/vault and no --env must not inject LPM_INJECTED_ENV.
+    let plain_proj = TempProject::empty(
+        r#"{"name":"plain-no-dotenv","version":"1.0.0","scripts":{"plain":"node -e \"console.log('MANIFEST=' + (process.env.LPM_INJECTED_ENV || 'absent'))\""}}"#,
+    );
+    let plain = lpm(&plain_proj)
+        .args(["run", "plain"])
+        .output()
+        .expect("run plain script with no dotenv");
+    assert!(plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("MANIFEST=absent"),
+        "ordinary run without .env/vault must not inject LPM_INJECTED_ENV:\n{}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+}
+
+#[test]
+fn multi_task_and_workspace_runs_prevalidate_missing_env_before_running_any_task() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "multi-task-env-prevalidate",
+            "version": "1.0.0",
+            "scripts": {
+                "a": "node -e \"require('node:fs').writeFileSync('ran-a.txt','1')\"",
+                "b": "node -e \"require('node:fs').writeFileSync('ran-b.txt','1')\""
+            }
+        }"#,
+    );
+    project.write_file(".env.staging", "STAGE=1\n");
+
+    for args in [
+        vec!["run", "--parallel", "a", "b", "--env", "stagng", "--json"],
+        vec![
+            "run",
+            "--stream",
+            "--no-cache",
+            "a",
+            "b",
+            "--env",
+            "stagng",
+            "--json",
+        ],
+    ] {
+        let out = lpm(&project)
+            .args(&args)
+            .output()
+            .expect("run multi-task with misspelled env");
+        assert!(!out.status.success(), "{args:?} must fail");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("json error envelope");
+        assert_eq!(
+            envelope["error_code"], "env_not_found",
+            "{args:?}: {envelope}"
+        );
+        assert_eq!(envelope["did_you_mean"], "staging");
+        assert!(!project.file_exists("ran-a.txt"), "task a must not run");
+        assert!(!project.file_exists("ran-b.txt"), "task b must not run");
+    }
+
+    let ws = TempProject::empty(
+        r#"{"name":"ws-prevalidate","private":true,"workspaces":["packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('ran-web.txt','1')\""}}"#,
+    );
+    ws.write_file("packages/web/.env.staging", "STAGE=1\n");
+
+    let ws_out = lpm(&ws)
+        .args([
+            "run", "--filter", "web", "build", "--env", "stagng", "--json",
+        ])
+        .output()
+        .expect("run filtered workspace task with misspelled env");
+    assert!(!ws_out.status.success());
+    let ws_env: serde_json::Value =
+        serde_json::from_slice(&ws_out.stdout).expect("workspace json error envelope");
+    assert_eq!(ws_env["error_code"], "env_not_found", "{ws_env}");
+    assert_eq!(ws_env["did_you_mean"], "staging");
+    assert!(
+        !ws.file_exists("packages/web/ran-web.txt"),
+        "workspace task must not run when --env is missing"
+    );
+}
+
+#[test]
+fn cached_task_calling_env_print_with_allow_missing_env_stays_cacheable() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "cached-allow-missing-env",
+            "version": "1.0.0",
+            "scripts": {
+                "gen": "node gen.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "gen.js",
+        r#"
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const printed = execFileSync(
+  process.env.TEST_LPM_BIN,
+  ['env', 'print', '--env', 'staging', '--allow-missing-env', '--format=json'],
+  { encoding: 'utf8' }
+);
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/env.json', printed);
+fs.appendFileSync('runs.log', 'run\n');
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"gen":{"cache":true,"inputs":["gen.js"],"outputs":["dist/**"]}}}"#,
+    );
+    lpm(&project)
+        .args(["env", "set", "API_URL=https://default.example"])
+        .assert()
+        .success();
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+    for _ in 0..2 {
+        let out = lpm(&project)
+            .env("TEST_LPM_BIN", &bin_path)
+            .args(["run", "gen", "--env", "staging", "--allow-missing-env"])
+            .output()
+            .expect("run cached gen calling env print --allow-missing-env");
+        assert!(
+            out.status.success(),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        project.read_file("runs.log").lines().count(),
+        1,
+        "allow_missing_env must not poison task cache via AllProjectEnvironments access"
+    );
+}
+
+#[test]
+fn three_level_nested_runs_exec_print_schema_and_ci_export_keep_canonical_env_scoping() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "three-level-nested-env",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "scripts": {
+                "outer-to-staging": "node hop.js run mid-to-staging",
+                "mid-to-staging": "node hop.js run inner --env staging",
+                "outer-to-default": "node hop.js run mid-to-default",
+                "mid-to-default": "node hop.js run inner --env default",
+                "outer-via-exec": "node hop.js exec -- mid-exec",
+                "outer-via-run-file": "node hop.js hop.js run inner --env staging",
+                "outer-mid-override": "node hop.js run mid-override",
+                "mid-override": "node hop.js --set PROD_ONLY=from-middle run inner --env staging",
+                "outer-to-member": "node hop.js run mid-to-member",
+                "mid-to-member": "node hop.js run --filter web build",
+                "outer-print": "node hop.js env print --format=json",
+                "outer-export-ci": "node hop.js env export out.env --ci --json",
+                "inner": "node -e \"console.log(JSON.stringify({SHARED:process.env.SHARED||null,PROD_ONLY:process.env.PROD_ONLY||null,STAGING_ONLY:process.env.STAGING_ONLY||null,DEFAULT_ONLY:process.env.DEFAULT_ONLY||null}))\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "hop.js",
+        r#"
+const { execFileSync } = require('node:child_process');
+let args = process.argv.slice(2);
+const env = { ...process.env };
+while (args[0] === '--set') {
+  const [k, v] = args[1].split('=');
+  env[k] = v;
+  args = args.slice(2);
+}
+const out = execFileSync(process.env.TEST_LPM_BIN, args, { encoding: 'utf8', env });
+process.stdout.write(out);
+"#,
+    );
+    project.write_file(".env", "SHARED=default\nDEFAULT_ONLY=def\n");
+    project.write_file(".env.production", "SHARED=prod\nPROD_ONLY=secret-prod\n");
+    project.write_file(".env.staging", "SHARED=staging\nSTAGING_ONLY=st\n");
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"console.log('WEB_PROD_ONLY=' + (process.env.PROD_ONLY || 'unset'))\""}}"#,
+    );
+    project.write_file(
+        "node_modules/.bin/mid-exec",
+        "#!/bin/sh\nexec node hop.js run inner --env staging\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin_file = project.path().join("node_modules/.bin/mid-exec");
+        let mut perms = std::fs::metadata(&bin_file).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_file, perms).unwrap();
+    }
+
+    let bin_path = lpm(&project).get_program().to_os_string();
+
+    // 1. outer --env production -> middle (no --env) -> inner --env staging strips PROD_ONLY.
+    let to_staging = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-to-staging", "--env", "production"])
+        .output()
+        .expect("3-level production -> middle -> staging");
+    assert!(
+        to_staging.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&to_staging.stderr)
+    );
+    let staging_json: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&to_staging.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .expect("json output from inner");
+    assert_eq!(staging_json["SHARED"], "staging");
+    assert_eq!(staging_json["STAGING_ONLY"], "st");
+    assert_eq!(
+        staging_json["PROD_ONLY"],
+        serde_json::Value::Null,
+        "3rd-level --env staging must not leak outer production keys: {staging_json}"
+    );
+
+    // 2. outer --env production -> middle (no --env) -> inner --env default strips PROD_ONLY.
+    let to_default = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-to-default", "--env", "production"])
+        .output()
+        .expect("3-level production -> middle -> default");
+    assert!(
+        to_default.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&to_default.stderr)
+    );
+    let default_json: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&to_default.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .expect("json output from inner default");
+    assert_eq!(default_json["SHARED"], "default");
+    assert_eq!(default_json["DEFAULT_ONLY"], "def");
+    assert_eq!(default_json["PROD_ONLY"], serde_json::Value::Null);
+
+    // 3. outer --env production -> lpm exec -> inner --env staging strips PROD_ONLY.
+    #[cfg(unix)]
+    {
+        let via_exec = lpm(&project)
+            .env("TEST_LPM_BIN", &bin_path)
+            .args(["run", "outer-via-exec", "--env", "production"])
+            .output()
+            .expect("3-level production -> exec -> staging");
+        assert!(
+            via_exec.status.success(),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&via_exec.stderr)
+        );
+        let exec_json: serde_json::Value = serde_json::from_str(
+            String::from_utf8_lossy(&via_exec.stdout)
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .expect("json output from exec inner");
+        assert_eq!(exec_json["SHARED"], "staging");
+        assert_eq!(exec_json["PROD_ONLY"], serde_json::Value::Null);
+    }
+
+    // 3b. outer --env production -> lpm <file.js> (run-file) -> inner --env staging strips PROD_ONLY.
+    let via_run_file = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-via-run-file", "--env", "production"])
+        .output()
+        .expect("3-level production -> run-file -> staging");
+    assert!(
+        via_run_file.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&via_run_file.stderr)
+    );
+    let run_file_json: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&via_run_file.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .expect("json output from run-file inner");
+    assert_eq!(run_file_json["SHARED"], "staging");
+    assert_eq!(run_file_json["PROD_ONLY"], serde_json::Value::Null);
+
+    // 4. Inline override at middle level is preserved into level 3.
+    let mid_override = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-mid-override", "--env", "production"])
+        .output()
+        .expect("3-level with middle inline override");
+    assert!(
+        mid_override.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&mid_override.stderr)
+    );
+    let override_json: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&mid_override.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .expect("json output from mid override");
+    assert_eq!(override_json["SHARED"], "staging");
+    assert_eq!(override_json["PROD_ONLY"], "from-middle");
+
+    // 5. Cross-project 3-level: root outer --env production -> root middle -> --filter web strips PROD_ONLY.
+    let to_member = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-to-member", "--env", "production"])
+        .output()
+        .expect("3-level root -> root -> workspace member");
+    assert!(
+        to_member.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&to_member.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&to_member.stdout).contains("WEB_PROD_ONLY=unset"),
+        "workspace member must not receive outer root production keys:\n{}",
+        String::from_utf8_lossy(&to_member.stdout)
+    );
+
+    // 6. Nested `lpm env print` inside outer `--env production` prints production values (not {}).
+    let printed = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-print", "--env", "production"])
+        .output()
+        .expect("nested env print inside --env production");
+    assert!(
+        printed.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let printed_json: serde_json::Value =
+        serde_json::from_slice(&printed.stdout).expect("json from nested env print");
+    assert_eq!(printed_json["SHARED"], "prod");
+    assert_eq!(printed_json["PROD_ONLY"], "secret-prod");
+
+    // 7. Non-execution `lpm env export out.env --ci --json` inside outer `--env production`
+    // stays bound to `default` (distinct default vs production vault values).
+    lpm(&project)
+        .args(["env", "set", "VAULT_TOKEN=default-vault-val"])
+        .assert()
+        .success();
+    lpm(&project)
+        .args([
+            "env",
+            "set",
+            "--env",
+            "production",
+            "VAULT_TOKEN=prod-vault-val",
+        ])
+        .assert()
+        .success();
+    let exported = lpm(&project)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-export-ci", "--env", "production"])
+        .output()
+        .expect("nested env export --ci inside --env production");
+    assert!(
+        exported.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let export_json: serde_json::Value =
+        serde_json::from_slice(&exported.stdout).expect("json from env export --ci");
+    assert_eq!(export_json["env"], "default");
+    let exported_file = project.read_file("out.env");
+    assert!(
+        exported_file.contains("VAULT_TOKEN=default-vault-val"),
+        "env export --ci without --env must export default vault values, got:\n{exported_file}"
+    );
+    assert!(
+        !exported_file.contains("prod-vault-val"),
+        "env export --ci must not inherit outer production vault values:\n{exported_file}"
+    );
+
+    // 8. Production-only `requiredIn` schema check is enforced through inherited outer `--env production`,
+    // and a configured default does not displace inherited `--env production`.
+    let schema_proj = TempProject::empty(
+        r#"{
+            "name": "inherited-required-in",
+            "version": "1.0.0",
+            "scripts": {
+                "outer": "node hop.js run middle",
+                "middle": "echo should-fail-without-prod-secret"
+            }
+        }"#,
+    );
+    schema_proj.write_file(
+        "hop.js",
+        r#"
+const { spawnSync } = require('node:child_process');
+const res = spawnSync(process.env.TEST_LPM_BIN, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+"#,
+    );
+    schema_proj.write_file(".env.dev", "SHARED=from-dev-default\n");
+    schema_proj.write_file(".env.production", "SHARED=from-prod\n");
+    schema_proj.write_file(
+        "lpm.json",
+        r#"{
+            "env": { "default": ".env.dev" },
+            "envSchema": {
+                "vars": {
+                    "PROD_MUST_EXIST": { "requiredIn": ["production"] }
+                }
+            }
+        }"#,
+    );
+    let schema_fail = lpm(&schema_proj)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer", "--env", "production", "--no-env-check"])
+        .output()
+        .expect("outer --no-env-check calling middle which checks inherited production schema");
+    assert!(
+        !schema_fail.status.success(),
+        "middle must enforce requiredIn:['production'] for inherited outer --env production"
+    );
+    let schema_stderr = String::from_utf8_lossy(&schema_fail.stderr);
+    assert!(
+        schema_stderr.contains("PROD_MUST_EXIST"),
+        "expected PROD_MUST_EXIST schema error, got:\n{schema_stderr}"
+    );
+}
+
+#[test]
+fn nested_runs_preserve_inline_vault_overrides_and_strip_unchanged_vault_values() {
+    let ws = TempProject::empty(
+        r#"{
+            "name": "vault-inline-override-ws",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "scripts": {
+                "outer-strip": "node call.js run show --env staging",
+                "outer-override": "node call.js --set K=inline run show --env staging",
+                "show": "node -e \"console.log('K=' + (process.env.K || 'unset') + ' ST=' + (process.env.STAGING_ONLY || 'unset'))\"",
+                "root-to-web-strip": "node call.js run --filter web build",
+                "root-to-web-override": "node call.js --set RK=inline run --filter web build"
+            }
+        }"#,
+    );
+    ws.write_file(
+        "call.js",
+        r#"
+const { execFileSync } = require('node:child_process');
+let args = process.argv.slice(2);
+const env = { ...process.env };
+while (args[0] === '--set') {
+  const [k, v] = args[1].split('=');
+  env[k] = v;
+  args = args.slice(2);
+}
+process.stdout.write(execFileSync(process.env.TEST_LPM_BIN, args, { encoding: 'utf8', env }));
+"#,
+    );
+    ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"console.log('RK=' + (process.env.RK || 'unset'))\""}}"#,
+    );
+
+    lpm(&ws)
+        .args(["env", "set", "K=from-default-vault", "RK=from-root-vault"])
+        .assert()
+        .success();
+    lpm(&ws)
+        .args([
+            "env",
+            "set",
+            "--env",
+            "staging",
+            "STAGING_ONLY=from-staging-vault",
+        ])
+        .assert()
+        .success();
+
+    let bin_path = lpm(&ws).get_program().to_os_string();
+
+    // Unchanged default vault key K is stripped when inner switches to --env staging.
+    let strip_out = lpm(&ws)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-strip"])
+        .output()
+        .expect("run outer-strip");
+    assert!(
+        strip_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&strip_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&strip_out.stdout).contains("K=unset ST=from-staging-vault"),
+        "unchanged vault key K must be stripped:\n{}",
+        String::from_utf8_lossy(&strip_out.stdout)
+    );
+
+    // Explicit inline override K=inline is preserved when inner switches to --env staging.
+    let override_out = lpm(&ws)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer-override"])
+        .output()
+        .expect("run outer-override");
+    assert!(
+        override_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&override_out.stdout).contains("K=inline ST=from-staging-vault"),
+        "inline override K=inline must survive vault manifest stripping:\n{}",
+        String::from_utf8_lossy(&override_out.stdout)
+    );
+
+    // Cross-project: unchanged root vault RK is stripped in workspace member.
+    let member_strip = lpm(&ws)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "root-to-web-strip"])
+        .output()
+        .expect("run root-to-web-strip");
+    assert!(
+        member_strip.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&member_strip.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&member_strip.stdout).contains("RK=unset"),
+        "unchanged root vault RK must be stripped for member:\n{}",
+        String::from_utf8_lossy(&member_strip.stdout)
+    );
+
+    // Cross-project: inline override RK=inline is preserved in workspace member.
+    let member_override = lpm(&ws)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "root-to-web-override"])
+        .output()
+        .expect("run root-to-web-override");
+    assert!(
+        member_override.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&member_override.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&member_override.stdout).contains("RK=inline"),
+        "inline override RK=inline must be preserved for workspace member:\n{}",
+        String::from_utf8_lossy(&member_override.stdout)
+    );
+}
+
+#[test]
+fn workspace_allows_mixed_member_envs_while_failing_closed_on_missing_script_mappings_unless_cron_preloaded()
+ {
+    // 1. Mixed monorepo: packages/web has .env.staging, packages/utils has no env files.
+    let ws =
+        TempProject::empty(r#"{"name":"mixed-env-ws","private":true,"workspaces":["packages/*"]}"#);
+    ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('web.out', process.env.WEB_MODE || 'unset')\""}}"#,
+    );
+    ws.write_file("packages/web/.env.staging", "WEB_MODE=staging\n");
+    ws.write_file(
+        "packages/utils/package.json",
+        r#"{"name":"utils","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('utils.out', 'ok')\""}}"#,
+    );
+
+    let ok_out = lpm(&ws)
+        .args(["run", "--all", "build", "--env", "staging"])
+        .output()
+        .expect("workspace --all with --env staging on mixed members");
+    assert!(
+        ok_out.status.success(),
+        "mixed monorepo members must succeed when at least one member knows --env staging:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert_eq!(ws.read_file("packages/web/web.out"), "staging");
+    assert_eq!(ws.read_file("packages/utils/utils.out"), "ok");
+
+    // Misspelled --env stagng still fails closed before any member runs.
+    std::fs::remove_file(ws.path().join("packages/web/web.out")).unwrap();
+    std::fs::remove_file(ws.path().join("packages/utils/utils.out")).unwrap();
+    let bad_out = lpm(&ws)
+        .args(["run", "--all", "build", "--env", "stagng", "--json"])
+        .output()
+        .expect("workspace --all with misspelled --env stagng");
+    assert!(!bad_out.status.success());
+    let bad_json: serde_json::Value =
+        serde_json::from_slice(&bad_out.stdout).expect("workspace env_not_found json");
+    assert_eq!(bad_json["error_code"], "env_not_found");
+    assert_eq!(bad_json["did_you_mean"], "staging");
+    assert!(!ws.file_exists("packages/web/web.out"));
+    assert!(!ws.file_exists("packages/utils/utils.out"));
+
+    // 2. Single-package `env.b = ".env.absent"` where `b` dependsOn `a` fails BEFORE `a` runs.
+    let dep_proj = TempProject::empty(
+        r#"{
+            "name": "env-script-dep-prevalidate",
+            "version": "1.0.0",
+            "scripts": {
+                "a": "node -e \"require('node:fs').writeFileSync('a-ran.txt', '1')\"",
+                "b": "node -e \"require('node:fs').writeFileSync('b-ran.txt', '1')\""
+            }
+        }"#,
+    );
+    dep_proj.write_file(
+        "lpm.json",
+        r#"{
+            "env": { "b": ".env.absent" },
+            "tasks": { "b": { "dependsOn": ["a"] } }
+        }"#,
+    );
+    let dep_out = lpm(&dep_proj)
+        .args(["run", "b", "--json"])
+        .output()
+        .expect("run b with missing env.b file and prerequisite a");
+    assert!(!dep_out.status.success());
+    let dep_json: serde_json::Value =
+        serde_json::from_slice(&dep_out.stdout).expect("env_not_found json for env.b");
+    assert_eq!(dep_json["error_code"], "env_not_found");
+    assert_eq!(dep_json["missing_file"], ".env.absent");
+    assert_eq!(dep_json["config_key"], "env.b");
+    assert_eq!(dep_json["requested"], "b");
+    assert!(
+        !dep_proj.file_exists("a-ran.txt"),
+        "prerequisite task a must not execute when dependent task b has a missing configured env file"
+    );
+
+    // 3. Cron preloaded task with dependsOn skips missing-env pre-validation.
+    let cron_proj = TempProject::empty(
+        r#"{
+            "name": "cron-preloaded-deps",
+            "version": "1.0.0",
+            "scripts": {
+                "a": "node -e \"require('node:fs').writeFileSync('cron-a.txt', '1')\"",
+                "b": "node -e \"require('node:fs').writeFileSync('cron-b.txt', '1')\""
+            }
+        }"#,
+    );
+    cron_proj.write_file("lpm.json", r#"{"tasks": { "b": { "dependsOn": ["a"] } }}"#);
+    let cron_out = lpm(&cron_proj)
+        .env("LPM_CRON", "1")
+        .env("LPM_CRON_ENV_PRELOADED", "preloaded-env")
+        .args(["run", "b", "--env", "preloaded-env"])
+        .output()
+        .expect("run cron preloaded task with dependsOn");
+    assert!(
+        cron_out.status.success(),
+        "cron preloaded task with dependsOn must succeed:\nstderr:\n{}",
+        String::from_utf8_lossy(&cron_out.stderr)
+    );
+    assert!(cron_proj.file_exists("cron-a.txt"));
+    assert!(cron_proj.file_exists("cron-b.txt"));
+}
+
+#[test]
+fn workspace_runs_enforce_root_env_mappings_allow_unaffected_member_envs_and_inherit_root_task_envs()
+ {
+    // 1. Root broken mapping (`env.staging = ".env.stagng"` missing) with no member knowing
+    //    `staging` must fail with `env_not_found` before ANY task runs.
+    let broken_root = TempProject::empty(
+        r#"{"name":"ws-broken-root-env","private":true,"workspaces":["packages/*"]}"#,
+    );
+    broken_root.write_file("lpm.json", r#"{"env":{"staging":".env.stagng"}}"#);
+    broken_root.write_file(
+        "packages/utils/package.json",
+        r#"{"name":"utils","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('ran.txt','1')\""}}"#,
+    );
+    let broken_out = lpm(&broken_root)
+        .args(["run", "--all", "build", "--env", "staging", "--json"])
+        .output()
+        .expect("workspace run with broken root env mapping");
+    assert!(!broken_out.status.success());
+    let broken_json: serde_json::Value =
+        serde_json::from_slice(&broken_out.stdout).expect("json error for broken root mapping");
+    assert_eq!(broken_json["error_code"], "env_not_found");
+    assert_eq!(broken_json["missing_file"], ".env.stagng");
+    assert_eq!(broken_json["config_key"], "env.staging");
+    assert!(
+        !broken_root.file_exists("packages/utils/ran.txt"),
+        "zero tasks must run when root mapping is broken and no member knows --env"
+    );
+
+    // 2. Root-inherited `tasks.build.env = "staging"` succeeds across mixed members (`web` has
+    //    `.env.staging`, `utils` does not), while member-own `tasks.deploy.env = "typo"` still
+    //    fails closed before any task runs.
+    let root_task_ws = TempProject::empty(
+        r#"{"name":"ws-root-task-env","private":true,"workspaces":["packages/*"]}"#,
+    );
+    root_task_ws.write_file("lpm.json", r#"{"tasks":{"build":{"env":"staging"}}}"#);
+    root_task_ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('web.out', process.env.WEB_STAGE || 'unset')\""}}"#,
+    );
+    root_task_ws.write_file("packages/web/.env.staging", "WEB_STAGE=from-staging\n");
+    root_task_ws.write_file(
+        "packages/utils/package.json",
+        r#"{"name":"utils","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('utils.out','ok')\"","deploy":"node -e \"require('node:fs').writeFileSync('deploy.out','ok')\""}}"#,
+    );
+    root_task_ws.write_file(
+        "packages/utils/lpm.json",
+        r#"{"tasks":{"deploy":{"env":"typo"}}}"#,
+    );
+
+    let inherited_ok = lpm(&root_task_ws)
+        .args(["run", "--all", "build"])
+        .output()
+        .expect("workspace build with root-inherited tasks.build.env");
+    assert!(
+        inherited_ok.status.success(),
+        "root-inherited tasks.build.env must succeed on mixed members:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&inherited_ok.stdout),
+        String::from_utf8_lossy(&inherited_ok.stderr)
+    );
+    assert_eq!(
+        root_task_ws.read_file("packages/web/web.out"),
+        "from-staging"
+    );
+    assert_eq!(root_task_ws.read_file("packages/utils/utils.out"), "ok");
+
+    let member_own_bad = lpm(&root_task_ws)
+        .args(["run", "--all", "deploy", "--json"])
+        .output()
+        .expect("workspace deploy with member-own missing task env");
+    assert!(!member_own_bad.status.success());
+    let own_err: serde_json::Value =
+        serde_json::from_slice(&member_own_bad.stdout).expect("json error for member-own env");
+    assert_eq!(own_err["error_code"], "env_not_found");
+    assert!(!root_task_ws.file_exists("packages/utils/deploy.out"));
+
+    // 3. `--affected` with 0 affected packages exits 0 even with `--env staging`;
+    //    `--affected` with only `utils` changed succeeds for `--env staging` (known by unaffected
+    //    `web`) and still fails closed for `--env stagng` with `did_you_mean: "staging"`.
+    let aff_ws = TempProject::empty(
+        r#"{"name":"ws-affected-env","private":true,"workspaces":["packages/*"]}"#,
+    );
+    aff_ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('web.out','ok')\""}}"#,
+    );
+    aff_ws.write_file("packages/web/.env.staging", "WEB=1\n");
+    aff_ws.write_file(
+        "packages/utils/package.json",
+        r#"{"name":"utils","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('utils.out','ok')\""}}"#,
+    );
+    aff_ws.write_file("packages/utils/index.js", "export const v = 1;\n");
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(aff_ws.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git command");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // 0 affected packages -> exits 0 cleanly.
+    let zero_aff = lpm(&aff_ws)
+        .args(["run", "--affected", "build", "--env", "staging"])
+        .output()
+        .expect("run --affected with 0 changed packages");
+    assert!(
+        zero_aff.status.success(),
+        "0 affected packages must exit 0:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&zero_aff.stdout),
+        String::from_utf8_lossy(&zero_aff.stderr)
+    );
+
+    // Only `utils` changed; unaffected `web` has `.env.staging`.
+    aff_ws.write_file("packages/utils/index.js", "export const v = 2;\n");
+    let utils_ok = lpm(&aff_ws)
+        .args(["run", "--affected", "build", "--env", "staging"])
+        .output()
+        .expect("run --affected with only utils changed and --env staging");
+    assert!(
+        utils_ok.status.success(),
+        "--affected build --env staging must succeed when unaffected web knows staging:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&utils_ok.stdout),
+        String::from_utf8_lossy(&utils_ok.stderr)
+    );
+    assert_eq!(aff_ws.read_file("packages/utils/utils.out"), "ok");
+
+    std::fs::remove_file(aff_ws.path().join("packages/utils/utils.out")).unwrap();
+    let utils_typo = lpm(&aff_ws)
+        .args(["run", "--affected", "build", "--env", "stagng", "--json"])
+        .output()
+        .expect("run --affected with typo --env stagng");
+    assert!(!utils_typo.status.success());
+    let typo_json: serde_json::Value =
+        serde_json::from_slice(&utils_typo.stdout).expect("json error for affected typo");
+    assert_eq!(typo_json["error_code"], "env_not_found");
+    assert_eq!(typo_json["did_you_mean"], "staging");
+    assert!(!aff_ws.file_exists("packages/utils/utils.out"));
+
+    // 4. Root missing configured file fails closed even when `--allow-missing-env` is passed.
+    let broken_root_allow = lpm(&broken_root)
+        .args([
+            "run",
+            "--all",
+            "build",
+            "--env",
+            "staging",
+            "--allow-missing-env",
+            "--json",
+        ])
+        .output()
+        .expect("workspace run with broken root env mapping and --allow-missing-env");
+    assert!(!broken_root_allow.status.success());
+    let allow_json: serde_json::Value = serde_json::from_slice(&broken_root_allow.stdout)
+        .expect("json error for broken root mapping under --allow-missing-env");
+    assert_eq!(allow_json["error_code"], "env_not_found");
+    assert_eq!(allow_json["missing_file"], ".env.stagng");
+    assert_eq!(allow_json["config_key"], "env.staging");
+    assert!(!broken_root.file_exists("packages/utils/ran.txt"));
+
+    // 5. Member configured-file failure surfaces regardless of member sort order
+    //    (env-less `a-utils` sorted ahead of `web` whose `env.staging` points to a missing file).
+    let order_ws = TempProject::empty(
+        r#"{"name":"ws-member-order-env","private":true,"workspaces":["packages/*"]}"#,
+    );
+    order_ws.write_file(
+        "packages/a-utils/package.json",
+        r#"{"name":"a-utils","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('ran.txt','1')\""}}"#,
+    );
+    order_ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('ran.txt','1')\""}}"#,
+    );
+    order_ws.write_file(
+        "packages/web/lpm.json",
+        r#"{"env":{"staging":".env.stagng"}}"#,
+    );
+    let order_out = lpm(&order_ws)
+        .args(["run", "--all", "build", "--env", "staging", "--json"])
+        .output()
+        .expect(
+            "workspace run with env-less a-utils sorted before web with missing configured file",
+        );
+    assert!(!order_out.status.success());
+    let order_json: serde_json::Value =
+        serde_json::from_slice(&order_out.stdout).expect("json error for member configured file");
+    assert_eq!(order_json["error_code"], "env_not_found");
+    assert_eq!(order_json["missing_file"], ".env.stagng");
+    assert_eq!(order_json["config_key"], "env.staging");
+    assert!(
+        order_json["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("web")),
+        "error message must name member `web`: {order_json}"
+    );
+    assert!(!order_ws.file_exists("packages/a-utils/ran.txt"));
+    assert!(!order_ws.file_exists("packages/web/ran.txt"));
+}
+
+#[test]
+fn direct_member_and_nested_runs_honor_root_inherited_task_env_when_another_member_knows_it() {
+    let ws = TempProject::empty(
+        r#"{"name":"ws-direct-member-root-env","private":true,"workspaces":["packages/*"]}"#,
+    );
+    ws.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"env":"staging"},"inner":{"env":"staging"}}}"#,
+    );
+    ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"echo web"}}"#,
+    );
+    ws.write_file("packages/web/.env.staging", "WEB_STAGE=1\n");
+    ws.write_file(
+        "packages/utils/package.json",
+        r#"{
+            "name": "utils",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"require('node:fs').writeFileSync('direct-build.out','ok')\"",
+                "outer": "node call-inner.js",
+                "inner": "node -e \"require('node:fs').writeFileSync('nested-inner.out','ok')\"",
+                "deploy": "node -e \"require('node:fs').writeFileSync('deploy.out','ok')\""
+            }
+        }"#,
+    );
+    ws.write_file(
+        "packages/utils/call-inner.js",
+        r#"
+const { execFileSync } = require('node:child_process');
+execFileSync(process.env.TEST_LPM_BIN, ['run', 'inner'], { stdio: 'inherit' });
+"#,
+    );
+    ws.write_file(
+        "packages/utils/lpm.json",
+        r#"{"tasks":{"deploy":{"env":"staging"}}}"#,
+    );
+
+    let bin_path = lpm(&ws).get_program().to_os_string();
+    let utils_dir = ws.path().join("packages/utils");
+
+    // Direct member run (`cd packages/utils && lpm run build`) honors root-inherited `tasks.build.env`.
+    let direct_out = lpm(&ws)
+        .current_dir(&utils_dir)
+        .args(["run", "build"])
+        .output()
+        .expect("direct member run build with root-inherited staging env");
+    assert!(
+        direct_out.status.success(),
+        "direct member run must succeed when another workspace member knows root-inherited env:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&direct_out.stdout),
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    assert_eq!(ws.read_file("packages/utils/direct-build.out"), "ok");
+
+    // Nested run (`cd packages/utils && lpm run outer` -> `lpm run inner`) honors root-inherited `tasks.inner.env`.
+    let nested_out = lpm(&ws)
+        .current_dir(&utils_dir)
+        .env("TEST_LPM_BIN", &bin_path)
+        .args(["run", "outer"])
+        .output()
+        .expect("nested run outer -> inner with root-inherited staging env");
+    assert!(
+        nested_out.status.success(),
+        "nested member run must succeed when another workspace member knows root-inherited env:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&nested_out.stdout),
+        String::from_utf8_lossy(&nested_out.stderr)
+    );
+    assert_eq!(ws.read_file("packages/utils/nested-inner.out"), "ok");
+
+    // Member-own `tasks.deploy.env = "staging"` stays strict when `packages/utils` itself has no staging env.
+    let own_out = lpm(&ws)
+        .current_dir(&utils_dir)
+        .args(["run", "deploy", "--json"])
+        .output()
+        .expect("direct member run deploy with member-own missing env");
+    assert!(!own_out.status.success());
+    let own_json: serde_json::Value =
+        serde_json::from_slice(&own_out.stdout).expect("json error for member-own task env");
+    assert_eq!(own_json["error_code"], "env_not_found");
+    assert!(!ws.file_exists("packages/utils/deploy.out"));
+
+    // Multi-task `lpm run build deploy` (root-inherited `build` + member-own `deploy`) must
+    // fail closed BEFORE activating the root-inherited allowance, running neither task.
+    std::fs::remove_file(ws.path().join("packages/utils/direct-build.out")).unwrap();
+    let combined_out = lpm(&ws)
+        .current_dir(&utils_dir)
+        .args(["run", "build", "deploy", "--json"])
+        .output()
+        .expect("multi-task run mixing root-inherited build and member-own deploy");
+    assert!(!combined_out.status.success());
+    let combined_json: serde_json::Value =
+        serde_json::from_slice(&combined_out.stdout).expect("json error for mixed build deploy");
+    assert_eq!(combined_json["error_code"], "env_not_found");
+    assert!(
+        !ws.file_exists("packages/utils/direct-build.out"),
+        "build must not execute when member-own deploy fails pre-validation"
+    );
+    assert!(!ws.file_exists("packages/utils/deploy.out"));
+
+    // Dependent task `deploy` (member-own `env: "staging"`, `dependsOn: ["build"]` where
+    // `build` has root-inherited `env: "staging"`) must fail closed before running `build`.
+    ws.write_file(
+        "packages/utils/lpm.json",
+        r#"{"tasks":{"deploy":{"env":"staging","dependsOn":["build"]}}}"#,
+    );
+    let dep_out = lpm(&ws)
+        .current_dir(&utils_dir)
+        .args(["run", "deploy", "--json"])
+        .output()
+        .expect("member-own deploy depending on root-inherited build");
+    assert!(!dep_out.status.success());
+    let dep_json: serde_json::Value =
+        serde_json::from_slice(&dep_out.stdout).expect("json error for dependent deploy");
+    assert_eq!(dep_json["error_code"], "env_not_found");
+    assert!(
+        !ws.file_exists("packages/utils/direct-build.out"),
+        "prerequisite root-inherited build must not execute when member-own deploy fails"
+    );
+    assert!(!ws.file_exists("packages/utils/deploy.out"));
+
+    // `lpm run build --watch` in a member without `.env.staging` executes when another
+    // workspace member knows `staging`.
+    ws.write_file(
+        "packages/utils/package.json",
+        r#"{
+            "name": "utils",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"require('node:fs').writeFileSync('watch-build.out','ok')\""
+            }
+        }"#,
+    );
+    ws.write_file("packages/utils/lpm.json", "{}");
+    let mut watch_child = lpm_spawnable(&ws)
+        .current_dir(&utils_dir)
+        .args(["run", "build", "--watch"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn lpm run build --watch");
+    let watch_marker = utils_dir.join("watch-build.out");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !watch_marker.is_file() {
+        if let Some(status) = watch_child.try_wait().expect("poll watch child") {
+            let output = watch_child
+                .wait_with_output()
+                .expect("collect exited watch output");
+            panic!(
+                "lpm run build --watch exited early ({status}) before creating marker:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for lpm run build --watch to execute build"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = watch_child.kill();
+    let _ = watch_child.wait();
+    assert_eq!(ws.read_file("packages/utils/watch-build.out"), "ok");
+
+    // When the running member already knows the root-inherited env (`.env.staging`),
+    // `lpm run build` must succeed without scanning unrelated siblings (even one with
+    // a malformed `package.json`).
+    let malformed_sibling_ws = TempProject::empty(
+        r#"{"name":"ws-skip-sibling-scan","private":true,"workspaces":["packages/*"]}"#,
+    );
+    malformed_sibling_ws.write_file("lpm.json", r#"{"tasks":{"build":{"env":"staging"}}}"#);
+    malformed_sibling_ws.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"node -e \"require('node:fs').writeFileSync('web.out', process.env.WEB_STAGE || 'unset')\""}}"#,
+    );
+    malformed_sibling_ws.write_file("packages/web/.env.staging", "WEB_STAGE=local-staging\n");
+    malformed_sibling_ws.write_file("packages/broken/package.json", "{ not valid json");
+
+    let local_out = lpm(&malformed_sibling_ws)
+        .current_dir(malformed_sibling_ws.path().join("packages/web"))
+        .args(["run", "build"])
+        .output()
+        .expect("run build in member that already has .env.staging alongside malformed sibling");
+    assert!(
+        local_out.status.success(),
+        "member that already knows root-inherited env must not fail scanning malformed sibling:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&local_out.stdout),
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    assert_eq!(
+        malformed_sibling_ws.read_file("packages/web/web.out"),
+        "local-staging"
+    );
+}
+
+#[test]
+fn exec_run_file_and_bin_shortcut_from_subdir_enforce_verify_deps_error_mode() {
+    let write_fake_bin = |dir: &std::path::Path, name: &str| {
+        let bin_dir = dir.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let bin = bin_dir.join(name);
+            std::fs::write(&bin, "#!/bin/sh\necho ran-bin\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(bin_dir.join(format!("{name}.cmd")), "@echo ran-bin\r\n").unwrap();
+        }
+    };
+
+    // 1. Standalone project with stale deps and `verifyDepsBeforeRun: "error"`, invoked from `src/`.
+    let standalone = TempProject::empty(
+        r#"{"name":"subdir-verify-standalone","version":"1.0.0","dependencies":{"alpha":"^1.0.0"},"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+    );
+    write_fake_bin(standalone.path(), "mytool");
+    standalone.write_file("src/hello.js", "console.log('ran-file');\n");
+    let src_dir = standalone.path().join("src");
+
+    for args in [vec!["exec", "mytool"], vec!["hello.js"], vec!["mytool"]] {
+        let out = lpm(&standalone)
+            .current_dir(&src_dir)
+            .args(&args)
+            .output()
+            .expect("run command from standalone subdir");
+        assert!(
+            !out.status.success(),
+            "standalone subdir {args:?} must fail with verifyDepsBeforeRun=error:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("out of date"),
+            "expected out-of-date error for standalone subdir {args:?}, got: {stderr}"
+        );
+    }
+
+    // 2. Workspace member with stale deps and root `verifyDepsBeforeRun: "error"`, invoked from `packages/app/src/`.
+    let ws = TempProject::empty(
+        r#"{"name":"subdir-verify-ws","private":true,"workspaces":["packages/*"],"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+    );
+    ws.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"alpha":"^1.0.0"}}"#,
+    );
+    let member_dir = ws.path().join("packages/app");
+    write_fake_bin(&member_dir, "mytool");
+    ws.write_file("packages/app/src/hello.js", "console.log('ran-file');\n");
+    let member_src = member_dir.join("src");
+
+    for args in [vec!["exec", "mytool"], vec!["hello.js"], vec!["mytool"]] {
+        let out = lpm(&ws)
+            .current_dir(&member_src)
+            .args(&args)
+            .output()
+            .expect("run command from workspace member subdir");
+        assert!(
+            !out.status.success(),
+            "workspace member subdir {args:?} must fail with verifyDepsBeforeRun=error:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("out of date"),
+            "expected out-of-date error for workspace member subdir {args:?}, got: {stderr}"
+        );
+    }
 }

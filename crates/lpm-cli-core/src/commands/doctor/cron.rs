@@ -38,13 +38,23 @@ pub(super) fn check_cron_health() -> Vec<Check> {
 
     if enabled_count > 0 {
         if !inspection.installed {
-            checks.push(Check::fail(
-                &doctor_catalog::CRON_ENTRY_MISSING,
-                &format!(
-                    "{enabled_count} enabled cron job(s), but the {} dispatcher is not installed — run `lpm cron repair`",
+            let reason = if inspection.desktop_session_unavailable {
+                format!(
+                    "{enabled_count} enabled cron job(s), but the {} dispatcher requires a desktop login session (unavailable over headless SSH)",
                     inspection.backend.as_str()
-                ),
-            ));
+                )
+            } else if inspection.disabled {
+                format!(
+                    "{enabled_count} enabled cron job(s), but the {} dispatcher is disabled — run `lpm cron repair`",
+                    inspection.backend.as_str()
+                )
+            } else {
+                format!(
+                    "{enabled_count} enabled cron job(s), but the {} dispatcher is not loaded — run `lpm cron repair`",
+                    inspection.backend.as_str()
+                )
+            };
+            checks.push(Check::fail(&doctor_catalog::CRON_ENTRY_MISSING, &reason));
         } else {
             let expected_exe = resolve_stable_exe(root.root()).ok();
             let stale = match (&inspection.registered_exe, &expected_exe) {

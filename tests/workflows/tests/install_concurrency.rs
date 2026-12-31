@@ -73,16 +73,28 @@ async fn interrupt_project_install(
         .args(install_args_with(specs))
         .spawn()
         .unwrap();
+    let expects_manifest_record = !specs.is_empty();
+    let recovery_dir = project.path().join(".lpm/install-recovery");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if mock
+        let saw_tarball = mock
             .server()
             .received_requests()
             .await
             .unwrap()
             .iter()
-            .any(|request| request.url.path().ends_with(".tgz"))
-        {
+            .any(|request| request.url.path().ends_with(".tgz"));
+        let saw_recovery_record = !expects_manifest_record
+            || std::fs::read_dir(&recovery_dir)
+                .ok()
+                .is_some_and(|mut entries| {
+                    entries.any(|entry| {
+                        entry.ok().is_some_and(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                    })
+                });
+        if saw_tarball && saw_recovery_record {
             break;
         }
         if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {

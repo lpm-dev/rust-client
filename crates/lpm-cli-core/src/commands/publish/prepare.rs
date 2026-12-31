@@ -273,9 +273,19 @@ pub(crate) fn configured_publish_targets(
     super::target::resolve_targets(false, false, false, false, None, publish_config.as_ref())
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_publish_project(
     project_dir: &Path,
     scan_secrets: bool,
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_with_options(project_dir, scan_secrets, true, false)
+}
+
+pub(crate) fn prepare_publish_project_with_options(
+    project_dir: &Path,
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
 ) -> Result<PublishProject, LpmError> {
     let manifest = select_publish_projection(read_publish_manifest(project_dir)?)?;
     let workspace = discover_workspace_for_publish(project_dir, &manifest)?;
@@ -298,11 +308,13 @@ pub(crate) fn prepare_publish_project(
             validation.errors.join("; ")
         )));
     }
-    prepare_publish_project_from_manifest(
+    prepare_publish_project_from_manifest_with_options(
         manifest,
         workspace.as_ref(),
         &validation.validated_files,
         scan_secrets,
+        targets_lpm,
+        allow_ts_exports,
     )
 }
 
@@ -313,20 +325,25 @@ pub(super) fn discover_workspace_for_publish(
     if !publish_common::package_json_value_requires_workspace_projection(&manifest.pkg_json) {
         return Ok(None);
     }
-    let project_dir = manifest
-        .package_json_path
-        .parent()
-        .ok_or_else(|| publish_project_changed_error(&manifest.package_json_path))?;
-    let workspace_root = lpm_workspace::find_workspace_root_from_open_project(
-        project_dir,
-        &manifest.package_json_parent,
-    )
-    .map_err(|error| LpmError::Workspace(error.to_string()))?
-    .ok_or_else(|| {
-        LpmError::PackageJson(
-            "package.json uses workspace: or catalog: dependencies outside a workspace".to_string(),
-        )
-    })?;
+    let (project_dir, project_handle) = match manifest.publish_control.as_ref() {
+        Some(control) => (control.source_path.as_path(), control.source_dir.as_ref()),
+        None => (
+            manifest
+                .package_json_path
+                .parent()
+                .ok_or_else(|| publish_project_changed_error(&manifest.package_json_path))?,
+            manifest.package_json_parent.as_ref(),
+        ),
+    };
+    let workspace_root =
+        lpm_workspace::find_workspace_root_from_open_project(project_dir, project_handle)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
+            .ok_or_else(|| {
+                LpmError::PackageJson(
+                    "package.json uses workspace: or catalog: dependencies outside a workspace"
+                        .to_string(),
+                )
+            })?;
     let workspace = lpm_workspace::discover_workspace_from_open_root(
         workspace_root.path(),
         workspace_root.directory(),
@@ -395,13 +412,23 @@ pub(crate) fn read_publish_manifest_from_source(
     let name = pkg_json
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::PackageJson("package.json missing \"name\"".into()))?
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!(
+                "{} is missing \"name\"",
+                package_json_path.display()
+            ))
+        })?
         .to_string();
 
     let version = pkg_json
         .get("version")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::PackageJson("package.json missing \"version\"".into()))?
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!(
+                "{} (package `{name}`) is missing \"version\"",
+                package_json_path.display()
+            ))
+        })?
         .to_string();
     validate_publish_version(&version).map_err(|error| {
         LpmError::PackageJson(format!(
@@ -513,6 +540,7 @@ pub(crate) fn select_publish_projection(
         &projected.name,
     );
     projected.publish_control = Some(PublishControl {
+        source_path: source_root.to_path_buf(),
         source_dir: source_manifest.package_json_parent,
         pkg_json: source_manifest.pkg_json,
     });
@@ -611,26 +639,68 @@ fn valid_semver_identifiers(identifiers: &str, allow_numeric_leading_zeroes: boo
     })
 }
 
+#[cfg(test)]
 pub(super) fn prepare_publish_project_from_manifest(
     manifest: PublishManifest,
     workspace: Option<&lpm_workspace::Workspace>,
     validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
     scan_secrets: bool,
 ) -> Result<PublishProject, LpmError> {
-    prepare_publish_project_from_manifest_with_hook(
+    prepare_publish_project_from_manifest_with_options(
         manifest,
         workspace,
         validated_skills,
         scan_secrets,
+        true,
+        false,
+    )
+}
+
+pub(super) fn prepare_publish_project_from_manifest_with_options(
+    manifest: PublishManifest,
+    workspace: Option<&lpm_workspace::Workspace>,
+    validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_from_manifest_with_hook_and_options(
+        manifest,
+        workspace,
+        validated_skills,
+        scan_secrets,
+        targets_lpm,
+        allow_ts_exports,
         || {},
     )
 }
 
+#[cfg(test)]
 fn prepare_publish_project_from_manifest_with_hook(
     manifest: PublishManifest,
     workspace: Option<&lpm_workspace::Workspace>,
     validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
     scan_secrets: bool,
+    before_tarball_preparation: impl FnOnce(),
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_from_manifest_with_hook_and_options(
+        manifest,
+        workspace,
+        validated_skills,
+        scan_secrets,
+        true,
+        false,
+        before_tarball_preparation,
+    )
+}
+
+fn prepare_publish_project_from_manifest_with_hook_and_options(
+    manifest: PublishManifest,
+    workspace: Option<&lpm_workspace::Workspace>,
+    validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
     before_tarball_preparation: impl FnOnce(),
 ) -> Result<PublishProject, LpmError> {
     manifest.validate_named_project_root()?;
@@ -665,13 +735,21 @@ fn prepare_publish_project_from_manifest_with_hook(
                     .to_string(),
             )
         })?;
-        publish_common::rewrite_workspace_deps_in_package_json_value(&mut pkg_json, workspace)?;
+        publish_common::rewrite_workspace_deps_in_package_json_value(
+            &mut pkg_json,
+            workspace,
+            &project_root,
+        )?;
         pkg_json_projected = true;
     }
     if crate::commands::manifest_projection::apply_publish_config_projection(
         &mut pkg_json,
         "publish",
     )? {
+        pkg_json_projected = true;
+    }
+    publish_common::ensure_no_unpublished_workspace_or_catalog_specs(&pkg_json)?;
+    if super::version_data::normalize_manifest_bin_field(&mut pkg_json) {
         pkg_json_projected = true;
     }
     if pkg_json_projected {
@@ -686,11 +764,14 @@ fn prepare_publish_project_from_manifest_with_hook(
         &package_json_parent,
         &project_root.join("lpm.config.json"),
     )?;
-    if lpm_config_content.is_none() {
-        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
-            &pkg_json, &name, "publish",
+    let mut warnings =
+        crate::commands::manifest_projection::validate_executable_ts_entrypoints_in_dir(
+            &pkg_json,
+            Some(&project_root),
+            &name,
+            "publish",
+            allow_ts_exports,
         )?;
-    }
     let lpm_config_scan =
         lpm_config_content
             .as_ref()
@@ -707,6 +788,12 @@ fn prepare_publish_project_from_manifest_with_hook(
             include_if_missing: true,
         })
         .collect::<Vec<_>>();
+    let license_fallbacks = read_workspace_root_license_fallbacks(
+        &project_root,
+        &package_json_parent,
+        publish_control.as_ref(),
+        workspace,
+    )?;
     let mut content_overrides = Vec::with_capacity(2);
     if let Some(content) = lpm_config_content.as_ref() {
         content_overrides.push(publish_common::PublishContentOverride {
@@ -725,6 +812,14 @@ fn prepare_publish_project_from_manifest_with_hook(
             include_if_missing: true,
         });
     }
+    let fallback_files: Vec<publish_common::PublishContentOverride<'_>> = license_fallbacks
+        .iter()
+        .map(|(name, content)| publish_common::PublishContentOverride {
+            path: name.as_str(),
+            content: content.as_slice(),
+            include_if_missing: true,
+        })
+        .collect();
     let mut excluded_paths = Vec::with_capacity(2);
     if lpm_config_content.is_none() {
         excluded_paths.push("lpm.config.json");
@@ -761,6 +856,13 @@ fn prepare_publish_project_from_manifest_with_hook(
         .as_ref()
         .and_then(|config| config.get("ecosystem"))
         .and_then(serde_json::Value::as_str);
+    let effective_quality_ecosystem = if let Some(eco) = explicit_ecosystem {
+        Some(eco)
+    } else if !targets_lpm || pkg_json_has_js_entrypoints(&pkg_json) {
+        Some("js")
+    } else {
+        None
+    };
     let prepared_tarball = publish_common::prepare_tarball_from_source_root(
         &pkg_json,
         publish_common::TarballOptions {
@@ -768,10 +870,11 @@ fn prepare_publish_project_from_manifest_with_hook(
             scan_secrets,
             extra_scan_files,
             content_overrides: &content_overrides,
+            fallback_files: &fallback_files,
             excluded_paths: &excluded_paths,
             validated_authored_skills: &validated_skill_overrides,
             collect_quality: true,
-            explicit_ecosystem,
+            explicit_ecosystem: effective_quality_ecosystem,
             skip_ancestor_ignores: publish_control.is_some(),
         },
         &package_json_parent,
@@ -786,10 +889,16 @@ fn prepare_publish_project_from_manifest_with_hook(
     let tarball_hashes = std::sync::Arc::new(prepared_tarball.hashes);
     let tarball_size = tarball_data.len();
     let readme = prepared_tarball.readme;
+    warnings.extend(prepared_tarball.warnings);
     validate_publish_tarball_size(tarball_size)?;
 
-    let (detected_ecosystem, swift_manifest) =
-        detect_publish_ecosystem(&tarball_data, &prepared_tarball.files, lpm_config.as_ref())?;
+    let (detected_ecosystem, swift_manifest) = detect_publish_ecosystem_for_targets(
+        &tarball_data,
+        &prepared_tarball.files,
+        lpm_config.as_ref(),
+        &pkg_json,
+        targets_lpm,
+    )?;
     validate_named_project_root(
         &project_root,
         &package_json_parent_identity,
@@ -814,7 +923,275 @@ fn prepare_publish_project_from_manifest_with_hook(
         swift_manifest,
         quality_collector: prepared_tarball.quality_collector,
         package_json_bytes: prepared_tarball.package_json_bytes,
+        warnings,
     })
+}
+
+const MAX_ROOT_LICENSE_FALLBACK_FILES: usize = 8;
+const MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES: u64 = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES;
+
+fn read_workspace_root_license_fallbacks(
+    project_root: &Path,
+    package_dir: &cap_std::fs::Dir,
+    publish_control: Option<&PublishControl>,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> Result<Vec<(String, Vec<u8>)>, LpmError> {
+    // 1. Keep the artifact root's own license document if one is already present.
+    if directory_has_regular_license_file(package_dir, project_root)? {
+        return Ok(Vec::new());
+    }
+
+    // Locate the open workspace root safely without following symlinks,
+    // starting from `publish_control.source_dir` when projected so workspace
+    // member globs match the member directory rather than its dist subfolder.
+    let (lookup_path, lookup_dir) = match publish_control {
+        Some(control) => (control.source_path.as_path(), control.source_dir.as_ref()),
+        None => (project_root, package_dir),
+    };
+    let open_ws_root =
+        match lpm_workspace::find_workspace_root_from_open_project(lookup_path, lookup_dir) {
+            Ok(Some(root)) if !lpm_workspace::is_same_directory(root.path(), lookup_path) => {
+                Some(root.into_parts())
+            }
+            Ok(_) => match workspace {
+                Some(ws) if !lpm_workspace::is_same_directory(&ws.root, lookup_path) => {
+                    let root_path = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+                    let root_dir = publish_common::open_tarball_source_root(&root_path)?;
+                    Some((root_path, root_dir))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+
+    // 2. For `publishConfig.directory` projections, check the member's actual
+    //    source directory FIRST so a member's own license document is shipped
+    //    instead of falling back to the workspace root's license. Honor
+    //    `.gitignore` rules (member, intermediate ancestors, and workspace
+    //    root) so gitignored files are never copied from outside `dist/`,
+    //    while intentionally NOT applying `.npmignore` (npm always includes
+    //    root `LICENSE` regardless of `.npmignore` patterns like `*` + `!dist`).
+    if let Some(control) = publish_control {
+        let member_gitignore =
+            load_gitignore_matcher(&control.source_dir, &control.source_path, Path::new(""))?;
+        let mut ancestor_gitignores = Vec::new();
+        if let Some((root_path, root_dir)) = open_ws_root.as_ref() {
+            if let Some(matcher) = load_gitignore_matcher(root_dir, root_path, root_path)? {
+                ancestor_gitignores.push(matcher);
+            }
+            if let Ok(rel_from_root) = control.source_path.strip_prefix(root_path) {
+                let mut cur_path = root_path.clone();
+                let mut components = rel_from_root.components().peekable();
+                while let Some(comp) = components.next() {
+                    if components.peek().is_none() {
+                        break;
+                    }
+                    cur_path.push(comp);
+                    if let Ok(cur_dir) = publish_common::open_tarball_source_root(&cur_path)
+                        && let Some(matcher) =
+                            load_gitignore_matcher(&cur_dir, &cur_path, &cur_path)?
+                    {
+                        ancestor_gitignores.push(matcher);
+                    }
+                }
+            }
+        }
+        let member_licenses = read_bounded_license_files_from_dir(
+            &control.source_dir,
+            &control.source_path,
+            publish_common::is_member_license_file_name,
+            &ancestor_gitignores,
+            member_gitignore.as_ref(),
+            "package",
+        )?;
+        if !member_licenses.is_empty() {
+            return Ok(member_licenses);
+        }
+    }
+
+    // 3. Fall back to the workspace root's license document when the member
+    //    has none, respecting the workspace root's `.gitignore`.
+    let Some((root_path, root_dir)) = open_ws_root else {
+        return Ok(Vec::new());
+    };
+    let root_gitignore = load_gitignore_matcher(&root_dir, &root_path, Path::new(""))?;
+
+    read_bounded_license_files_from_dir(
+        &root_dir,
+        &root_path,
+        publish_common::is_root_license_file_name,
+        &[],
+        root_gitignore.as_ref(),
+        "workspace root",
+    )
+}
+
+fn directory_has_regular_license_file(
+    dir: &cap_std::fs::Dir,
+    dir_path: &Path,
+) -> Result<bool, LpmError> {
+    for entry in dir.entries().map_err(LpmError::Io)? {
+        let entry = entry.map_err(LpmError::Io)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !publish_common::is_member_license_file_name(name_str) {
+            continue;
+        }
+        let meta = match dir.symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(LpmError::Publish(format!(
+                    "failed to inspect package license file `{}`: {error}",
+                    dir_path.join(&name).display()
+                )));
+            }
+        };
+        if meta.is_file() && !publish_common::metadata_is_link_or_reparse(&meta) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn load_gitignore_matcher(
+    dir: &cap_std::fs::Dir,
+    dir_path: &Path,
+    base_dir: &Path,
+) -> Result<Option<crate::commands::publish_files::NpmIgnoreMatcher>, LpmError> {
+    let meta = match dir.symlink_metadata(".gitignore") {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(LpmError::Io(error)),
+    };
+    let is_symlink = publish_common::metadata_is_link_or_reparse(&meta);
+    if !is_symlink && !meta.is_file() {
+        return Ok(None);
+    }
+    crate::commands::publish_files::load_npm_ignore_matcher(
+        dir,
+        Some(dir_path),
+        Some(dir_path),
+        base_dir,
+        ".gitignore",
+        crate::commands::publish_files::IgnoreSource::GitIgnore,
+        is_symlink,
+        true,
+    )
+}
+
+fn read_bounded_license_files_from_dir(
+    dir: &cap_std::fs::Dir,
+    dir_path: &Path,
+    predicate: fn(&str) -> bool,
+    ancestor_matchers: &[crate::commands::publish_files::NpmIgnoreMatcher],
+    gitignore: Option<&crate::commands::publish_files::NpmIgnoreMatcher>,
+    label: &str,
+) -> Result<Vec<(String, Vec<u8>)>, LpmError> {
+    let mut names = Vec::new();
+    for entry in dir.entries().map_err(LpmError::Io)? {
+        let entry = entry.map_err(LpmError::Io)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !predicate(name_str) {
+            continue;
+        }
+        let local_matchers = gitignore.map_or(&[][..], std::slice::from_ref);
+        if (!ancestor_matchers.is_empty() || !local_matchers.is_empty())
+            && crate::commands::publish_files::evaluate_ignore_matchers(
+                Some(dir_path),
+                ancestor_matchers,
+                local_matchers,
+                Path::new(name_str),
+                false,
+                &[],
+                None,
+            )
+            .ignored
+        {
+            continue;
+        }
+        let meta = match dir.symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(LpmError::Publish(format!(
+                    "failed to inspect {label} license file `{}`: {error}",
+                    dir_path.join(&name).display()
+                )));
+            }
+        };
+        if meta.is_file() && !publish_common::metadata_is_link_or_reparse(&meta) {
+            names.push(name_str.to_string());
+        }
+    }
+    names.sort_unstable();
+    if names.len() > MAX_ROOT_LICENSE_FALLBACK_FILES {
+        return Err(LpmError::Publish(format!(
+            "{label} has {} license files, exceeding the {MAX_ROOT_LICENSE_FALLBACK_FILES}-file fallback limit",
+            names.len()
+        )));
+    }
+
+    let per_file_cap = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES;
+    let mut total_bytes = 0u64;
+    let mut licenses = Vec::with_capacity(names.len());
+    for name in names {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = match dir.open_with(&name, &options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(LpmError::Publish(format!(
+                    "failed to read {label} license file `{}`: {error}",
+                    dir_path.join(&name).display()
+                )));
+            }
+        };
+        let meta = file.metadata().map_err(LpmError::Io)?;
+        if !meta.is_file() || publish_common::metadata_is_link_or_reparse(&meta) {
+            continue;
+        }
+        if meta.len() > per_file_cap {
+            return Err(LpmError::Publish(format!(
+                "{label} license file `{name}` exceeds the {per_file_cap}-byte limit"
+            )));
+        }
+        let remaining = MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES.saturating_sub(total_bytes);
+        if meta.len() > remaining {
+            return Err(LpmError::Publish(format!(
+                "{label} fallback license files exceed the {MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES}-byte aggregate limit"
+            )));
+        }
+        let read_cap = per_file_cap.min(remaining);
+        let mut std_file = file.into_std();
+        let bytes = match lpm_common::read_opened_file_capped(
+            &mut std_file,
+            &dir_path.join(&name),
+            read_cap,
+            meta.len(),
+        ) {
+            Ok(bytes) => bytes,
+            Err(lpm_common::BoundedReadError::TooLarge { .. }) => {
+                return Err(LpmError::Publish(format!(
+                    "{label} fallback license files exceed the {MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES}-byte aggregate limit"
+                )));
+            }
+            Err(lpm_common::BoundedReadError::Io { source, .. }) => {
+                return Err(LpmError::Io(source));
+            }
+            Err(error) => return Err(LpmError::Publish(error.to_string())),
+        };
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        licenses.push((name, bytes));
+    }
+
+    Ok(licenses)
 }
 
 fn validate_named_project_root(
@@ -1023,26 +1400,61 @@ pub(super) fn read_optional_lpm_config(
         .transpose()
 }
 
+fn pkg_json_has_js_entrypoints(pkg_json: &serde_json::Value) -> bool {
+    const JS_ENTRYPOINT_FIELDS: &[&str] = &[
+        "main",
+        "module",
+        "exports",
+        "bin",
+        "browser",
+        "types",
+        "typings",
+        "react-native",
+        "svelte",
+    ];
+    JS_ENTRYPOINT_FIELDS
+        .iter()
+        .any(|field| pkg_json.get(*field).is_some_and(|value| !value.is_null()))
+}
+
+#[cfg(test)]
 pub(super) fn detect_publish_ecosystem(
     tarball_data: &[u8],
     tarball_files: &[publish_common::TarballFile],
     lpm_config: Option<&serde_json::Value>,
 ) -> Result<(String, Option<serde_json::Value>), LpmError> {
-    let mut detected_ecosystem = "js".to_string();
-    if let Some(config) = lpm_config
-        && let Some(eco) = config.get("ecosystem").and_then(|v| v.as_str())
-    {
-        detected_ecosystem = eco.to_string();
-    }
-    if tarball_files
-        .iter()
-        .any(|file| file.path == "Package.swift")
-        && detected_ecosystem == "js"
-    {
-        detected_ecosystem = "swift".to_string();
-    }
+    detect_publish_ecosystem_for_targets(
+        tarball_data,
+        tarball_files,
+        lpm_config,
+        &serde_json::json!({}),
+        true,
+    )
+}
 
-    let swift_manifest = if detected_ecosystem == "swift" {
+pub(super) fn detect_publish_ecosystem_for_targets(
+    tarball_data: &[u8],
+    tarball_files: &[publish_common::TarballFile],
+    lpm_config: Option<&serde_json::Value>,
+    pkg_json: &serde_json::Value,
+    targets_lpm: bool,
+) -> Result<(String, Option<serde_json::Value>), LpmError> {
+    let explicit_ecosystem = lpm_config
+        .and_then(|config| config.get("ecosystem"))
+        .and_then(|v| v.as_str());
+    let has_package_swift = tarball_files
+        .iter()
+        .any(|file| file.path == "Package.swift");
+
+    let detected_ecosystem = if let Some(eco) = explicit_ecosystem {
+        eco.to_string()
+    } else if targets_lpm && has_package_swift && !pkg_json_has_js_entrypoints(pkg_json) {
+        "swift".to_string()
+    } else {
+        "js".to_string()
+    };
+
+    let swift_manifest = if targets_lpm && detected_ecosystem == "swift" {
         Some(dump_swift_manifest_from_publish_artifact(tarball_data)?)
     } else {
         None
@@ -1272,7 +1684,18 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
     command.stdin = lpm_sandbox::SandboxStdio::Null;
     command.stdout = lpm_sandbox::SandboxStdio::Piped;
     command.stderr = lpm_sandbox::SandboxStdio::Piped;
-    let mut child = sandbox.spawn(command).map_err(swift_inspection_error)?;
+    let mut child = sandbox.spawn(command).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("No such file or directory") || message.contains("os error 2") {
+            LpmError::Swift(format!(
+                "Swift manifest inspection failed: `{}` executable was not found on PATH. \
+                 Install a compatible Swift toolchain, or set `\"ecosystem\": \"js\"` in lpm.config.json if this is a JavaScript package.",
+                program.to_string_lossy()
+            ))
+        } else {
+            swift_inspection_error(error)
+        }
+    })?;
     let Some(stdout) = child.stdout.take() else {
         let cleanup = terminate_swift_manifest_child(&mut child);
         return Err(swift_inspection_error(
@@ -1608,7 +2031,7 @@ mod tests {
         use std::io::Read as _;
         let project = tempfile::tempdir().unwrap();
         write_publish_fixture(project.path(), &["index.js", "lpm.json"]);
-        let original = r#"{"custom":{"number":1e400},"envSchema":{"extends":["base.json"],"overrides":{"VALUE":{"format":"integer","default":"5"}}}}"#;
+        let original = r#"{"x-custom":{"number":1e400},"envSchema":{"extends":["base.json"],"overrides":{"VALUE":{"format":"integer","default":"5"}}}}"#;
         std::fs::write(project.path().join("lpm.json"), original).unwrap();
         let fragment = r#"{"vars":{"VALUE":{"format":"integer","default":"4"}}}"#;
         std::fs::write(project.path().join("base.json"), fragment).unwrap();
@@ -1628,7 +2051,7 @@ mod tests {
         let packaged = packaged.unwrap();
         let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(&packaged).unwrap();
-        assert_eq!(fields["custom"].get(), r#"{"number":1e400}"#);
+        assert_eq!(fields["x-custom"].get(), r#"{"number":1e400}"#);
         let schema: lpm_env::EnvSchema = serde_json::from_str(fields["envSchema"].get()).unwrap();
         assert_eq!(schema.vars["VALUE"].default.as_deref(), Some("5"));
         assert!(!fields["envSchema"].get().contains("extends"));
@@ -2537,5 +2960,629 @@ mod tests {
         let parse_error = lpm_json::parse_lpm_json(content).unwrap_err();
 
         assert_eq!(lpm_json_refusal(content, parse_error.clone()), parse_error);
+    }
+
+    #[test]
+    fn missing_name_or_version_error_includes_manifest_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages/alpha");
+        std::fs::create_dir_all(&member).unwrap();
+        let manifest_path = member.join("package.json");
+
+        std::fs::write(&manifest_path, r#"{"name":"alpha"}"#).unwrap();
+        let missing_version = read_publish_manifest(&member)
+            .err()
+            .expect("missing version must fail")
+            .to_string();
+        let manifest_display = manifest_path.display().to_string();
+        assert!(
+            missing_version.contains(&manifest_display)
+                || missing_version
+                    .replace('\\', "/")
+                    .contains("packages/alpha/package.json"),
+            "missing version error should include manifest path: {missing_version}"
+        );
+
+        std::fs::write(&manifest_path, r#"{"version":"1.0.0"}"#).unwrap();
+        let missing_name = read_publish_manifest(&member)
+            .err()
+            .expect("missing name must fail")
+            .to_string();
+        assert!(
+            missing_name.contains(&manifest_display)
+                || missing_name
+                    .replace('\\', "/")
+                    .contains("packages/alpha/package.json"),
+            "missing name error should include manifest path: {missing_name}"
+        );
+    }
+
+    #[test]
+    fn swift_detection_does_not_override_explicit_js_ecosystem() {
+        let files = vec![publish_common::TarballFile {
+            path: "Package.swift".to_string(),
+            size: 10,
+        }];
+        let lpm_config = serde_json::json!({ "ecosystem": "js" });
+        let (ecosystem, manifest) =
+            detect_publish_ecosystem(&[], &files, Some(&lpm_config)).unwrap();
+        assert_eq!(ecosystem, "js");
+        assert!(manifest.is_none());
+
+        let (ecosystem_npm, manifest_npm) = detect_publish_ecosystem_for_targets(
+            &[],
+            &files,
+            None,
+            &serde_json::json!({"name": "rn-plugin", "version": "1.0.0"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ecosystem_npm, "js");
+        assert!(manifest_npm.is_none());
+
+        let (ecosystem_js_entry, manifest_js_entry) = detect_publish_ecosystem_for_targets(
+            &[],
+            &files,
+            None,
+            &serde_json::json!({"name": "rn-plugin", "version": "1.0.0", "main": "./dist/index.js"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ecosystem_js_entry, "js");
+        assert!(manifest_js_entry.is_none());
+    }
+
+    #[test]
+    fn publish_adds_the_root_license_to_a_member_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT License\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","license":"MIT","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"LICENSE"),
+            "root LICENSE must be listed in tarball files for a member without one: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn publish_keeps_a_members_own_license() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+        std::fs::write(root.join("LICENCE.txt"), "ROOT LICENCE EXTRA\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","license":"Apache-2.0","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/LICENSE.md"), "MEMBER LICENSE\n").unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(paths.contains(&"LICENSE.md"), "{paths:?}");
+        assert!(
+            !paths.contains(&"LICENSE") && !paths.contains(&"LICENCE.txt"),
+            "member with its own license must not pull in workspace root license files: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn publish_root_license_fallback_secret_scans_and_ignores_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","license":"MIT","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+        // Secret inside root LICENSE must be scanned and flagged.
+        std::fs::write(
+            root.join("LICENSE"),
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let scan = prepared.secret_scan.as_ref().expect("secret scan must run");
+        assert!(
+            !scan.matches.is_empty(),
+            "root LICENSE fallback must be scanned for secrets"
+        );
+
+        // Symlinked root LICENSE must not be followed.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join("LICENSE")).unwrap();
+            let secret_outside = dir.path().join("outside-secret.txt");
+            std::fs::write(&secret_outside, "outside-secret").unwrap();
+            std::os::unix::fs::symlink(&secret_outside, root.join("LICENSE")).unwrap();
+
+            let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+            let paths: Vec<&str> = prepared
+                .tarball_files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect();
+            assert!(
+                !paths.contains(&"LICENSE"),
+                "symlinked root LICENSE must not be included: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_root_license_fallback_skips_gitignored_and_arbitrary_license_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "LICENSE.txt\n").unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT License\n").unwrap();
+        std::fs::write(root.join("LICENSE.txt"), "IGNORED LICENSE\n").unwrap();
+        std::fs::write(root.join("license_key.txt"), "SECRET-KEY\n").unwrap();
+        std::fs::write(root.join("license-checker.json"), "{}\n").unwrap();
+        std::fs::write(root.join("license.config.js"), "module.exports = {};\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","license":"MIT","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        // A member-local `LICENSE-MIT` that is NOT selected by `files` must NOT block root LICENSE fallback.
+        std::fs::write(root.join("packages/a/LICENSE-MIT"), "UNSELECTED\n").unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"LICENSE"),
+            "root LICENSE should be included: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"LICENSE.txt"),
+            "gitignored root LICENSE.txt must be skipped: {paths:?}"
+        );
+        assert!(!paths.contains(&"license_key.txt"), "{paths:?}");
+        assert!(!paths.contains(&"license-checker.json"), "{paths:?}");
+        assert!(!paths.contains(&"license.config.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn publish_config_directory_prefers_member_license_and_falls_back_to_root_license() {
+        // Case 1: member has its own LICENSE while dist/ does not -> ship member's LICENSE, not root's.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a/dist")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/LICENSE"), "MEMBER OWN LICENSE\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","license":"MIT","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let mut license_content = None;
+        lpm_extractor::visit_tar_archive(
+            flate2::read::GzDecoder::new(prepared.tarball_data.as_slice()),
+            lpm_extractor::TarArchiveLimits::new(64),
+            |mut entry| {
+                if entry.path() == Path::new("package/LICENSE") {
+                    let mut buf = String::new();
+                    entry.read_to_string(&mut buf).map_err(LpmError::Io)?;
+                    license_content = Some(buf);
+                }
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            license_content.as_deref(),
+            Some("MEMBER OWN LICENSE\n"),
+            "publishConfig.directory must prefer member's own LICENSE over workspace root LICENSE"
+        );
+
+        // Case 2: neither dist/ nor member dir has a LICENSE -> fall back to workspace root LICENSE.
+        std::fs::remove_file(root.join("packages/a/LICENSE")).unwrap();
+        let prepared_fallback = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let mut fallback_content = None;
+        lpm_extractor::visit_tar_archive(
+            flate2::read::GzDecoder::new(prepared_fallback.tarball_data.as_slice()),
+            lpm_extractor::TarArchiveLimits::new(64),
+            |mut entry| {
+                if entry.path() == Path::new("package/LICENSE") {
+                    let mut buf = String::new();
+                    entry.read_to_string(&mut buf).map_err(LpmError::Io)?;
+                    fallback_content = Some(buf);
+                }
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_content.as_deref(),
+            Some("ROOT LICENSE\n"),
+            "projected member without its own LICENSE must fall back to workspace root LICENSE"
+        );
+    }
+
+    #[test]
+    fn publish_skips_root_license_fallback_when_member_has_license_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a/license")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT License\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(root.join("packages/a/license/info.txt"), "info\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).expect(
+            "member with license/ directory must publish by skipping colliding root LICENSE",
+        );
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(paths.contains(&"license/info.txt"), "{paths:?}");
+        assert!(
+            !paths.contains(&"LICENSE"),
+            "colliding workspace root LICENSE fallback must be skipped: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn publish_skips_projected_member_license_when_dist_has_license_directory() {
+        // When a projected package has `packages/a/LICENSE` and `dist/license/info.txt`,
+        // fallback injection skips the colliding `LICENSE` cleanly and does NOT
+        // substitute the workspace root's `LICENSE`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a/dist/license")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/LICENSE"), "MEMBER MIT\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/dist/license/info.txt"), "info\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).expect(
+            "projected member with dist/license/ must publish cleanly by skipping colliding LICENSE",
+        );
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(paths.contains(&"license/info.txt"), "{paths:?}");
+        assert!(
+            !paths.contains(&"LICENSE"),
+            "colliding projected license must be skipped without substituting root LICENSE: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn publish_skips_root_license_fallback_when_member_has_multi_dot_license() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","main":"index.js","files":["index.js"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/LICENSE.MIT.txt"), "MEMBER MIT\n").unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(paths.contains(&"LICENSE.MIT.txt"), "{paths:?}");
+        assert!(
+            !paths.contains(&"LICENSE"),
+            "member with LICENSE.MIT.txt must not also receive workspace root LICENSE: {paths:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_projected_package_fails_closed_on_unreadable_license_and_keeps_member_license_past_npmignore()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if lpm_common::current_uid() == 0 {
+            return;
+        }
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/a/dist")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+
+        // Case 1: unreadable member LICENSE (0000) must fail closed naming the path,
+        // never silently substituting the workspace root LICENSE.
+        let member_license = root.join("packages/a/LICENSE");
+        std::fs::write(&member_license, "MEMBER SECRET\n").unwrap();
+        std::fs::set_permissions(&member_license, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePerms(member_license.clone());
+
+        let err = prepare_publish_project(&root.join("packages/a"), true)
+            .err()
+            .expect("unreadable member LICENSE must fail closed")
+            .to_string();
+        assert!(
+            err.contains("LICENSE"),
+            "error must name unreadable license file path: {err}"
+        );
+        drop(_restore);
+
+        // Case 2: member's `.npmignore` containing `*` + `!dist` must NOT
+        // suppress the member's own `LICENSE` and substitute the workspace root
+        // `LICENSE`, while non-license files like `license.key` are never shipped.
+        std::fs::write(&member_license, "MEMBER OWN LICENSE\n").unwrap();
+        std::fs::write(root.join("packages/a/.npmignore"), "*\n!dist\n").unwrap();
+        std::fs::write(root.join("packages/a/license.key"), "PRIVATE-KEY\n").unwrap();
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let paths: Vec<&str> = prepared
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(paths.contains(&"LICENSE"), "{paths:?}");
+        assert!(
+            !paths.contains(&"license.key"),
+            "non-document license.key must never be shipped: {paths:?}"
+        );
+        let mut shipped_license = None;
+        lpm_extractor::visit_tar_archive(
+            flate2::read::GzDecoder::new(prepared.tarball_data.as_slice()),
+            lpm_extractor::TarArchiveLimits::new(64),
+            |mut entry| {
+                if entry.path() == Path::new("package/LICENSE") {
+                    let mut buf = String::new();
+                    entry.read_to_string(&mut buf).map_err(LpmError::Io)?;
+                    shipped_license = Some(buf);
+                }
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            shipped_license.as_deref(),
+            Some("MEMBER OWN LICENSE\n"),
+            ".npmignore must not suppress member's own LICENSE or substitute workspace root LICENSE"
+        );
+
+        // Case 3: member's `.gitignore` ignores a draft license file in projected
+        // `source_dir` -> skipped, while non-ignored SPDX licenses (`LICENSE.Apache-2.0`)
+        // ARE shipped and never replaced by workspace root `LICENSE`.
+        std::fs::remove_file(&member_license).unwrap();
+        std::fs::write(
+            root.join("packages/a/.gitignore"),
+            "LICENSE.draft.txt\nlicense.private.txt\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("packages/a/LICENSE.draft.txt"), "DRAFT\n").unwrap();
+        std::fs::write(root.join("packages/a/license.private.txt"), "PRIVATE\n").unwrap();
+        std::fs::write(root.join("packages/a/LICENSE.Apache-2.0"), "APACHE 2.0\n").unwrap();
+        let prepared_spdx = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+        let spdx_paths: Vec<&str> = prepared_spdx
+            .tarball_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(spdx_paths.contains(&"LICENSE.Apache-2.0"), "{spdx_paths:?}");
+        assert!(
+            !spdx_paths.contains(&"LICENSE.draft.txt"),
+            "gitignored projected license must be skipped: {spdx_paths:?}"
+        );
+        assert!(
+            !spdx_paths.contains(&"license.private.txt"),
+            "gitignored license.private.txt must be skipped: {spdx_paths:?}"
+        );
+        assert!(
+            !spdx_paths.contains(&"LICENSE"),
+            "member with LICENSE.Apache-2.0 must not also receive workspace root LICENSE: {spdx_paths:?}"
+        );
+    }
+
+    #[test]
+    fn publish_preserves_spdx_and_copying_lesser_member_licenses_without_root_fallback() {
+        for member_license in ["LICENSE.Apache-2.0", "COPYING.LESSER"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("packages/a")).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join("LICENSE"), "ROOT LICENSE\n").unwrap();
+            std::fs::write(
+                root.join("packages/a/package.json"),
+                r#"{"name":"member-a","version":"1.0.0","main":"index.js","files":["index.js"]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("packages/a").join(member_license),
+                "MEMBER LICENSE\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("packages/a/index.js"), "module.exports = 1;\n").unwrap();
+
+            let prepared = prepare_publish_project(&root.join("packages/a"), true).unwrap();
+            let paths: Vec<&str> = prepared
+                .tarball_files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect();
+            assert!(
+                paths.contains(&member_license),
+                "member license {member_license} must be packed: {paths:?}"
+            );
+            assert!(
+                !paths.contains(&"LICENSE"),
+                "member with {member_license} must not also receive workspace root LICENSE: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_workspace_for_publish_uses_projected_source_dir_for_workspace_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/core")).unwrap();
+        std::fs::create_dir_all(root.join("packages/a/dist")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"core","version":"2.3.4"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","publishConfig":{"directory":"dist"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/package.json"),
+            r#"{"name":"member-a","version":"1.0.0","main":"index.js","dependencies":{"core":"workspace:*"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/a/dist/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+
+        let prepared = prepare_publish_project(&root.join("packages/a"), true).expect(
+            "projected package with workspace:* dep must discover workspace via source_dir",
+        );
+        let pkg: serde_json::Value =
+            serde_json::from_slice(prepared.package_json_bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(pkg["dependencies"]["core"], "2.3.4");
     }
 }

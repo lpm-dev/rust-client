@@ -219,6 +219,32 @@ fn ignored_by_git(directory: &Path, pathspecs: &[&str]) -> Option<Vec<String>> {
     )
 }
 
+/// Whether `.gitignore` rules for this project (local or ancestor up to the
+/// Git repository root) cover `.lpm/` so tools such as Prettier skip LPM's
+/// local state files. Returns `None` outside a Git repository or in a deploy
+/// output.
+pub(super) fn check_root_gitignore_covers_lpm(project_dir: &Path) -> Option<Check> {
+    if is_deploy_output(project_dir) {
+        return None;
+    }
+    lpm_cli_install::install::find_git_repo_root(project_dir)?;
+    match lpm_cli_install::install::inspect_project_gitignore_coverage(project_dir) {
+        lpm_cli_install::install::RootGitignoreCoverage::Covered => Some(Check::pass(
+            &doctor_catalog::ROOT_GITIGNORE_IGNORES_LPM,
+            ".gitignore ignores .lpm/",
+        )),
+        lpm_cli_install::install::RootGitignoreCoverage::Missing => Some(Check::warn(
+            &doctor_catalog::ROOT_GITIGNORE_MISSING_LPM,
+            ".gitignore does not ignore .lpm/ — formatters like Prettier may inspect LPM state files; add `.lpm/` to .gitignore",
+        )),
+        lpm_cli_install::install::RootGitignoreCoverage::Symlink => Some(Check::warn(
+            &doctor_catalog::ROOT_GITIGNORE_MISSING_LPM,
+            ".gitignore is a symlink, which Git ignores — replace it with a regular .gitignore containing `.lpm/`",
+        )),
+        lpm_cli_install::install::RootGitignoreCoverage::Unreadable => None,
+    }
+}
+
 /// Whether git tracks anything in the project's `.lpm`, under any spelling
 /// git takes for it. Files committed before `.lpm` ignored itself stay
 /// tracked, and a tracked trust snapshot or build state can hide the

@@ -490,10 +490,44 @@ fn env_print_and_export_omit_hidden_keys_and_fail_on_required_hidden_key() {
         "stderr: {}",
         String::from_utf8_lossy(&export_out.stderr)
     );
+    let export_json: serde_json::Value = serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(export_json["written"], true, "{export_json:#}");
     let exported_file = project.read_file(".env.exported");
     assert!(exported_file.contains("NEXT_PUBLIC_APP_NAME=acme-web"));
     assert!(exported_file.contains("# SERVER_SECRET=[hidden:SERVER_SECRET]"));
     assert!(!exported_file.contains("top_secret_server_val"));
+
+    // Exporting an empty protected environment must not create the file and must
+    // report `written: false` in JSON and honest text in human mode.
+    let empty_export_json_out = lpm_protected(&project)
+        .args([
+            "env",
+            "export",
+            ".env.empty-prot",
+            "--env",
+            "staging",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(empty_export_json_out.status.success());
+    let empty_export_json: serde_json::Value =
+        serde_json::from_slice(&empty_export_json_out.stdout).unwrap();
+    assert_eq!(empty_export_json["exported"], 0, "{empty_export_json:#}");
+    assert_eq!(empty_export_json["written"], false, "{empty_export_json:#}");
+    assert!(!project.path().join(".env.empty-prot").exists());
+
+    let empty_export_human = lpm_protected(&project)
+        .args(["env", "export", ".env.empty-prot", "--env", "staging"])
+        .output()
+        .unwrap();
+    assert!(empty_export_human.status.success());
+    let empty_stderr = String::from_utf8_lossy(&empty_export_human.stderr);
+    assert!(
+        empty_stderr.contains("was not written"),
+        "protected empty export must state file was not written: {empty_stderr}"
+    );
+    assert!(!project.path().join(".env.empty-prot").exists());
 
     // `env print --ci` and `env export --ci` follow where values live (protected Vault), never `CI=true`.
     let ci_print = lpm_protected(&project)
@@ -1545,7 +1579,13 @@ fn brokered_key_on_fallback_default_environment_and_leftover_dotenv_are_hidden_o
     // `staging` has no values and falls back to `default`; required converted
     // key in `default` must still trigger `env_hidden.required_key_hidden`.
     let fail_staging = lpm_protected(&project)
-        .args(["env", "print", "--env=staging", "--json"])
+        .args([
+            "env",
+            "print",
+            "--env=staging",
+            "--allow-missing-env",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(!fail_staging.status.success());
@@ -1574,7 +1614,7 @@ fn brokered_key_on_fallback_default_environment_and_leftover_dotenv_are_hidden_o
     project.write_file(".env", "BROKERED_DB_URL=leftover_plain_db_pw_4455\n");
 
     let print_staging = lpm_protected(&project)
-        .args(["env", "print", "--env=staging"])
+        .args(["env", "print", "--env=staging", "--allow-missing-env"])
         .output()
         .unwrap();
     assert!(

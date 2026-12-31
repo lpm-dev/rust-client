@@ -17,16 +17,24 @@ pub fn insert_or_merge_cached_package_info(
                 return existing;
             }
 
+            let merged_recovered = merge_recovered_manifests(
+                existing.recovered_exact_manifests.as_ref(),
+                incoming.recovered_exact_manifests.as_ref(),
+            );
             if incoming.workspace_versions.is_empty()
                 && !existing.workspace_versions.is_empty()
                 && !existing.preserve_workspace_versions
                 && existing.local_override_manifests.is_none()
                 && incoming.local_override_manifests.is_none()
             {
-                let stored = if existing.has_refused_exact_versions() {
+                let stored = if existing.has_refused_exact_versions() || merged_recovered.is_some()
+                {
                     let mut merged = (*incoming).clone();
                     merged.merge_refused_exact_versions_from(&existing);
-                    Arc::new(merged)
+                    Arc::new(preserve_recovered_exact_manifests(
+                        merged,
+                        merged_recovered.as_ref(),
+                    ))
                 } else {
                     Arc::clone(&incoming)
                 };
@@ -40,10 +48,14 @@ pub fn insert_or_merge_cached_package_info(
                 && existing.local_override_manifests.is_none()
                 && incoming.local_override_manifests.is_none()
             {
-                let stored = if existing.has_refused_exact_versions() {
+                let stored = if existing.has_refused_exact_versions() || merged_recovered.is_some()
+                {
                     let mut merged = (*incoming).clone();
                     merged.merge_refused_exact_versions_from(&existing);
-                    Arc::new(merged)
+                    Arc::new(preserve_recovered_exact_manifests(
+                        merged,
+                        merged_recovered.as_ref(),
+                    ))
                 } else {
                     Arc::clone(&incoming)
                 };
@@ -83,6 +95,10 @@ pub(crate) fn replace_preserving_local_overrides(
         dashmap::mapref::entry::Entry::Occupied(mut entry) => {
             let existing = entry.get();
             let needs_refused = existing.has_refused_exact_versions();
+            let merged_recovered = merge_recovered_manifests(
+                existing.recovered_exact_manifests.as_ref(),
+                incoming.recovered_exact_manifests.as_ref(),
+            );
             let preserved = match (
                 existing.local_override_manifests.as_ref(),
                 incoming.local_override_manifests.as_ref(),
@@ -93,7 +109,10 @@ pub(crate) fn replace_preserving_local_overrides(
                     if needs_refused {
                         cloned.merge_refused_exact_versions_from(existing);
                     }
-                    Arc::new(cloned)
+                    Arc::new(preserve_recovered_exact_manifests(
+                        cloned,
+                        merged_recovered.as_ref(),
+                    ))
                 }
                 (Some(ex), Some(inc)) if !Arc::ptr_eq(ex, inc) => {
                     let mut cloned = (*incoming).clone();
@@ -102,12 +121,20 @@ pub(crate) fn replace_preserving_local_overrides(
                     if needs_refused {
                         cloned.merge_refused_exact_versions_from(existing);
                     }
-                    Arc::new(cloned)
+                    Arc::new(preserve_recovered_exact_manifests(
+                        cloned,
+                        merged_recovered.as_ref(),
+                    ))
                 }
-                _ if needs_refused => {
+                _ if needs_refused || merged_recovered.is_some() => {
                     let mut cloned = (*incoming).clone();
-                    cloned.merge_refused_exact_versions_from(existing);
-                    Arc::new(cloned)
+                    if needs_refused {
+                        cloned.merge_refused_exact_versions_from(existing);
+                    }
+                    Arc::new(preserve_recovered_exact_manifests(
+                        cloned,
+                        merged_recovered.as_ref(),
+                    ))
                 }
                 _ => incoming,
             };
@@ -163,6 +190,8 @@ fn current_list_with_kept_overlays(
             merged.merge_overlays_from(kept, diff);
         }
     }
+    merged.has_any_version_release_time =
+        merged.has_any_version_release_time() || kept.has_any_version_release_time();
     merged.merge_refused_exact_versions_from(kept);
     merged
 }
@@ -181,6 +210,42 @@ fn merged_expired_within_release_age_window(
         && !current_and_complete(incoming)
 }
 
+fn merge_recovered_manifests(
+    existing: Option<&Arc<CachedPackageInfo>>,
+    incoming: Option<&Arc<CachedPackageInfo>>,
+) -> Option<Arc<CachedPackageInfo>> {
+    match (existing, incoming) {
+        (Some(ex), Some(inc)) if Arc::ptr_eq(ex, inc) => Some(Arc::clone(ex)),
+        (Some(ex), Some(inc)) => Some(Arc::new(merge_cached_package_info(ex, inc))),
+        (Some(ex), None) => Some(Arc::clone(ex)),
+        (None, Some(inc)) => Some(Arc::clone(inc)),
+        (None, None) => None,
+    }
+}
+
+fn preserve_recovered_exact_manifests(
+    mut target: CachedPackageInfo,
+    recovered: Option<&Arc<CachedPackageInfo>>,
+) -> CachedPackageInfo {
+    let Some(recovered) = recovered else {
+        return target;
+    };
+    let any_missing = recovered
+        .versions
+        .iter()
+        .any(|version| !target.contains_version(version));
+    if any_missing {
+        let was_complete = target.versions_complete;
+        let mut merged = merge_cached_package_info(&target, recovered);
+        merged.versions_complete = was_complete;
+        merged.recovered_exact_manifests = Some(Arc::clone(recovered));
+        merged
+    } else {
+        target.recovered_exact_manifests = Some(Arc::clone(recovered));
+        target
+    }
+}
+
 pub(crate) fn merge_cached_package_info(
     existing: &CachedPackageInfo,
     incoming: &CachedPackageInfo,
@@ -194,13 +259,17 @@ pub(crate) fn merge_cached_package_info(
         (None, Some(inc)) => Some(Arc::clone(inc)),
         (None, None) => None,
     };
+    let merged_recovered = merge_recovered_manifests(
+        existing.recovered_exact_manifests.as_ref(),
+        incoming.recovered_exact_manifests.as_ref(),
+    );
     if incoming.expired_within_release_age_window
         && !existing.expired_within_release_age_window
         && existing.versions_complete
     {
         let mut merged = current_list_with_kept_overlays(existing, incoming);
         merged.local_override_manifests = merged_local_overrides;
-        return merged;
+        return preserve_recovered_exact_manifests(merged, merged_recovered.as_ref());
     }
     if existing.expired_within_release_age_window
         && !incoming.expired_within_release_age_window
@@ -209,7 +278,7 @@ pub(crate) fn merge_cached_package_info(
     {
         let mut merged = current_list_with_kept_overlays(incoming, existing);
         merged.local_override_manifests = merged_local_overrides;
-        return merged;
+        return preserve_recovered_exact_manifests(merged, merged_recovered.as_ref());
     }
     let latest_version_hint = if incoming.latest_version.is_some() {
         incoming.latest_version_hint.clone()
@@ -290,6 +359,9 @@ pub(crate) fn merge_cached_package_info(
             merged.platform_hydrated_versions = platform_hydrated_versions;
             merged.release_metadata_complete =
                 release_metadata_complete || merged.has_complete_release_records();
+            merged.has_any_version_release_time = existing.has_any_version_release_time()
+                || incoming.has_any_version_release_time()
+                || merged.has_any_version_release_time();
             merged.release_times_predate_packument =
                 merged_release_times_predate_packument(existing, incoming);
             merged.latest_version_hint = latest_version_hint;
@@ -298,6 +370,7 @@ pub(crate) fn merge_cached_package_info(
                 merged_expired_within_release_age_window(existing, incoming);
             merged.merge_refused_exact_versions_from(incoming);
             merged.local_override_manifests = merged_local_overrides;
+            merged.recovered_exact_manifests = merged_recovered;
             return merged;
         }
     }
@@ -374,6 +447,9 @@ pub(crate) fn merge_cached_package_info(
         existing.preserve_workspace_versions || incoming.preserve_workspace_versions;
     merged.platform_hydrated_versions = platform_hydrated_versions;
     merged.release_metadata_complete |= release_metadata_complete;
+    merged.has_any_version_release_time = existing.has_any_version_release_time()
+        || incoming.has_any_version_release_time()
+        || merged.has_any_version_release_time();
     merged.release_times_predate_packument =
         merged_release_times_predate_packument(existing, incoming);
     merged.latest_version_hint = latest_version_hint;
@@ -383,6 +459,7 @@ pub(crate) fn merge_cached_package_info(
     merged.merge_refused_exact_versions_from(existing);
     merged.merge_refused_exact_versions_from(incoming);
     merged.local_override_manifests = merged_local_overrides;
+    merged.recovered_exact_manifests = merged_recovered;
     merged
 }
 
@@ -576,21 +653,32 @@ impl LpmDependencyProvider {
         } else {
             self.ensure_cached(package)?;
         }
-        let missing = self.cache.get(&key).is_some_and(|info| {
-            let local_override_only = info.local_override_manifests.is_some()
+        let is_local_override_only = |info: &CachedPackageInfo| {
+            info.local_override_manifests.is_some()
                 && ((info.versions.is_empty() && info.versions_complete)
                     || self
                         .overrides
                         .unconditional_local_override(&package.canonical_name())
-                        .is_some_and(|version| info.has_local_override_version(version)));
-            !local_override_only
+                        .is_some_and(|version| info.has_local_override_version(version)))
+        };
+        let missing = self.cache.get(&key).is_some_and(|info| {
+            !is_local_override_only(&info)
                 && info.workspace_versions.is_empty()
                 && !info
                     .versions
                     .iter()
                     .any(|version| info.range_satisfies(range, version))
         });
-        if missing && self.refreshed_metadata.lock().insert(key.clone()) {
+        let missing_locked = self.cache.get(&key).and_then(|info| {
+            if is_local_override_only(&info) {
+                return None;
+            }
+            crate::greedy::missing_enforced_locked_version(&key, &info, range, &self.policy)
+                .cloned()
+        });
+        if (missing || missing_locked.is_some())
+            && self.refreshed_metadata.lock().insert(key.clone())
+        {
             let metadata = self
                 .rt
                 .block_on(super::fetch::revalidate_metadata(
@@ -608,6 +696,62 @@ impl LpmDependencyProvider {
                 .lock()
                 .retain(|package, _| CanonicalKey::from(package) != key);
             self.ensure_policy_metadata(package, &key)?;
+        }
+        let still_missing_locked = self.cache.get(&key).and_then(|info| {
+            if is_local_override_only(&info) {
+                return None;
+            }
+            crate::greedy::missing_enforced_locked_version(&key, &info, range, &self.policy)
+                .cloned()
+        });
+        if let Some(locked_ver) = still_missing_locked {
+            if let CanonicalKey::Npm { name } = &key
+                && self
+                    .exact_locked_fallback_tried
+                    .lock()
+                    .insert((key.clone(), locked_ver.clone()))
+            {
+                match self
+                    .rt
+                    .block_on(self.client.get_npm_version_metadata_routed(
+                        name,
+                        &locked_ver.to_string(),
+                        self.route_table.route_for_package(name),
+                    )) {
+                    Ok(exact_meta) => {
+                        let mut exact_info = parse_owned_metadata_to_cache_info(exact_meta);
+                        exact_info.versions_complete = false;
+                        let recovered_snapshot = Arc::new(exact_info.clone());
+                        exact_info.recovered_exact_manifests = Some(recovered_snapshot);
+                        let _ = super::insert_or_merge_cached_package_info(
+                            &self.cache,
+                            key.clone(),
+                            Arc::new(exact_info),
+                        );
+                        self.available_versions_cache
+                            .lock()
+                            .retain(|package, _| CanonicalKey::from(package) != key);
+                        self.ensure_policy_metadata(package, &key)?;
+                    }
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => {
+                        return Err(classify_registry_error(&key.to_string(), error));
+                    }
+                }
+            }
+            if let Some(final_missing) = self.cache.get(&key).and_then(|info| {
+                if is_local_override_only(&info) {
+                    return None;
+                }
+                crate::greedy::missing_enforced_locked_version(&key, &info, range, &self.policy)
+                    .cloned()
+            }) {
+                return Err(ProviderError::Registry(format!(
+                    "locked version {final_missing} of {key} (matching {range}) is not available \
+                     from the registry; refusing to silently downgrade. Run `lpm upgrade` or \
+                     `lpm install {key} --force` to re-resolve without the lockfile pin."
+                )));
+            }
         }
         Ok(())
     }
@@ -1268,6 +1412,8 @@ mod preferred_provenance_tests {
         let metadata = lpm_registry::PackageMetadata {
             name: "norm-pkg".to_string(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::from([("latest".to_string(), "1.2.3".to_string())]),
             versions,

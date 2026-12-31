@@ -186,9 +186,37 @@ async fn release_age_layers_merge_for_install_without_cross_persistence() {
         std::fs::read(global_trust_path(&project)).unwrap(),
         global_trust_before
     );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        "lockfile-before-policy-commands\n",
+        "policy config/trust commands must not touch lpm.lock"
+    );
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
 
     let mock = MockRegistry::start().await;
     mount_recent_packages(&mock, &[PROJECT_EXCLUDED, USER_EXCLUDED, CLI_EXCLUDED]).await;
+    let refused_install = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--min-release-age-exclude",
+            CLI_EXCLUDED,
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("unapproved CLI release-age exclusion must be refused");
+    assert!(
+        !refused_install.status.success(),
+        "unapproved CLI release-age exclusion must fail without cooldown-bypass unlock"
+    );
+    assert_eq!(
+        json_output(&refused_install)["error_code"],
+        "security_approval_required"
+    );
+
+    write_signed_unlock_for(&project, project.path(), &["cooldown-bypass"]);
+
     let install = lpm_with_registry(&project, &mock.url())
         .args([
             "install",
@@ -253,6 +281,55 @@ async fn release_age_layers_merge_for_install_without_cross_persistence() {
     assert!(config.get("minimum-release-age-exclude").is_none());
     assert_no_atomic_temp_files(project.path());
     assert_no_atomic_temp_files(config_path(&project).parent().unwrap());
+}
+
+#[test]
+fn project_release_age_exclude_add_warns_in_json_when_active_cooldown_requires_approval() {
+    let project = TempProject::empty(r#"{"name":"exclude-warn","version":"1.0.0"}"#);
+    let set_age = lpm(&project)
+        .args(["config", "release-age", "--set", "1d", "--json"])
+        .output()
+        .expect("set user release-age floor");
+    assert_success(&set_age, "set user release-age floor");
+
+    let add = lpm(&project)
+        .args(["--json", "trust", "release-age-exclude", "add", "fresh-pkg"])
+        .output()
+        .expect("add project release-age exclusion");
+    assert_success(&add, "add project release-age exclusion");
+    assert!(
+        add.stderr.is_empty(),
+        "JSON mode must not write warnings to stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let payload = json_output(&add);
+    assert_eq!(
+        payload["warnings"][0]["code"],
+        "release_age_exclusion_requires_approval"
+    );
+}
+
+#[test]
+fn project_release_age_exclude_add_leaves_manifest_untouched_when_managed_policy_is_invalid() {
+    let project = TempProject::empty(r#"{"name":"exclude-invalid-managed","version":"1.0.0"}"#);
+    let manifest_before = project.read_file("package.json");
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "not valid toml === [[[\n").unwrap();
+
+    let add = lpm(&project)
+        .args(["--json", "trust", "release-age-exclude", "add", "fresh-pkg"])
+        .output()
+        .expect("run project release-age exclusion add under malformed managed policy");
+    assert!(
+        !add.status.success(),
+        "malformed managed policy must fail command"
+    );
+    assert_eq!(
+        project.read_file("package.json"),
+        manifest_before,
+        "package.json must not be mutated when policy validation fails"
+    );
 }
 
 #[test]

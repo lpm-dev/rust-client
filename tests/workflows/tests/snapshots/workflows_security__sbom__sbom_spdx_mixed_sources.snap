@@ -1,0 +1,140 @@
+---
+source: tests/workflows/tests/harnesses/../sbom.rs
+expression: spdx
+---
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "sbom-mixed-app",
+  "documentNamespace": "https://lpm.dev/sbom/sbom-mixed-app/f4a6e1b0-26ea-5864-85e9-53d33289ef53",
+  "creationInfo": {
+    "created": "[TIMESTAMP]",
+    "creators": [
+      "[TOOL]"
+    ]
+  },
+  "packages": [
+    {
+      "name": "sbom-mixed-app",
+      "SPDXID": "SPDXRef-RootPackage",
+      "versionInfo": "1.0.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/sbom-mixed-app@1.0.0"
+        }
+      ]
+    },
+    {
+      "name": "ext-tarball",
+      "SPDXID": "SPDXRef-Package-ext-tarball-2.0.0-a343a023a817",
+      "versionInfo": "2.0.0",
+      "downloadLocation": "https://downloads.example.test/releases/ext-tarball-2.0.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:generic/ext-tarball@2.0.0?download_url=https%3A%2F%2Fdownloads.example.test%2Freleases%2Fext-tarball-2.0.0.tgz"
+        }
+      ],
+      "licenseComments": "Package manifest declarations: MIT/Apache-2.0",
+      "attributionTexts": [
+        "lpm:source=tarball+https://downloads.example.test/releases/ext-tarball-2.0.0.tgz",
+        "lpm:integrity=sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      ]
+    },
+    {
+      "name": "gh-tool",
+      "SPDXID": "SPDXRef-Package-gh-tool-1.2.3-cefefd41d46e",
+      "versionInfo": "1.2.3",
+      "downloadLocation": "git+https://github.com/acme/gh-tool.git@0123456789abcdef0123456789abcdef01234567",
+      "filesAnalyzed": false,
+      "licenseConcluded": "(BSD-3-Clause OR GPL-2.0)",
+      "licenseDeclared": "(BSD-3-Clause OR GPL-2.0)",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/acme/gh-tool@0123456789abcdef0123456789abcdef01234567"
+        }
+      ],
+      "attributionTexts": [
+        "lpm:source=git+https://github.com/acme/gh-tool.git#0123456789abcdef0123456789abcdef01234567",
+        "lpm:integrity=sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      ]
+    },
+    {
+      "name": "local-helper",
+      "SPDXID": "SPDXRef-Package-local-helper-0.1.0-fccf90a049c6",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "attributionTexts": [
+        "lpm:source=directory+./packages/local-helper"
+      ]
+    },
+    {
+      "name": "reg-lgpl",
+      "SPDXID": "SPDXRef-Package-reg-lgpl-1.0.0-c6bc60739390",
+      "versionInfo": "1.0.0",
+      "downloadLocation": "https://registry.npmjs.org/reg-lgpl/-/reg-lgpl-1.0.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "LGPL-2.1+",
+      "licenseDeclared": "LGPL-2.1+",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/reg-lgpl@1.0.0"
+        }
+      ],
+      "attributionTexts": [
+        "lpm:source=registry+https://registry.npmjs.org",
+        "lpm:integrity=sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-RootPackage"
+    },
+    {
+      "spdxElementId": "SPDXRef-RootPackage",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-ext-tarball-2.0.0-a343a023a817"
+    },
+    {
+      "spdxElementId": "SPDXRef-RootPackage",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-gh-tool-1.2.3-cefefd41d46e"
+    },
+    {
+      "spdxElementId": "SPDXRef-RootPackage",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-local-helper-0.1.0-fccf90a049c6"
+    },
+    {
+      "spdxElementId": "SPDXRef-RootPackage",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-reg-lgpl-1.0.0-c6bc60739390"
+    }
+  ]
+}

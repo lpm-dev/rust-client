@@ -1,59 +1,109 @@
 use std::path::{Path, PathBuf};
 
-/// Detect a reasonable default install directory based on project framework.
-///
-///   - Next.js (app router): `components/` if it exists, else `src/components`
-///   - React Router (framework mode): `app/components` if `app/` exists, else `src/components`
-///   - TanStack Start: `src/components` if `src/` exists, else `app/components` if `app/` exists, else `src/components`
-///   - Next.js (pages router) / Vite / Remix / Astro: `src/components`
-///   - Unknown: `src/components` if it exists, else `components/` if it exists,
-///     else `src/components` if `src/` exists, else `components`
-pub(super) fn detect_default_install_dir(project_dir: &Path, framework: &str) -> PathBuf {
+/// Detect the project's source root prefix (`Some("src")`, `Some("app")`,
+/// `Some("resources/js")`, or `None` for project root) based on framework and
+/// existing directories.
+pub(super) fn detect_source_root_with_dir_check(
+    project_dir: &Path,
+    framework: &str,
+    dir_exists: &impl Fn(&Path) -> bool,
+) -> Option<&'static str> {
     match framework {
         "next-app" => {
-            // Next.js app router: components/ if it exists, else src/components
-            if project_dir.join("components").is_dir() {
-                project_dir.join("components")
+            if dir_exists(&project_dir.join("src/app")) {
+                Some("src")
+            } else if dir_exists(&project_dir.join("app")) {
+                if dir_exists(&project_dir.join("src/components"))
+                    && !dir_exists(&project_dir.join("components"))
+                {
+                    Some("src")
+                } else {
+                    None
+                }
+            } else if dir_exists(&project_dir.join("components")) {
+                None
+            } else if dir_exists(&project_dir.join("src")) {
+                Some("src")
             } else {
-                project_dir.join("src/components")
+                None
+            }
+        }
+        "next-pages" => {
+            if dir_exists(&project_dir.join("src/pages")) {
+                Some("src")
+            } else if dir_exists(&project_dir.join("pages")) {
+                if dir_exists(&project_dir.join("src/components"))
+                    && !dir_exists(&project_dir.join("components"))
+                {
+                    Some("src")
+                } else {
+                    None
+                }
+            } else if dir_exists(&project_dir.join("components")) {
+                None
+            } else {
+                Some("src")
             }
         }
         "react-router" => {
-            if project_dir.join("app").is_dir() {
-                project_dir.join("app/components")
+            if dir_exists(&project_dir.join("app")) {
+                Some("app")
             } else {
-                project_dir.join("src/components")
+                Some("src")
             }
         }
         "tanstack-start" => {
-            if project_dir.join("src").is_dir() {
-                project_dir.join("src/components")
-            } else if project_dir.join("app").is_dir() {
-                project_dir.join("app/components")
+            if dir_exists(&project_dir.join("src")) {
+                Some("src")
+            } else if dir_exists(&project_dir.join("app")) {
+                Some("app")
             } else {
-                project_dir.join("src/components")
+                Some("src")
             }
         }
-        "next-pages" | "vite" | "remix" | "astro" => project_dir.join("src/components"),
+        "laravel" => {
+            if dir_exists(&project_dir.join("resources/js")) {
+                Some("resources/js")
+            } else {
+                Some("src")
+            }
+        }
+        "vite" | "remix" | "astro" => Some("src"),
         _ => {
-            // Generic: check existing directories
-            if project_dir.join("src/components").is_dir() {
-                project_dir.join("src/components")
-            } else if project_dir.join("components").is_dir() {
-                project_dir.join("components")
-            } else if project_dir.join("src").is_dir() {
-                project_dir.join("src/components")
+            if dir_exists(&project_dir.join("src/components")) {
+                Some("src")
+            } else if dir_exists(&project_dir.join("components")) {
+                None
+            } else if dir_exists(&project_dir.join("src")) {
+                Some("src")
             } else {
-                project_dir.join("components")
+                None
             }
         }
+    }
+}
+
+/// Detect a reasonable default install directory based on project framework.
+///
+///   - Next.js (app router): `src/components` when `src/app/` exists, `components/` when `app/` is at the root
+///   - Next.js (pages router): `src/components` when `src/pages/` or `src/` exists, `components/` when `pages/` is at the root
+///   - React Router (framework mode): `app/components` if `app/` exists, else `src/components`
+///   - TanStack Start: `src/components` if `src/` exists, else `app/components` if `app/` exists, else `src/components`
+///   - Laravel: `resources/js/components` if `resources/js/` exists, else `src/components`
+///   - Vite / Remix / Astro: `src/components`
+///   - Unknown: `src/components` if it exists, else `components/` if it exists,
+///     else `src/components` if `src/` exists, else `components`
+pub(super) fn detect_default_install_dir(project_dir: &Path, framework: &str) -> PathBuf {
+    match detect_source_root_with_dir_check(project_dir, framework, &|p| p.is_dir()) {
+        Some(prefix) => project_dir.join(prefix).join("components"),
+        None => project_dir.join("components"),
     }
 }
 
 /// Detect the JS framework from `package.json` dependencies.
 ///
 /// Returns: `"next-app"`, `"next-pages"`, `"remix"`, `"tanstack-start"`,
-/// `"react-router"`, `"astro"`, `"vite"`, or `"unknown"`.
+/// `"react-router"`, `"astro"`, `"laravel"`, `"vite"`, or `"unknown"`.
 pub(super) fn detect_framework(project_dir: &Path) -> String {
     let pkg_json_path = project_dir.join("package.json");
     let doc = match lpm_common::read_text_file_capped(
@@ -76,8 +126,8 @@ pub(super) fn detect_framework(project_dir: &Path) -> String {
     };
 
     if has_dep("next") {
-        // Distinguish app router from pages router
-        if project_dir.join("app").is_dir() {
+        // Distinguish app router from pages router across both root and `src/`.
+        if project_dir.join("app").is_dir() || project_dir.join("src/app").is_dir() {
             return "next-app".to_string();
         }
         return "next-pages".to_string();
@@ -100,6 +150,12 @@ pub(super) fn detect_framework(project_dir: &Path) -> String {
 
     if has_dep("astro") {
         return "astro".to_string();
+    }
+
+    if has_dep("laravel-vite-plugin")
+        || (project_dir.join("artisan").is_file() && project_dir.join("composer.json").is_file())
+    {
+        return "laravel".to_string();
     }
 
     if has_dep("vite") {

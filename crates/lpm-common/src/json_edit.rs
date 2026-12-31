@@ -456,6 +456,279 @@ impl JsonDocument {
         self.raw = candidate;
         Ok(true)
     }
+
+    /// Set an arbitrary JSON value at `path` (e.g. `["lpm"]` or `["lpm", "overrides"]`),
+    /// creating missing intermediate objects as needed while preserving every untouched
+    /// line, indentation style, line ending, UTF-8 BOM, and one-line object verbatim.
+    pub fn set_value_at_path(
+        &mut self,
+        path: &[&str],
+        value: &serde_json::Value,
+    ) -> Result<bool, JsonEditError> {
+        if path.is_empty() {
+            return Err(JsonEditError::new("JSON edit path must not be empty"));
+        }
+
+        let bom_len = self.raw.len() - strip_utf8_bom_str(&self.raw).len();
+        let root = parse_root_object(&self.raw, bom_len)?;
+        let eol = detect_eol(&self.raw);
+        let indent_unit = detect_indent_unit(&self.raw, &root);
+        let root_is_compact = is_single_line_non_empty(&self.raw, &root);
+        let root_colon_sep = detect_colon_sep(&self.raw, &root);
+
+        let mut key_indexes: HashMap<usize, HashMap<&str, usize>> = HashMap::new();
+        let mut current = &root;
+        let mut enclosing: Option<&JsonObject> = None;
+        let mut inherited_colon = root_colon_sep;
+        let mut depth = 0usize;
+
+        while depth + 1 < path.len() {
+            let segment = path[depth];
+            let entry_idx = lookup_unique_key(&mut key_indexes, current, segment)?;
+            if let Some(idx) = entry_idx {
+                let entry = &current.entries[idx];
+                match &entry.value {
+                    JsonNode::Object(child) => {
+                        if !current.entries.is_empty() {
+                            inherited_colon = detect_colon_sep(&self.raw, current);
+                        }
+                        enclosing = Some(current);
+                        current = child;
+                        depth += 1;
+                    }
+                    _ => {
+                        return Err(JsonEditError::new(format!(
+                            "cannot traverse non-object JSON key `{segment}`"
+                        )));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        let leaf_key = path[depth];
+        let leaf_idx = lookup_unique_key(&mut key_indexes, current, leaf_key)?;
+        let colon_sep = if current.entries.is_empty() {
+            inherited_colon
+        } else {
+            detect_colon_sep(&self.raw, current)
+        };
+        let compact = is_single_line_non_empty(&self.raw, current)
+            || (current.entries.is_empty()
+                && (root_is_compact
+                    || enclosing
+                        .is_some_and(|parent| is_single_line_non_empty(&self.raw, parent))));
+        let comma_sep = if current.entries.is_empty() {
+            detect_compact_comma_sep(&self.raw, &root, colon_sep)
+        } else {
+            detect_compact_comma_sep(&self.raw, current, colon_sep)
+        };
+
+        let (start, end, replacement) = if depth + 1 == path.len()
+            && let Some(idx) = leaf_idx
+        {
+            let entry = &current.entries[idx];
+            if let Ok(existing) = serde_json::from_str::<serde_json::Value>(
+                &self.raw[entry.value_span.0..entry.value_span.1],
+            ) && &existing == value
+            {
+                return Ok(false);
+            }
+            let entry_indent = line_indent_at(&self.raw, entry.key_span.0);
+            let formatted = format_json_value(
+                value,
+                &entry_indent,
+                indent_unit,
+                colon_sep,
+                eol,
+                compact,
+                comma_sep,
+            )?;
+            (entry.value_span.0, entry.value_span.1, formatted)
+        } else {
+            let mut wrapped = value.clone();
+            for &segment in path[depth + 1..].iter().rev() {
+                let mut map = serde_json::Map::new();
+                map.insert(segment.to_string(), wrapped);
+                wrapped = serde_json::Value::Object(map);
+            }
+            let encoded_key = encode_json_string(leaf_key)?;
+            if current.entries.is_empty() {
+                if compact {
+                    let formatted_val = format_json_value(
+                        &wrapped,
+                        "",
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        true,
+                        comma_sep,
+                    )?;
+                    (
+                        current.open_brace,
+                        current.close_brace + 1,
+                        format!("{{{encoded_key}{colon_sep}{formatted_val}}}"),
+                    )
+                } else {
+                    let parent_indent = if depth == 0 {
+                        String::new()
+                    } else {
+                        line_indent_at(&self.raw, current.open_brace)
+                    };
+                    let entry_indent = format!("{parent_indent}{indent_unit}");
+                    let formatted_val = format_json_value(
+                        &wrapped,
+                        &entry_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        false,
+                        comma_sep,
+                    )?;
+                    (
+                        current.open_brace,
+                        current.close_brace + 1,
+                        format!(
+                            "{{{eol}{entry_indent}{encoded_key}{colon_sep}{formatted_val}{eol}{parent_indent}}}"
+                        ),
+                    )
+                }
+            } else if compact {
+                let last = current.entries.last().expect("checked non-empty");
+                let formatted_val =
+                    format_json_value(&wrapped, "", indent_unit, colon_sep, eol, true, comma_sep)?;
+                (
+                    last.value_span.1,
+                    last.value_span.1,
+                    format!("{comma_sep}{encoded_key}{colon_sep}{formatted_val}"),
+                )
+            } else {
+                let last = current.entries.last().expect("checked non-empty");
+                let entry_indent = line_indent_at(&self.raw, last.key_span.0);
+                let formatted_val = format_json_value(
+                    &wrapped,
+                    &entry_indent,
+                    indent_unit,
+                    colon_sep,
+                    eol,
+                    false,
+                    comma_sep,
+                )?;
+                (
+                    last.value_span.1,
+                    last.value_span.1,
+                    format!(",{eol}{entry_indent}{encoded_key}{colon_sep}{formatted_val}"),
+                )
+            }
+        };
+
+        let mut candidate = String::with_capacity(self.raw.len() + replacement.len());
+        candidate.push_str(&self.raw[..start]);
+        candidate.push_str(&replacement);
+        candidate.push_str(&self.raw[end..]);
+        validate_json_document(&candidate)?;
+        self.raw = candidate;
+        Ok(true)
+    }
+}
+
+fn format_json_value(
+    value: &serde_json::Value,
+    base_indent: &str,
+    indent_unit: &str,
+    colon_sep: &str,
+    eol: &str,
+    compact: bool,
+    comma_sep: &str,
+) -> Result<String, JsonEditError> {
+    match value {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => serde_json::to_string(value)
+            .map_err(|error| JsonEditError::new(format!("failed to encode JSON value: {error}"))),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return Ok("[]".to_string());
+            }
+            if compact {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(format_json_value(
+                        item,
+                        base_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        true,
+                        comma_sep,
+                    )?);
+                }
+                Ok(format!("[{}]", parts.join(comma_sep)))
+            } else {
+                let item_indent = format!("{base_indent}{indent_unit}");
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(format_json_value(
+                        item,
+                        &item_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        false,
+                        comma_sep,
+                    )?);
+                }
+                Ok(format!(
+                    "[{eol}{item_indent}{}{eol}{base_indent}]",
+                    parts.join(&format!(",{eol}{item_indent}"))
+                ))
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return Ok("{}".to_string());
+            }
+            if compact {
+                let mut parts = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let encoded_key = encode_json_string(k)?;
+                    let formatted_val = format_json_value(
+                        v,
+                        base_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        true,
+                        comma_sep,
+                    )?;
+                    parts.push(format!("{encoded_key}{colon_sep}{formatted_val}"));
+                }
+                Ok(format!("{{{}}}", parts.join(comma_sep)))
+            } else {
+                let child_indent = format!("{base_indent}{indent_unit}");
+                let mut parts = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let encoded_key = encode_json_string(k)?;
+                    let formatted_val = format_json_value(
+                        v,
+                        &child_indent,
+                        indent_unit,
+                        colon_sep,
+                        eol,
+                        false,
+                        comma_sep,
+                    )?;
+                    parts.push(format!("{encoded_key}{colon_sep}{formatted_val}"));
+                }
+                Ok(format!(
+                    "{{{eol}{child_indent}{}{eol}{base_indent}}}",
+                    parts.join(&format!(",{eol}{child_indent}"))
+                ))
+            }
+        }
+    }
 }
 
 struct ObjectInsertion<'a> {
@@ -1161,5 +1434,52 @@ mod tests {
         let compact = "{\"name\":\"demo\",\"version\":\"1.0.0\"}";
         let out_compact = format_json_like_original(compact, &value).unwrap();
         assert_eq!(out_compact, "{\"name\":\"demo\",\"version\":\"1.0.1\"}");
+    }
+
+    #[test]
+    fn set_value_at_path_preserves_tabs_crlf_bom_and_one_line_objects_verbatim() {
+        let input = "\u{FEFF}{\r\n\t\"name\": \"demo\",\r\n\t\"scripts\": { \"build\": \"tsc\", \"test\": \"vitest\" },\r\n\t\"pnpm\": {\r\n\t\t\"overrides\": { \"foo\": \"1.0.0\" }\r\n\t}\r\n}\r\n";
+        let mut doc = JsonDocument::parse(input).unwrap();
+        let lpm_block = serde_json::json!({
+            "overrides": { "foo": "1.0.0" },
+            "audit": { "ignore": ["GHSA-1234"] }
+        });
+        assert!(doc.set_value_at_path(&["lpm"], &lpm_block).unwrap());
+        let out = doc.as_str();
+        assert!(out.starts_with('\u{FEFF}'), "must preserve UTF-8 BOM");
+        assert!(
+            out.contains("\t\"scripts\": { \"build\": \"tsc\", \"test\": \"vitest\" },\r\n"),
+            "must preserve untouched one-line objects verbatim:\n{out}"
+        );
+        assert!(
+            out.contains("\t\"pnpm\": {\r\n\t\t\"overrides\": { \"foo\": \"1.0.0\" }\r\n\t},\r\n"),
+            "must preserve untouched pnpm block verbatim:\n{out}"
+        );
+        assert!(
+            out.contains("\t\"lpm\": {\r\n\t\t\"overrides\": {\r\n\t\t\t\"foo\": \"1.0.0\"\r\n\t\t},\r\n\t\t\"audit\": {\r\n\t\t\t\"ignore\": [\r\n\t\t\t\t\"GHSA-1234\"\r\n\t\t\t]\r\n\t\t}\r\n\t}\r\n"),
+            "inserted lpm block must use tab indentation and CRLF:\n{out}"
+        );
+        assert!(!out.contains("\n\n"));
+        let stripped = strip_utf8_bom_str(out);
+        assert!(!stripped.replace("\r\n", "").contains('\n'), "no bare LF");
+        assert!(out.ends_with("\r\n"));
+        let parsed: serde_json::Value = serde_json::from_str(stripped).unwrap();
+        assert_eq!(parsed["lpm"], lpm_block);
+    }
+
+    #[test]
+    fn set_value_at_path_updates_existing_object_and_is_noop_when_unchanged() {
+        let input = "{\n    \"name\": \"demo\",\n    \"lpm\": {\n        \"linker\": \"isolated\"\n    }\n}\n";
+        let mut doc = JsonDocument::parse(input).unwrap();
+        let unchanged = serde_json::json!({ "linker": "isolated" });
+        assert!(!doc.set_value_at_path(&["lpm"], &unchanged).unwrap());
+        assert_eq!(doc.as_str(), input);
+
+        let updated = serde_json::json!({ "linker": "hoisted" });
+        assert!(doc.set_value_at_path(&["lpm"], &updated).unwrap());
+        assert_eq!(
+            doc.as_str(),
+            "{\n    \"name\": \"demo\",\n    \"lpm\": {\n        \"linker\": \"hoisted\"\n    }\n}\n"
+        );
     }
 }

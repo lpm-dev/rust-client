@@ -14,6 +14,7 @@ pub(super) fn emit_project_env_for_ci(
     project_dir: &Path,
     env_mode: Option<&str>,
     destination: CiEnvDestination<'_>,
+    allow_missing_env: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
     let format = match destination {
@@ -21,15 +22,24 @@ pub(super) fn emit_project_env_for_ci(
         CiEnvDestination::DotenvFile(_) => lpm_env::PrintFormat::Dotenv,
     };
     let (resolved_env, config) = super::local::resolve_env_from_flag(env_mode, project_dir)?;
-    let composed = lpm_runner::dotenv::load_project_env_with_config_and_context(
+    let composed = lpm_runner::dotenv::load_project_env_with_config_context_and_missing_policy(
         project_dir,
         env_mode,
         config.as_ref(),
         lpm_env::EnvStage::Ci,
         None,
         lpm_runner::dotenv::OverridePolicy::Exclude,
+        Some(allow_missing_env),
     )?;
-    let env_label = resolved_env.as_deref().unwrap_or("default");
+    let env_label = if env_mode.is_none() {
+        composed
+            .values_environment()
+            .or(resolved_env.as_deref())
+            .unwrap_or("default")
+            .to_owned()
+    } else {
+        resolved_env.as_deref().unwrap_or("default").to_owned()
+    };
     let schema = config
         .as_ref()
         .and_then(|config| config.env_schema.as_ref());
@@ -43,7 +53,7 @@ pub(super) fn emit_project_env_for_ci(
         })
         .unwrap_or_default();
     let (output, emitted_count, omitted_hidden_count) = if composed.protection().is_protected() {
-        let brokered_env = composed.values_environment().unwrap_or(env_label);
+        let brokered_env = composed.values_environment().unwrap_or(&env_label);
         let out = super::protection::format_protected_env_output(
             composed.vars(),
             composed.protection(),
@@ -52,7 +62,7 @@ pub(super) fn emit_project_env_for_ci(
             |key, value| composed.is_value_hidden(key, value),
             schema,
             lpm_env::EvalContext {
-                environment: env_label,
+                environment: &env_label,
                 stage: lpm_env::EnvStage::Ci,
                 service: None,
             },
@@ -66,7 +76,7 @@ pub(super) fn emit_project_env_for_ci(
         let env_vars = composed.into_vars();
         let count = env_vars.len();
         (
-            lpm_env::format_env(&env_vars, format, &secret_keys),
+            lpm_env::try_format_env(&env_vars, format, &secret_keys).map_err(LpmError::Env)?,
             count,
             0,
         )

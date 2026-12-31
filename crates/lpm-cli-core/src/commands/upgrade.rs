@@ -1,8 +1,8 @@
 use crate::install_ui;
 use crate::manifest_dependency::ManifestDependencySpec;
 use crate::npm_public_source::{
-    LockfileRootIndex, NpmMetadataSource, lockfile_npm_metadata_source,
-    read_optional_project_lockfile,
+    LockfileNpmMetadataDisposition, LockfileRootIndex, NpmMetadataSource, SkippedPrivatePackages,
+    classify_lockfile_npm_metadata_source, read_optional_project_lockfile,
 };
 use crate::prompt::prompt_err;
 #[cfg(test)]
@@ -76,6 +76,7 @@ fn validate_major_for_mode(major: bool, mode: ResolvedMode) -> Result<(), LpmErr
 			 alongside the safe within-major option — toggle them on individually. \
 			 Pass `-y --major` for batch behavior, or just `lpm upgrade` \
 			 and select the MAJOR rows you want.",
+            agent_command: None,
         });
     }
     Ok(())
@@ -159,6 +160,8 @@ struct EnrichedCandidate {
     semver_class: SemverClass,
     has_install_scripts: bool,
     peer_impact: PeerImpact,
+    target_peer_dependencies: HashMap<String, String>,
+    target_peer_dependencies_meta: HashMap<String, lpm_registry::types::PeerDependencyMeta>,
     patch_invalidation: Option<PatchInvalidation>,
     lookup_name: String,
     route: MetadataRoute,
@@ -183,9 +186,12 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started_at = Instant::now();
-    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let is_tty = stdin_is_tty && stderr_is_tty;
     let mode = resolve_mode(interactive, yes, json_output, is_tty)?;
     validate_major_for_mode(major, mode)?;
+    preflight_interactive_tty(mode, stdin_is_tty, stderr_is_tty)?;
     let pkg_json_path = project_dir.join("package.json");
     let original_content = match lpm_common::read_text_file_capped(
         &pkg_json_path,
@@ -206,129 +212,16 @@ pub async fn run(
             .map_err(|e| LpmError::PackageJson(format!("failed to parse package.json: {e}")))?;
     let package_json = lpm_workspace::package_json_from_value(&doc)
         .map_err(|error| LpmError::PackageJson(format!("failed to parse package.json: {error}")))?;
-    let patched_deps = package_json
-        .lpm
-        .as_ref()
-        .map(|config| config.patched_dependencies.clone())
-        .unwrap_or_default();
-    let empty_overrides = HashMap::new();
-    let discovered_workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
-        .ok()
-        .flatten();
-    let is_root_manifest = discovered_workspace
-        .as_ref()
-        .is_none_or(|ws| ws.root == project_dir);
-    let workspace_root_pkg = discovered_workspace.as_ref().map(|ws| &ws.root_package);
-    let root_manifest = if is_root_manifest {
-        &package_json
-    } else {
-        workspace_root_pkg.unwrap_or(&package_json)
-    };
-    let override_catalogs = workspace_root_pkg.map_or(&package_json.catalogs, |ws| &ws.catalogs);
-    let merge_override_source = |pkg_map: &HashMap<String, String>,
-                                 root_map: Option<&HashMap<String, String>>|
-     -> HashMap<String, String> {
-        let mut merged = root_map.cloned().unwrap_or_default();
-        merged.extend(pkg_map.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
-    };
-    let raw_lpm_overrides = merge_override_source(
-        package_json
-            .lpm
-            .as_ref()
-            .map_or(&empty_overrides, |config| &config.overrides),
-        workspace_root_pkg
-            .and_then(|root| root.lpm.as_ref())
-            .map(|lpm| &lpm.overrides),
-    );
-    let raw_npm_overrides = merge_override_source(
-        &package_json.overrides,
-        workspace_root_pkg.map(|root| &root.overrides),
-    );
-    let raw_resolutions = merge_override_source(
-        &package_json.resolutions,
-        workspace_root_pkg.map(|root| &root.resolutions),
-    );
-    let pkg_pnpm_overrides = package_json.pnpm_overrides_map();
-    let root_pnpm_overrides =
-        workspace_root_pkg.map(lpm_workspace::PackageJson::pnpm_overrides_map);
-    let raw_pnpm_overrides = merge_override_source(pkg_pnpm_overrides, root_pnpm_overrides);
-    let mut root_ref_overrides: HashMap<(lpm_resolver::OverrideSource, String), String> =
-        HashMap::new();
-    if is_root_manifest {
-        for (source, map) in [
-            (
-                lpm_resolver::OverrideSource::LpmOverrides,
-                &raw_lpm_overrides,
-            ),
-            (lpm_resolver::OverrideSource::Overrides, &raw_npm_overrides),
-            (lpm_resolver::OverrideSource::Resolutions, &raw_resolutions),
-            (
-                lpm_resolver::OverrideSource::PnpmOverrides,
-                &raw_pnpm_overrides,
-            ),
-        ] {
-            for (raw_key, raw_target) in map {
-                if let Some(ref_name) = raw_target.trim().strip_prefix('$')
-                    && !ref_name.is_empty()
-                    && !ref_name.starts_with('$')
-                {
-                    root_ref_overrides.insert((source, raw_key.clone()), ref_name.to_string());
-                }
-            }
-        }
-    }
-    let expanded_lpm_overrides = crate::commands::install::expand_override_map_references(
-        &raw_lpm_overrides,
-        root_manifest,
-        override_catalogs,
-        discovered_workspace.as_deref(),
+    let crate::upgrade_constraints::UpgradeConstraints {
+        discovered_workspace,
+        patched_dependencies: patched_deps,
+        overrides,
+        root_ref_overrides,
+    } = crate::upgrade_constraints::UpgradeConstraints::load(
+        project_dir,
+        &package_json,
+        json_output,
     )?;
-    let expanded_overrides = crate::commands::install::expand_override_map_references(
-        &raw_npm_overrides,
-        root_manifest,
-        override_catalogs,
-        discovered_workspace.as_deref(),
-    )?;
-    let expanded_resolutions = crate::commands::install::expand_resolution_map_references(
-        &raw_resolutions,
-        root_manifest,
-        override_catalogs,
-        discovered_workspace.as_deref(),
-    )?;
-    let expanded_pnpm_overrides = crate::commands::install::expand_override_map_references(
-        &raw_pnpm_overrides,
-        root_manifest,
-        override_catalogs,
-        discovered_workspace.as_deref(),
-    )?;
-    let filtered_resolutions =
-        crate::commands::install::filter_unsupported_yarn_resolutions_for_context(
-            expanded_resolutions.as_ref(),
-            !json_output,
-            discovered_workspace.is_some(),
-        );
-    let effective_resolutions = filtered_resolutions
-        .as_ref()
-        .unwrap_or(expanded_resolutions.as_ref());
-    let filtered_pnpm_overrides =
-        crate::commands::install::filter_unsupported_pnpm_overrides_for_context(
-            expanded_pnpm_overrides.as_ref(),
-            !json_output,
-            discovered_workspace.is_some(),
-        );
-    let effective_pnpm_overrides = filtered_pnpm_overrides
-        .as_ref()
-        .unwrap_or(expanded_pnpm_overrides.as_ref());
-    let overrides = lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
-        expanded_lpm_overrides.as_ref(),
-        expanded_overrides.as_ref(),
-        effective_resolutions,
-        effective_pnpm_overrides,
-    )
-    .map_err(|error| {
-        LpmError::PackageJson(format!("failed to parse package overrides: {error}"))
-    })?;
 
     let effective_before =
         crate::before_config::resolve_effective_before_cutoff_nanos(before_cutoff_nanos)?;
@@ -345,7 +238,7 @@ pub async fn run(
     let lockfile = read_optional_project_lockfile(project_dir)?;
     let roots = LockfileRootIndex::new(lockfile.as_ref());
 
-    let mut skipped_private: Vec<String> = Vec::new();
+    let mut skipped_private = SkippedPrivatePackages::default();
     let mut skipped_non_registry: Vec<String> = Vec::new();
     let all_deps = filter_requested_deps(extract_deps_from_value(&doc), requested_packages)?;
     let mut upgradeable_deps = Vec::with_capacity(all_deps.len());
@@ -397,25 +290,27 @@ pub async fn run(
             continue;
         }
 
-        if let Some(source) = lockfile_npm_metadata_source(&roots, &name, &lookup_name, client) {
-            upgradeable_deps.push(UpgradeDependency {
-                name,
-                lookup_name,
-                range,
-                manifest_value,
-                dependency_kind,
-                route: match source {
-                    NpmMetadataSource::PublicNpm => MetadataRoute::PublicNpm,
-                    NpmMetadataSource::ConfiguredRegistry => MetadataRoute::ConfiguredRegistry,
-                },
-                manifest_spec,
-            });
-            continue;
+        match classify_lockfile_npm_metadata_source(&roots, &name, &lookup_name, client) {
+            LockfileNpmMetadataDisposition::Metadata(source) => {
+                upgradeable_deps.push(UpgradeDependency {
+                    name,
+                    lookup_name,
+                    range,
+                    manifest_value,
+                    dependency_kind,
+                    route: match source {
+                        NpmMetadataSource::PublicNpm => MetadataRoute::PublicNpm,
+                        NpmMetadataSource::ConfiguredRegistry => MetadataRoute::ConfiguredRegistry,
+                    },
+                    manifest_spec,
+                });
+                continue;
+            }
+            LockfileNpmMetadataDisposition::Skipped(kind) => {
+                skipped_private.record(name, kind);
+            }
         }
-
-        skipped_private.push(name);
     }
-    skipped_private.sort();
     skipped_non_registry.sort();
 
     if !requested_packages.is_empty() && !skipped_non_registry.is_empty() {
@@ -425,10 +320,9 @@ pub async fn run(
         )));
     }
     if !requested_packages.is_empty() && !skipped_private.is_empty() {
-        return Err(LpmError::Lockfile(format!(
-            "cannot upgrade requested package(s) without a recorded public npm or LPM-registry source: {}. Run `lpm install` to record sources in lpm.lock, then re-run.",
-            skipped_private.join(", ")
-        )));
+        return Err(LpmError::Lockfile(
+            skipped_private.requested_upgrade_error(),
+        ));
     }
 
     if !json_output {
@@ -621,6 +515,16 @@ pub async fn run(
     candidates.sort_by(|a, b| {
         a.name.cmp(&b.name).then(a.to.cmp(&b.to)) // within-major first since it's lower
     });
+    let workspace_root = discovered_workspace.as_deref().map(|ws| ws.root.as_path());
+    if mode == ResolvedMode::Interactive {
+        recompute_peer_impacts_independently(
+            project_dir,
+            workspace_root,
+            lockfile.as_ref(),
+            &roots,
+            &mut candidates,
+        );
+    }
 
     let checked_count = upgradeable_deps_count;
     if candidates.is_empty() {
@@ -671,6 +575,13 @@ pub async fn run(
     // Deduplicate: if both within-major and absolute-latest rows were
     // selected for the same package, take the highest target version.
     let mut deduped = deduplicate_by_highest_target(selected);
+    recompute_peer_impacts_for_planned_set_with_workspace(
+        project_dir,
+        workspace_root,
+        lockfile.as_ref(),
+        &roots,
+        &mut deduped,
+    );
 
     // ── Display + dry-run gate ──────────────────────────────────────
 
@@ -1258,6 +1169,8 @@ fn plan_upgrade_dependency(
             semver_class: upgrade_engine::classify_semver_change(&from, &target_version),
             has_install_scripts: upgrade_engine::target_has_install_scripts(target),
             peer_impact,
+            target_peer_dependencies: target.peer_dependencies.clone(),
+            target_peer_dependencies_meta: target.peer_dependencies_meta.clone(),
             patch_invalidation,
             lookup_name: dependency.lookup_name.clone(),
             route: dependency.route,
@@ -1360,7 +1273,7 @@ fn emit_upgrade_json(
     candidates: &[EnrichedCandidate],
     dry_run: bool,
     fetch_errors: usize,
-    skipped_private: &[String],
+    skipped_private: &SkippedPrivatePackages,
     skipped_non_registry: &[String],
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
     dependency_skills: Option<&crate::dependency_skills::ReconcileReport>,
@@ -1398,19 +1311,18 @@ fn emit_upgrade_json(
     Ok(())
 }
 
-fn attach_skipped_private(json: &mut serde_json::Value, skipped_private: &[String]) {
+fn attach_skipped_private(json: &mut serde_json::Value, skipped_private: &SkippedPrivatePackages) {
     if skipped_private.is_empty() {
         return;
     }
 
+    let names = skipped_private.all_names();
     json.as_object_mut()
         .unwrap()
-        .insert("skipped_private".into(), serde_json::json!(skipped_private));
+        .insert("skipped_private".into(), serde_json::json!(names));
     json.as_object_mut().unwrap().insert(
         "skipped_private_reason".into(),
-        serde_json::json!(
-            "Packages without a recorded public npm or LPM-registry source were skipped to avoid leaking private names to registry.npmjs.org. Run `lpm install` to resolve sources, then re-run."
-        ),
+        serde_json::json!(skipped_private.reason()),
     );
 }
 
@@ -1431,8 +1343,8 @@ fn up_to_date_message(checked: usize, skipped: usize, requested: bool) -> Option
     }
 }
 
-fn warn_skipped_private(skipped_private: &[String]) {
-    crate::npm_public_source::warn_skipped_private(skipped_private);
+fn warn_skipped_private(skipped_private: &SkippedPrivatePackages) {
+    skipped_private.warn();
 }
 
 fn warn_skipped_non_registry(skipped_non_registry: &[String]) {
@@ -1449,9 +1361,37 @@ fn warn_skipped_non_registry(skipped_non_registry: &[String]) {
 
 // ── Interactive multiselect ─────────────────────────────────────────
 
+fn preflight_interactive_tty(
+    mode: ResolvedMode,
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+) -> Result<(), LpmError> {
+    if mode == ResolvedMode::Interactive {
+        ensure_interactive_tty(stdin_is_tty, stderr_is_tty)?;
+    }
+    Ok(())
+}
+
+fn ensure_interactive_tty(stdin_is_tty: bool, stderr_is_tty: bool) -> Result<(), LpmError> {
+    if stdin_is_tty && stderr_is_tty {
+        Ok(())
+    } else {
+        Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`lpm upgrade -i` requires an interactive terminal (stdin and stderr must be TTYs); pass `-y` for non-interactive upgrades."
+                .into(),
+        })
+    }
+}
+
 fn select_candidates_interactively(
     candidates: Vec<EnrichedCandidate>,
 ) -> Result<Vec<EnrichedCandidate>, LpmError> {
+    ensure_interactive_tty(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )?;
+
     let pkg_count = {
         let mut names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
         names.dedup();
@@ -1467,7 +1407,8 @@ fn select_candidates_interactively(
     }
 
     let mut ms =
-        cliclack::multiselect("Select packages to upgrade  (space=toggle  a=all  enter=confirm)");
+        cliclack::multiselect("Select packages to upgrade  (space=toggle  a=all  enter=confirm)")
+            .max_rows(crate::prompt::menu_max_rows());
 
     let initial_indices: Vec<usize> = candidates
         .iter()
@@ -1491,7 +1432,8 @@ fn select_candidates_interactively(
     }
     ms = ms.initial_values(initial_indices);
 
-    let chosen_indices: Vec<usize> = ms.interact().map_err(prompt_err)?;
+    let chosen_indices: Vec<usize> =
+        crate::prompt::run_guarded(|| ms.interact()).map_err(prompt_err)?;
 
     let mut slots: Vec<Option<EnrichedCandidate>> = candidates.into_iter().map(Some).collect();
     let mut selected = Vec::with_capacity(chosen_indices.len());
@@ -1601,6 +1543,14 @@ fn format_candidate_hint(c: &EnrichedCandidate) -> String {
                 lpm_common::sanitize_terminal_inline(m)
             ));
         }
+        for d in &c.peer_impact.dependents {
+            peer_parts.push(format!(
+                "{}@{} wants {}",
+                lpm_common::sanitize_terminal_inline(&d.name),
+                lpm_common::sanitize_terminal_inline(&d.version),
+                lpm_common::sanitize_terminal_inline(&d.range),
+            ));
+        }
         if !peer_parts.is_empty() {
             parts.push(format!(
                 "peer: {} (current lockfile)",
@@ -1636,6 +1586,418 @@ fn format_upgrade_glyph(class: SemverClass) -> install_ui::TerminalFragment {
         SemverClass::Major => install_ui::red("↑"),
         SemverClass::Prerelease | SemverClass::Unknown => install_ui::dim("↑"),
     }
+}
+
+#[cfg(test)]
+fn recompute_peer_impacts_for_planned_set(
+    project_dir: &Path,
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+    roots: &LockfileRootIndex<'_>,
+    candidates: &mut [EnrichedCandidate],
+) {
+    let discovered = crate::workspace_discovery_cache::discover_workspace(project_dir)
+        .ok()
+        .flatten();
+    recompute_peer_impacts_for_planned_set_with_workspace(
+        project_dir,
+        discovered.as_deref().map(|ws| ws.root.as_path()),
+        lockfile,
+        roots,
+        candidates,
+    );
+}
+
+fn recompute_peer_impacts_independently(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+    roots: &LockfileRootIndex<'_>,
+    candidates: &mut [EnrichedCandidate],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(lockfile) = lockfile else {
+        return;
+    };
+    let mut store_index = VirtualStoreIndex::new(project_dir, workspace_root);
+    let mut manifest_peer_cache: HashMap<(String, String), HashMap<String, String>> =
+        HashMap::new();
+    let empty_planned_peers: HashMap<(String, String), (String, HashMap<String, String>)> =
+        HashMap::new();
+    apply_dependent_peer_impacts(
+        project_dir,
+        lockfile,
+        roots,
+        candidates,
+        &empty_planned_peers,
+        &mut store_index,
+        &mut manifest_peer_cache,
+    );
+}
+
+fn recompute_peer_impacts_for_planned_set_with_workspace(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+    roots: &LockfileRootIndex<'_>,
+    candidates: &mut [EnrichedCandidate],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut planned_versions: HashMap<String, String> =
+        HashMap::with_capacity(candidates.len() * 2);
+    let mut planned_peers: HashMap<(String, String), (String, HashMap<String, String>)> =
+        HashMap::with_capacity(candidates.len());
+    for c in candidates.iter() {
+        let replace = planned_versions.get(&c.lookup_name).is_none_or(|prev| {
+            Version::parse(&c.to)
+                .ok()
+                .zip(Version::parse(prev).ok())
+                .is_some_and(|(next, prev)| next > prev)
+        });
+        if replace {
+            planned_versions.insert(c.lookup_name.clone(), c.to.clone());
+            planned_versions.insert(c.name.clone(), c.to.clone());
+            planned_peers.insert(
+                (c.lookup_name.clone(), c.from.clone()),
+                (c.to.clone(), c.target_peer_dependencies.clone()),
+            );
+        }
+    }
+
+    for c in candidates.iter_mut() {
+        c.peer_impact = upgrade_engine::compute_peer_impact(
+            &c.target_peer_dependencies,
+            &c.target_peer_dependencies_meta,
+            |peer_name| {
+                planned_versions
+                    .get(peer_name)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        roots
+                            .root_package(peer_name, peer_name)
+                            .map(|package| package.version.as_str())
+                    })
+            },
+        );
+    }
+
+    let Some(lockfile) = lockfile else {
+        return;
+    };
+
+    let mut store_index = VirtualStoreIndex::new(project_dir, workspace_root);
+    let mut manifest_peer_cache: HashMap<(String, String), HashMap<String, String>> =
+        HashMap::new();
+    apply_dependent_peer_impacts(
+        project_dir,
+        lockfile,
+        roots,
+        candidates,
+        &planned_peers,
+        &mut store_index,
+        &mut manifest_peer_cache,
+    );
+}
+
+fn locked_package_wrapper_id(package: &lpm_lockfile::LockedPackage) -> Option<String> {
+    match package.source_kind() {
+        Some(Ok(lpm_lockfile::Source::Registry { .. })) | None => None,
+        Some(Ok(source)) => Some(source.source_id()),
+        Some(Err(_)) => None,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_dependent_peer_impacts(
+    project_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    roots: &LockfileRootIndex<'_>,
+    candidates: &mut [EnrichedCandidate],
+    planned_peers: &HashMap<(String, String), (String, HashMap<String, String>)>,
+    store_index: &mut VirtualStoreIndex,
+    manifest_peer_cache: &mut HashMap<(String, String), HashMap<String, String>>,
+) {
+    let candidate_coords: std::collections::HashSet<(String, String, Option<String>)> = candidates
+        .iter()
+        .map(|c| {
+            let wrapper_id = roots
+                .root_package(&c.name, &c.lookup_name)
+                .and_then(locked_package_wrapper_id);
+            (c.lookup_name.clone(), c.from.clone(), wrapper_id)
+        })
+        .collect();
+
+    let mut dependents_by_target: HashMap<
+        (String, String, Option<String>),
+        Vec<(String, String, String)>,
+    > = HashMap::new();
+    for pkg in &lockfile.packages {
+        let mut matched_edges: Vec<(String, String, Option<String>, String)> = Vec::new();
+        for edge in &pkg.peer_edges {
+            let key = (
+                edge.target_name.clone(),
+                edge.target_version.clone(),
+                edge.target_wrapper_id.clone(),
+            );
+            if candidate_coords.contains(&key) {
+                matched_edges.push((key.0, key.1, key.2, edge.local_name.clone()));
+            }
+        }
+        if pkg.peer_edges.is_empty() {
+            for legacy_peer in &pkg.peers {
+                if let Some((peer_name, peer_ver)) = legacy_peer.rsplit_once('@') {
+                    let key = (peer_name.to_string(), peer_ver.to_string(), None);
+                    if candidate_coords.contains(&key) {
+                        matched_edges.push((key.0, key.1, None, peer_name.to_string()));
+                    }
+                }
+            }
+        }
+        if matched_edges.is_empty() {
+            continue;
+        }
+        for (target_name, target_version, target_wrapper_id, local_peer_name) in matched_edges {
+            if pkg.name == target_name && pkg.version == target_version {
+                continue;
+            }
+            dependents_by_target
+                .entry((target_name, target_version, target_wrapper_id))
+                .or_default()
+                .push((pkg.name.clone(), pkg.version.clone(), local_peer_name));
+        }
+    }
+
+    for c in candidates.iter_mut() {
+        let wrapper_id = roots
+            .root_package(&c.name, &c.lookup_name)
+            .and_then(locked_package_wrapper_id);
+        let Some(dependents) =
+            dependents_by_target.get(&(c.lookup_name.clone(), c.from.clone(), wrapper_id))
+        else {
+            continue;
+        };
+        let mut conflicts = Vec::new();
+        for (dep_name, dep_version, local_peer_name) in dependents {
+            let dep_key = (dep_name.clone(), dep_version.clone());
+            if let Some((planned_ver, planned_peer_deps)) = planned_peers.get(&dep_key) {
+                if let Some(want_range) = planned_peer_deps.get(local_peer_name)
+                    && !upgrade_engine::peer_range_satisfies(want_range, &c.to)
+                {
+                    conflicts.push(upgrade_engine::PeerDependentConflict {
+                        name: dep_name.clone(),
+                        version: planned_ver.clone(),
+                        range: want_range.clone(),
+                    });
+                }
+                continue;
+            }
+            let installed_peers = manifest_peer_cache.entry(dep_key).or_insert_with(|| {
+                read_installed_peer_dependencies_indexed(
+                    project_dir,
+                    store_index,
+                    dep_name,
+                    dep_version,
+                )
+            });
+            if let Some(want_range) = installed_peers.get(local_peer_name)
+                && !upgrade_engine::peer_range_satisfies(want_range, &c.to)
+            {
+                conflicts.push(upgrade_engine::PeerDependentConflict {
+                    name: dep_name.clone(),
+                    version: dep_version.clone(),
+                    range: want_range.clone(),
+                });
+            }
+        }
+        upgrade_engine::apply_dependent_peer_conflicts(&mut c.peer_impact, conflicts);
+    }
+}
+
+type VirtualStoreEntry = (Option<String>, std::path::PathBuf);
+
+struct VirtualStoreIndex {
+    store_roots: Vec<std::path::PathBuf>,
+    indexed: Option<HashMap<String, Vec<VirtualStoreEntry>>>,
+}
+
+impl VirtualStoreIndex {
+    fn new(project_dir: &Path, workspace_root: Option<&Path>) -> Self {
+        let mut store_roots = Vec::with_capacity(2);
+        if let Some(ws_root) = workspace_root
+            && !lpm_workspace::is_same_directory(ws_root, project_dir)
+        {
+            store_roots.push(ws_root.join("node_modules").join(".lpm"));
+        }
+        store_roots.push(project_dir.join("node_modules").join(".lpm"));
+        Self {
+            store_roots,
+            indexed: None,
+        }
+    }
+
+    fn entries_for(&mut self, safe_name: &str) -> &[VirtualStoreEntry] {
+        let map = self.indexed.get_or_insert_with(|| {
+            let mut entries: HashMap<String, Vec<VirtualStoreEntry>> = HashMap::new();
+            for store_root in &self.store_roots {
+                let Ok(read_dir) = std::fs::read_dir(store_root) else {
+                    continue;
+                };
+                for entry in read_dir.flatten() {
+                    let file_name = entry.file_name();
+                    let Some(name_str) = file_name.to_str() else {
+                        continue;
+                    };
+                    let search_start = usize::from(name_str.starts_with('@'));
+                    if let Some(at_rel) = name_str[search_start..].find('@') {
+                        let at_idx = search_start + at_rel;
+                        let entry_safe_name = &name_str[..at_idx];
+                        let rest = &name_str[at_idx + 1..];
+                        entries
+                            .entry(entry_safe_name.to_string())
+                            .or_default()
+                            .push((Some(rest.to_string()), entry.path()));
+                    } else if let Some(entry_safe_name) =
+                        non_registry_virtual_store_safe_name(name_str)
+                    {
+                        entries
+                            .entry(entry_safe_name.to_string())
+                            .or_default()
+                            .push((None, entry.path()));
+                    }
+                }
+            }
+            entries
+        });
+        map.get(safe_name).map_or(&[], Vec::as_slice)
+    }
+}
+
+fn non_registry_virtual_store_safe_name(entry_name: &str) -> Option<&str> {
+    if let Some(after_at) = entry_name.strip_prefix('@') {
+        let first_plus = after_at.find('+')?;
+        let after_scope = &after_at[first_plus + 1..];
+        let second_plus = after_scope.find('+')?;
+        let end = 1 + first_plus + 1 + second_plus;
+        (end > 2).then_some(&entry_name[..end])
+    } else {
+        let first_plus = entry_name.find('+')?;
+        (first_plus > 0).then_some(&entry_name[..first_plus])
+    }
+}
+
+fn is_safe_package_name(package_name: &str) -> bool {
+    if package_name.contains('\\') || package_name.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = package_name.split('/').collect();
+    let valid_part = |part: &str| !part.is_empty() && part != "." && part != "..";
+    match parts.as_slice() {
+        [name] => valid_part(name) && !name.starts_with('@'),
+        [scope, name] => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && valid_part(scope)
+                && valid_part(name)
+                && !name.starts_with('@')
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn read_installed_peer_dependencies(
+    project_dir: &Path,
+    package_name: &str,
+    expected_version: &str,
+) -> HashMap<String, String> {
+    let mut index = VirtualStoreIndex::new(project_dir, None);
+    read_installed_peer_dependencies_indexed(
+        project_dir,
+        &mut index,
+        package_name,
+        expected_version,
+    )
+}
+
+fn read_installed_peer_dependencies_indexed(
+    project_dir: &Path,
+    store_index: &mut VirtualStoreIndex,
+    package_name: &str,
+    expected_version: &str,
+) -> HashMap<String, String> {
+    if !is_safe_package_name(package_name) {
+        return HashMap::new();
+    }
+    let mut direct_path = project_dir.join("node_modules");
+    for part in package_name.split('/') {
+        direct_path.push(part);
+    }
+    direct_path.push("package.json");
+    if let Some(peers) =
+        parse_matching_manifest_peer_dependencies(&direct_path, package_name, expected_version)
+    {
+        return peers;
+    }
+
+    let safe_name = package_name.replace('/', "+");
+    let entries = store_index.entries_for(&safe_name);
+    for (rest, entry_path) in entries {
+        let version_matches = match rest.as_deref() {
+            Some(ver_rest) => {
+                ver_rest == expected_version
+                    || ver_rest
+                        .strip_prefix(expected_version)
+                        .is_some_and(|tail| tail.starts_with('+') || tail.starts_with('_'))
+            }
+            None => true,
+        };
+        if !version_matches {
+            continue;
+        }
+        let mut candidate = entry_path.join("node_modules");
+        for part in package_name.split('/') {
+            candidate.push(part);
+        }
+        candidate.push("package.json");
+        if let Some(peers) =
+            parse_matching_manifest_peer_dependencies(&candidate, package_name, expected_version)
+        {
+            return peers;
+        }
+    }
+    HashMap::new()
+}
+
+fn parse_matching_manifest_peer_dependencies(
+    manifest_path: &Path,
+    expected_name: &str,
+    expected_version: &str,
+) -> Option<HashMap<String, String>> {
+    let content = lpm_common::read_text_file_capped_nofollow(
+        manifest_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let value: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).ok()?;
+    if value.get("name").and_then(serde_json::Value::as_str) != Some(expected_name)
+        || value.get("version").and_then(serde_json::Value::as_str) != Some(expected_version)
+    {
+        return None;
+    }
+    let peers = value
+        .get("peerDependencies")
+        .and_then(serde_json::Value::as_object)?;
+    Some(
+        peers
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+            .collect(),
+    )
 }
 
 fn candidate_to_json(c: &EnrichedCandidate) -> serde_json::Value {
@@ -2199,6 +2561,7 @@ mod tests {
                 basis: "current_lockfile".into(),
                 missing: vec![],
                 violations: vec![],
+                dependents: vec![],
             }
         } else {
             PeerImpact {
@@ -2210,6 +2573,7 @@ mod tests {
                     have: "17.0.2".into(),
                     want: "^18.0.0".into(),
                 }],
+                dependents: vec![],
             }
         };
         let patch_invalidation = if has_patch_inv {
@@ -2225,6 +2589,8 @@ mod tests {
         let selected_metadata = Arc::new(PackageMetadata {
             name: "@lpm.dev/test.pkg".into(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::new(),
             versions: HashMap::new(),
@@ -2247,6 +2613,8 @@ mod tests {
             semver_class: class,
             has_install_scripts: has_scripts,
             peer_impact,
+            target_peer_dependencies: HashMap::new(),
+            target_peer_dependencies_meta: HashMap::new(),
             patch_invalidation,
             lookup_name: "@lpm.dev/test.pkg".into(),
             route: MetadataRoute::Lpm,
@@ -2359,7 +2727,10 @@ mod tests {
                 basis: "current_lockfile".into(),
                 missing: vec![],
                 violations: vec![],
+                dependents: vec![],
             },
+            target_peer_dependencies: HashMap::new(),
+            target_peer_dependencies_meta: HashMap::new(),
             patch_invalidation: None,
             lookup_name: "pkg".into(),
             route: MetadataRoute::PublicNpm,
@@ -2394,7 +2765,10 @@ mod tests {
                 basis: "current_lockfile".into(),
                 missing: vec![],
                 violations: vec![],
+                dependents: vec![],
             },
+            target_peer_dependencies: HashMap::new(),
+            target_peer_dependencies_meta: HashMap::new(),
             patch_invalidation: None,
             lookup_name: "pkg".into(),
             route: MetadataRoute::PublicNpm,
@@ -2589,5 +2963,544 @@ mod tests {
                 .all(|candidate| candidate.selected_metadata.is_none()),
             "candidates must release packument references before install runs"
         );
+    }
+
+    #[test]
+    fn upgrade_json_reports_a_dependent_whose_peer_range_the_target_breaks() {
+        let project = tempfile::tempdir().unwrap();
+        let react_dom_dir = project.path().join("node_modules/react-dom");
+        std::fs::create_dir_all(&react_dom_dir).unwrap();
+        std::fs::write(
+            react_dom_dir.join("package.json"),
+            r#"{"name":"react-dom","version":"18.2.0","peerDependencies":{"react":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        let lockfile = lpm_lockfile::Lockfile {
+            packages: vec![
+                lpm_lockfile::LockedPackage {
+                    name: "react".into(),
+                    version: "18.2.0".into(),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react-dom".into(),
+                    version: "18.2.0".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "18.2.0".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let roots = LockfileRootIndex::new(Some(&lockfile));
+
+        let mut react_only = vec![EnrichedCandidate {
+            name: "react".into(),
+            from: "18.2.0".into(),
+            current_range: "^18.2.0".into(),
+            new_range: "^19.0.0".into(),
+            to: "19.0.0".into(),
+            dependency_kind: DependencyKind::Runtime,
+            target_kind: TargetKind::AbsoluteLatest,
+            semver_class: SemverClass::Major,
+            has_install_scripts: false,
+            peer_impact: PeerImpact {
+                ok: true,
+                basis: "current_lockfile".into(),
+                missing: vec![],
+                violations: vec![],
+                dependents: vec![],
+            },
+            target_peer_dependencies: HashMap::new(),
+            target_peer_dependencies_meta: HashMap::new(),
+            patch_invalidation: None,
+            lookup_name: "react".into(),
+            route: MetadataRoute::PublicNpm,
+            selected_metadata: None,
+        }];
+
+        recompute_peer_impacts_for_planned_set(
+            project.path(),
+            Some(&lockfile),
+            &roots,
+            &mut react_only,
+        );
+        assert!(!react_only[0].peer_impact.ok);
+        assert_eq!(react_only[0].peer_impact.basis, "current_lockfile");
+        assert_eq!(
+            react_only[0].peer_impact.dependents,
+            vec![upgrade_engine::PeerDependentConflict {
+                name: "react-dom".into(),
+                version: "18.2.0".into(),
+                range: "^18.2.0".into(),
+            }]
+        );
+
+        let mut both = vec![
+            react_only[0].clone(),
+            EnrichedCandidate {
+                name: "react-dom".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^19.0.0".into(),
+                to: "19.0.0".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::AbsoluteLatest,
+                semver_class: SemverClass::Major,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::from([("react".into(), "^19.0.0".into())]),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react-dom".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+        ];
+        recompute_peer_impacts_for_planned_set(project.path(), Some(&lockfile), &roots, &mut both);
+        assert!(both[0].peer_impact.ok, "{:?}", both[0].peer_impact);
+        assert!(both[0].peer_impact.dependents.is_empty());
+        assert!(both[1].peer_impact.ok, "{:?}", both[1].peer_impact);
+        assert!(both[1].peer_impact.violations.is_empty());
+    }
+
+    #[test]
+    fn peer_impact_matches_exact_target_version_and_workspace_virtual_store() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let app = ws.path().join("packages/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"react":"^18.2.0","react-dom":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        // Nested react-dom@17.0.2 bound to react@17.0.2 (must NOT be blamed when
+        // root react@18.2.0 upgrades to 19.0.0).
+        let rd17 = ws
+            .path()
+            .join("node_modules/.lpm/react-dom@17.0.2_react@17.0.2/node_modules/react-dom");
+        std::fs::create_dir_all(&rd17).unwrap();
+        std::fs::write(
+            rd17.join("package.json"),
+            r#"{"name":"react-dom","version":"17.0.2","peerDependencies":{"react":"^17.0.2"}}"#,
+        )
+        .unwrap();
+
+        // Transitive ui-kit@1.0.0 living ONLY in the workspace root's `.lpm` store,
+        // bound to react@18.2.0 (MUST be detected as broken when react@18.2.0 -> 19.0.0).
+        let uikit = ws
+            .path()
+            .join("node_modules/.lpm/ui-kit@1.0.0_react@18.2.0/node_modules/ui-kit");
+        std::fs::create_dir_all(&uikit).unwrap();
+        std::fs::write(
+            uikit.join("package.json"),
+            r#"{"name":"ui-kit","version":"1.0.0","peerDependencies":{"react":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        // Nested react-dom@18.1.0 bound to react@18.2.0 (distinct version from planned
+        // react-dom@18.2.0 -> 19.0.0, so upgrading root react-dom@18.2.0 must NOT mask it).
+        let rd181 = ws
+            .path()
+            .join("node_modules/.lpm/react-dom@18.1.0_react@18.2.0/node_modules/react-dom");
+        std::fs::create_dir_all(&rd181).unwrap();
+        std::fs::write(
+            rd181.join("package.json"),
+            r#"{"name":"react-dom","version":"18.1.0","peerDependencies":{"react":"^18.1.0"}}"#,
+        )
+        .unwrap();
+
+        let lockfile = lpm_lockfile::Lockfile {
+            packages: vec![
+                lpm_lockfile::LockedPackage {
+                    name: "react".into(),
+                    version: "18.2.0".into(),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react".into(),
+                    version: "17.0.2".into(),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react-dom".into(),
+                    version: "18.2.0".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "18.2.0".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react-dom".into(),
+                    version: "18.1.0".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "18.2.0".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react-dom".into(),
+                    version: "17.0.2".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "17.0.2".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "ui-kit".into(),
+                    version: "1.0.0".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "18.2.0".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let roots = LockfileRootIndex::new(Some(&lockfile));
+
+        let mut candidates = vec![
+            EnrichedCandidate {
+                name: "react".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^19.0.0".into(),
+                to: "19.0.0".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::AbsoluteLatest,
+                semver_class: SemverClass::Major,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::new(),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+            EnrichedCandidate {
+                name: "react-dom".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^19.0.0".into(),
+                to: "19.0.0".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::AbsoluteLatest,
+                semver_class: SemverClass::Major,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::from([("react".into(), "^19.0.0".into())]),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react-dom".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+        ];
+
+        recompute_peer_impacts_for_planned_set(&app, Some(&lockfile), &roots, &mut candidates);
+        let deps = &candidates[0].peer_impact.dependents;
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "ui-kit" && d.version == "1.0.0"),
+            "must discover transitive ui-kit@1.0.0 from workspace root .lpm store: {deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "react-dom" && d.version == "18.1.0"),
+            "must NOT mask nested react-dom@18.1.0 with planned react-dom@18.2.0 -> 19.0.0: {deps:?}"
+        );
+        assert!(
+            !deps
+                .iter()
+                .any(|d| d.name == "react-dom" && d.version == "17.0.2"),
+            "must NOT blame nested react-dom@17.0.2 bound to react@17.0.2: {deps:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_installed_peer_dependencies_rejects_traversal_and_fifo() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"../escape","version":"1.0.0","peerDependencies":{"react":"^18.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            read_installed_peer_dependencies(project.path(), "../escape", "1.0.0").is_empty(),
+            "path traversal package name must be rejected"
+        );
+        assert!(
+            read_installed_peer_dependencies(project.path(), "bad\\name", "1.0.0").is_empty(),
+            "backslash package name must be rejected"
+        );
+
+        let fifo_dir = project.path().join("node_modules/fifo-pkg");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join("package.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        // Must return immediately via non-blocking nofollow read instead of hanging.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = project.path().to_path_buf();
+        std::thread::spawn(move || {
+            let peers = read_installed_peer_dependencies(&dir, "fifo-pkg", "1.0.0");
+            let _ = tx.send(peers);
+        });
+        let peers = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO manifest read must not hang");
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn interactive_preselection_does_not_pollute_within_major_with_absolute_latest() {
+        let project = tempfile::tempdir().unwrap();
+        let rd_dir = project.path().join("node_modules/react-dom");
+        std::fs::create_dir_all(&rd_dir).unwrap();
+        std::fs::write(
+            rd_dir.join("package.json"),
+            r#"{"name":"react-dom","version":"18.2.0","peerDependencies":{"react":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        let lockfile = lpm_lockfile::Lockfile {
+            packages: vec![
+                lpm_lockfile::LockedPackage {
+                    name: "react".into(),
+                    version: "18.2.0".into(),
+                    ..Default::default()
+                },
+                lpm_lockfile::LockedPackage {
+                    name: "react-dom".into(),
+                    version: "18.2.0".into(),
+                    peer_edges: vec![lpm_common::PeerEdge {
+                        local_name: "react".into(),
+                        target_name: "react".into(),
+                        target_version: "18.2.0".into(),
+                        optional: false,
+                        target_wrapper_id: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let roots = LockfileRootIndex::new(Some(&lockfile));
+
+        let mut candidates = vec![
+            EnrichedCandidate {
+                name: "react".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^18.3.1".into(),
+                to: "18.3.1".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::WithinMajor,
+                semver_class: SemverClass::Minor,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::new(),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+            EnrichedCandidate {
+                name: "react".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^19.0.0".into(),
+                to: "19.0.0".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::AbsoluteLatest,
+                semver_class: SemverClass::Major,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::new(),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+            EnrichedCandidate {
+                name: "react-dom".into(),
+                from: "18.2.0".into(),
+                current_range: "^18.2.0".into(),
+                new_range: "^18.3.1".into(),
+                to: "18.3.1".into(),
+                dependency_kind: DependencyKind::Runtime,
+                target_kind: TargetKind::WithinMajor,
+                semver_class: SemverClass::Minor,
+                has_install_scripts: false,
+                peer_impact: PeerImpact {
+                    ok: true,
+                    basis: "current_lockfile".into(),
+                    missing: vec![],
+                    violations: vec![],
+                    dependents: vec![],
+                },
+                target_peer_dependencies: HashMap::from([("react".into(), "^18.2.0".into())]),
+                target_peer_dependencies_meta: HashMap::new(),
+                patch_invalidation: None,
+                lookup_name: "react-dom".into(),
+                route: MetadataRoute::PublicNpm,
+                selected_metadata: None,
+            },
+        ];
+
+        recompute_peer_impacts_independently(
+            project.path(),
+            None,
+            Some(&lockfile),
+            &roots,
+            &mut candidates,
+        );
+        assert!(
+            candidates[0].peer_impact.ok,
+            "WithinMajor react 18.2.0 -> 18.3.1 must stay ok: {:?}",
+            candidates[0].peer_impact
+        );
+        assert!(
+            !candidates[1].peer_impact.ok,
+            "AbsoluteLatest react 18.2.0 -> 19.0.0 must flag react-dom@18.2.0"
+        );
+        assert!(
+            candidates[2].peer_impact.ok,
+            "WithinMajor react-dom 18.2.0 -> 18.3.1 must NOT be polluted by unselected react@19.0.0: {:?}",
+            candidates[2].peer_impact
+        );
+    }
+
+    #[test]
+    fn virtual_store_index_finds_non_registry_dependent_without_at_sign() {
+        let project = tempfile::tempdir().unwrap();
+        let non_reg_unscoped = project
+            .path()
+            .join("node_modules/.lpm/ui-kit+git-deadbeef/node_modules/ui-kit");
+        std::fs::create_dir_all(&non_reg_unscoped).unwrap();
+        std::fs::write(
+            non_reg_unscoped.join("package.json"),
+            r#"{"name":"ui-kit","version":"1.0.0","peerDependencies":{"react":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        let non_reg_scoped = project
+            .path()
+            .join("node_modules/.lpm/@acme+ui+tarball-1234/node_modules/@acme/ui");
+        std::fs::create_dir_all(&non_reg_scoped).unwrap();
+        std::fs::write(
+            non_reg_scoped.join("package.json"),
+            r#"{"name":"@acme/ui","version":"2.0.0","peerDependencies":{"react":"^18.2.0"}}"#,
+        )
+        .unwrap();
+
+        let unscoped_peers = read_installed_peer_dependencies(project.path(), "ui-kit", "1.0.0");
+        assert_eq!(
+            unscoped_peers.get("react").map(String::as_str),
+            Some("^18.2.0"),
+            "non-registry unscoped virtual-store entry without `@` must be indexed"
+        );
+        let scoped_peers = read_installed_peer_dependencies(project.path(), "@acme/ui", "2.0.0");
+        assert_eq!(
+            scoped_peers.get("react").map(String::as_str),
+            Some("^18.2.0"),
+            "non-registry scoped virtual-store entry without `@` must be indexed"
+        );
+    }
+
+    #[test]
+    fn interactive_upgrade_requires_stdin_and_stderr_terminals() {
+        for (stdin_tty, stderr_tty) in [(false, false), (false, true), (true, false)] {
+            let err = ensure_interactive_tty(stdin_tty, stderr_tty).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("interactive terminal")
+                    && msg.contains("stderr")
+                    && msg.contains("-y"),
+                "expected actionable non-TTY error for ({stdin_tty}, {stderr_tty}), got: {msg}"
+            );
+        }
+        assert!(ensure_interactive_tty(true, true).is_ok());
+    }
+
+    #[test]
+    fn interactive_upgrade_preflight_rejects_non_tty_regardless_of_dry_run() {
+        // Explicit `-i` without TTY resolves to Interactive and must fail
+        // preflight immediately (whether or not `--dry-run` is set).
+        let mode = resolve_mode(true, false, false, false).unwrap();
+        assert_eq!(mode, ResolvedMode::Interactive);
+        let err = preflight_interactive_tty(mode, false, false).unwrap_err();
+        assert!(
+            err.to_string().contains("interactive terminal"),
+            "expected interactive TTY preflight error, got: {err}"
+        );
+        assert!(preflight_interactive_tty(mode, true, true).is_ok());
+        assert!(preflight_interactive_tty(ResolvedMode::NonInteractive, false, false).is_ok());
     }
 }

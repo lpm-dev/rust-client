@@ -32,10 +32,13 @@ pub fn run<'fut>(
     action: McpAction,
     json_output: bool,
     explicit_token: Option<&'fut str>,
+    registry_from_cli: bool,
 ) -> lpm_common::BoxFuture<'fut, Result<(), LpmError>> {
     Box::pin(async move {
         match action {
-            McpAction::Setup { name } => setup(client, name.as_deref(), json_output).await,
+            McpAction::Setup { name } => {
+                setup(client, name.as_deref(), json_output, registry_from_cli).await
+            }
             McpAction::Serve => {
                 require_stdio_transport(std::io::stdin().is_terminal(), json_output)?;
                 serve::serve(client, explicit_token).await
@@ -149,15 +152,87 @@ fn get_editors() -> Result<Vec<EditorConfig>, LpmError> {
     Ok(editors)
 }
 
+fn validate_server_name(name: &str) -> Result<&str, LpmError> {
+    if name.trim().is_empty() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "MCP server name cannot be empty or whitespace-only".into(),
+        });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "MCP server name cannot contain control characters".into(),
+        });
+    }
+    Ok(name)
+}
+
+fn validate_setup_registry_url(raw: &str) -> Result<String, LpmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "invalid `--registry` URL for editor MCP config".into(),
+        });
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message:
+                "invalid `--registry` URL for editor MCP config: query strings and fragments are not allowed"
+                    .into(),
+        });
+    }
+    // Validate with a strict client (`allow_insecure = false`) so embedded
+    // credentials and plain `http://` to non-loopback hosts are always refused.
+    RegistryClient::new()
+        .with_base_url(trimmed.to_owned())
+        .validate_base_url()
+        .map_err(|error| {
+            let raw_msg = error.to_string();
+            let message = if raw_msg.contains("insecure transport") {
+                if trimmed
+                    .as_bytes()
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+                {
+                    "invalid `--registry` URL for editor MCP config: plain HTTP is only allowed for loopback hosts (localhost, 127.0.0.1, ::1); use an HTTPS URL"
+                        .into()
+                } else {
+                    "invalid `--registry` URL for editor MCP config: only HTTPS URLs (or plain HTTP for loopback hosts) are allowed"
+                        .into()
+                }
+            } else {
+                raw_msg
+            };
+            LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message,
+            }
+        })?;
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+#[cfg(test)]
 fn default_server_config() -> Result<Value, LpmError> {
+    server_config_with_registry(None)
+}
+
+fn server_config_with_registry(explicit_registry: Option<&str>) -> Result<Value, LpmError> {
     let executable = std::env::current_exe()?;
     let command = executable
         .to_str()
         .ok_or_else(|| LpmError::Mcp("MCP launcher path must contain valid UTF-8".into()))?;
+    let mut args = vec!["mcp".to_string(), "serve".to_string()];
+    if let Some(registry) = explicit_registry {
+        args.push("--registry".to_string());
+        args.push(registry.to_string());
+    }
     // Editors must not resolve a project-controlled PATH entry.
     Ok(serde_json::json!({
         "command": command,
-        "args": ["mcp", "serve"],
+        "args": args,
     }))
 }
 
@@ -1090,13 +1165,30 @@ async fn setup(
     client: &RegistryClient,
     server_name: Option<&str>,
     json_output: bool,
+    registry_from_cli: bool,
 ) -> Result<(), LpmError> {
-    let name = server_name.unwrap_or("lpm-registry");
+    let name = validate_server_name(server_name.unwrap_or("lpm-registry"))?;
+    let written_registry = if registry_from_cli {
+        Some(validate_setup_registry_url(client.base_url())?)
+    } else {
+        None
+    };
+    let mut warnings: Vec<&'static str> = Vec::new();
+    if !registry_from_cli
+        && std::env::var("LPM_REGISTRY_URL")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        warnings.push(
+            "LPM_REGISTRY_URL is set in the shell environment, but `lpm mcp setup` does not copy it into editor configuration; pass `--registry <url>` to write a registry override",
+        );
+    }
+
     let editors = get_editors()?;
     if !json_output {
         install_ui::phase("Configuring MCP servers for supported editors");
     }
-    let server_config = default_server_config()?;
+    let server_config = server_config_with_registry(written_registry.as_deref())?;
     let setup_results = setup_editors(&editors, name, &server_config);
     let configured: Vec<&'static str> = setup_results
         .iter()
@@ -1110,7 +1202,13 @@ async fn setup(
         })
         .collect();
     remove_retired_runtime();
-    let registry_server = client.hosted_mcp_url();
+    let registry_server = match written_registry.as_deref() {
+        Some(registry) => format!("{}/mcp", registry.trim_end_matches('/')),
+        None => format!(
+            "{}/mcp",
+            lpm_common::DEFAULT_REGISTRY_URL.trim_end_matches('/')
+        ),
+    };
 
     if json_output {
         let mut payload = serde_json::json!({
@@ -1122,6 +1220,9 @@ async fn setup(
             "args": server_config["args"],
             "registry_server": registry_server,
         });
+        if !warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(warnings);
+        }
         if !failed.is_empty() {
             payload["error_code"] = serde_json::json!("mcp");
             payload["error"] = serde_json::json!(failed[0].1);
@@ -1164,6 +1265,10 @@ async fn setup(
                         .text(")"),
                 ),
             }
+        }
+
+        for &warning in &warnings {
+            install_ui::warn(warning);
         }
 
         if configured.is_empty() && failed.is_empty() {
@@ -2155,5 +2260,48 @@ mod tests {
             "symlink to directory must report an error: {:?}",
             status[1]
         );
+    }
+
+    #[test]
+    fn validate_setup_registry_url_rejects_query_fragment_and_omits_insecure_hint() {
+        for bad in [
+            "https://registry.example.com?token=abc",
+            "https://registry.example.com/path?a=1",
+            "https://registry.example.com#section",
+        ] {
+            let err = validate_setup_registry_url(bad)
+                .expect_err(&format!("URL with query/fragment must be rejected: {bad}"));
+            assert_eq!(err.error_code(), "usage", "{bad}: {err}");
+        }
+
+        let http_err = validate_setup_registry_url("http://registry.example.com")
+            .expect_err("non-loopback HTTP must be rejected");
+        assert_eq!(http_err.error_code(), "usage");
+        assert!(
+            !http_err.to_string().contains("--insecure"),
+            "MCP setup error must not advise --insecure: {http_err}"
+        );
+        assert!(
+            http_err.to_string().contains("plain HTTP"),
+            "HTTP refusal should mention plain HTTP: {http_err}"
+        );
+
+        for non_http in [
+            "ftp://registry.example.com",
+            "ftp://é.example.com",
+            "ftp://ドメイン.jp",
+        ] {
+            let ftp_err = validate_setup_registry_url(non_http)
+                .expect_err(&format!("non-HTTP scheme must be rejected: {non_http}"));
+            assert_eq!(ftp_err.error_code(), "usage", "{non_http}: {ftp_err}");
+            assert!(
+                !ftp_err.to_string().contains("--insecure"),
+                "MCP setup error must not advise --insecure for {non_http}: {ftp_err}"
+            );
+            assert!(
+                !ftp_err.to_string().contains("plain HTTP is only allowed"),
+                "non-HTTP scheme must not be mislabeled as plain HTTP for {non_http}: {ftp_err}"
+            );
+        }
     }
 }

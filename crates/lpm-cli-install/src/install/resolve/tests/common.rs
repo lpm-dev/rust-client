@@ -24,6 +24,8 @@ pub(super) fn fake_package(name: &str, version: &str, deps: &[(&str, &str)]) -> 
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,

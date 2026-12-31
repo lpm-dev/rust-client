@@ -128,6 +128,7 @@ struct PrefetchedItem {
 struct GraphResolver<'a> {
     http: ShadcnHttpClient,
     components_json: Option<&'a ComponentsJson>,
+    official_style_override: Option<&'a str>,
     trust: &'a mut RegistryEnvTrust,
     public_directory: Option<(RegistriesDirectory, Option<UrlOrigin>)>,
     direct_requested_fetch_keys: std::collections::HashSet<String>,
@@ -187,6 +188,7 @@ pub async fn plan_tracked_shadcn_fetch(
     let mut resolver = GraphResolver {
         http: http.clone(),
         components_json,
+        official_style_override: None,
         trust,
         public_directory: public_directory.take(),
         direct_requested_fetch_keys: std::collections::HashSet::new(),
@@ -235,15 +237,29 @@ pub async fn plan_tracked_shadcn_fetch(
 
 /// Resolves one or more top-level shadcn targets and all transitive
 /// `registryDependencies` into a topologically ordered graph.
+#[cfg(test)]
 pub async fn resolve_shadcn_graph(
     targets: &[ShadcnTarget],
     components_json: Option<&ComponentsJson>,
+    trust: &mut RegistryEnvTrust,
+) -> Result<ResolvedShadcnGraph, LpmError> {
+    resolve_shadcn_graph_with_style(targets, components_json, None, trust).await
+}
+
+/// Resolves one or more top-level shadcn targets and all transitive
+/// `registryDependencies` into a topologically ordered graph, using
+/// `official_style_override` when resolving official `@shadcn` items.
+pub async fn resolve_shadcn_graph_with_style(
+    targets: &[ShadcnTarget],
+    components_json: Option<&ComponentsJson>,
+    official_style_override: Option<&str>,
     trust: &mut RegistryEnvTrust,
 ) -> Result<ResolvedShadcnGraph, LpmError> {
     let http = ShadcnHttpClient::new()?;
     let mut resolver = GraphResolver {
         http,
         components_json,
+        official_style_override,
         trust,
         public_directory: None,
         direct_requested_fetch_keys: std::collections::HashSet::new(),
@@ -699,7 +715,9 @@ impl<'a> GraphResolver<'a> {
         // Built-in `@shadcn` resolution never honors a repo's `components.json`
         // override for `@shadcn`, preventing a checked-in config from hijacking
         // official `shadcn:<item>` or bare `registryDependencies`.
-        let style = self.components_json.and_then(|cfg| cfg.style.as_deref());
+        let style = self
+            .official_style_override
+            .or_else(|| self.components_json.and_then(|cfg| cfg.style.as_deref()));
         let url = official_item_url(style, item)?;
         let display_url = redact_url_for_storage(&url);
         let origin = UrlOrigin::from_url(&url).filter(UrlOrigin::is_loopback_http);
@@ -1110,6 +1128,13 @@ impl<'a> GraphResolver<'a> {
             if let Some(&existing_idx) = self.resolved_indices.get(&plan.fetch_key) {
                 let existing = &mut self.items[existing_idx];
                 if direct {
+                    if let Err(err) = existing.item.validate_init_policy(true) {
+                        let secrets = self.trust.resolved_secrets_for_scrubbing();
+                        return Err(LpmError::SourcePackage(super::trust::scrub_secrets(
+                            &err.to_string(),
+                            &secrets,
+                        )));
+                    }
                     existing.direct = true;
                 }
                 if let Some(parent) = parent_fetch_key {
@@ -1151,6 +1176,13 @@ impl<'a> GraphResolver<'a> {
                 }
             };
 
+            if let Err(err) = fetched.item.validate_init_policy(direct) {
+                let secrets = self.trust.resolved_secrets_for_scrubbing();
+                return Err(LpmError::SourcePackage(super::trust::scrub_secrets(
+                    &err.to_string(),
+                    &secrets,
+                )));
+            }
             self.visiting.push(plan.fetch_key.clone());
             let deps = fetched.item.registry_dependencies.clone();
             if !deps.is_empty() && depth >= MAX_RECURSION_DEPTH {

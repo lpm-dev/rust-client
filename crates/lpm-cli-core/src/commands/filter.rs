@@ -17,8 +17,10 @@ use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::Path;
 
+#[cfg(test)]
+pub(crate) use lpm_cli_config::workspace_filter_config::format_no_match_hint;
 pub(crate) use lpm_cli_config::workspace_filter_config::{
-    format_no_match_hint, format_no_match_hint_for_sets,
+    format_no_match_hint_for_sets_with_root, format_no_match_hint_with_root,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -97,20 +99,23 @@ pub async fn run(
         },
     );
 
+    let map_filter_error = |e: lpm_task::filter::FilterError| match e {
+        lpm_task::filter::FilterError::BaseRefNotFound { base_ref, detail } => {
+            LpmError::AffectedBaseNotFound { base_ref, detail }
+        }
+        other => LpmError::Workspace(format!("filter error: {other}")),
+    };
+
     let mut explain = if parsed.is_empty() {
         None
     } else {
-        Some(
-            engine
-                .explain(&parsed)
-                .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?,
-        )
+        Some(engine.explain(&parsed).map_err(map_filter_error)?)
     };
 
     if !parsed_prod.is_empty() {
         let mut prod_explain = prod_engine
             .explain(&parsed_prod)
-            .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?;
+            .map_err(map_filter_error)?;
         match &mut explain {
             Some(explain) => merge_explain(&graph, explain, &mut prod_explain),
             None => explain = Some(prod_explain),
@@ -121,13 +126,14 @@ pub async fn run(
 
     // Populate the input field that the engine leaves empty.
     explain.input = combined_filter_inputs(exprs, filter_prod);
+    let root_name = workspace.root_package.name.as_deref();
 
     if explain.selected.is_empty() && fail_if_no_match {
         if !json_output {
             if explain_mode {
-                render_human_explain(&graph, &explain);
+                render_human_explain(&graph, &explain, root_name);
             } else {
-                render_human_terse(&graph, &explain);
+                render_human_terse(&graph, &explain, root_name);
             }
         }
         return Err(LpmError::Workspace(
@@ -170,9 +176,9 @@ pub async fn run(
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else if explain_mode {
-        render_human_explain(&graph, &explain);
+        render_human_explain(&graph, &explain, root_name);
     } else {
-        render_human_terse(&graph, &explain);
+        render_human_terse(&graph, &explain, root_name);
     }
 
     Ok(())
@@ -227,8 +233,8 @@ fn topologically_sorted_selection(graph: &WorkspaceGraph, selected: &HashSet<usi
 }
 
 /// Shared empty-result rendering used by both terse and explain modes.
-/// Surfaces the D2 substring → glob migration hint when applicable.
-fn render_no_match(explain: &lpm_task::filter::FilterExplain) {
+/// Surfaces root-selection and glob migration hints when applicable.
+fn render_no_match(explain: &lpm_task::filter::FilterExplain, workspace_root_name: Option<&str>) {
     install_ui::warn("Filter set produced no matches");
     for note in &explain.notes {
         install_ui::detail_line(crate::install_ui::terminal_line!(
@@ -236,7 +242,7 @@ fn render_no_match(explain: &lpm_task::filter::FilterExplain) {
             install_ui::dim(note)
         ));
     }
-    if let Some(hint) = format_no_match_hint(&explain.input) {
+    if let Some(hint) = format_no_match_hint_with_root(&explain.input, workspace_root_name) {
         eprintln!();
         for line in hint.lines() {
             install_ui::detail_line(crate::install_ui::terminal_line!(
@@ -249,9 +255,13 @@ fn render_no_match(explain: &lpm_task::filter::FilterExplain) {
 
 /// Default human rendering: terse name list, one per line. Suitable for
 /// piping into shell tools (`lpm filter "@ui/*" | xargs ...`).
-fn render_human_terse(graph: &WorkspaceGraph, explain: &lpm_task::filter::FilterExplain) {
+fn render_human_terse(
+    graph: &WorkspaceGraph,
+    explain: &lpm_task::filter::FilterExplain,
+    workspace_root_name: Option<&str>,
+) {
     if explain.selected.is_empty() {
-        render_no_match(explain);
+        render_no_match(explain, workspace_root_name);
         return;
     }
     let show_bullet = std::io::stdout().is_terminal();
@@ -274,10 +284,14 @@ fn render_human_terse(graph: &WorkspaceGraph, explain: &lpm_task::filter::Filter
 /// Verbose human rendering (`lpm filter --explain`): full per-package trace
 /// with the matched filter and reason kind. Each row shows package name,
 /// directory, and a "matched X (kind)" or "dependency of Y via X" annotation.
-fn render_human_explain(graph: &WorkspaceGraph, explain: &lpm_task::filter::FilterExplain) {
+fn render_human_explain(
+    graph: &WorkspaceGraph,
+    explain: &lpm_task::filter::FilterExplain,
+    workspace_root_name: Option<&str>,
+) {
     println!();
     if explain.selected.is_empty() {
-        render_no_match(explain);
+        render_no_match(explain, workspace_root_name);
         return;
     }
 

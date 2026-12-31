@@ -27,14 +27,33 @@ pub(crate) fn windows_cmd_shim(
     target: &Path,
     node_path: Option<&Path>,
 ) -> Result<String, String> {
+    windows_cmd_shim_with_hidden(bin_dir, target, node_path, None)
+}
+
+/// Like [`windows_cmd_shim`], also appending `hidden_node_path` after any
+/// existing `NODE_PATH` when provided (used for `linked` virtual-store shims).
+#[cfg(windows)]
+pub(crate) fn windows_cmd_shim_with_hidden(
+    bin_dir: &Path,
+    target: &Path,
+    node_path: Option<&Path>,
+    hidden_node_path: Option<&Path>,
+) -> Result<String, String> {
     let target = windows_cmd_shim_path(bin_dir, target)?;
     let node_path = node_path
+        .map(|path| windows_cmd_shim_path(bin_dir, path))
+        .transpose()?;
+    let hidden_node_path = hidden_node_path
         .map(|path| windows_cmd_shim_path(bin_dir, path))
         .transpose()?;
     Ok(format!(
         "{}{}",
         lpm_common::symlink::WINDOWS_CMD_SHIM_PREAMBLE,
-        lpm_common::symlink::windows_node_cmd_shim_body(&target, node_path.as_deref())
+        lpm_common::symlink::windows_node_cmd_shim_body_with_node_paths(
+            &target,
+            node_path.as_deref(),
+            hidden_node_path.as_deref(),
+        )
     ))
 }
 
@@ -173,12 +192,233 @@ pub fn detach_package_hardlinks(dir: &Path) -> Result<usize, LpmError> {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+/// Fast-path wrapper around [`detach_package_hardlinks`] for steady-state
+/// `Clone`/`Copy` reuse: when `force_full_walk` is `false` and `dir/package.json`
+/// already exists as an independent owner-writable regular file (`nlink == 1`),
+/// skip walking the whole package tree.
+pub fn detach_package_hardlinks_if_needed(
+    dir: &Path,
+    force_full_walk: bool,
+) -> Result<usize, LpmError> {
+    if !force_full_walk && !package_dir_may_contain_hardlinks(dir) {
+        return Ok(0);
+    }
+    detach_package_hardlinks(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn package_dir_may_contain_hardlinks(dir: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(meta) = std::fs::symlink_metadata(dir.join("package.json")) else {
+        return true;
+    };
+    if !meta.file_type().is_file() {
+        return true;
+    }
+    meta.nlink() > 1 || (meta.permissions().mode() & 0o200) == 0
+}
+
+#[cfg(windows)]
+fn package_dir_may_contain_hardlinks(dir: &Path) -> bool {
+    let pkg_json = dir.join("package.json");
+    let Ok(meta) = std::fs::symlink_metadata(&pkg_json) else {
+        return true;
+    };
+    if !meta.file_type().is_file() || meta.permissions().readonly() {
+        return true;
+    }
+    let Ok(attr_handle) = lpm_common::windows_open_path_attributes_nofollow(&pkg_json) else {
+        return true;
+    };
+    let Ok(nlink) = lpm_common::link_count(&attr_handle) else {
+        return true;
+    };
+    drop(attr_handle);
+    nlink > 1 || !lpm_common::windows_file_is_writable_nofollow(&pkg_json)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn package_dir_may_contain_hardlinks(_dir: &Path) -> bool {
+    false
+}
+
+const COPY_UPGRADE_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Copy bytes with an explicit buffered `Read`/`Write` loop rather than
+/// `std::io::copy`, which specializes `(&File, &File)` on Linux to
+/// `copy_file_range(2)` and would preserve CoW reflinks on btrfs/XFS.
+#[cfg(any(unix, windows))]
+fn copy_bytes_buffered(
+    source: &mut impl std::io::Read,
+    destination: &mut impl std::io::Write,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        match source.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => destination.write_all(&buf[..n])?,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn replace_file_with_independent_copy(
+    path: &Path,
+    writable_mode: u32,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    lpm_common::write_file_atomic_with(
+        path,
+        lpm_common::AtomicWriteOptions::new().unix_mode(writable_mode),
+        |destination| -> std::io::Result<()> {
+            let mut source = lpm_common::open_nofollow(path)?;
+            copy_bytes_buffered(&mut source, destination, buf)
+        },
+    )
+}
+
+#[cfg(windows)]
+fn replace_file_with_independent_copy(path: &Path, buf: &mut [u8]) -> std::io::Result<()> {
+    lpm_common::write_file_atomic_with(
+        path,
+        lpm_common::AtomicWriteOptions::new(),
+        |destination| -> std::io::Result<()> {
+            let mut source = lpm_common::open_nofollow(path)?;
+            copy_bytes_buffered(&mut source, destination, buf)
+        },
+    )
+}
+
+/// Upgrade every regular file inside `dir` in place into an independent,
+/// owner-writable byte copy without renaming or removing `dir` itself.
+///
+/// Each regular file is copied to a sibling temp file via an explicit buffered
+/// read/write loop (never `clonefile`, `FICLONE`, `copy_file_range`, or
+/// `hard_link`) and atomically renamed over the original path under
+/// [`lock_detach_dir`]. This breaks both hardlinks and CoW reflinks while
+/// keeping `dir` continuously present for concurrent readers and preserving
+/// `.lpm-built`, build outputs, and patched file contents. Symlinks and
+/// junctions are never followed.
+pub fn upgrade_package_to_independent_copies(dir: &Path) -> Result<usize, LpmError> {
+    let _dir_lock = lock_detach_dir(dir);
+    let mut buf = vec![0u8; COPY_UPGRADE_BUFFER_SIZE];
+    upgrade_to_independent_copies_recursive(dir, &mut buf)
+}
+
+#[cfg(unix)]
+fn upgrade_to_independent_copies_recursive(dir: &Path, buf: &mut [u8]) -> Result<usize, LpmError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<Result<_, _>>()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut upgraded = 0usize;
+    for entry in entries {
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            upgraded += upgrade_to_independent_copies_recursive(&path, buf)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(lpm_common::atomic_write::is_atomic_temp_name)
+        {
+            continue;
+        }
+        let writable_mode = (metadata.permissions().mode() & 0o777) | 0o200;
+        match replace_file_with_independent_copy(&path, writable_mode, buf) {
+            Ok(()) => upgraded += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(upgraded)
+}
+
+#[cfg(windows)]
+fn upgrade_to_independent_copies_recursive(dir: &Path, buf: &mut [u8]) -> Result<usize, LpmError> {
+    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<Result<_, _>>()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut upgraded = 0usize;
+    for entry in entries {
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            upgraded += upgrade_to_independent_copies_recursive(&path, buf)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(lpm_common::atomic_write::is_atomic_temp_name)
+        {
+            continue;
+        }
+        if metadata.permissions().readonly() {
+            let attr_handle = match lpm_common::windows_open_path_attributes_nofollow(&path) {
+                Ok(handle) => handle,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let nlink = lpm_common::link_count(&attr_handle)?;
+            drop(attr_handle);
+            if nlink <= 1 {
+                continue;
+            }
+        }
+        match replace_file_with_independent_copy(&path, buf) {
+            Ok(()) => upgraded += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(upgraded)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn upgrade_to_independent_copies_recursive(
+    _dir: &Path,
+    _buf: &mut [u8],
+) -> Result<usize, LpmError> {
+    Ok(0)
+}
+
 struct DetachDirGuard {
     canonical: std::path::PathBuf,
 }
 
-#[cfg(any(target_os = "linux", windows))]
 impl Drop for DetachDirGuard {
     fn drop(&mut self) {
         let (lock, cvar) = detach_dir_active_set();
@@ -192,7 +432,6 @@ impl Drop for DetachDirGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn detach_dir_active_set() -> &'static (
     std::sync::Mutex<Vec<std::path::PathBuf>>,
     std::sync::Condvar,
@@ -202,7 +441,6 @@ fn detach_dir_active_set() -> &'static (
     ACTIVE.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn lock_detach_dir(dir: &Path) -> DetachDirGuard {
     let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let (lock, cvar) = detach_dir_active_set();
@@ -221,11 +459,6 @@ fn lock_detach_dir(dir: &Path) -> DetachDirGuard {
     DetachDirGuard { canonical }
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn is_detach_transient_name(name: &str) -> bool {
-    lpm_common::atomic_write::is_atomic_temp_name(name) || name.starts_with(".tmp-")
-}
-
 #[cfg(target_os = "linux")]
 fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -240,13 +473,6 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
 
     let mut detached = 0usize;
     for entry in entries {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_detach_transient_name)
-        {
-            continue;
-        }
         let path = entry.path();
 
         // `symlink_metadata` does NOT follow symlinks — required so
@@ -269,6 +495,13 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
             continue;
         }
         if !file_type.is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(lpm_common::atomic_write::is_atomic_temp_name)
+        {
             continue;
         }
         let writable_mode = (metadata.mode() & 0o777) | 0o200;
@@ -316,13 +549,6 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
     };
     let mut detached = 0usize;
     for entry in entries {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_detach_transient_name)
-        {
-            continue;
-        }
         let path = entry.path();
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -337,6 +563,13 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
             continue;
         }
         if !metadata.is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(lpm_common::atomic_write::is_atomic_temp_name)
+        {
             continue;
         }
         let attr_handle = match lpm_common::windows_open_path_attributes_nofollow(&path) {
@@ -372,4 +605,92 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
         }
     }
     Ok(detached)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_package_to_independent_copies_upgrades_tmp_prefixed_files_and_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let pkg_dir = tmp.path().join("pkg");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(pkg_dir.join(".tmp-assets")).unwrap();
+
+        let store_tmp_file = store_dir.join("tmp-data.json");
+        let store_nested_file = store_dir.join("nested.js");
+        let store_upgrade_named = store_dir.join("upgrade-config.json");
+        let store_atomic_temp = store_dir.join("atomic.tmp");
+        std::fs::write(&store_tmp_file, br#"{"ok":true}"#).unwrap();
+        std::fs::write(&store_nested_file, b"export const asset = 1;\n").unwrap();
+        std::fs::write(&store_upgrade_named, br#"{"config":1}"#).unwrap();
+        std::fs::write(&store_atomic_temp, b"temp\n").unwrap();
+
+        let live_tmp_file = pkg_dir.join(".tmp-data.json");
+        let live_nested_file = pkg_dir.join(".tmp-assets").join("asset.js");
+        let live_upgrade_named = pkg_dir.join(".lpm-copy-upgrade-config.json");
+        let live_atomic_temp = pkg_dir.join(".lpm-AAAAAAAAAAAAAAAA");
+        assert!(lpm_common::atomic_write::is_atomic_temp_name(
+            ".lpm-AAAAAAAAAAAAAAAA"
+        ));
+        std::fs::hard_link(&store_tmp_file, &live_tmp_file).unwrap();
+        std::fs::hard_link(&store_nested_file, &live_nested_file).unwrap();
+        std::fs::hard_link(&store_upgrade_named, &live_upgrade_named).unwrap();
+        std::fs::hard_link(&store_atomic_temp, &live_atomic_temp).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&store_tmp_file, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            std::fs::set_permissions(&store_nested_file, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            std::fs::set_permissions(&store_upgrade_named, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+        }
+
+        let upgraded = upgrade_package_to_independent_copies(&pkg_dir).unwrap();
+        assert_eq!(
+            upgraded, 3,
+            "`.tmp-data.json`, `.tmp-assets/asset.js`, and `.lpm-copy-upgrade-config.json` must all be upgraded while skipping atomic-write temp files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_tmp_file).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_nested_file).unwrap(),
+            "export const asset = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_upgrade_named).unwrap(),
+            r#"{"config":1}"#
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            for (store_path, live_path) in [
+                (&store_tmp_file, &live_tmp_file),
+                (&store_nested_file, &live_nested_file),
+                (&store_upgrade_named, &live_upgrade_named),
+            ] {
+                let store_ino = std::fs::symlink_metadata(store_path).unwrap().ino();
+                let live_meta = std::fs::symlink_metadata(live_path).unwrap();
+                assert_eq!(live_meta.nlink(), 1);
+                assert_ne!(live_meta.ino(), store_ino);
+                assert_ne!(live_meta.permissions().mode() & 0o200, 0);
+            }
+
+            let atomic_store_ino = std::fs::symlink_metadata(&store_atomic_temp).unwrap().ino();
+            let atomic_live_meta = std::fs::symlink_metadata(&live_atomic_temp).unwrap();
+            assert_eq!(
+                atomic_live_meta.ino(),
+                atomic_store_ino,
+                "atomic-write transient temp files must be skipped"
+            );
+        }
+    }
 }

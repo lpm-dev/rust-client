@@ -906,7 +906,12 @@ pub(in crate::release_plan) fn write_manifest_target_durable(
     target: &ManifestTarget,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    write_relative_file_durable(&target.parent, &target.file_name, bytes)
+    write_relative_file_durable(&target.parent, &target.file_name, bytes).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("{error} at path {}", target.display.display()),
+        )
+    })
 }
 
 pub(in crate::release_plan) fn write_relative_file_durable(
@@ -960,21 +965,79 @@ fn relative_file_mode(
     }
 }
 
+/// Dedicated filename prefix for atomic temporary files created by release
+/// and version transactions so recovery never collides with user files or
+/// other commands' in-flight atomic writes.
+pub(in crate::release_plan) const RELEASE_TEMP_PREFIX: &str = ".lpm-release-tmp-";
+
+/// Returns `true` when `name` matches the exact temporary filename shape
+/// created by release transactions (`.lpm-release-tmp-` + 16 lowercase hex
+/// characters).
+pub(crate) fn is_release_temp_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(RELEASE_TEMP_PREFIX) else {
+        return false;
+    };
+    suffix.len() == 16
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Remove stray regular files matching the exact release-transaction temporary
+/// name shape (`.lpm-release-tmp-<16 lowercase hex chars>`) left behind by an
+/// interrupted release apply or state-file write. Never touches symlinks,
+/// directories, generic `.lpm-*` atomic writes, or unrelated files.
+pub(in crate::release_plan) fn sweep_atomic_temporaries_in_dir(
+    directory: &cap_std::fs::Dir,
+) -> std::io::Result<()> {
+    let mut removed_any = false;
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_release_temp_name(name_str) {
+            continue;
+        }
+        let metadata = match directory.symlink_metadata(&name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata_is_link_or_reparse(&metadata) {
+            continue;
+        }
+        match directory.remove_file(&name) {
+            Ok(()) => removed_any = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if removed_any {
+        let _ = sync_cap_directory(directory);
+    }
+    Ok(())
+}
+
 pub(in crate::release_plan) fn create_manifest_temporary(
     parent: &cap_std::fs::Dir,
     exact_mode: Option<u32>,
 ) -> std::io::Result<(OsString, cap_std::fs::File)> {
-    use base64::Engine as _;
     use rand::TryRng as _;
+    use std::fmt::Write as _;
 
     let mut last_collision = None;
     for _ in 0..32 {
-        let mut random = [0u8; 12];
+        let mut random = [0u8; 8];
         rand::rngs::SysRng
             .try_fill_bytes(&mut random)
             .map_err(std::io::Error::other)?;
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
-        let name = OsString::from(format!(".lpm-{encoded}"));
+        let mut encoded = String::with_capacity(16);
+        for byte in random {
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        let name = OsString::from(format!("{RELEASE_TEMP_PREFIX}{encoded}"));
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]

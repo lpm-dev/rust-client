@@ -1014,6 +1014,14 @@ fn looks_like_registry_package_name(name: &str) -> bool {
 /// an unusable version token is.
 pub fn parse_save_intent(spec: &str) -> Result<(String, UserSaveIntent), SaveIntentError> {
     let (name, version_token) = split_name_and_version_token(spec);
+    if name.chars().any(char::is_whitespace) {
+        return Err(SaveIntentError::Name(LpmError::InvalidPackageName(
+            format!(
+                "package name '{}' cannot contain whitespace",
+                lpm_common::sanitize_terminal_inline(&name)
+            ),
+        )));
+    }
     crate::typosquat_guard::validate_package_name(&name).map_err(SaveIntentError::Name)?;
     let intent = match version_token {
         None => UserSaveIntent::Bare,
@@ -2243,5 +2251,22 @@ mod tests {
             !msg.contains("topsecret") && !msg.contains("othersecret"),
             "conflict error must redact URL credentials: {msg}"
         );
+    }
+
+    #[test]
+    fn package_spec_rejects_whitespace_in_package_name_locally() {
+        for bad in ["ms @2", " ms@2", "my pkg@1.0.0"] {
+            let err = parse_save_intent(bad).unwrap_err();
+            let lpm_err = err.into_usage();
+            assert_eq!(
+                lpm_err.error_code(),
+                "invalid_package_name",
+                "{bad}: {lpm_err}"
+            );
+            assert!(
+                lpm_err.to_string().contains("whitespace"),
+                "{bad}: {lpm_err}"
+            );
+        }
     }
 }

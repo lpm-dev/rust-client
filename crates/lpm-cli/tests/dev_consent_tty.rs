@@ -86,14 +86,18 @@ fn declining_dev_certificate_consent_under_json_leaves_only_the_error_envelope_o
         registry: None,
         args: &["--json", "dev", "--https", "--no-open", "--no-install"],
         envs: &[],
-        prompts: &["Fingerprint:", "Install now?"],
-        reply: b"n\r",
+        prompts: &["Install now?"],
+        reply: b"",
         stdout_file: Some(&stdout_file),
     });
 
     assert!(
-        visible,
-        "certificate consent never appeared on the terminal:\n{transcript}"
+        !visible,
+        "--json must not prompt interactively on the terminal:\n{transcript}"
+    );
+    assert!(
+        !transcript.contains("Install now?"),
+        "--json must refuse instead of prompting:\n{transcript}"
     );
     assert_eq!(
         status.and_then(|status| status.code()),
@@ -105,7 +109,7 @@ fn declining_dev_certificate_consent_under_json_leaves_only_the_error_envelope_o
         panic!("stdout must hold one JSON document ({error}):\n{stdout}\nterminal:\n{transcript}")
     });
     assert_eq!(
-        envelope["error_code"], "confirmation_declined",
+        envelope["error_code"], "confirmation_required",
         "{envelope}"
     );
 }

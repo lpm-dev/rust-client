@@ -10,6 +10,47 @@ fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
         {
             return "Check the package name and version.";
         }
+        if lower.contains("proxy error")
+            || lower.contains("proxy authentication")
+            || lower.contains("proxy connect")
+            || lower.contains("via proxy")
+            || lower.contains("upstream proxy")
+            || lower.contains("proxy returned")
+            || lower.contains("blocked by firewall")
+            || lower.contains("corporate firewall")
+            || lower.contains("login page")
+            || lower.contains("captive portal")
+            || lower.contains("returned html")
+            || lower.contains("returned an html")
+            || lower.contains("html page")
+            || lower.contains("text/html")
+            || lower.contains("<html")
+            || lower.contains("<!doctype html")
+            || lower.contains("registry mirror")
+            || lower.contains("unexpected eof")
+            || lower.contains("eof while parsing")
+            || lower.contains("truncated")
+            || lower.contains("timed out")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed")
+            || lower.contains("connection aborted")
+            || lower.contains("failed to connect")
+            || lower.contains("unable to connect")
+            || lower.contains("error sending request")
+            || lower.contains("dns error")
+            || lower.contains("failed to lookup address")
+            || lower.contains("name resolution")
+            || lower.contains("no such host")
+            || lower.contains("could not resolve host")
+            || lower.contains("invalid json")
+            || lower.contains("empty response")
+            || lower.contains("empty metadata")
+            || lower.contains("missing required")
+            || lower.contains("network error")
+        {
+            return "Check your network connection, proxy, captive portal, or registry URL (.npmrc / --registry), then retry.";
+        }
     }
     "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
 }
@@ -197,6 +238,31 @@ pub struct SecurityApprovalRequiredErrorContext {
     pub suggested_command: Option<String>,
 }
 
+/// A request denied by an administrator-owned managed security policy.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ManagedPolicyDeniedContext {
+    pub message: String,
+    pub policy_path: String,
+    pub control: String,
+    pub enforced: String,
+    pub requested: String,
+    pub source: Option<String>,
+    pub findings: Vec<TyposquatErrorFinding>,
+    pub suggested_command: Option<String>,
+}
+
+/// A release-age check that failed closed because the registry omitted publish timestamps.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ReleaseAgeUnverifiableContext {
+    pub package: String,
+    pub version: String,
+    pub registry_url: String,
+    pub registry_host: String,
+    pub reason: String,
+    pub allowed_opt_out: String,
+    pub managed: bool,
+}
+
 /// Where an LPM Firewall block came from: the verdict check LPM CLI runs
 /// before downloading, or the registry refusing a download itself.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -382,13 +448,24 @@ impl fmt::Display for ArtifactUnavailableErrorContext {
                     )
                 }
             }
-            ArtifactUnavailableKind::Selected => write!(
-                f,
-                "selected artifact {} is unavailable from {}; the existing lpm.lock was preserved \
-                 and no new lockfile was written",
-                self.package_request(),
-                self.source,
-            ),
+            ArtifactUnavailableKind::Selected => {
+                if self.lockfiles_preserved {
+                    write!(
+                        f,
+                        "selected artifact {} is unavailable from {}; the existing lpm.lock was preserved \
+                         and no new lockfile was written",
+                        self.package_request(),
+                        self.source,
+                    )
+                } else {
+                    write!(
+                        f,
+                        "selected artifact {} is unavailable from {}; no lockfile was written",
+                        self.package_request(),
+                        self.source,
+                    )
+                }
+            }
         }
     }
 }
@@ -567,6 +644,55 @@ impl fmt::Display for EnvWriteValidationErrorContext {
     }
 }
 
+/// Structured context when a requested environment or configured env file is missing.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EnvNotFoundContext {
+    pub requested: String,
+    pub available: Vec<String>,
+    pub did_you_mean: Option<String>,
+    pub missing_file: Option<String>,
+    pub config_key: Option<String>,
+    pub allow_missing_env_hint: bool,
+    pub message: String,
+}
+
+impl fmt::Display for EnvNotFoundContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Structured context when `lpm fmt` finds a Prettier configuration without an Oxfmt config.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FmtPrettierConfigConflictContext {
+    pub prettier_config: String,
+    pub message: String,
+}
+
+impl fmt::Display for FmtPrettierConfigConflictContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnknownConfigKeyError {
+    pub file: String,
+    pub path: String,
+    pub key: String,
+    pub did_you_mean: Option<String>,
+}
+
+pub use lpm_env::{
+    format_unknown_key_serde_error, nearest_known_config_key, parse_unknown_key_serde_error,
+};
+
+#[derive(Debug, Clone)]
+pub struct InvalidCacheEnvError {
+    pub path: String,
+    pub pattern: String,
+    pub message: String,
+}
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -616,7 +742,9 @@ pub enum LpmError {
     #[error("invalid version range: {0}")]
     #[diagnostic(
         code(lpm::invalid_version_range),
-        help("Examples: ^1.0.0, ~1.2.3, >=1.0.0 <2.0.0, 1.x, *")
+        help(
+            "Examples: ^1.0.0, ~1.2.3, >=1.0.0 <2.0.0, 1.x, *, or a dist-tag such as latest or next"
+        )
     )]
     InvalidVersionRange(String),
 
@@ -676,7 +804,9 @@ pub enum LpmError {
     #[error("network error: {0}")]
     #[diagnostic(
         code(lpm::network),
-        help("Check your internet connection, or try again in a moment.")
+        help(
+            "Check your network connection, proxy, and registry URL (.npmrc / --registry), or try again in a moment."
+        )
     )]
     Network(String),
 
@@ -853,6 +983,9 @@ pub enum LpmError {
         change: String,
         /// What to check, or run instead, before passing `--yes`.
         help: &'static str,
+        /// Optional complete, non-destructive `--yes` command safe for automated
+        /// remediation. Always `None` for destructive or trust-gated commands.
+        agent_command: Option<Box<str>>,
     },
 
     /// The user answered "no" at a confirmation, and the command stopped
@@ -1027,6 +1160,15 @@ pub enum LpmError {
     #[diagnostic(code(lpm::store), help("{}", store_error_help(.0)))]
     Store(String),
 
+    #[error("store object identity unverified: {0}")]
+    #[diagnostic(
+        code(lpm::store_object_identity_unverified),
+        help(
+            "Run `lpm install` online to verify the package against its source, or inspect `lpm.lock` for mismatched integrity hashes."
+        )
+    )]
+    StoreObjectIdentityUnverified(String),
+
     /// LPM CLI refused to touch a project file, such as a secret file git
     /// tracks, or the project where it is, as on a drive that can't hold
     /// `node_modules`. The message names the fix.
@@ -1053,11 +1195,15 @@ pub enum LpmError {
         stderr: String,
     },
 
-    #[error("script phase `{phase}` exited with code {code}")]
+    #[error(
+        "script phase `{phase}`{} exited with code {code}",
+        script_phase_package_suffix(package.as_deref().map(ScriptPackageName::as_str))
+    )]
     #[diagnostic(code(lpm::script))]
     ScriptPhase {
         phase: String,
         code: i32,
+        package: Option<Box<ScriptPackageName>>,
         stdout: String,
         stderr: String,
     },
@@ -1065,6 +1211,10 @@ pub enum LpmError {
     #[error("process exited with code {0}")]
     #[diagnostic(code(lpm::exit_code))]
     ExitCode(i32),
+
+    #[error("{message}")]
+    #[diagnostic(code(lpm::interrupted))]
+    Interrupted { message: String, exit_code: i32 },
 
     #[error("stdout pipe closed")]
     #[diagnostic(code(lpm::stdout_broken_pipe))]
@@ -1106,6 +1256,16 @@ pub enum LpmError {
         )
     )]
     Workspace(String),
+
+    /// `--affected` or `[ref]` could not find the requested git base ref.
+    #[error("git base ref '{base_ref}' not found: {detail}")]
+    #[diagnostic(
+        code(lpm::affected_base_not_found),
+        help(
+            "Pass an existing branch, tag, or commit with `--base <ref>` (for example `--base master` or `--base origin/main`), or run `git fetch` to fetch the base ref in a shallow clone."
+        )
+    )]
+    AffectedBaseNotFound { base_ref: String, detail: String },
 
     /// Active worktree focus excludes one or more requested or affected targets.
     #[error("{0}")]
@@ -1393,6 +1553,16 @@ pub enum LpmError {
     #[diagnostic(code(lpm::env_write_validation))]
     EnvWriteValidation(Box<EnvWriteValidationErrorContext>),
 
+    /// Requested environment or explicitly configured `.env` file does not exist.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::env_not_found))]
+    EnvNotFound(Box<EnvNotFoundContext>),
+
+    /// `lpm fmt` refused to format with Oxfmt defaults while a Prettier config is present.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::fmt_prettier_config_conflict))]
+    FmtPrettierConfigConflict(Box<FmtPrettierConfigConflictContext>),
+
     #[error("environment generation failed:\n{reason}")]
     #[diagnostic(code(lpm::env_generation), help("{help}"))]
     EnvGeneration { reason: String, help: &'static str },
@@ -1418,6 +1588,16 @@ pub enum LpmError {
         )
     )]
     RunEngineMismatch(Box<EngineMismatchErrorContext>),
+
+    /// Unknown key found while parsing a strict configuration file such as `lpm.json`.
+    #[error("{}", format_unknown_config_key(&.0.file, &.0.path, &.0.key, .0.did_you_mean.as_deref()))]
+    #[diagnostic(code(lpm::unknown_config_key))]
+    UnknownConfigKey(Box<UnknownConfigKeyError>),
+
+    /// Invalid `cacheEnv` pattern (for example, a wildcard) in `lpm.json`.
+    #[error("{}", .0.message)]
+    #[diagnostic(code(lpm::invalid_cache_env))]
+    InvalidCacheEnv(Box<InvalidCacheEnvError>),
 
     /// `lpm self-update` is in cooldown after a previous failed probe.
     /// Distinct from `Network` because the failure isn't a live network
@@ -1501,19 +1681,36 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::security_floor),
         help(
-            "This request would lower the current machine floor while `force-security-floor = true` is active. \
-             Keep the stricter posture, or lower the floor intentionally in ~/.lpm/config.toml before retrying."
+            "Keep the stricter security posture, or resolve the condition noted above before retrying."
         )
     )]
     SecurityFloor(String),
+
+    #[error("managed security policy denied: {}", .0.message)]
+    #[diagnostic(
+        code(lpm::managed_policy_denied),
+        help(
+            "This setting is controlled by a managed security policy and cannot be overridden locally. \
+             Contact your administrator to update the managed policy."
+        )
+    )]
+    ManagedPolicyDenied(Box<ManagedPolicyDeniedContext>),
+
+    #[error("release age unverifiable for {}@{} from {}: {} ({})", .0.package, .0.version, .0.registry_url, .0.reason, .0.allowed_opt_out)]
+    #[diagnostic(
+        code(lpm::release_age_unverifiable),
+        help("The registry omitted publish timestamps required to enforce minimumReleaseAge.")
+    )]
+    ReleaseAgeUnverifiable(Box<ReleaseAgeUnverifiableContext>),
 
     #[error("security approval store refused: {0}")]
     #[diagnostic(
         code(lpm::security_approval_store),
         help(
-            "The local signed security state could not be verified or its keyring backend is unavailable. \
-             On headless Linux without a desktop keyring, configure file-backed keys with `lpm config set key-storage file` (or `LPM_KEY_STORAGE=file`). \
-             If this is stale local state, run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
+            "The local signed security state could not be verified or its key storage backend does not match existing state. \
+             If your state was created with the OS keyring, switch back with `lpm config set key-storage keyring` (and unset `LPM_KEY_STORAGE` if set). \
+             On headless Linux without a desktop keyring, persist `lpm config set key-storage file`. \
+             Only run `lpm security repair` if you intend to quarantine unverified local approvals."
         )
     )]
     SecurityApprovalStore(String),
@@ -1609,6 +1806,41 @@ fn integrity_subject_suffix(subject: Option<&str>) -> String {
     subject
         .map(|subject| format!(" for {subject}"))
         .unwrap_or_default()
+}
+
+/// Thin-pointer wrapper for optional package names inside `LpmError::ScriptPhase`
+/// so adding `package` does not grow `LpmError` past downstream `Result` size budgets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ScriptPackageName(String);
+
+impl ScriptPackageName {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ScriptPackageName {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ScriptPackageName {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+fn script_phase_package_suffix(package: Option<&str>) -> String {
+    match package {
+        Some(pkg) if !pkg.is_empty() => format!(" ({pkg})"),
+        _ => String::new(),
+    }
 }
 
 /// How to give a one-time password to a command that takes `--otp`.
@@ -2027,9 +2259,11 @@ impl LpmError {
             LpmError::TunnelAccess { .. } => "tunnel_access",
             LpmError::TunnelDomain { .. } => "tunnel_domain",
             LpmError::Store(_) => "store",
+            LpmError::StoreObjectIdentityUnverified(_) => "store_object_identity_unverified",
             LpmError::ProjectFile(_) => "project_file",
             LpmError::ProjectLayout(_) => "project_layout",
             LpmError::ExitCode(_) => "exit_code",
+            LpmError::Interrupted { .. } => "interrupted",
             LpmError::StdoutBrokenPipe => "stdout_broken_pipe",
             LpmError::Io(_) => "io",
             LpmError::Json(_) => "json",
@@ -2037,6 +2271,7 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::AffectedBaseNotFound { .. } => "affected_base_not_found",
             LpmError::FocusExcludesTarget(_) => "focus_excludes_target",
             LpmError::InjectedCopyRefresh(_) => "injected_copy_refresh",
             LpmError::Global(_) => "global",
@@ -2084,6 +2319,8 @@ impl LpmError {
             LpmError::EnvHidden(context) => context.code,
             LpmError::EnvBroker(context) => context.code,
             LpmError::EnvWriteValidation(context) => context.code,
+            LpmError::EnvNotFound(_) => "env_not_found",
+            LpmError::FmtPrettierConfigConflict(_) => "fmt_prettier_config_conflict",
             LpmError::EnvGeneration { .. } => "env_generation",
             LpmError::EngineMismatch(_) | LpmError::RunEngineMismatch(_) => "engine_mismatch",
             LpmError::SelfUpdatePaused(_) => "self_update_paused",
@@ -2092,9 +2329,27 @@ impl LpmError {
             LpmError::ProvenanceUnavailable(_) => "provenance_unavailable",
             LpmError::SelfUpdate(_) | LpmError::StandaloneSelfUpdate { .. } => "self_update",
             LpmError::SecurityFloor(_) => "security_floor",
+            LpmError::ManagedPolicyDenied(_) => "managed_policy_denied",
+            LpmError::ReleaseAgeUnverifiable(_) => "release_age_unverifiable",
             LpmError::SecurityApprovalStore(_) => "security_approval_store",
             LpmError::SecurityApprovalRequired(_) => "security_approval_required",
+            LpmError::UnknownConfigKey(_) => "unknown_config_key",
+            LpmError::InvalidCacheEnv(_) => "invalid_cache_env",
         }
+    }
+}
+
+fn format_unknown_config_key(
+    file: &str,
+    path: &str,
+    key: &str,
+    did_you_mean: Option<&str>,
+) -> String {
+    match did_you_mean {
+        Some(suggestion) => {
+            format!("unknown key `{key}` at `{path}` in {file} (did you mean `{suggestion}`?)")
+        }
+        None => format!("unknown key `{key}` at `{path}` in {file}"),
     }
 }
 
@@ -2266,6 +2521,7 @@ mod tests {
             command: "lpm ports kill",
             change: "kill 2 processes listening on ports 3000-3001".into(),
             help: "Check them with `lpm ports`, then run it again with `--yes`.",
+            agent_command: None,
         };
         assert_eq!(
             error.to_string(),
@@ -2409,6 +2665,7 @@ mod tests {
                 command: "lpm unpublish",
                 change: "unpublish @lpm.dev/acme.kit@1.2.3".into(),
                 help: "Check the version.",
+                agent_command: None,
             },
             LpmError::BrowserApprovalRequired {
                 action: "publish".into(),
@@ -2465,6 +2722,7 @@ mod tests {
             LpmError::ScriptPhase {
                 phase: "pretest".into(),
                 code: 42,
+                package: None,
                 stdout: String::new(),
                 stderr: String::new(),
             },
@@ -2474,15 +2732,24 @@ mod tests {
             LpmError::Tunnel("x".into()),
             LpmError::tunnel_access("plan_required", "x"),
             LpmError::Store("x".into()),
+            LpmError::StoreObjectIdentityUnverified("x".into()),
             LpmError::ProjectFile("x".into()),
             LpmError::ProjectLayout("x".into()),
             LpmError::ExitCode(1),
+            LpmError::Interrupted {
+                message: "Install interrupted".into(),
+                exit_code: 130,
+            },
             LpmError::Io(std::io::Error::other("x")),
             LpmError::Json(serde_json::from_str::<serde_json::Value>("bad").unwrap_err()),
             LpmError::Task("x".into()),
             LpmError::Plugin("x".into()),
             LpmError::Engine("x".into()),
             LpmError::Workspace("x".into()),
+            LpmError::AffectedBaseNotFound {
+                base_ref: "main".into(),
+                detail: "fatal: bad revision 'main'".into(),
+            },
             LpmError::FocusExcludesTarget("x".into()),
             LpmError::InjectedCopyRefresh("x".into()),
             LpmError::CatalogEntryInvalidRecursiveDefinition {
@@ -2517,6 +2784,25 @@ mod tests {
                 reinstall_command: "x".into(),
             },
             LpmError::SecurityFloor("x".into()),
+            LpmError::ManagedPolicyDenied(Box::new(ManagedPolicyDeniedContext {
+                message: "managed policy keeps sandbox.mode at strict".into(),
+                policy_path: "/etc/lpm/security-policy.toml".into(),
+                control: "sandbox.mode".into(),
+                enforced: "strict".into(),
+                requested: "default".into(),
+                source: None,
+                findings: Vec::new(),
+                suggested_command: None,
+            })),
+            LpmError::ReleaseAgeUnverifiable(Box::new(ReleaseAgeUnverifiableContext {
+                package: "pkg".into(),
+                version: "1.0.0".into(),
+                registry_url: "https://registry.npmjs.org".into(),
+                registry_host: "registry.npmjs.org".into(),
+                reason: "registry omitted publish timestamp".into(),
+                allowed_opt_out: "add to minimum-release-age-allow-unverifiable-registries".into(),
+                managed: false,
+            })),
             LpmError::SecurityApprovalStore("x".into()),
             LpmError::SudoNotSupported,
             LpmError::CredentialRequired("x".into()),
@@ -2539,6 +2825,19 @@ mod tests {
             LpmError::NativeApproval("x".into()),
             LpmError::BrowserAuth("x".into()),
             LpmError::Tidy("x".into()),
+            LpmError::EnvNotFound(Box::new(EnvNotFoundContext {
+                requested: "stagng".into(),
+                available: vec!["staging".into()],
+                did_you_mean: Some("staging".into()),
+                missing_file: None,
+                config_key: None,
+                allow_missing_env_hint: true,
+                message: "environment 'stagng' not found".into(),
+            })),
+            LpmError::FmtPrettierConfigConflict(Box::new(FmtPrettierConfigConflictContext {
+                prettier_config: ".prettierrc".into(),
+                message: "found Prettier configuration '.prettierrc'".into(),
+            })),
         ];
 
         for variant in &variants {
@@ -2684,6 +2983,23 @@ mod tests {
                 .to_string()
                 .contains("Update the requested version range")
         );
+
+        let captive_portal = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "ms".into(),
+            requested: "^2.0.0".into(),
+            dependency: "ms".into(),
+            required_by: None,
+            reason: "received HTML instead of JSON — a proxy, firewall, login page or mirror may have answered".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        let help = captive_portal.help().unwrap().to_string();
+        assert!(
+            help.contains("network") && help.contains("proxy") && !help.contains("version range"),
+            "captive portal fetch error must suggest network/proxy check, got: {help}"
+        );
     }
 
     #[test]
@@ -2802,6 +3118,7 @@ mod tests {
                 command: "lpm unpublish",
                 change: "unpublish @lpm.dev/acme.kit@1.2.3".into(),
                 help: "Check the version.",
+                agent_command: None,
             }
             .error_code(),
             "confirmation_required"
@@ -2918,6 +3235,10 @@ mod tests {
         );
         assert_eq!(LpmError::Store("x".into()).error_code(), "store");
         assert_eq!(
+            LpmError::StoreObjectIdentityUnverified("x".into()).error_code(),
+            "store_object_identity_unverified"
+        );
+        assert_eq!(
             LpmError::ProjectLayout("x".into()).error_code(),
             "project_layout"
         );
@@ -2933,6 +3254,14 @@ mod tests {
         assert_eq!(LpmError::Plugin("x".into()).error_code(), "plugin");
         assert_eq!(LpmError::Engine("x".into()).error_code(), "engine");
         assert_eq!(LpmError::Workspace("x".into()).error_code(), "workspace");
+        assert_eq!(
+            LpmError::AffectedBaseNotFound {
+                base_ref: "main".into(),
+                detail: "fatal: bad revision 'main'".into(),
+            }
+            .error_code(),
+            "affected_base_not_found"
+        );
         assert_eq!(
             LpmError::FocusExcludesTarget("x".into()).error_code(),
             "focus_excludes_target"
@@ -3013,6 +3342,25 @@ mod tests {
             LpmError::SecurityFloor("x".into()).error_code(),
             "security_floor"
         );
+        let managed_denied = LpmError::ManagedPolicyDenied(Box::new(ManagedPolicyDeniedContext {
+            message: "managed policy keeps sandbox.mode at strict".into(),
+            policy_path: "/etc/lpm/security-policy.toml".into(),
+            control: "sandbox.mode".into(),
+            enforced: "strict".into(),
+            requested: "default".into(),
+            source: None,
+            findings: Vec::new(),
+            suggested_command: None,
+        }));
+        assert_eq!(managed_denied.error_code(), "managed_policy_denied");
+        let managed_help = managed_denied.help().unwrap().to_string();
+        assert!(!managed_help.contains("force-security-floor"));
+        assert!(managed_help.contains("managed security policy"));
+        let floor_help = LpmError::SecurityFloor("x".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(!floor_help.contains("force-security-floor"));
     }
 
     fn resolution_error_context() -> ResolutionErrorContext {
@@ -3401,5 +3749,38 @@ mod tests {
             !help.contains("package.json scripts or lpm.json tasks"),
             "dependency build error should not point users at project scripts: {help}"
         );
+    }
+
+    #[test]
+    fn fetch_failed_help_does_not_misclassify_package_names_as_proxy_or_html_errors() {
+        let pkg_name_err = ResolutionErrorContext {
+            package: "http-proxy".into(),
+            requested: "^1.0.0".into(),
+            dependency: "http-proxy".into(),
+            required_by: None,
+            kind: ResolutionFailureKind::FetchFailed,
+            reason: "failed to resolve http-proxy and html-entities (connect-redis)".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        };
+        let help = resolution_error_help(&pkg_name_err);
+        assert!(
+            !help.contains("captive portal"),
+            "package names containing proxy/html/connect must not trigger proxy/HTML help: {help}"
+        );
+
+        let html_err = ResolutionErrorContext {
+            package: "lodash".into(),
+            requested: "^4.0.0".into(),
+            dependency: "lodash".into(),
+            required_by: None,
+            kind: ResolutionFailureKind::FetchFailed,
+            reason: "registry returned an HTML page instead of JSON".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        };
+        assert!(resolution_error_help(&html_err).contains("captive portal"));
     }
 }

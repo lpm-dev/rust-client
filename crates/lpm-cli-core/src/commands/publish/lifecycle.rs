@@ -15,6 +15,7 @@ const PUBLISH_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 pub(crate) struct PublishLifecycle {
+    command: LifecycleCommand,
     directory_identity: DirectoryIdentity,
     package_name: String,
     package_version: String,
@@ -109,6 +110,14 @@ impl LifecycleCommand {
         match self {
             Self::Publish | Self::Release => "publish",
             Self::Stage => "stage",
+        }
+    }
+
+    fn ignore_scripts_command(self) -> &'static str {
+        match self {
+            Self::Publish => "lpm publish --ignore-scripts",
+            Self::Release => "lpm release publish --ignore-scripts",
+            Self::Stage => "lpm stage publish --ignore-scripts",
         }
     }
 
@@ -224,6 +233,7 @@ impl PublishLifecycle {
         }
         require_consent(yes, json_output, command, script_count)?;
         Ok(Some(Self {
+            command,
             directory_identity: DirectoryIdentity::from_directory(directory)
                 .map_err(LpmError::Io)?,
             package_name: package.name.unwrap_or_else(|| "<anonymous>".into()),
@@ -332,6 +342,23 @@ impl PublishLifecycle {
             runtime.path(),
             script,
         );
+        if !json_output {
+            let stripped_env = stripped_publish_lifecycle_env_names();
+            if !stripped_env.is_empty() {
+                tracing::debug!(
+                    stripped = ?stripped_env,
+                    "publish lifecycle sandbox stripped inherited secret environment variables"
+                );
+                let joined_raw = stripped_env.join(", ");
+                let joined = lpm_common::sanitize_terminal_inline(&joined_raw);
+                install_ui::detail_line(crate::install_ui::terminal_line!(
+                    "{} stripped inherited secret env for `{}`: {}",
+                    install_ui::dim("sandbox:"),
+                    script.phase,
+                    joined
+                ));
+            }
+        }
         crate::commands::rebuild::execute_publish_lifecycle_script(
             &script.command,
             &self.package_name,
@@ -347,10 +374,7 @@ impl PublishLifecycle {
             retry,
         )
         .map_err(|error| {
-            LpmError::Script(format!(
-                "publish lifecycle script `{}` failed: {error}",
-                script.phase
-            ))
+            classify_publish_lifecycle_error(self.command, script.phase, retry.is_some(), error)
         })?;
         let current = publish_common::open_tarball_source_root(project_dir)?;
         if DirectoryIdentity::from_directory(&current).map_err(LpmError::Io)?
@@ -370,8 +394,46 @@ impl PublishLifecycle {
         runtime_dir: &Path,
         script: &PublishLifecycleScript,
     ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        const EXPLICIT_KEYS: &[&str] = &[
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "XCRUN_DB",
+            "INIT_CWD",
+            "NPM_LIFECYCLE_EVENT",
+            "NPM_LIFECYCLE_SCRIPT",
+            "NPM_PACKAGE_NAME",
+            "NPM_PACKAGE_VERSION",
+            "NPM_PACKAGE_JSON",
+            "NPM_CONFIG_USER_AGENT",
+            "DEVELOPER_DIR",
+        ];
         let inherited_path = std::env::var_os("PATH");
-        let mut envs = Vec::with_capacity(14);
+        let mut envs = Vec::with_capacity(32);
+        for (key, value) in std::env::vars_os() {
+            if publish_lifecycle_env_is_stripped(&key, &value) {
+                continue;
+            }
+            let upper = key.as_encoded_bytes().to_ascii_uppercase();
+            if EXPLICIT_KEYS.iter().any(|k| upper == k.as_bytes()) {
+                continue;
+            }
+            if upper == b"NODE_OPTIONS" {
+                match lpm_common::child_env::sanitize_inherited_node_options(&value) {
+                    lpm_common::child_env::SanitizedNodeOptions::Unchanged => {
+                        envs.push((key, value));
+                    }
+                    lpm_common::child_env::SanitizedNodeOptions::Remove => {}
+                    lpm_common::child_env::SanitizedNodeOptions::Replace(cleaned) => {
+                        envs.push((key, cleaned.into()));
+                    }
+                }
+                continue;
+            }
+            envs.push((key, value));
+        }
         envs.push((
             "PATH".into(),
             crate::commands::rebuild::publish_lifecycle_path(
@@ -394,12 +456,154 @@ impl PublishLifecycle {
             "npm_package_version".into(),
             self.package_version.clone().into(),
         ));
-        for key in ["SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC"] {
-            if let Some(value) = std::env::var_os(key) {
-                envs.push((key.into(), value));
+        envs.push((
+            "npm_package_json".into(),
+            project_dir.join("package.json").into_os_string(),
+        ));
+        envs.push((
+            "npm_config_user_agent".into(),
+            crate::commands::run::nested_pm::user_agent().into(),
+        ));
+        envs
+    }
+}
+
+fn publish_lifecycle_env_key_is_stripped(key: &std::ffi::OsStr) -> bool {
+    const ALWAYS_STRIPPED_EXACT: &[&[u8]] = &[b"DOCKER_AUTH_CONFIG", b"SSH_AUTH_SOCK"];
+    const ALWAYS_STRIPPED_SUFFIXES: &[&[u8]] = &[
+        b"_SECRET",
+        b"_PASSWORD",
+        b"PASSWORD",
+        b"PASSWD",
+        b"_PWD",
+        b"_PAT",
+        b"_CREDENTIALS",
+        b"AUTHTOKEN",
+        b"_AUTH",
+        b"_PRIVATE_KEY",
+        b"_KEY_ID",
+        b"_TOKEN",
+    ];
+    const PUBLIC_BUILD_PREFIXES: &[&[u8]] =
+        &[b"VITE_", b"NEXT_PUBLIC_", b"NUXT_PUBLIC_", b"PUBLIC_"];
+    if lpm_common::child_env::inherited_env_key_is_stripped_with_policy(
+        key,
+        lpm_common::child_env::ChildEnvPolicy::ProjectCommand,
+    ) {
+        return true;
+    }
+    let upper = key.as_encoded_bytes().to_ascii_uppercase();
+    if upper != b"NODE_OPTIONS"
+        && lpm_env::INHERITED_RUNTIME_HOOKS
+            .iter()
+            .any(|hook| upper == hook.as_bytes())
+    {
+        return true;
+    }
+    if ALWAYS_STRIPPED_EXACT.iter().any(|exact| upper == *exact) {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix(b"NPM_CONFIG_")
+        && (rest.ends_with(b"_AUTH")
+            || rest.windows(9).any(|w| w == b"AUTHTOKEN")
+            || rest.windows(5).any(|w| w == b"AUTH_")
+            || rest.windows(6).any(|w| w == b"_AUTH_")
+            || rest.windows(8).any(|w| w == b"PASSWORD")
+            || rest.windows(5).any(|w| w == b"TOKEN"))
+    {
+        return true;
+    }
+    if ALWAYS_STRIPPED_SUFFIXES
+        .iter()
+        .any(|suffix| upper.ends_with(suffix))
+    {
+        return true;
+    }
+    if (upper.ends_with(b"_KEY") || upper.ends_with(b"_DSN"))
+        && !PUBLIC_BUILD_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+    {
+        return true;
+    }
+    false
+}
+
+fn env_value_contains_url_credentials(value: &std::ffi::OsStr) -> bool {
+    let text = value.to_string_lossy();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("://") {
+        let authority_start = cursor + rel + 3;
+        let rest = &text[authority_start..];
+        let authority_end = rest
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':')
+                && !userinfo[colon_pos + 1..].is_empty()
+            {
+                return true;
             }
         }
-        envs
+        cursor = authority_start;
+        if cursor >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn publish_lifecycle_env_is_stripped(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> bool {
+    publish_lifecycle_env_key_is_stripped(key) || env_value_contains_url_credentials(value)
+}
+
+fn stripped_publish_lifecycle_env_names() -> Vec<String> {
+    let mut names = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+        lpm_common::child_env::ChildEnvPolicy::ProjectCommand,
+    );
+    for (key, value) in std::env::vars_os() {
+        let upper = key.as_encoded_bytes().to_ascii_uppercase();
+        if upper.starts_with(b"LPM_TS_RUNTIME_")
+            || upper == b"LPM_INTERNAL_NESTED_PM_TRANSLATED"
+            || upper == lpm_common::child_env::LPM_PM_SWITCHED_ENV.as_bytes()
+            || upper == lpm_common::child_env::LPM_SESSION_LOG_FILE_ENV.as_bytes()
+        {
+            continue;
+        }
+        if publish_lifecycle_env_is_stripped(&key, &value) {
+            names.push(key.to_string_lossy().into_owned());
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn classify_publish_lifecycle_error(
+    command: LifecycleCommand,
+    phase: &str,
+    can_retry_without_scripts: bool,
+    error: String,
+) -> LpmError {
+    let mut message = format!("publish lifecycle script `{phase}` failed: {error}");
+    if error.contains("lpm-sandbox")
+        || error.contains("sandboxed child")
+        || error.contains("user namespaces")
+    {
+        if can_retry_without_scripts && error.contains("user namespaces") {
+            let ignore_cmd = command.ignore_scripts_command();
+            if !error.contains(ignore_cmd) {
+                message.push_str(&format!(
+                    " Build first and run `{ignore_cmd}` to continue without running lifecycle scripts."
+                ));
+            }
+        }
+        LpmError::Sandbox(message)
+    } else {
+        LpmError::Script(message)
     }
 }
 
@@ -451,7 +655,23 @@ fn project_reads(
                 .filter(|path| path.starts_with(&root)),
         );
         let linked = linked_members(&project, &root, workspace);
+        let linked_set: BTreeSet<PathBuf> = linked.folders.iter().cloned().collect();
         source_dirs.extend(linked.folders);
+        let userns_blocked = lpm_sandbox::linux_user_namespaces_likely_blocked();
+        for member in &workspace.members {
+            if let Ok(canon_member) = std::fs::canonicalize(&member.path)
+                && canon_member != project
+                && canon_member.starts_with(&root)
+            {
+                if userns_blocked
+                    && !linked_set.contains(&canon_member)
+                    && lpm_sandbox::directory_contains_secret_files(&canon_member)
+                {
+                    continue;
+                }
+                source_dirs.insert(canon_member);
+            }
+        }
         projects.extend(linked.members);
         if dependency_dirs.contains(&root.join("node_modules"))
             || dependency_dirs.contains(&root.join("node_modules").join(".bin"))
@@ -636,6 +856,7 @@ fn require_consent(
                 }
             ),
             help: "Pass `--yes` to run them, or `--ignore-scripts` to skip them. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     let confirmed = cliclack::confirm(crate::prompt::untrusted(format!(
@@ -944,6 +1165,7 @@ mod read_cache_tests {
                     root: root.to_path_buf(),
                     root_package: lpm_workspace::PackageJson::default(),
                     members: Vec::new(),
+                    skipped_member_symlinks: Vec::new(),
                 }))
             })
             .unwrap()
@@ -953,5 +1175,315 @@ mod read_cache_tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&first, &again));
+    }
+}
+
+#[cfg(test)]
+mod publish_sandbox_env_and_reads_tests {
+    use super::{LifecycleCommand, PublishLifecycle, PublishReadCache, project_reads};
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn publish_lifecycle_inherits_ordinary_env_and_strips_secrets() {
+        let _env = crate::test_env::ScopedEnv::set([
+            ("NODE_ENV", "production".into()),
+            ("CI", "true".into()),
+            ("API_URL", "https://api.example.test".into()),
+            ("GITHUB_SHA", "abcdef123456".into()),
+            ("NODE_OPTIONS", "--max-old-space-size=4096 --disable-warning=ExperimentalWarning --require=/tmp/lpm-ts-runtime-loader.cjs".into()),
+            ("SOURCE_DATE_EPOCH", "1700000000".into()),
+            ("VITE_PUBLIC_KEY", "pk_123".into()),
+            ("NEXT_PUBLIC_APP", "demo".into()),
+            ("NEXT_PUBLIC_SENTRY_DSN", "https://public@sentry.example/1".into()),
+            ("VITE_SENTRY_DSN", "https://public@sentry.example/2".into()),
+            ("npm_config_init_author_name", "Jane Doe".into()),
+            ("NPM_TOKEN", "npm_secret_value".into()),
+            ("LPM_TOKEN", "lpm_secret_value".into()),
+            ("AWS_SECRET_ACCESS_KEY", "aws_secret_value".into()),
+            ("PUBLISH_AMBIENT_SECRET", "ambient_secret_value".into()),
+            ("npm_config__authToken", "npm_cfg_token".into()),
+            ("npm_config_//registry.npmjs.org/:_authToken", "npm_scoped_token".into()),
+            ("npm_config__auth", "base64creds".into()),
+            ("DOCKER_AUTH_CONFIG", "{}".into()),
+            ("SSH_AUTH_SOCK", "/tmp/ssh.sock".into()),
+            ("DB_PASSWD", "pw123".into()),
+            ("SERVICE_DSN", "https://sentry.example/1".into()),
+            ("BASH_ENV", "/tmp/hook.sh".into()),
+            ("PYTHONSTARTUP", "/tmp/hook.py".into()),
+            ("GIT_SSH_COMMAND", "ssh -i /tmp/key".into()),
+            ("DATABASE_URL", "postgres://app:s3cret@db.internal:5432/prod".into()),
+            ("LD_PRELOAD", "/tmp/evil.so".into()),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"env-pkg","version":"1.2.3","scripts":{"prepack":"echo ok"}}"#,
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(project.path(), cap_std::ambient_authority())
+                .unwrap();
+        let lifecycle = PublishLifecycle::load_from_directory(
+            project.path(),
+            &directory,
+            true,
+            true,
+            LifecycleCommand::Publish,
+            std::sync::Arc::default(),
+        )
+        .unwrap()
+        .expect("prepack script");
+        let runtime = tempfile::tempdir().unwrap();
+        let envs: HashMap<OsString, OsString> = lifecycle
+            .envs_for(
+                project.path(),
+                None,
+                runtime.path(),
+                &lifecycle.before_pack[0],
+            )
+            .into_iter()
+            .collect();
+
+        for (key, expected) in [
+            ("NODE_ENV", "production"),
+            ("CI", "true"),
+            ("API_URL", "https://api.example.test"),
+            ("GITHUB_SHA", "abcdef123456"),
+            ("NODE_OPTIONS", "--max-old-space-size=4096"),
+            ("SOURCE_DATE_EPOCH", "1700000000"),
+            ("VITE_PUBLIC_KEY", "pk_123"),
+            ("NEXT_PUBLIC_APP", "demo"),
+            ("NEXT_PUBLIC_SENTRY_DSN", "https://public@sentry.example/1"),
+            ("VITE_SENTRY_DSN", "https://public@sentry.example/2"),
+            ("npm_config_init_author_name", "Jane Doe"),
+        ] {
+            assert_eq!(
+                envs.get(&OsString::from(key)).and_then(|v| v.to_str()),
+                Some(expected),
+                "expected ordinary env var {key} to be inherited"
+            );
+        }
+        assert_eq!(
+            envs.get(&OsString::from("npm_package_json")),
+            Some(&project.path().join("package.json").into_os_string())
+        );
+        assert!(
+            envs.get(&OsString::from("npm_config_user_agent"))
+                .and_then(|v| v.to_str())
+                .is_some_and(|ua| ua.starts_with("lpm/")),
+            "expected npm_config_user_agent to be set"
+        );
+        for stripped in [
+            "NPM_TOKEN",
+            "LPM_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "PUBLISH_AMBIENT_SECRET",
+            "npm_config__authToken",
+            "npm_config_//registry.npmjs.org/:_authToken",
+            "npm_config__auth",
+            "DOCKER_AUTH_CONFIG",
+            "SSH_AUTH_SOCK",
+            "DB_PASSWD",
+            "SERVICE_DSN",
+            "BASH_ENV",
+            "PYTHONSTARTUP",
+            "GIT_SSH_COMMAND",
+            "DATABASE_URL",
+            "LD_PRELOAD",
+        ] {
+            assert!(
+                !envs.contains_key(&OsString::from(stripped)),
+                "secret or loader var {stripped} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_publish_reads_include_unlinked_sibling_members_and_root_docs() {
+        let ws = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(ws.path()).unwrap();
+        let root = root_canon.as_path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("README.md"), "# Root").unwrap();
+        std::fs::write(root.join("LICENSE"), "MIT").unwrap();
+        std::fs::write(root.join("lpm.json"), "{}").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@ws/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b.join("package.json"),
+            r#"{"name":"@ws/b","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let dir_a =
+            cap_std::fs::Dir::open_ambient_dir(&pkg_a, cap_std::ambient_authority()).unwrap();
+        let reads = project_reads(&pkg_a, &dir_a, &PublishReadCache::default()).unwrap();
+        let canon_root = std::fs::canonicalize(root).unwrap();
+        let canon_b = std::fs::canonicalize(&pkg_b).unwrap();
+
+        assert!(
+            reads
+                .sandbox
+                .source_dirs
+                .iter()
+                .any(|dir| canon_b.starts_with(dir)),
+            "unlinked sibling member must be readable via source_dirs: {:?}",
+            reads.sandbox.source_dirs
+        );
+        assert!(
+            reads
+                .sandbox
+                .dependency_dirs
+                .contains(&canon_root.join("README.md")),
+            "root README.md must be readable: {:?}",
+            reads.sandbox.dependency_dirs
+        );
+        assert!(
+            reads
+                .sandbox
+                .dependency_dirs
+                .contains(&canon_root.join("LICENSE")),
+            "root LICENSE must be readable: {:?}",
+            reads.sandbox.dependency_dirs
+        );
+        assert!(
+            !reads
+                .sandbox
+                .dependency_dirs
+                .contains(&canon_root.join(".env")),
+            "root .env must never be readable"
+        );
+    }
+
+    #[test]
+    fn workspace_publish_reads_keep_exact_member_roots_without_widening_to_container() {
+        let ws = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(ws.path()).unwrap();
+        let root = root_canon.as_path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let non_member = root.join("packages/non-member");
+        std::fs::create_dir_all(&non_member).unwrap();
+        std::fs::write(non_member.join("private.txt"), "not a workspace member").unwrap();
+
+        let mut first_pkg = PathBuf::new();
+        for idx in 0..400 {
+            let pkg = root.join(format!("packages/pkg-{idx:03}"));
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                format!(r#"{{"name":"@ws/pkg-{idx:03}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            if idx == 0 {
+                first_pkg = pkg;
+            }
+        }
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(&first_pkg, cap_std::ambient_authority()).unwrap();
+        let reads = project_reads(&first_pkg, &dir, &PublishReadCache::default()).unwrap();
+        assert!(
+            !reads.sandbox.source_dirs.contains(&root.join("packages")),
+            "source_dirs must never widen to packages/ container"
+        );
+        assert!(
+            !reads.sandbox.source_dirs.contains(&first_pkg),
+            "project_dir itself must not be added to sibling source_dirs"
+        );
+        assert!(
+            !reads.sandbox.source_dirs.contains(&non_member),
+            "non-workspace sibling directory must not be granted"
+        );
+        assert_eq!(reads.sandbox.source_dirs.len(), 399);
+    }
+
+    #[test]
+    fn sandbox_spawn_failure_maps_to_sandbox_error_without_script_command_hint() {
+        let sandbox_err = super::classify_publish_lifecycle_error(
+            LifecycleCommand::Publish,
+            "prepack",
+            true,
+            "failed to spawn: failed to spawn sandboxed child: lpm-sandbox spawn failed: Operation not permitted. Linux user namespaces (`unshare`) are blocked".into(),
+        );
+        assert!(
+            matches!(sandbox_err, lpm_common::LpmError::Sandbox(_)),
+            "{sandbox_err:?}"
+        );
+        assert!(
+            sandbox_err
+                .to_string()
+                .contains("lpm publish --ignore-scripts"),
+            "{sandbox_err}"
+        );
+
+        let stage_err = super::classify_publish_lifecycle_error(
+            LifecycleCommand::Stage,
+            "prepack",
+            true,
+            "Linux user namespaces (`unshare`) are blocked".into(),
+        );
+        assert!(
+            stage_err
+                .to_string()
+                .contains("lpm stage publish --ignore-scripts")
+                && !stage_err
+                    .to_string()
+                    .contains("lpm publish --ignore-scripts"),
+            "{stage_err}"
+        );
+
+        let stage_bind_err = super::classify_publish_lifecycle_error(
+            LifecycleCommand::Stage,
+            "prepack",
+            true,
+            "lpm-sandbox spawn failed during secret-file overlay setup (bind mount): Permission denied. Unprivileged user namespaces may be restricted in this environment (for example by AppArmor)".into(),
+        );
+        assert!(
+            matches!(stage_bind_err, lpm_common::LpmError::Sandbox(_))
+                && stage_bind_err
+                    .to_string()
+                    .contains("lpm stage publish --ignore-scripts"),
+            "{stage_bind_err}"
+        );
+
+        let post_upload_err = super::classify_publish_lifecycle_error(
+            LifecycleCommand::Publish,
+            "postpublish",
+            false,
+            "Linux user namespaces (`unshare`) are blocked".into(),
+        );
+        assert!(
+            !post_upload_err.to_string().contains("--ignore-scripts"),
+            "post-upload hooks must not suggest re-running with --ignore-scripts: {post_upload_err}"
+        );
+
+        let script_err = super::classify_publish_lifecycle_error(
+            LifecycleCommand::Publish,
+            "prepack",
+            true,
+            "exit code 1".into(),
+        );
+        assert!(
+            matches!(script_err, lpm_common::LpmError::Script(_)),
+            "{script_err:?}"
+        );
     }
 }

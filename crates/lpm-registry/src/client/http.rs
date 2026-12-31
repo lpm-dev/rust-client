@@ -199,7 +199,9 @@ impl HttpClients {
     /// this summary covers extra roots, mTLS identity, and per-origin TLS
     /// only.
     pub fn render_effective_tls_summary(&self) -> Option<String> {
-        let global_roots = self.tls_overrides.extra_roots.len();
+        let global_roots = self.default.extra_root_cert_count().unwrap_or_else(|| {
+            self.tls_overrides.extra_roots.len() + self.tls_overrides.additive_roots.len()
+        });
         let global_identity = self.tls_overrides.identity_certfile.is_some()
             && self.tls_overrides.identity_keyfile.is_some();
         let per_origin_count = self.eager.len();
@@ -857,6 +859,7 @@ fn read_origin_tls_material<'a>(
     Ok(OriginTlsMaterial {
         overrides: TlsOverrides {
             extra_roots: all_roots,
+            additive_roots: global.additive_roots.clone(),
             strict_ssl: global.strict_ssl.clone(),
             identity_certfile: None,
             identity_keyfile: None,

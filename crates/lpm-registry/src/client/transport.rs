@@ -61,6 +61,23 @@ fn ambiguous_publish_reconciliation_error(error: LpmError) -> LpmError {
 /// Maximum number of retries for transient failures.
 pub(super) const MAX_RETRIES: u32 = 3;
 
+/// Fast retry schedule for `ECONNREFUSED`: 2 retries (`100 ms`, `250 ms` = 350 ms total)
+/// so an unreachable local/private registry fails promptly while still surviving brief
+/// daemon restarts.
+pub(super) const CONNECTION_REFUSED_MAX_RETRIES: u32 = 2;
+pub(super) const CONNECTION_REFUSED_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(100), Duration::from_millis(250)];
+
+pub(super) fn connection_refused_retry_delay(attempt: u32) -> Option<Duration> {
+    if attempt >= CONNECTION_REFUSED_MAX_RETRIES {
+        return None;
+    }
+    if let Some(delay) = backoff_override() {
+        return Some(delay);
+    }
+    Some(CONNECTION_REFUSED_RETRY_DELAYS[attempt as usize])
+}
+
 /// Base delay for exponential backoff (1 second).
 pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
@@ -72,6 +89,13 @@ pub(super) const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 pub(super) const RATE_LIMIT_LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 const RETRY_ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Result of a single anonymous registry health probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthProbe {
+    pub status: u16,
+    pub ok: bool,
+}
 
 impl RegistryClient {
     // ─── Internal: HTTP transport with retry ────────────────────────
@@ -380,6 +404,7 @@ impl RegistryClient {
     ) -> Result<reqwest::Response, LpmError> {
         let mut request = build_request(request)?;
         self.validate_base_url()?;
+        let origin = lpm_common::safe_url_origin(request.url().as_str());
         self.ensure_base_url_scope(request.url().as_str())?;
         self.route_to_npm_transport(&mut request);
         let provider = super::http::TransferClientProvider(self.http.as_ref());
@@ -395,7 +420,12 @@ impl RegistryClient {
             lpm_http::ReplayableRequestError::Client(err) => err,
             lpm_http::ReplayableRequestError::Request(err)
             | lpm_http::ReplayableRequestError::RequestAfterRedirect(err) => {
-                LpmError::Network(lpm_http::error_chain(&err))
+                let chain = lpm_http::error_chain(&err);
+                if !origin.is_empty() && !chain.contains(&origin) {
+                    LpmError::Network(format!("{origin}: {chain}"))
+                } else {
+                    LpmError::Network(chain)
+                }
             }
             other => LpmError::Network(other.to_string()),
         })
@@ -405,7 +435,7 @@ impl RegistryClient {
     /// Diagnostic callers apply their own whole-operation deadline.
     pub fn diagnostic_health_check_once<'fut>(
         &'fut self,
-    ) -> lpm_common::BoxFuture<'fut, Result<bool, LpmError>> {
+    ) -> lpm_common::BoxFuture<'fut, Result<HealthProbe, LpmError>> {
         Box::pin(async move {
             let raw_url = format!("{}/api/registry/health", self.base_url);
             let mut parsed = reqwest::Url::parse(&raw_url).map_err(|error| {
@@ -421,11 +451,14 @@ impl RegistryClient {
             let request = self
                 .build_get_with_posture(&url, AuthPosture::AnonymousOnly)
                 .await?;
-            Ok(self
+            let status = self
                 .send_once_following_in_scope_redirects(request)
                 .await?
-                .status()
-                .is_success())
+                .status();
+            Ok(HealthProbe {
+                status: status.as_u16(),
+                ok: status.is_success(),
+            })
         })
     }
 
@@ -506,6 +539,22 @@ impl RegistryClient {
         );
         let response = self
             .send_with_retry(self.build_get_with_posture(url, posture).await?)
+            .await?;
+        parse_capped_api_json(response, &format!("response from {url}")).await
+    }
+
+    pub(super) async fn get_json_anon_same_origin<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        posture: AuthPosture,
+    ) -> Result<T, LpmError> {
+        debug_assert!(
+            !posture.attaches_bearer(),
+            "get_json_anon_same_origin must only be called with anonymous postures; \
+             use get_json_same_origin + execute_with_recovery for AuthRequired/SessionRequired"
+        );
+        let response = self
+            .send_with_retry_same_origin(self.build_get_with_posture(url, posture).await?)
             .await?;
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
@@ -926,6 +975,16 @@ impl RegistryClient {
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
 
+    pub(super) async fn get_json_same_origin<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<T, LpmError> {
+        let response = self
+            .send_with_retry_same_origin(self.build_get(url).await?)
+            .await?;
+        parse_capped_api_json(response, &format!("response from {url}")).await
+    }
+
     /// Send a publish request with safe retry logic (S4).
     ///
     /// Unlike `send_with_retry`, this reconciles every ambiguous response
@@ -946,8 +1005,10 @@ impl RegistryClient {
 
         let mut last_error = None;
         let mut waited_long = false;
+        let mut attempt = 0u32;
+        let mut conn_refused_attempts = 0u32;
 
-        for attempt in 0..=MAX_RETRIES {
+        loop {
             let req = request_factory()?
                 .build()
                 .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
@@ -1043,6 +1104,7 @@ impl RegistryClient {
                             // Honor the test-only backoff override so
                             // 429-flood retry-exhaustion tests don't
                             // hang on the server-supplied Retry-After.
+                            attempt += 1;
                             tokio::time::sleep(backoff_override().unwrap_or(wait)).await;
                             continue;
                         }
@@ -1073,9 +1135,11 @@ impl RegistryClient {
                             }
                             if attempt < MAX_RETRIES {
                                 let delay = backoff_delay(attempt);
+                                attempt += 1;
                                 tokio::time::sleep(delay).await;
                                 continue;
                             }
+                            break;
                         }
 
                         // Other errors — fail immediately
@@ -1086,22 +1150,25 @@ impl RegistryClient {
                     }
                 }
                 Err(failure) => {
-                    let (error, permanent, redirected) = match failure {
+                    let (error, permanent, redirected, conn_refused) = match failure {
                         lpm_http::ReplayableRequestError::Client(error) => return Err(error),
                         lpm_http::ReplayableRequestError::Request(error) => (
                             LpmError::Network(lpm_http::error_chain(&error)),
                             lpm_http::is_permanent_tls_failure(&error),
                             false,
+                            lpm_http::is_connection_refused(&error),
                         ),
                         lpm_http::ReplayableRequestError::RequestAfterRedirect(error) => (
                             LpmError::Network(lpm_http::error_chain(&error)),
                             lpm_http::is_permanent_tls_failure(&error),
                             true,
+                            lpm_http::is_connection_refused(&error),
                         ),
                         // The deadline can run out between redirect hops,
                         // after the registry read the publish.
                         lpm_http::ReplayableRequestError::Timeout => (
                             LpmError::Network("publish request timed out".into()),
+                            false,
                             false,
                             false,
                         ),
@@ -1147,11 +1214,21 @@ impl RegistryClient {
                     if permanent {
                         break;
                     }
+                    if conn_refused {
+                        if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                            conn_refused_attempts += 1;
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        break;
+                    }
                     if attempt < MAX_RETRIES {
                         let delay = backoff_delay(attempt);
+                        attempt += 1;
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    break;
                 }
             }
         }
@@ -1218,6 +1295,25 @@ impl RegistryClient {
             .await
     }
 
+    pub(super) async fn send_with_retry_same_origin(
+        &self,
+        request_builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, LpmError> {
+        let request = request_builder
+            .build()
+            .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
+        self.send_request_with_retry_and_client_provider_with_redirect_policy(
+            request,
+            None,
+            None,
+            self.http.as_ref(),
+            FailedAnswer::Error,
+            lpm_http::RedirectOriginPolicy::SameOriginOnly,
+        )
+        .await
+        .and_then(Answered::into_response)
+    }
+
     pub(super) async fn send_with_retry_with_npmrc_auth(
         &self,
         request_builder: reqwest::RequestBuilder,
@@ -1270,12 +1366,6 @@ impl RegistryClient {
         .await
     }
 
-    #[tracing::instrument(
-        target = "lpm_install_timeline",
-        level = "debug",
-        name = "http_request",
-        skip_all
-    )]
     pub(super) async fn send_request_with_retry_and_client_provider<P>(
         &self,
         request: reqwest::Request,
@@ -1287,18 +1377,49 @@ impl RegistryClient {
     where
         P: super::http::RetriedClientProvider,
     {
+        self.send_request_with_retry_and_client_provider_with_redirect_policy(
+            request,
+            client_override,
+            auth,
+            provider,
+            failed,
+            lpm_http::RedirectOriginPolicy::AllowCrossOrigin,
+        )
+        .await
+    }
+
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "http_request",
+        skip_all
+    )]
+    async fn send_request_with_retry_and_client_provider_with_redirect_policy<P>(
+        &self,
+        request: reqwest::Request,
+        client_override: Option<reqwest::Client>,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        provider: &P,
+        failed: FailedAnswer,
+        redirect_policy: lpm_http::RedirectOriginPolicy,
+    ) -> Result<Answered, LpmError>
+    where
+        P: super::http::RetriedClientProvider,
+    {
         let mut request = request;
         let routed_to_npm_transport = self.route_to_npm_transport(&mut request);
         self.validate_base_url()?;
         self.validate_request_url(request.url())?;
 
-        let mut last_error = None;
+        let mut last_error;
         let mut waited_long = false;
         let mut first_attempt_req = request.try_clone();
         let can_reselect_redirect_clients = first_attempt_req.is_some();
         let attempts_use_provider = client_override.is_none() && can_reselect_redirect_clients;
+        let mut attempt = 0u32;
+        let mut conn_refused_attempts = 0u32;
 
-        for attempt in 0..=MAX_RETRIES {
+        loop {
             tracing::event!(name: "request_attempt", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
             let req = match first_attempt_req.take() {
                 Some(req) => req,
@@ -1322,11 +1443,12 @@ impl RegistryClient {
                 let authorization_scope = (auth.is_some() || first_party_request).then_some(
                     &authorization_allowed as &(dyn Fn(&reqwest::Url) -> bool + Send + Sync),
                 );
-                match lpm_http::send_with_replayable_redirects_and_authorization_scope(
+                match lpm_http::send_with_replayable_redirects_with_policy(
                     provider,
                     req,
                     None,
                     authorization_scope,
+                    redirect_policy,
                 )
                 .await
                 {
@@ -1390,6 +1512,7 @@ impl RegistryClient {
                                 tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
                                 tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                                attempt += 1;
                                 continue;
                             }
                             // Read only once the limit stands, for what it says.
@@ -1419,8 +1542,10 @@ impl RegistryClient {
                                 tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                                 tokio::time::sleep(delay).await;
                                 tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                                attempt += 1;
                                 continue;
                             }
+                            break;
                         }
 
                         // Other errors — fail immediately
@@ -1433,6 +1558,7 @@ impl RegistryClient {
                 Err(error) => {
                     tracing::event!(name: "request_failed", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                     let permanent = lpm_http::is_permanent_tls_failure(&error);
+                    let conn_refused = lpm_http::is_connection_refused(&error);
                     let error = LpmError::Network(lpm_http::error_chain(&error));
                     if permanent {
                         return Err(error);
@@ -1441,13 +1567,25 @@ impl RegistryClient {
                         provider.attempt_failed();
                     }
                     last_error = Some(error);
+                    if conn_refused {
+                        if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                            tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = conn_refused_attempts as u64);
+                            tokio::time::sleep(delay).await;
+                            tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = conn_refused_attempts as u64);
+                            conn_refused_attempts += 1;
+                            continue;
+                        }
+                        break;
+                    }
                     if attempt < MAX_RETRIES {
                         let delay = backoff_delay(attempt);
                         tracing::event!(name: "backoff_start", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
                         tokio::time::sleep(delay).await;
                         tracing::event!(name: "backoff_end", target: "lpm_install_timeline", tracing::Level::DEBUG, attempt = attempt as u64);
+                        attempt += 1;
                         continue;
                     }
+                    break;
                 }
             }
         }

@@ -26,7 +26,7 @@ pub use audit_config::{
 };
 pub use catalog::{
     CatalogReferences, collect_catalog_references, prune_unused_package_json_catalogs,
-    prune_unused_pnpm_workspace_catalogs,
+    prune_unused_package_json_catalogs_str, prune_unused_pnpm_workspace_catalogs,
 };
 pub use compat::{
     ENGINES_BUN_IGNORED_META, ENGINES_NPM_IGNORED_META, ENGINES_PNPM_IGNORED_META,
@@ -37,11 +37,12 @@ pub use compat::{
 pub use discovery::{
     DirectoryIdentity, EnvContractWorkspace, LpmHomeAtProjectState, OpenWorkspaceRoot,
     PnpmReleaseAge, PnpmWorkspacePatchSettings, PublishProjectionContext,
-    PublishWorkspaceGeneration, Workspace, WorkspaceDiscoveryWatchSnapshot,
+    PublishWorkspaceGeneration, SkippedMemberSymlink, Workspace, WorkspaceDiscoveryWatchSnapshot,
     WorkspaceDiscoveryWatchTargets, WorkspaceLocation, WorkspaceMember, WorkspaceMemberMatcher,
     WorkspaceWatchTimestamp, WorkspaceWatchedDir,
     capture_publish_workspace_generation_from_open_root, collect_all_dependencies,
-    directory_identity, discover_release_workspace_from_open_root,
+    directory_identity, discover_member_dirs_for_globs, discover_members_for_globs,
+    discover_release_workspace_from_open_root,
     discover_release_workspace_with_generation_from_open_root, discover_workspace,
     discover_workspace_for_env_contracts, discover_workspace_from_open_root, find_package_root,
     find_project_config_root, find_project_root, find_workspace_location,
@@ -55,7 +56,8 @@ pub use discovery::{
     read_pnpm_workspace_verify_deps_before_run, read_publish_projection_from_open_root,
     read_workspace_root_package, workspace_declares_member, workspace_discovery_watch_dirs,
     workspace_discovery_watch_snapshot, workspace_discovery_watch_targets,
-    workspace_manifest_paths_from_open_root, yarnrc_defines_catalogs,
+    workspace_manifest_paths_from_open_root, workspace_root_exclusion_globs,
+    yarnrc_defines_catalogs,
 };
 pub use error::WorkspaceError;
 pub use package_extensions::{
@@ -67,15 +69,17 @@ pub use package_json::{
     BinConfig, CatalogMode, DependencyMeta, DevEngineEntry, DevEngineOnFail, DevEngines, LpmConfig,
     NamedQueryConfig, NamedQueryRule, PackageJson, PatchedDependencyEntry, PeerDependencyMeta,
     PeerDependencyRules, PeerDepsResult, PnpmRaw, WorkspaceInjection, WorkspacesConfig,
-    manifest_bytes_may_contain_bin, package_json_from_value, parse_bin_field,
+    directories_bin_entries, manifest_bytes_may_contain_bin, normalize_bin_command_name,
+    normalize_bin_path, package_json_from_value, parse_bin_entries_for_dir, parse_bin_field,
     parse_dev_engines_package_manager, parse_env_contract_package_json, parse_name_and_bin_field,
     parse_named_queries_object, parse_named_query_config, parse_peer_dependencies,
     parse_unshadowed_peer_dependencies, read_package_json, read_peer_dependencies,
 };
 pub use protocols::{
-    CatalogProtocolError, CatalogProtocolResolution, parse_workspace_protocol,
-    resolve_catalog_protocol, resolve_catalog_reference, resolve_workspace_protocol,
-    validate_workspace_protocol_version, version_satisfies_range, workspace_relative_path,
+    CatalogProtocolError, CatalogProtocolResolution, WorkspaceDependencyTarget,
+    WorkspaceTargetIndex, parse_workspace_protocol, resolve_catalog_protocol,
+    resolve_catalog_reference, resolve_workspace_protocol, validate_workspace_protocol_version,
+    version_satisfies_range, workspace_dependency_target, workspace_relative_path,
 };
 pub use trust::{
     ApprovalMetadata, ProvenanceSnapshot, ProvenanceStatus, TrustMatch, TrustedDependencies,

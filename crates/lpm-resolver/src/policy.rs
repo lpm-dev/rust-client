@@ -303,6 +303,264 @@ impl PreferredVersionSet {
     }
 }
 
+/// Direct per-importer version pins keyed by local dependency name (so
+/// aliases targeting the same package keep independent pins).
+pub type DirectPinMap = ahash::AHashMap<String, NpmVersion>;
+
+/// Pre-fingerprinted set of direct per-importer pins for `ResolverPolicy`.
+#[derive(Debug, Clone)]
+pub struct DirectPinSet {
+    pins: DirectPinMap,
+    fingerprint: String,
+}
+
+impl DirectPinSet {
+    pub fn new(pins: DirectPinMap) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(&str, &NpmVersion)> =
+            pins.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut hasher = Sha256::new();
+        for (local_name, version) in entries {
+            hasher.update(local_name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(version.to_string().as_bytes());
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        Self { pins, fingerprint }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, local_name: &str) -> Option<&NpmVersion> {
+        self.pins.get(local_name)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+/// Per-edge lockfile version pins keyed by `(parent_canonical, parent_version, dep_local_name)`.
+pub type EdgePinMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), Vec<NpmVersion>>;
+
+/// Per-edge target canonical name keyed by `(parent_canonical, parent_version, dep_local_name)`.
+pub type EdgePinTargetMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EdgePinKey {
+    parent: CanonicalKey,
+    parent_version: NpmVersion,
+    local_name: String,
+}
+
+trait EdgePinLookup {
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str);
+}
+
+impl EdgePinLookup for EdgePinKey {
+    #[inline]
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
+        (&self.parent, &self.parent_version, self.local_name.as_str())
+    }
+}
+
+impl EdgePinLookup for (&CanonicalKey, &NpmVersion, &str) {
+    #[inline]
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl PartialEq for dyn EdgePinLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn EdgePinLookup + '_ {}
+
+impl std::hash::Hash for dyn EdgePinLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (parent, parent_version, local_name) = self.parts();
+        parent.hash(state);
+        parent_version.hash(state);
+        local_name.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn EdgePinLookup + 'a> for EdgePinKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn EdgePinLookup + 'a) {
+        self
+    }
+}
+
+/// Pre-fingerprinted set of per-edge lockfile pins for `ResolverPolicy`.
+///
+/// Stored as a single flat hash map with borrowed-key lookup so resolver edge
+/// queries perform one hash lookup with zero string allocations.
+#[derive(Debug, Clone)]
+pub struct EdgePinSet {
+    pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>,
+    /// Optional target canonical name per edge (for filtering excluded staged
+    /// packages without rebuilding from the lockfile).
+    edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey>,
+    fingerprint: String,
+}
+
+impl EdgePinSet {
+    pub fn new(raw: EdgePinMap) -> Self {
+        Self::with_targets(raw, ahash::AHashMap::new())
+    }
+
+    fn fingerprint_pins(pins: &ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(&EdgePinKey, &[NpmVersion])> =
+            pins.iter().map(|(k, v)| (k, v.as_slice())).collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| {
+            CanonicalKey::cmp_display(&a.parent, &b.parent)
+                .then_with(|| a.parent_version.cmp(&b.parent_version))
+                .then_with(|| a.local_name.cmp(&b.local_name))
+        });
+
+        let mut hasher = Sha256::new();
+        for (key, versions) in entries {
+            hasher.update(key.parent.as_canonical_cow().as_bytes());
+            hasher.update(b"@");
+            hasher.update(key.parent_version.to_string().as_bytes());
+            hasher.update(b"->");
+            hasher.update(key.local_name.as_bytes());
+            hasher.update(b"=");
+            for version in versions {
+                hasher.update(version.to_string().as_bytes());
+                hasher.update(b",");
+            }
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        fingerprint
+    }
+
+    pub fn with_targets(
+        raw: EdgePinMap,
+        targets: ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>,
+    ) -> Self {
+        let mut pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>> =
+            ahash::AHashMap::with_capacity(raw.len());
+        let mut edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey> =
+            ahash::AHashMap::with_capacity(targets.len());
+        for ((parent, parent_version, local_name), mut versions) in raw {
+            if versions.is_empty() {
+                continue;
+            }
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            versions.dedup();
+            let key = EdgePinKey {
+                parent,
+                parent_version,
+                local_name,
+            };
+            pins.insert(key, versions);
+        }
+        for ((parent, parent_version, local_name), target) in targets {
+            let key = EdgePinKey {
+                parent,
+                parent_version,
+                local_name,
+            };
+            if pins.contains_key(&key) {
+                edge_targets.insert(key, target);
+            }
+        }
+
+        let fingerprint = Self::fingerprint_pins(&pins);
+        Self {
+            pins,
+            edge_targets,
+            fingerprint,
+        }
+    }
+
+    /// Return a filtered copy omitting edges whose target package is in `excluded`.
+    pub fn without_packages(
+        &self,
+        excluded: &std::collections::HashSet<CanonicalKey>,
+    ) -> Option<Self> {
+        if excluded.is_empty() {
+            return (!self.pins.is_empty()).then(|| self.clone());
+        }
+        let mut pins = ahash::AHashMap::with_capacity(self.pins.len());
+        let mut edge_targets = ahash::AHashMap::with_capacity(self.edge_targets.len());
+        for (key, versions) in &self.pins {
+            let target_matches = self.edge_targets.get(key).map_or_else(
+                || excluded.contains(&CanonicalKey::from_dep_name(&key.local_name)),
+                |target| excluded.contains(target),
+            );
+            if target_matches {
+                continue;
+            }
+            pins.insert(key.clone(), versions.clone());
+            if let Some(target) = self.edge_targets.get(key) {
+                edge_targets.insert(key.clone(), target.clone());
+            }
+        }
+        if pins.is_empty() {
+            return None;
+        }
+        let fingerprint = Self::fingerprint_pins(&pins);
+        Some(Self {
+            pins,
+            edge_targets,
+            fingerprint,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    #[inline]
+    pub fn get(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+    ) -> Option<&[NpmVersion]> {
+        let lookup = (parent, parent_version, local_name);
+        self.pins
+            .get(&lookup as &dyn EdgePinLookup)
+            .map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -330,6 +588,10 @@ pub struct ResolverPolicy {
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
     preferred_versions: Option<Arc<PreferredVersionSet>>,
+    direct_preferred_versions: Option<Arc<DirectPinSet>>,
+    edge_preferred_versions: Option<Arc<EdgePinSet>>,
+    enforce_locked_versions: bool,
+    enforced_locked_versions_set: Option<Arc<PreferredVersionSet>>,
     resolution_mode: ResolutionMode,
 }
 
@@ -355,6 +617,10 @@ impl Default for ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
+            edge_preferred_versions: None,
+            enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -386,12 +652,19 @@ impl ResolverPolicy {
         };
         let package_extensions_key = self.package_extensions_fingerprint().unwrap_or("");
         let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
+        let direct_preferred_versions_key =
+            self.direct_preferred_versions_fingerprint().unwrap_or("");
+        let edge_preferred_versions_key = self.edge_preferred_versions_fingerprint().unwrap_or("");
+        let enforced_locked_key = self
+            .enforced_locked_versions_set
+            .as_deref()
+            .map_or("", PreferredVersionSet::fingerprint);
         let kept_versions_key = self
             .release_age_kept_versions
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.release_age_strict,
             self.cutoff_unix,
@@ -405,6 +678,10 @@ impl ResolverPolicy {
             self.block_exotic_subdeps,
             package_extensions_key,
             preferred_versions_key,
+            direct_preferred_versions_key,
+            edge_preferred_versions_key,
+            self.enforce_locked_versions,
+            enforced_locked_key,
             self.resolution_mode.as_str(),
         )
     }
@@ -537,6 +814,10 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
+            edge_preferred_versions: None,
+            enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -653,9 +934,56 @@ impl ResolverPolicy {
         self
     }
 
+    #[must_use]
+    pub fn with_direct_preferred_versions(mut self, versions: Arc<DirectPinSet>) -> Self {
+        self.direct_preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_edge_preferred_versions(mut self, versions: Arc<EdgePinSet>) -> Self {
+        self.edge_preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_enforced_locked_versions(mut self, enforce: bool) -> Self {
+        self.enforce_locked_versions = enforce;
+        self
+    }
+
+    /// Restrict mandatory locked-version enforcement to the exact `(package, version)`
+    /// pairs in `versions`, while allowing any additional entries in `preferred_versions`
+    /// (such as cross-mirror entries) to act as soft preferences.
+    #[must_use]
+    pub fn with_enforced_locked_versions_set(mut self, versions: Arc<PreferredVersionSet>) -> Self {
+        self.enforced_locked_versions_set = Some(versions);
+        self
+    }
+
+    #[inline]
+    pub const fn enforces_locked_versions(&self) -> bool {
+        self.enforce_locked_versions
+    }
+
+    #[inline]
+    pub fn is_locked_version_enforced(&self, package: &CanonicalKey, version: &NpmVersion) -> bool {
+        if !self.enforce_locked_versions {
+            return false;
+        }
+        match self.enforced_locked_versions_set.as_deref() {
+            Some(enforced) => enforced
+                .get(package)
+                .is_some_and(|versions| versions.contains(version)),
+            None => true,
+        }
+    }
+
     #[inline]
     pub fn has_preferred_versions(&self) -> bool {
         self.preferred_versions.is_some()
+            || self.direct_preferred_versions.is_some()
+            || self.edge_preferred_versions.is_some()
     }
 
     #[inline]
@@ -666,10 +994,57 @@ impl ResolverPolicy {
     }
 
     #[inline]
+    pub fn direct_preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.direct_preferred_versions
+            .as_deref()
+            .map(DirectPinSet::fingerprint)
+    }
+
+    #[inline]
+    pub fn edge_preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.edge_preferred_versions
+            .as_deref()
+            .map(EdgePinSet::fingerprint)
+    }
+
+    #[inline]
+    pub fn edge_pins_for(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+    ) -> Option<&[NpmVersion]> {
+        self.edge_preferred_versions
+            .as_deref()
+            .and_then(|set| set.get(parent, parent_version, local_name))
+    }
+
+    #[inline]
     pub fn preferred_versions_for(&self, package: &CanonicalKey) -> Option<&[NpmVersion]> {
         self.preferred_versions
             .as_deref()
             .and_then(|set| set.get(package))
+    }
+
+    #[inline]
+    pub fn direct_pin_for(&self, local_name: &str) -> Option<&NpmVersion> {
+        self.direct_preferred_versions
+            .as_deref()
+            .and_then(|set| set.get(local_name))
+    }
+
+    #[inline]
+    pub fn direct_pin_for_edge(
+        &self,
+        local_name: Option<&str>,
+        canonical: &CanonicalKey,
+    ) -> Option<&NpmVersion> {
+        let set = self.direct_preferred_versions.as_deref()?;
+        if let Some(name) = local_name {
+            set.get(name)
+        } else {
+            set.get(canonical.as_canonical_cow().as_ref())
+        }
     }
 
     #[cfg(test)]
@@ -698,6 +1073,10 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
+            edge_preferred_versions: None,
+            enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -729,6 +1108,10 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
+            edge_preferred_versions: None,
+            enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -760,6 +1143,10 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            direct_preferred_versions: None,
+            edge_preferred_versions: None,
+            enforce_locked_versions: false,
+            enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -1237,6 +1624,81 @@ impl ResolverPolicy {
         }
         modified_unix.is_some_and(|modified_unix| modified_unix <= cutoff_unix)
     }
+
+    pub fn publish_time_evidence_for_cached(
+        &self,
+        info: &crate::CachedPackageInfo,
+        version: &str,
+    ) -> PublishTimeEvidence {
+        if let Some(raw) = info.published_at(version)
+            && parse_npm_time_unix(raw).is_some()
+        {
+            return PublishTimeEvidence::Timestamp(raw.to_owned());
+        }
+        if info.has_any_version_release_time() {
+            return PublishTimeEvidence::MissingTimestamp;
+        }
+        if !info.release_times_predate_packument
+            && self.before_cutoff_nanos.is_none()
+            && let Some(cutoff_unix) = self.cutoff_unix
+            && info.modified.is_some()
+            && info
+                .modified_unix
+                .is_some_and(|modified_unix| modified_unix <= cutoff_unix)
+        {
+            return PublishTimeEvidence::OldEnoughByModified;
+        }
+        PublishTimeEvidence::MissingTimestamp
+    }
+
+    pub fn publish_time_evidence_from_release_times(
+        &self,
+        rt: &lpm_registry::ReleaseTimeMetadata,
+        version: &str,
+        expected_modified: Option<&str>,
+    ) -> PublishTimeEvidence {
+        if let Some(raw) = rt.time.get(version)
+            && parse_npm_time_unix(raw).is_some()
+        {
+            return PublishTimeEvidence::Timestamp(raw.clone());
+        }
+        let has_per_version_times = rt
+            .time
+            .keys()
+            .any(|key| key != "created" && key != "modified");
+        if has_per_version_times {
+            return PublishTimeEvidence::MissingTimestamp;
+        }
+        let Some(modified) = rt.time.get("modified").map(String::as_str) else {
+            return PublishTimeEvidence::MissingTimestamp;
+        };
+        let Some(modified_unix) = parse_npm_time_unix(modified) else {
+            return PublishTimeEvidence::MissingTimestamp;
+        };
+        if let Some(expected) = expected_modified {
+            let Some(expected_unix) = parse_npm_time_unix(expected) else {
+                return PublishTimeEvidence::MissingTimestamp;
+            };
+            if modified_unix < expected_unix {
+                return PublishTimeEvidence::MissingTimestamp;
+            }
+        }
+        if self.before_cutoff_nanos.is_none()
+            && let Some(cutoff_unix) = self.cutoff_unix
+            && modified_unix <= cutoff_unix
+        {
+            return PublishTimeEvidence::OldEnoughByModified;
+        }
+        PublishTimeEvidence::MissingTimestamp
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PublishTimeEvidence {
+    Timestamp(String),
+    OldEnoughByModified,
+    #[default]
+    MissingTimestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1831,6 +2293,214 @@ mod tests {
                 parse_npm_time_unix(input),
                 expected,
                 "mismatch for timestamp {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_times_with_populated_versions_or_stale_modified_do_not_claim_old_enough_by_modified()
+    {
+        let policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+        let populated_missing_version = lpm_registry::ReleaseTimeMetadata {
+            name: Some("pkg".to_string()),
+            time: std::collections::HashMap::from([
+                (
+                    "created".to_string(),
+                    "2020-01-01T00:00:00.000Z".to_string(),
+                ),
+                (
+                    "modified".to_string(),
+                    "2024-01-01T00:00:00.000Z".to_string(),
+                ),
+                ("1.0.0".to_string(), "2024-01-01T00:00:00.000Z".to_string()),
+            ]),
+            versions: None,
+        };
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &populated_missing_version,
+                "1.1.0",
+                None
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "version omitted from a populated time map must remain MissingTimestamp"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &populated_missing_version,
+                "1.0.0",
+                None
+            ),
+            PublishTimeEvidence::Timestamp("2024-01-01T00:00:00.000Z".to_string())
+        );
+
+        let modified_only = lpm_registry::ReleaseTimeMetadata {
+            name: Some("pkg".to_string()),
+            time: std::collections::HashMap::from([(
+                "modified".to_string(),
+                "2024-01-01T00:00:00.000Z".to_string(),
+            )]),
+            versions: None,
+        };
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("2025-01-01T00:00:00.000Z")
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "stale release-time modified predating packument modified must remain MissingTimestamp"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("2024-01-01T00:00:00.000Z")
+            ),
+            PublishTimeEvidence::OldEnoughByModified
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("not-a-timestamp")
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "unparseable expected_modified must fail closed"
+        );
+    }
+
+    #[test]
+    fn partial_cached_release_time_map_fails_closed_while_abbreviated_old_modified_passes() {
+        let mut policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+        policy.ignore_missing_release_time = false;
+        let canonical = CanonicalKey::from_dep_name("partial-pkg");
+
+        // Partial cached release-time map: old `modified`, `"1.0.0"` dated, `"2.0.0"` omitted,
+        // even with `release_metadata_complete = false`.
+        let partial_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "time": {
+                    "modified": "2024-01-01T00:00:00.000Z",
+                    "1.0.0": "2024-01-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "1.0.0": { "name": "partial-pkg", "version": "1.0.0" },
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let mut partial_info =
+            crate::provider::parse_full_metadata_to_cache_info(&partial_metadata);
+        partial_info.release_metadata_complete = false;
+        assert!(partial_info.has_any_version_release_time());
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&partial_info, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp,
+            "omitted version in partial cached time map must remain MissingTimestamp"
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &partial_info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            ReleaseTimeStatus::Missing,
+            "resolver release-age status must agree and treat omitted version as Missing"
+        );
+
+        // Genuine abbreviated packument: no per-version dates, old `modified`.
+        let abbr_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let abbr_info = crate::provider::parse_full_metadata_to_cache_info(&abbr_metadata);
+        assert!(!abbr_info.has_any_version_release_time());
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&abbr_info, "2.0.0"),
+            PublishTimeEvidence::OldEnoughByModified
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &abbr_info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            ReleaseTimeStatus::Allowed
+        );
+
+        let disjoint_time_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "time": {
+                    "modified": "2024-01-01T00:00:00.000Z",
+                    "1.0.0": "2024-01-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let disjoint_info =
+            crate::provider::parse_full_metadata_to_cache_info(&disjoint_time_metadata);
+        assert!(
+            disjoint_info.has_any_version_release_time(),
+            "raw time entry for 1.0.0 must set has_any_version_release_time even when versions only lists 2.0.0"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&disjoint_info, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let mut encoded = Vec::new();
+        disjoint_info.encode_snapshot(&mut encoded);
+        let decoded = crate::CachedPackageInfo::decode_snapshot(&encoded)
+            .expect("projection decode must succeed");
+        assert!(
+            decoded.has_any_version_release_time(),
+            "projection serialization must preserve has_any_version_release_time"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&decoded, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let merged = crate::provider::merge_cached_package_info(&abbr_info, &disjoint_info);
+        assert!(
+            merged.has_any_version_release_time(),
+            "cache merge must preserve has_any_version_release_time"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&merged, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let mut kept_disjoint = disjoint_info.clone();
+        kept_disjoint.expired_within_release_age_window = true;
+        for merged_kept in [
+            crate::provider::merge_cached_package_info(&abbr_info, &kept_disjoint),
+            crate::provider::merge_cached_package_info(&kept_disjoint, &abbr_info),
+        ] {
+            assert!(
+                merged_kept.has_any_version_release_time(),
+                "current_list_with_kept_overlays must preserve has_any_version_release_time in both merge orders"
+            );
+            assert_eq!(
+                policy.publish_time_evidence_for_cached(&merged_kept, "2.0.0"),
+                PublishTimeEvidence::MissingTimestamp
             );
         }
     }

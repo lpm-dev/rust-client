@@ -41,7 +41,11 @@ const fn ms(secs: u64) -> u64 {
 }
 
 /// The public npm registry, and the mirror that serves the same packages.
-const NPM_REGISTRIES: [&str; 2] = ["https://registry.npmjs.org", "https://registry.yarnpkg.com"];
+const NPM_REGISTRIES: [&str; 3] = [
+    "https://registry.npmjs.org",
+    "https://registry.npmjs.com",
+    "https://registry.yarnpkg.com",
+];
 /// The variable naming an npm mirror whose packages Socket's verdicts
 /// cover too, because it serves the public registry's packages unchanged.
 pub(crate) const MIRROR_VARIABLE: &str = "LPM_SOCKET_NPM_MIRROR";
@@ -722,9 +726,14 @@ pub(crate) fn npm_release(
 fn npm_tarball_release(url: &str, version: &str, registry: &str) -> Option<(String, String)> {
     let parsed = reqwest::Url::parse(url).ok()?;
     let base = reqwest::Url::parse(registry).ok()?;
+    let host_key = |u: &reqwest::Url| {
+        u.host_str().map(|h| {
+            let lower = h.to_ascii_lowercase();
+            lower.strip_suffix('.').unwrap_or(&lower).to_string()
+        })
+    };
     if parsed.scheme() != base.scheme()
-        || parsed.host_str().map(str::to_ascii_lowercase)
-            != base.host_str().map(str::to_ascii_lowercase)
+        || host_key(&parsed) != host_key(&base)
         || parsed.port_or_known_default() != base.port_or_known_default()
         || parsed.query().is_some()
     {
@@ -753,7 +762,14 @@ fn is_npm_registry(url: &str) -> bool {
     let Some(candidate) = registry_root(url) else {
         return false;
     };
-    registries().any(|registry| registry_root(&registry).as_ref() == Some(&candidate))
+    if candidate.0 == "https"
+        && candidate.2 == Some(443)
+        && candidate.3.is_empty()
+        && lpm_common::is_public_npm_host(&candidate.1)
+    {
+        return true;
+    }
+    mirror().as_deref().and_then(registry_root).as_ref() == Some(&candidate)
 }
 
 /// `url` as a registry root to compare: scheme, host, port and path

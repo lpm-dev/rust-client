@@ -126,6 +126,8 @@ async fn native_lifecycle_output_is_restored_after_pristine_rematerialization() 
     let second_rebuild = lpm_with_registry(&project, &registry.url())
         .args(["--json", "rebuild", "--all", "--strict-sandbox"])
         .env("LPM_STORE_VERSION", "v2")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
         .output()
         .expect("cached native rebuild");
     assert!(
@@ -150,6 +152,13 @@ async fn native_lifecycle_output_is_restored_after_pristine_rematerialization() 
         "publish",
     ] {
         envelope["build_cache"]["timings_ms"][field] = serde_json::json!("<ms>");
+    }
+    if let Some(built) = envelope["built_packages"].as_array_mut() {
+        for entry in built {
+            if entry.get("instance_id").is_some() {
+                entry["instance_id"] = serde_json::json!("<instance_id>");
+            }
+        }
     }
     insta::assert_json_snapshot!("native_build_cache_hit_metrics", envelope);
     assert_eq!(
@@ -555,8 +564,13 @@ async fn native_cache_scratch_failure_records_a_lifecycle_fingerprint() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["built"], 1);
     let marker = std::fs::read_to_string(package.join(".lpm-built")).unwrap();
+    let binds_script = marker.starts_with("sha256-")
+        || serde_json::from_str::<serde_json::Value>(&marker)
+            .ok()
+            .and_then(|v| v["script_hash"].as_str().map(str::to_owned))
+            .is_some_and(|s| s.starts_with("sha256-"));
     assert!(
-        marker.starts_with("sha256-"),
+        binds_script,
         "fallback marker must bind script input: {marker:?}"
     );
 }

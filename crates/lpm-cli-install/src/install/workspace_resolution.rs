@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -170,6 +170,7 @@ pub(super) struct WorkspaceResolutionCoordinator {
     /// The importer that failed first, recorded before the others waiting on
     /// it are woken.
     first_failure: OnceLock<usize>,
+    warned_override_messages: std::sync::Mutex<HashSet<String>>,
 }
 
 impl WorkspaceResolutionCoordinator {
@@ -220,6 +221,7 @@ impl WorkspaceResolutionCoordinator {
             root_provider_state: RootProviderState::new(),
             union: None,
             first_failure: OnceLock::new(),
+            warned_override_messages: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -806,6 +808,18 @@ pub(super) fn union_active() -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn should_emit_human_override_warning(message: &str) -> bool {
+    ACTIVE_TASK
+        .try_with(|task| {
+            task.coordinator
+                .warned_override_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(message.to_owned())
+        })
+        .unwrap_or(true)
+}
+
 pub(super) fn root_provider_coordination_active() -> bool {
     ACTIVE_TASK
         .try_with(|task| task.coordinator.root_index.is_some())
@@ -1131,6 +1145,16 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 )
             })
             .collect::<Vec<_>>();
+        let policy_allows_locked_donors: Vec<bool> = indices
+            .iter()
+            .map(|&index| {
+                let req = &requests[index];
+                !req.policy.has_time_cutoff()
+                    && !req.policy.requires_trust_history()
+                    && !req.policy.has_package_extensions()
+                    && req.overrides.is_empty()
+            })
+            .collect();
         let policies = indices
             .iter()
             .map(|index| std::mem::take(&mut requests[*index].policy))
@@ -1190,9 +1214,45 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         .await;
         match resolved {
             Ok(lpm_resolver::WorkspaceResolveOutcome::Projected {
-                results: projected,
+                results: mut projected,
                 timing,
             }) => {
+                let ws_root_opt = super::workspace_materialization::current()
+                    .and_then(|m| m.workspace_root().map(Path::to_path_buf))
+                    .or_else(super::workspace_lockfile::active_workspace_root);
+                let policy_batch =
+                    super::setup::WorkspaceDedupePolicyBatch::load(ws_root_opt.as_deref());
+                let dedupe_eligible: Vec<bool> = indices
+                    .iter()
+                    .map(|&index| {
+                        let req = &requests[index];
+                        req.omit_policy_is_default
+                            && !req.has_patches
+                            && policy_batch.member_dedupe_eligible(&req.project_dir)
+                    })
+                    .collect();
+                let locked_donor_eligible: Vec<bool> = dedupe_eligible
+                    .iter()
+                    .zip(policy_allows_locked_donors.iter())
+                    .map(|(&elig, &policy_ok)| elig && policy_ok)
+                    .collect();
+                let exclude_dirs: Vec<&Path> = indices
+                    .iter()
+                    .map(|&index| requests[index].project_dir.as_path())
+                    .collect();
+                let first_req = &requests[indices[0]];
+                lpm_common::platform::scope_target_platform(group_target_platform, async {
+                    dedupe_projected_importers_with_locked_siblings(
+                        &mut projected,
+                        &dedupe_eligible,
+                        &locked_donor_eligible,
+                        ws_root_opt.as_deref(),
+                        &exclude_dirs,
+                        &first_req.route_table,
+                        first_req.client.as_ref(),
+                    );
+                })
+                .await;
                 let projected_count = projected.iter().filter(|result| result.is_some()).count();
                 if let Some(materialization) = super::workspace_materialization::current() {
                     let union_candidates =
@@ -1222,9 +1282,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                             requests[index].omit_policy_is_default && !requests[index].has_patches
                         })
                         && let Some(ws_root) = materialization.workspace_root()
-                        && !crate::linker_config::resolve_effective_strict_hoist_for_project(
-                            ws_root,
-                        )
+                        && policy_batch.workspace_dedupe_enabled()
                     {
                         let importer_refs: Vec<(&Path, &lpm_resolver::ResolveResult)> = indices
                             .iter()
@@ -1313,6 +1371,454 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
     union.ready.notify_waiters();
 }
 
+pub(super) fn dedupe_single_importer_against_locked_siblings(
+    result: &mut lpm_resolver::ResolveResult,
+    workspace_root: &Path,
+    project_dir: &Path,
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) {
+    let mut single = [Some(std::mem::replace(
+        result,
+        lpm_resolver::ResolveResult {
+            packages: Vec::new(),
+            cache: Arc::new(HashMap::new()),
+            applied_overrides: Vec::new(),
+            override_warnings: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::new(),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        },
+    ))];
+    dedupe_projected_importers_with_locked_siblings(
+        &mut single,
+        &[true],
+        &[true],
+        Some(workspace_root),
+        &[project_dir],
+        route_table,
+        registry_client,
+    );
+    if let Some(updated) = single[0].take() {
+        *result = updated;
+    }
+}
+
+fn importers_have_borrowable_optional_peers(
+    projected: &[Option<lpm_resolver::ResolveResult>],
+    eligible: &[bool],
+) -> bool {
+    projected.iter().zip(eligible.iter()).any(|(slot, &elig)| {
+        if !elig {
+            return false;
+        }
+        let Some(res) = slot.as_ref() else {
+            return false;
+        };
+        res.packages.iter().any(|pkg| {
+            let key = lpm_resolver::CanonicalKey::from(&pkg.package);
+            let ver = pkg.version.to_string();
+            res.cache
+                .get(&key)
+                .and_then(|info| info.peer_dependencies(&ver))
+                .is_some_and(|mut peers| {
+                    peers.any(|p| p.optional && !pkg.peer_targets.contains_key(p.name))
+                })
+        })
+    })
+}
+
+fn dedupe_projected_importers_with_locked_siblings(
+    projected: &mut [Option<lpm_resolver::ResolveResult>],
+    eligible: &[bool],
+    locked_donor_eligible: &[bool],
+    workspace_root: Option<&Path>,
+    exclude_dirs: &[&Path],
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) {
+    if !eligible.iter().any(|&e| e) {
+        return;
+    }
+    // Pre-check before reading or converting locked sibling rows: skip donor
+    // loading entirely when no locked-donor-eligible mutable target has an
+    // unbound optional peer that could possibly be borrowed.
+    let all_locked_eligible = eligible == locked_donor_eligible;
+    let can_borrow_live =
+        projected.len() >= 2 && importers_have_borrowable_optional_peers(projected, eligible);
+    if !all_locked_eligible && can_borrow_live {
+        lpm_resolver::dedupe_peer_dependents_across_importers(projected, eligible);
+    }
+    let can_borrow_locked =
+        importers_have_borrowable_optional_peers(projected, locked_donor_eligible);
+    let locked_donors = if can_borrow_locked {
+        workspace_root
+            .map(|ws_root| {
+                load_locked_workspace_sibling_donors(
+                    ws_root,
+                    exclude_dirs,
+                    route_table,
+                    registry_client,
+                    projected,
+                    locked_donor_eligible,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if locked_donors.is_empty() {
+        if all_locked_eligible && can_borrow_live {
+            lpm_resolver::dedupe_peer_dependents_across_importers(projected, eligible);
+        }
+        return;
+    }
+    let mutable_count = projected.len();
+    let mut combined: Vec<Option<lpm_resolver::ResolveResult>> =
+        Vec::with_capacity(mutable_count + locked_donors.len());
+    let mut combined_eligible: Vec<bool> = Vec::with_capacity(mutable_count + locked_donors.len());
+    for (slot, &elig) in projected.iter_mut().zip(locked_donor_eligible.iter()) {
+        combined.push(slot.take());
+        combined_eligible.push(elig);
+    }
+    for donor in locked_donors {
+        combined.push(Some(donor));
+        combined_eligible.push(true);
+    }
+    lpm_resolver::dedupe_peer_dependents_across_importers_with_readonly_tail(
+        &mut combined,
+        &combined_eligible,
+        mutable_count,
+    );
+    for (slot, updated) in projected
+        .iter_mut()
+        .zip(combined.into_iter().take(mutable_count))
+    {
+        *slot = updated;
+    }
+}
+
+fn load_locked_workspace_sibling_donors(
+    workspace_root: &Path,
+    exclude_dirs: &[&Path],
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+    projected: &[Option<lpm_resolver::ResolveResult>],
+    locked_donor_eligible: &[bool],
+) -> Vec<lpm_resolver::ResolveResult> {
+    type LockfileStamp = (u64, u128);
+    type LockedDonorList = Arc<Vec<(String, Arc<lpm_resolver::ResolveResult>)>>;
+    type LockedDonorEntry = (LockfileStamp, LockedDonorList);
+    struct LockedDonorCache(std::sync::Mutex<HashMap<String, LockedDonorEntry>>);
+
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let excluded_importers: HashSet<String> = exclude_dirs
+        .iter()
+        .filter_map(|dir| {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| (*dir).to_path_buf());
+            let rel = canon_dir
+                .strip_prefix(&canon_root)
+                .or_else(|_| dir.strip_prefix(workspace_root))
+                .ok()?;
+            let key = rel.to_string_lossy().replace('\\', "/");
+            Some(if key.is_empty() { ".".to_string() } else { key })
+        })
+        .collect();
+
+    let lockfile_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    let build_all_donors = || -> Vec<(String, Arc<lpm_resolver::ResolveResult>)> {
+        // Read the full workspace union lockfile directly (not `workspace_lockfile::
+        // read_full_shared`, which projects only the active single importer).
+        let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(&lockfile_path) else {
+            return Vec::new();
+        };
+        if !lockfile.has_workspace_projections() || lockfile.importers.is_empty() {
+            return Vec::new();
+        }
+        // Verify locked siblings still belong to the active workspace so stale
+        // deleted importers never donate packages.
+        let active_importers: Option<HashSet<String>> =
+            crate::workspace_discovery_cache::discover_workspace(workspace_root)
+                .ok()
+                .flatten()
+                .map(|ws| {
+                    let mut set = HashSet::with_capacity(ws.members.len() + 1);
+                    set.insert(".".to_string());
+                    for member in &ws.members {
+                        let canon_member = std::fs::canonicalize(&member.path)
+                            .unwrap_or_else(|_| member.path.clone());
+                        if let Ok(rel) = canon_member
+                            .strip_prefix(&canon_root)
+                            .or_else(|_| member.path.strip_prefix(workspace_root))
+                        {
+                            let key = rel.to_string_lossy().replace('\\', "/");
+                            if !key.is_empty() {
+                                set.insert(key);
+                            }
+                        }
+                    }
+                    set
+                });
+
+        let mut donors = Vec::new();
+        for (importer_key, snapshot) in &lockfile.importers {
+            if active_importers
+                .as_ref()
+                .is_some_and(|active| !active.contains(importer_key))
+                || snapshot.dedupe_peer_dependents == Some(false)
+                || !snapshot.removed_peers.is_empty()
+                || !snapshot.patches.is_empty()
+                || !snapshot.overrides.is_empty()
+                || !snapshot.pnpm_overrides.is_empty()
+                || !snapshot.lpm_overrides.is_empty()
+                || !snapshot.resolutions.is_empty()
+                || snapshot.package_extensions_fingerprint.is_some()
+                || snapshot.locked_packages.is_empty()
+            {
+                continue;
+            }
+            if let Some(donor) =
+                locked_importer_as_donor_result(&lockfile, snapshot, route_table, registry_client)
+            {
+                donors.push((importer_key.clone(), Arc::new(donor)));
+            }
+        }
+        donors
+    };
+
+    let all_donors: LockedDonorList = if let Some(workspace) =
+        crate::workspace_discovery_cache::active_workspace(workspace_root)
+    {
+        let stamp = std::fs::metadata(&lockfile_path)
+            .ok()
+            .map_or((0, 0), |meta| {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (meta.len(), mtime)
+            });
+        let cache_key = format!(
+            "{}\0{}\0{}",
+            route_table.routing_fingerprint(),
+            registry_client.base_url(),
+            registry_client.npm_registry_url(),
+        );
+        let cache = match crate::workspace_discovery_cache::memoized(&workspace, || {
+            Ok::<_, std::convert::Infallible>(LockedDonorCache(std::sync::Mutex::new(
+                HashMap::new(),
+            )))
+        }) {
+            Ok(cache) => cache,
+            Err(never) => match never {},
+        };
+        let existing = cache
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+            .map(|(_, list)| Arc::clone(list));
+        if let Some(cached) = existing {
+            cached
+        } else {
+            let computed = Arc::new(build_all_donors());
+            let mut guard = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Evict any prior lockfile stamp in place for this routing key.
+            guard.insert(cache_key, (stamp, Arc::clone(&computed)));
+            computed
+        }
+    } else {
+        Arc::new(build_all_donors())
+    };
+
+    // Expand donor selection to a fixed-point transitive closure: if a kept
+    // donor supplies optional peers for `A` (introducing `B`), any donor
+    // supplying optional peers for `B` is also retained so filtered/member
+    // installs match full workspace peer graphs while still avoiding clones of
+    // completely unrelated locked siblings.
+    let mut active_coords: HashSet<(String, &lpm_resolver::NpmVersion)> = projected
+        .iter()
+        .zip(locked_donor_eligible.iter())
+        .filter(|&(_, &elig)| elig)
+        .filter_map(|(slot, _)| slot.as_ref())
+        .flat_map(|res| res.packages.iter())
+        .map(|pkg| (pkg.package.canonical_name(), &pkg.version))
+        .collect();
+    let mut kept_donors = vec![false; all_donors.len()];
+    loop {
+        let mut added_any = false;
+        for (idx, (key, donor)) in all_donors.iter().enumerate() {
+            if kept_donors[idx] || excluded_importers.contains(key) {
+                continue;
+            }
+            let supplies_active_optional_peer = donor.packages.iter().any(|pkg| {
+                pkg.peers.iter().any(|peer| peer.optional)
+                    && active_coords.contains(&(pkg.package.canonical_name(), &pkg.version))
+            });
+            if supplies_active_optional_peer {
+                kept_donors[idx] = true;
+                added_any = true;
+                for pkg in &donor.packages {
+                    active_coords.insert((pkg.package.canonical_name(), &pkg.version));
+                }
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    all_donors
+        .iter()
+        .zip(kept_donors)
+        .filter(|(_, keep)| *keep)
+        .map(|((_, donor), _)| (**donor).clone())
+        .collect()
+}
+
+fn locked_importer_as_donor_result(
+    lockfile: &lpm_lockfile::Lockfile,
+    snapshot: &lpm_lockfile::ImporterSnapshot,
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) -> Option<lpm_resolver::ResolveResult> {
+    let mut rows: Vec<&lpm_lockfile::LockedPackage> =
+        Vec::with_capacity(snapshot.locked_packages.len());
+    let mut id_map: HashMap<lpm_common::PackageInstanceId, lpm_common::ResolutionNodeId> =
+        HashMap::with_capacity(snapshot.locked_packages.len());
+    for (idx, pkg_key) in snapshot.locked_packages.iter().enumerate() {
+        let lp = lockfile.workspace_packages.get(pkg_key)?;
+        // Only pure registry instances whose source matches the target's active
+        // registry route can safely donate closures across importers.
+        let src = lp.source.as_deref()?;
+        if !src.starts_with("registry+") {
+            return None;
+        }
+        let expected_url = super::source_resolution::registry_source_url_for(
+            &lp.name,
+            route_table,
+            registry_client,
+        );
+        if src != format!("registry+{expected_url}") {
+            return None;
+        }
+        let instance_id = lp.instance_id?;
+        rows.push(lp);
+        id_map.insert(
+            instance_id,
+            lpm_common::ResolutionNodeId::new((idx + 1) as u32),
+        );
+    }
+
+    let mut packages = Vec::with_capacity(rows.len());
+    for lp in rows {
+        let resolution_id = id_map[&lp.instance_id?];
+        let version = lpm_resolver::NpmVersion::parse(&lp.version).ok()?;
+        let package = if let Some(rest) = lp.name.strip_prefix("@lpm.dev/") {
+            let (owner, name) = rest.split_once('.')?;
+            lpm_resolver::ResolverPackage::Lpm {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                context: None,
+            }
+        } else {
+            lpm_resolver::ResolverPackage::Npm {
+                name: lp.name.clone(),
+                context: None,
+            }
+        };
+        let dependencies: Vec<(String, String)> = lp
+            .dependencies
+            .iter()
+            .filter_map(|entry| {
+                let pos = entry.rfind('@')?;
+                Some((entry[..pos].to_string(), entry[pos + 1..].to_string()))
+            })
+            .collect();
+        let mut dep_targets = HashMap::with_capacity(lp.dependency_targets.len());
+        for (local, tid) in &lp.dependency_targets {
+            dep_targets.insert(local.clone(), *id_map.get(tid)?);
+        }
+        let mut peer_targets = HashMap::with_capacity(lp.peer_targets.len());
+        for (local, tid) in &lp.peer_targets {
+            peer_targets.insert(local.clone(), *id_map.get(tid)?);
+        }
+        let peers: Vec<lpm_common::PeerEdge> = lp
+            .peer_edges
+            .iter()
+            .map(|e| {
+                lpm_common::PeerEdge::registry(&e.local_name, &e.target_name, &e.target_version)
+                    .optional(e.optional)
+            })
+            .collect();
+        let aliases: HashMap<String, String> = lp
+            .alias_dependencies
+            .iter()
+            .map(|[l, t]| (l.clone(), t.clone()))
+            .collect();
+        let optional_dependencies: HashSet<String> =
+            lp.optional_dependencies.iter().cloned().collect();
+        let platform =
+            (!lp.os.is_empty() || !lp.cpu.is_empty() || !lp.libc.is_empty()).then(|| {
+                lpm_resolver::PlatformMeta {
+                    os: lp.os.clone(),
+                    cpu: lp.cpu.clone(),
+                    libc: lp.libc.clone(),
+                }
+            });
+        let signatures = super::manifest::install_registry_signatures(&lp.registry_signatures);
+        packages.push(
+            lpm_resolver::ResolvedPackage::from_parts(
+                resolution_id,
+                package,
+                version,
+                dependencies,
+                dep_targets,
+                optional_dependencies,
+                aliases,
+                peers,
+                peer_targets,
+                lp.tarball.clone(),
+                lp.integrity.clone(),
+                platform,
+                lp.node_engine.clone(),
+                lp.optional,
+            )
+            .with_locked_provenance(signatures, lp.registry_published_at.clone()),
+        );
+    }
+
+    Some(lpm_resolver::ResolveResult {
+        packages,
+        cache: Arc::new(HashMap::new()),
+        applied_overrides: Vec::new(),
+        override_warnings: Vec::new(),
+        platform_skipped: 0,
+        root_aliases: snapshot
+            .root_aliases
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        root_resolutions: HashMap::new(),
+        local_override_nodes: HashSet::new(),
+        ambient_peer_installs: snapshot.ambient_peer_installs.clone(),
+        removed_peers: HashSet::new(),
+        peer_conflicts: Vec::new(),
+        stage_timing: Default::default(),
+    })
+}
+
 pub(super) fn finish_resolution() {
     if let Ok(task) = ACTIVE_TASK.try_with(Arc::clone) {
         task.finish_resolution();
@@ -1353,8 +1859,12 @@ pub(super) async fn reconcile_root_peer_providers(
         let Some(snapshot) = task.coordinator.wait_for_root_providers().await? else {
             return Ok(None);
         };
-        let used_root_provider = snapshot.reconcile(project_dir, packages, issues);
-        return Ok(used_root_provider.then(|| snapshot.fingerprint.to_string()));
+        let used_peers = snapshot.reconcile(project_dir, packages, issues);
+        return Ok((!used_peers.is_empty()).then(|| {
+            snapshot
+                .fingerprint_source
+                .fingerprint_for_peers(&used_peers)
+        }));
     }
 
     let Ok(task) = ACTIVE_ROOT_PROVIDER_TASK.try_with(Arc::clone) else {
@@ -1372,14 +1882,19 @@ pub(super) async fn reconcile_root_peer_providers(
         return Ok(None);
     }
     let snapshot = task.coordinator.wait().await?;
-    let used_root_provider = snapshot.reconcile(project_dir, packages, issues);
-    Ok(used_root_provider.then(|| snapshot.fingerprint.to_string()))
+    let used_peers = snapshot.reconcile(project_dir, packages, issues);
+    Ok((!used_peers.is_empty()).then(|| {
+        snapshot
+            .fingerprint_source
+            .fingerprint_for_peers(&used_peers)
+    }))
 }
 
 pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
     manifest_dependencies: &HashSet<&str>,
+    root_required_peers: &HashSet<&str>,
     member_links: &HashSet<&str>,
 ) -> Result<(), LpmError> {
     // A dependency's automatic peer never holds a name the project's own
@@ -1418,6 +1933,9 @@ pub(super) fn reconcile_ambient_peer_roots(
         .collect::<HashSet<_>>();
     for package in packages.iter() {
         for peer in &package.peers {
+            if peer.optional {
+                continue;
+            }
             let Some(target) = package.peer_targets.get(&peer.local_name) else {
                 continue;
             };
@@ -1436,9 +1954,38 @@ pub(super) fn reconcile_ambient_peer_roots(
         .filter(|name| manifest_dependencies.contains(name.as_str()))
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    let mut required_peer_targets: HashSet<String> = packages
+        .iter()
+        .flat_map(|package| package.peers.iter())
+        .filter(|peer| !peer.optional)
+        .map(|peer| peer.target_name.clone())
+        .collect();
+    required_peer_targets.extend(root_required_peers.iter().map(|name| (*name).to_string()));
+    let mut dropped_ambient: HashSet<String> = HashSet::new();
     ambient_peer_installs.retain(|name| {
-        !declared_root_links.contains(name.as_str()) && !member_links.contains(name.as_str())
+        let keep = !declared_root_links.contains(name.as_str())
+            && !member_links.contains(name.as_str())
+            && required_peer_targets.contains(name.as_str());
+        if !keep
+            && !declared_root_links.contains(name.as_str())
+            && !member_links.contains(name.as_str())
+        {
+            dropped_ambient.insert(name.clone());
+        }
+        keep
     });
+    if !dropped_ambient.is_empty() {
+        for package in packages.iter_mut().filter(|package| !package.is_direct) {
+            if let Some(names) = &mut package.root_link_names {
+                names.retain(|name| {
+                    manifest_dependencies.contains(name.as_str()) || !dropped_ambient.contains(name)
+                });
+                if names.is_empty() {
+                    package.root_link_names = None;
+                }
+            }
+        }
+    }
     ambient_peer_installs.sort_unstable();
     ambient_peer_installs.dedup();
 
@@ -1456,7 +2003,7 @@ pub(super) fn reconcile_ambient_peer_roots(
             .iter()
             .flat_map(|package| {
                 package.peers.iter().filter_map(|peer| {
-                    (peer.target_name == *ambient)
+                    (!peer.optional && peer.target_name == *ambient)
                         .then(|| package.peer_targets.get(&peer.local_name).copied())
                         .flatten()
                 })
@@ -1518,21 +2065,299 @@ pub(super) fn publish_root_peer_providers_for_empty_install(
     }
 }
 
-pub(super) fn root_provider_fingerprint_from_projection(
+#[derive(Clone)]
+pub(crate) struct RootProviderFingerprintSource {
+    direct: Vec<ProviderIdentity>,
+    rows: Vec<FingerprintPackage>,
+    local: Vec<LocalProviderFingerprint>,
+    by_instance: HashMap<lpm_common::PackageInstanceId, usize>,
+    by_name_ver: HashMap<(String, String), Vec<usize>>,
+    by_name: HashMap<String, Vec<usize>>,
+    by_name_ver_source: HashMap<(String, String, String), Vec<usize>>,
+    legacy_v2_default: Arc<str>,
+    legacy_v2_active: Option<Arc<str>>,
+    cache: Arc<std::sync::Mutex<HashMap<BTreeSet<String>, Arc<str>>>>,
+}
+
+impl RootProviderFingerprintSource {
+    fn new(
+        manifest: &[u8],
+        direct: Vec<ProviderIdentity>,
+        rows: Vec<FingerprintPackage>,
+        local: Vec<LocalProviderFingerprint>,
+        omit_policy: InstallOmitPolicy,
+    ) -> Self {
+        let legacy_v2_default = Arc::<str>::from(root_provider_fingerprint(
+            manifest,
+            &direct,
+            &rows,
+            &local,
+            InstallOmitPolicy::default(),
+        ));
+        let legacy_v2_active = (omit_policy != InstallOmitPolicy::default()).then(|| {
+            Arc::<str>::from(root_provider_fingerprint(
+                manifest,
+                &direct,
+                &rows,
+                &local,
+                omit_policy,
+            ))
+        });
+        let mut by_instance = HashMap::with_capacity(rows.len());
+        let mut by_name_ver: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_name_ver_source: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if let Some(id) = row.instance_id {
+                by_instance.insert(id, idx);
+            }
+            by_name_ver
+                .entry((row.name.clone(), row.version.clone()))
+                .or_default()
+                .push(idx);
+            by_name.entry(row.name.clone()).or_default().push(idx);
+            by_name_ver_source
+                .entry((row.name.clone(), row.version.clone(), row.source.clone()))
+                .or_default()
+                .push(idx);
+        }
+        Self {
+            direct,
+            rows,
+            local,
+            by_instance,
+            by_name_ver,
+            by_name,
+            by_name_ver_source,
+            legacy_v2_default,
+            legacy_v2_active,
+            cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn fingerprint_for_peers(&self, peer_names: &BTreeSet<String>) -> String {
+        self.fingerprint_for_peers_cached(peer_names).to_string()
+    }
+
+    fn fingerprint_for_peers_cached(&self, peer_names: &BTreeSet<String>) -> Arc<str> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer_names)
+            .cloned()
+        {
+            return cached;
+        }
+
+        let mut selected_direct: Vec<&ProviderIdentity> = self
+            .direct
+            .iter()
+            .filter(|provider| peer_names.contains(&provider.name))
+            .collect();
+        selected_direct.sort_unstable();
+        selected_direct.dedup();
+        let direct_names: HashSet<&str> = selected_direct
+            .iter()
+            .map(|provider| provider.name.as_str())
+            .collect();
+
+        // Collect the transitive package closure reachable from the selected
+        // root peer providers (both direct root deps and peers exposed through
+        // root local/workspace deps) so unrelated root deps never perturb a
+        // member's fingerprint.
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        for provider in &selected_direct {
+            if let Some(indices) = self.by_name_ver_source.get(&(
+                provider.name.clone(),
+                provider.version.clone(),
+                provider.source.clone(),
+            )) {
+                for &idx in indices {
+                    if visited.insert(idx) {
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        }
+        for peer_name in peer_names {
+            if !direct_names.contains(peer_name.as_str())
+                && let Some(indices) = self.by_name.get(peer_name)
+            {
+                for &idx in indices {
+                    if visited.insert(idx) {
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        }
+        while let Some(idx) = queue.pop_front() {
+            let row = &self.rows[idx];
+            for target_id in row.dependency_targets.values() {
+                if let Some(&child) = self.by_instance.get(target_id)
+                    && visited.insert(child)
+                {
+                    queue.push_back(child);
+                }
+            }
+            for target_id in row.peer_targets.values() {
+                if let Some(&child) = self.by_instance.get(target_id)
+                    && visited.insert(child)
+                {
+                    queue.push_back(child);
+                }
+            }
+            for dep in &row.dependencies {
+                let (local_alias, target_spec) = dep
+                    .split_once('=')
+                    .map_or((None, dep.as_str()), |(lhs, rhs)| (Some(lhs), rhs));
+                if let Some((dep_name, dep_ver)) = target_spec.rsplit_once('@') {
+                    let local_key = local_alias.unwrap_or(dep_name);
+                    if row.dependency_targets.contains_key(local_key) {
+                        continue;
+                    }
+                    let resolved_name = row
+                        .aliases
+                        .iter()
+                        .find_map(|[alias_local, alias_target]| {
+                            (alias_local == local_key).then_some(alias_target.as_str())
+                        })
+                        .unwrap_or(dep_name);
+                    if let Some(indices) = self
+                        .by_name_ver
+                        .get(&(resolved_name.to_string(), dep_ver.to_string()))
+                    {
+                        for &child in indices {
+                            if visited.insert(child) {
+                                queue.push_back(child);
+                            }
+                        }
+                    }
+                }
+            }
+            for peer in &row.peers {
+                if row.peer_targets.contains_key(&peer.local_name) {
+                    continue;
+                }
+                if let Some(indices) = self
+                    .by_name_ver
+                    .get(&(peer.target_name.clone(), peer.target_version.clone()))
+                {
+                    for &child in indices {
+                        if visited.insert(child) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut selected_rows: Vec<&FingerprintPackage> =
+            visited.into_iter().map(|idx| &self.rows[idx]).collect();
+        selected_rows.sort_unstable();
+
+        let mut selected_local: Vec<&LocalProviderFingerprint> = self
+            .local
+            .iter()
+            .filter(|local_pkg| {
+                peer_names.contains(&local_pkg.name)
+                    || selected_rows.iter().any(|row| {
+                        row.name == local_pkg.name
+                            && row.version == local_pkg.version
+                            && row.source == local_pkg.source
+                    })
+            })
+            .collect();
+        selected_local.sort_unstable();
+
+        let mut hasher = Sha256::new();
+        hash_bytes(&mut hasher, b"lpm-workspace-root-peer-providers-v3");
+        for peer_name in peer_names {
+            hash_bytes(&mut hasher, peer_name.as_bytes());
+        }
+        for provider in &selected_direct {
+            hash_bytes(&mut hasher, provider.name.as_bytes());
+            hash_bytes(&mut hasher, provider.version.as_bytes());
+            hash_bytes(&mut hasher, provider.source.as_bytes());
+        }
+        for package in &selected_rows {
+            hash_fingerprint_package(&mut hasher, package);
+        }
+        for package in &selected_local {
+            hash_bytes(&mut hasher, package.name.as_bytes());
+            hash_bytes(&mut hasher, package.version.as_bytes());
+            hash_bytes(&mut hasher, package.source.as_bytes());
+            hash_bytes(&mut hasher, &package.manifest);
+        }
+        let peers_csv = peer_names.iter().cloned().collect::<Vec<_>>().join(",");
+        let computed = Arc::<str>::from(format!(
+            "v3:{peers_csv}:sha256-{}",
+            hex::encode(hasher.finalize())
+        ));
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer_names.clone(), Arc::clone(&computed));
+        computed
+    }
+
+    pub(crate) fn fingerprint_matching(&self, locked: Option<&str>) -> Arc<str> {
+        if let Some(locked) = locked {
+            if let Some(peer_names) = parse_v3_peer_names(locked) {
+                return self.fingerprint_for_peers_cached(&peer_names);
+            }
+            if locked == self.legacy_v2_default.as_ref() {
+                return Arc::clone(&self.legacy_v2_default);
+            }
+            if let Some(active) = &self.legacy_v2_active
+                && locked == active.as_ref()
+            {
+                return Arc::clone(active);
+            }
+        }
+        Arc::clone(
+            self.legacy_v2_active
+                .as_ref()
+                .unwrap_or(&self.legacy_v2_default),
+        )
+    }
+}
+
+fn parse_v3_peer_names(fingerprint: &str) -> Option<BTreeSet<String>> {
+    let rest = fingerprint.strip_prefix("v3:")?;
+    let (peers_csv, _digest) = rest.rsplit_once(":sha256-")?;
+    if peers_csv.is_empty() {
+        return None;
+    }
+    let names: BTreeSet<String> = peers_csv
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+pub(super) fn root_provider_fingerprint_source_from_projection(
     root_dir: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     omit_policy: InstallOmitPolicy,
-) -> Option<String> {
+) -> Option<RootProviderFingerprintSource> {
     let packages = lockfile.packages.iter().collect::<Vec<_>>();
-    root_provider_fingerprint_from_projection_parts(root_dir, lockfile, &packages, omit_policy)
+    root_provider_fingerprint_source_from_projection_parts(
+        root_dir,
+        lockfile,
+        &packages,
+        omit_policy,
+    )
 }
 
-pub(super) fn root_provider_fingerprint_from_projection_parts(
+pub(super) fn root_provider_fingerprint_source_from_projection_parts(
     root_dir: &Path,
     lockfile: &lpm_lockfile::Lockfile,
     packages: &[&lpm_lockfile::LockedPackage],
     omit_policy: InstallOmitPolicy,
-) -> Option<String> {
+) -> Option<RootProviderFingerprintSource> {
     let manifest = root_manifest_bytes(root_dir);
     let package =
         crate::workspace_discovery_cache::read_workspace_root_package(root_dir).unwrap_or_default();
@@ -1544,13 +2369,23 @@ pub(super) fn root_provider_fingerprint_from_projection_parts(
         .map(|lp| FingerprintPackage::from_locked(lp))
         .collect::<Vec<_>>();
     let local = local_provider_fingerprints(root_dir, &local_packages);
-    Some(root_provider_fingerprint(
+    Some(RootProviderFingerprintSource::new(
         &manifest,
-        &direct,
-        &rows,
-        &local,
+        direct,
+        rows,
+        local,
         omit_policy,
     ))
+}
+
+#[cfg(test)]
+pub(super) fn root_provider_fingerprint_from_projection(
+    root_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    omit_policy: InstallOmitPolicy,
+) -> Option<String> {
+    root_provider_fingerprint_source_from_projection(root_dir, lockfile, omit_policy)
+        .map(|source| source.fingerprint_matching(None).to_string())
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1560,7 +2395,7 @@ struct ProviderIdentity {
     source: String,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct LocalProviderFingerprint {
     name: String,
     version: String,
@@ -1606,7 +2441,7 @@ struct RootProviderSnapshot {
     root_dir: PathBuf,
     packages: Arc<[InstallPackage]>,
     direct_by_name: BTreeMap<String, Vec<usize>>,
-    fingerprint: Arc<str>,
+    fingerprint_source: RootProviderFingerprintSource,
 }
 
 impl RootProviderSnapshot {
@@ -1639,7 +2474,8 @@ impl RootProviderSnapshot {
             .collect::<Vec<_>>();
         let local = local_provider_fingerprints(root_dir, workspace_packages);
         let manifest = root_manifest_bytes(root_dir);
-        let fingerprint = root_provider_fingerprint(&manifest, &direct, &rows, &local, omit_policy);
+        let fingerprint_source =
+            RootProviderFingerprintSource::new(&manifest, direct, rows, local, omit_policy);
         // The members the root links provide peers as the root's own
         // dependencies do; their rows are no part of what the root locks.
         let locked: HashSet<(&str, &str)> = packages
@@ -1752,7 +2588,7 @@ impl RootProviderSnapshot {
             root_dir: root_dir.to_path_buf(),
             packages: Arc::from(packages),
             direct_by_name,
-            fingerprint: Arc::from(fingerprint),
+            fingerprint_source,
         }
     }
 
@@ -1761,17 +2597,17 @@ impl RootProviderSnapshot {
         project_dir: &Path,
         packages: &mut Vec<InstallPackage>,
         issues: MemberPeerIssues<'_>,
-    ) -> bool {
+    ) -> BTreeSet<String> {
         let MemberPeerIssues {
             warnings,
             conflicts,
             declared,
         } = issues;
         let mut remaining = Vec::with_capacity(warnings.len());
-        let mut used_root_provider = false;
+        let mut used_peers = BTreeSet::new();
         for warning in warnings.drain(..) {
             if self.reconcile_warning(project_dir, packages, &warning, declared) {
-                used_root_provider = true;
+                used_peers.insert(warning.target.clone());
                 // The consumer now has a provider in range, so a conflict
                 // naming it is settled too.
                 for conflict in conflicts
@@ -1788,7 +2624,7 @@ impl RootProviderSnapshot {
             }
         }
         *warnings = remaining;
-        used_root_provider
+        used_peers
     }
 
     fn reconcile_warning(
@@ -2321,7 +3157,7 @@ fn package_graph_matches(left: &InstallPackage, right: &InstallPackage) -> bool 
         && left.integrity == right.integrity
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct FingerprintPackage {
     name: String,
     version: String,
@@ -2333,6 +3169,9 @@ struct FingerprintPackage {
     platform: Vec<String>,
     node_engine: String,
     optional: bool,
+    instance_id: Option<lpm_common::PackageInstanceId>,
+    dependency_targets: BTreeMap<String, lpm_common::PackageInstanceId>,
+    peer_targets: BTreeMap<String, lpm_common::PackageInstanceId>,
 }
 
 impl FingerprintPackage {
@@ -2377,8 +3216,39 @@ impl FingerprintPackage {
             platform,
             node_engine: package.node_engine.clone().unwrap_or_default(),
             optional: package.optional,
+            instance_id: package.instance_id,
+            dependency_targets: package.dependency_targets.clone(),
+            peer_targets: package.peer_targets.clone(),
         }
     }
+}
+
+fn hash_fingerprint_package(hasher: &mut Sha256, package: &FingerprintPackage) {
+    hash_bytes(hasher, package.name.as_bytes());
+    hash_bytes(hasher, package.version.as_bytes());
+    hash_bytes(hasher, package.source.as_bytes());
+    hash_bytes(hasher, package.integrity.as_bytes());
+    for dependency in &package.dependencies {
+        hash_bytes(hasher, dependency.as_bytes());
+    }
+    for alias in &package.aliases {
+        hash_bytes(hasher, alias[0].as_bytes());
+        hash_bytes(hasher, alias[1].as_bytes());
+    }
+    for peer in &package.peers {
+        hash_bytes(hasher, peer.local_name.as_bytes());
+        hash_bytes(hasher, peer.target_name.as_bytes());
+        hash_bytes(hasher, peer.target_version.as_bytes());
+        hash_bytes(
+            hasher,
+            peer.target_wrapper_id.as_deref().unwrap_or("").as_bytes(),
+        );
+    }
+    for platform in &package.platform {
+        hash_bytes(hasher, platform.as_bytes());
+    }
+    hash_bytes(hasher, package.node_engine.as_bytes());
+    hash_bytes(hasher, &[u8::from(package.optional)]);
 }
 
 fn root_provider_fingerprint(
@@ -2406,31 +3276,7 @@ fn root_provider_fingerprint(
     let mut packages = packages.iter().collect::<Vec<_>>();
     packages.sort_unstable();
     for package in packages {
-        hash_bytes(&mut hasher, package.name.as_bytes());
-        hash_bytes(&mut hasher, package.version.as_bytes());
-        hash_bytes(&mut hasher, package.source.as_bytes());
-        hash_bytes(&mut hasher, package.integrity.as_bytes());
-        for dependency in &package.dependencies {
-            hash_bytes(&mut hasher, dependency.as_bytes());
-        }
-        for alias in &package.aliases {
-            hash_bytes(&mut hasher, alias[0].as_bytes());
-            hash_bytes(&mut hasher, alias[1].as_bytes());
-        }
-        for peer in &package.peers {
-            hash_bytes(&mut hasher, peer.local_name.as_bytes());
-            hash_bytes(&mut hasher, peer.target_name.as_bytes());
-            hash_bytes(&mut hasher, peer.target_version.as_bytes());
-            hash_bytes(
-                &mut hasher,
-                peer.target_wrapper_id.as_deref().unwrap_or("").as_bytes(),
-            );
-        }
-        for platform in &package.platform {
-            hash_bytes(&mut hasher, platform.as_bytes());
-        }
-        hash_bytes(&mut hasher, package.node_engine.as_bytes());
-        hash_bytes(&mut hasher, &[u8::from(package.optional)]);
+        hash_fingerprint_package(&mut hasher, package);
     }
     let mut local = local.iter().collect::<Vec<_>>();
     local.sort_unstable();
@@ -2588,6 +3434,8 @@ mod tests {
             unpacked_size: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,
@@ -2794,6 +3642,9 @@ mod tests {
                     platform: Vec::new(),
                     node_engine: String::new(),
                     optional: false,
+                    instance_id: None,
+                    dependency_targets: BTreeMap::new(),
+                    peer_targets: BTreeMap::new(),
                 }],
                 &[],
                 InstallOmitPolicy::default(),
@@ -2868,15 +3719,19 @@ mod tests {
             optional: true,
         }];
 
-        assert!(snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            !snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
 
         let consumer = packages
             .iter()
@@ -2965,15 +3820,19 @@ mod tests {
             optional: false,
         }];
 
-        assert!(snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            !snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
         assert!(warnings.is_empty());
         let imported_provider = packages
             .iter()
@@ -3058,15 +3917,19 @@ mod tests {
             optional: false,
         }];
 
-        assert!(snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            !snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
 
         let children = packages
             .iter()
@@ -3133,6 +3996,7 @@ mod tests {
             &mut ambient,
             &HashSet::from(["workspace-lib"]),
             &HashSet::new(),
+            &HashSet::new(),
         )
         .expect("reconcile declared workspace provider");
 
@@ -3176,6 +4040,7 @@ mod tests {
             &mut packages,
             &mut ambient,
             &HashSet::from(["react-17"]),
+            &HashSet::new(),
             &HashSet::new(),
         )
         .expect("reconcile canonical peer beside manifest alias");
@@ -3231,6 +4096,7 @@ mod tests {
             &mut packages,
             &mut ambient,
             &HashSet::from(["foo", "zz-p2"]),
+            &HashSet::new(),
             &HashSet::new(),
         )
         .expect("an unresolved optional declaration leaves the automatic peer its root");
@@ -3389,15 +4255,19 @@ mod tests {
             optional: false,
         }];
 
-        assert!(snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            !snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
 
         let imported_children = packages
             .iter()
@@ -3449,15 +4319,19 @@ mod tests {
             optional: false,
         }];
 
-        assert!(snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            !snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
 
         let peers = packages
             .iter()
@@ -3512,15 +4386,19 @@ mod tests {
             optional: false,
         }];
 
-        assert!(!snapshot.reconcile(
-            &project_dir,
-            &mut packages,
-            MemberPeerIssues {
-                warnings: &mut warnings,
-                conflicts: &mut Vec::new(),
-                declared: &HashSet::new(),
-            },
-        ));
+        assert!(
+            snapshot
+                .reconcile(
+                    &project_dir,
+                    &mut packages,
+                    MemberPeerIssues {
+                        warnings: &mut warnings,
+                        conflicts: &mut Vec::new(),
+                        declared: &HashSet::new(),
+                    },
+                )
+                .is_empty()
+        );
         assert_eq!(warnings.len(), 1);
         assert_eq!(packages.len(), 2);
         assert!(packages.iter().all(|package| package.peers.is_empty()));
@@ -4646,5 +5524,267 @@ mod tests {
             "members with different local override protocols (file: vs link:) must not share a union group"
         );
         assert_eq!(member_a_file, member_a_same);
+    }
+
+    #[test]
+    fn root_provider_fingerprint_v3_ignores_omit_policy_and_unrelated_root_deps_but_tracks_used_peers()
+     {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"root","private":true,"dependencies":{"react":"^18.0.0"}}"#,
+        )
+        .unwrap();
+
+        let make_pkg = |name: &str, version: &str, is_root: bool| -> InstallPackage {
+            let mut pkg = install_package(name, "registry+https://registry.npmjs.org", is_root);
+            pkg.version = version.to_string();
+            pkg.integrity = Some(format!("sha512-{name}-{version}"));
+            pkg
+        };
+
+        let react_18 = make_pkg("react", "18.2.0", true);
+        let lodash_4 = make_pkg("lodash", "4.17.21", true);
+
+        let snap_default = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![react_18.clone()],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let snap_prod = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![react_18.clone()],
+            &[],
+            InstallOmitPolicy {
+                dev: true,
+                optional: false,
+            },
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+
+        let used_react = BTreeSet::from(["react".to_string()]);
+        let fp_default = snap_default
+            .fingerprint_source
+            .fingerprint_for_peers(&used_react);
+        let fp_prod = snap_prod
+            .fingerprint_source
+            .fingerprint_for_peers(&used_react);
+        assert_eq!(
+            fp_default, fp_prod,
+            "omit_policy differences must not invalidate the peer-scoped root provider fingerprint"
+        );
+        assert!(fp_default.starts_with("v3:react:sha256-"), "{fp_default}");
+
+        // Adding an unrelated root dependency and rewriting root package.json must keep the
+        // fingerprint identical for members that only consume `react`.
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"root","private":true,"dependencies":{"react":"^18.0.0","lodash":"^4.17.21"}}"#,
+        )
+        .unwrap();
+        let snap_with_lodash = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![react_18, lodash_4],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            snap_with_lodash
+                .fingerprint_source
+                .fingerprint_for_peers(&used_react),
+            fp_default,
+            "unrelated root manifest edits and dependencies must not change peer fingerprint"
+        );
+
+        // Upgrading the actually-used peer provider MUST change the fingerprint.
+        let react_19 = make_pkg("react", "19.0.0", true);
+        let snap_react_19 = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![react_19],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_ne!(
+            snap_react_19
+                .fingerprint_source
+                .fingerprint_for_peers(&used_react),
+            fp_default,
+            "upgrading a consumed root peer provider must invalidate the fingerprint"
+        );
+    }
+
+    #[test]
+    fn root_provider_fingerprint_v3_tracks_aliased_transitive_deps_and_local_exposed_peers() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"root","private":true,"dependencies":{"react":"^18.0.0","local-host":"file:./local-host"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(workspace.path().join("local-host")).unwrap();
+        std::fs::write(
+            workspace.path().join("local-host/package.json"),
+            r#"{"name":"local-host","version":"1.0.0","dependencies":{"exposed-peer":"^1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let make_pkg =
+            |name: &str, version: &str, integrity: &str, is_root: bool| -> InstallPackage {
+                let mut pkg = install_package(name, "registry+https://registry.npmjs.org", is_root);
+                pkg.version = version.to_string();
+                pkg.integrity = Some(integrity.to_string());
+                pkg
+            };
+
+        // Case 1: react -> renamed: npm:actual@1.0.0 -> child@1.0.0 (mutating `child` MUST change v3 fingerprint).
+        let build_aliased_snapshot = |child_integrity: &str| {
+            let mut react = make_pkg("react", "18.2.0", "sha512-react", true);
+            react
+                .dependencies
+                .push(("renamed".to_string(), "1.0.0".to_string()));
+            react
+                .aliases
+                .insert("renamed".to_string(), "actual".to_string());
+            let mut actual = make_pkg("actual", "1.0.0", "sha512-actual", false);
+            actual
+                .dependencies
+                .push(("child".to_string(), "1.0.0".to_string()));
+            let child = make_pkg("child", "1.0.0", child_integrity, false);
+            let exposed_peer = make_pkg("exposed-peer", "1.0.0", "sha512-exposed-1", false);
+            RootProviderSnapshot::new(
+                workspace.path(),
+                vec![react, actual, child, exposed_peer],
+                &[],
+                InstallOmitPolicy::default(),
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+        };
+
+        let used_react = BTreeSet::from(["react".to_string()]);
+        let fp_child_a = build_aliased_snapshot("sha512-child-a")
+            .fingerprint_source
+            .fingerprint_for_peers(&used_react);
+        let fp_child_b = build_aliased_snapshot("sha512-child-b")
+            .fingerprint_source
+            .fingerprint_for_peers(&used_react);
+        assert_ne!(
+            fp_child_a, fp_child_b,
+            "v3 fingerprint must traverse aliased dependency edges (`renamed` -> `actual` -> `child`)"
+        );
+
+        // Case 2: `exposed-peer` is not in root's direct dependencies (exposed via local-host),
+        // yet mutating `exposed-peer` MUST change a consumer's v3 fingerprint for `exposed-peer`.
+        let used_exposed = BTreeSet::from(["exposed-peer".to_string()]);
+        let snap_exposed_1 = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![make_pkg("exposed-peer", "1.0.0", "sha512-exposed-1", false)],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let snap_exposed_2 = RootProviderSnapshot::new(
+            workspace.path(),
+            vec![make_pkg("exposed-peer", "1.0.1", "sha512-exposed-2", false)],
+            &[],
+            InstallOmitPolicy::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_ne!(
+            snap_exposed_1
+                .fingerprint_source
+                .fingerprint_for_peers(&used_exposed),
+            snap_exposed_2
+                .fingerprint_source
+                .fingerprint_for_peers(&used_exposed),
+            "v3 fingerprint must track peers exposed via root local/workspace deps even when not in direct"
+        );
+
+        // Legacy unversioned v2 lockfiles written under default omit policy must still match
+        // under `--prod` and `--omit=optional`, while mutating the root peer still invalidates.
+        let legacy_v2_default_fp = root_provider_fingerprint(
+            br#"{"name":"ws-root","private":true,"dependencies":{"react":"18.2.0"}}"#,
+            &[ProviderIdentity {
+                name: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: "registry+https://registry.npmjs.org".to_string(),
+            }],
+            &[],
+            &[],
+            InstallOmitPolicy::default(),
+        );
+        let prod_source = RootProviderFingerprintSource::new(
+            br#"{"name":"ws-root","private":true,"dependencies":{"react":"18.2.0"}}"#,
+            vec![ProviderIdentity {
+                name: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: "registry+https://registry.npmjs.org".to_string(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            InstallOmitPolicy {
+                dev: true,
+                optional: false,
+            },
+        );
+        assert_eq!(
+            prod_source
+                .fingerprint_matching(Some(&legacy_v2_default_fp))
+                .as_ref(),
+            legacy_v2_default_fp.as_str(),
+            "legacy v2 fingerprint written under default policy must match under --prod"
+        );
+        let omit_opt_source = RootProviderFingerprintSource::new(
+            br#"{"name":"ws-root","private":true,"dependencies":{"react":"18.2.0"}}"#,
+            vec![ProviderIdentity {
+                name: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: "registry+https://registry.npmjs.org".to_string(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            InstallOmitPolicy {
+                dev: false,
+                optional: true,
+            },
+        );
+        assert_eq!(
+            omit_opt_source
+                .fingerprint_matching(Some(&legacy_v2_default_fp))
+                .as_ref(),
+            legacy_v2_default_fp.as_str(),
+            "legacy v2 fingerprint written under default policy must match under --omit=optional"
+        );
+        let mutated_prod_source = RootProviderFingerprintSource::new(
+            br#"{"name":"ws-root","private":true,"dependencies":{"react":"18.3.0"}}"#,
+            vec![ProviderIdentity {
+                name: "react".to_string(),
+                version: "18.3.0".to_string(),
+                source: "registry+https://registry.npmjs.org".to_string(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            InstallOmitPolicy {
+                dev: true,
+                optional: false,
+            },
+        );
+        assert_ne!(
+            mutated_prod_source
+                .fingerprint_matching(Some(&legacy_v2_default_fp))
+                .as_ref(),
+            legacy_v2_default_fp.as_str(),
+            "mutated root provider must still invalidate legacy v2 fingerprint"
+        );
     }
 }

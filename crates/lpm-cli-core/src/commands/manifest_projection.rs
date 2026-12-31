@@ -29,9 +29,25 @@ const PROJECTED_PUBLISH_CONFIG_FIELDS: &[&str] = &[
     "imports",
 ];
 
-/// Node.js runtime export/import condition keys that Node can select when
-/// importing a package. Non-Node custom conditions (`source`, `bun`, `deno`,
-/// `types`, `development`, etc.) are ignored by Node and may point to `.ts`.
+/// Non-Node framework conditions where executable TypeScript targets are
+/// downgraded to warnings rather than hard refusals.
+const NON_NODE_WARNING_CONDITIONS: &[&str] = &["source", "astro", "bun", "deno", "development"];
+
+pub(crate) fn allow_ts_exports_from_manifest(pkg: &serde_json::Value) -> Result<bool, LpmError> {
+    let Some(lpm) = pkg.get("lpm").and_then(serde_json::Value::as_object) else {
+        return Ok(false);
+    };
+    let Some(value) = lpm.get("allowTsExports") else {
+        return Ok(false);
+    };
+    if value.is_null() {
+        return Ok(false);
+    }
+    value.as_bool().ok_or_else(|| {
+        LpmError::PackageJson("package.json `lpm.allowTsExports` must be a boolean".to_string())
+    })
+}
+
 const NODE_SELECTABLE_CONDITIONS: &[&str] = &[
     "node",
     "node-addons",
@@ -67,13 +83,14 @@ pub(crate) fn apply_publish_config_projection(
         .get("publishConfig")
         .and_then(serde_json::Value::as_object)
         .and_then(|pc| pc.get("files"))
+        && !files_val.is_null()
         && !files_val
             .as_array()
             .is_some_and(|arr| arr.iter().all(serde_json::Value::is_string))
     {
         return Err(context_error(
             context,
-            "invalid `publishConfig.files`: expected an array of strings".to_string(),
+            "invalid `publishConfig.files`: expected an array of strings or null".to_string(),
         ));
     }
 
@@ -137,52 +154,120 @@ pub(crate) fn is_executable_ts_entrypoint(raw: &str) -> bool {
         || lower.ends_with(".cts")
 }
 
-/// Fail closed when a package's projected `"exports"` map points any
-/// Node-selectable condition at a raw executable TypeScript file. Used for
-/// root deploy targets (which live outside `node_modules` and may run via
-/// `tsx` or Node type-stripping, while library `"exports"` still must ship
-/// built JS).
+fn ts_opt_in_hint(context: &str) -> &'static str {
+    if context == "deploy" {
+        r#"or opt in with `"lpm": { "allowTsExports": true }` in package.json."#
+    } else {
+        r#"or opt in with `--allow-ts-exports` or `"lpm": { "allowTsExports": true }` in package.json."#
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn validate_no_executable_ts_exports(
     pkg: &serde_json::Value,
     package_label: &str,
     context: &str,
-) -> Result<(), LpmError> {
+) -> Result<Vec<String>, LpmError> {
+    let allow_ts_exports = allow_ts_exports_from_manifest(pkg)?;
     let Some(root) = pkg.as_object() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut violations: Vec<(String, String)> = Vec::new();
+    let mut warning_entries: Vec<(String, String)> = Vec::new();
     if let Some(exports) = root.get("exports") {
-        collect_conditional_ts_violations(exports, "exports", true, &mut violations);
+        collect_conditional_ts_violations(
+            exports,
+            "exports",
+            true,
+            false,
+            &mut violations,
+            &mut warning_entries,
+        );
+    }
+    if let Some(imports) = root.get("imports") {
+        collect_conditional_ts_violations(
+            imports,
+            "imports",
+            true,
+            true,
+            &mut violations,
+            &mut warning_entries,
+        );
+    }
+    let mut warnings = Vec::new();
+    if !warning_entries.is_empty() {
+        let formatted: Vec<String> = warning_entries
+            .iter()
+            .map(|(field, target)| format!("{field} = {target:?}"))
+            .collect();
+        warnings.push(format!(
+            "package `{package_label}` has TypeScript target(s) in package-internal `imports` or non-Node conditions: {}",
+            formatted.join(", ")
+        ));
     }
     if violations.is_empty() {
-        return Ok(());
+        return Ok(warnings);
     }
     let formatted: Vec<String> = violations
         .iter()
         .map(|(field, target)| format!("{field} = {target:?}"))
         .collect();
+    if allow_ts_exports {
+        warnings.push(format!(
+            "allowing executable TypeScript entrypoint(s) for `{package_label}`: {}",
+            formatted.join(", ")
+        ));
+        return Ok(warnings);
+    }
     let msg = format!(
         "refusing to {context} `{package_label}` with raw executable TypeScript entrypoint(s): {}. \
-         Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed).",
-        formatted.join(", ")
+         Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files \
+         (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed), {}",
+        formatted.join(", "),
+        ts_opt_in_hint(context),
     );
     Err(context_error(context, msg))
 }
 
-/// Fail-closed gate refusing to ship raw executable `.ts`/`.tsx`/`.mts`/`.cts`
-/// entrypoints in Node-selectable runtime fields (`main`, `module`, `bin`,
-/// `browser`, `imports`, `umd:main`, `unpkg`, `jsdelivr`, and Node-selectable
-/// `exports` conditions), while allowing `.d.ts`/`.d.mts`/`.d.cts` type
-/// declarations and non-Node custom conditions (`source`, `bun`, `deno`, `types`).
+#[cfg(test)]
 pub(crate) fn validate_no_executable_ts_entrypoints(
     pkg: &serde_json::Value,
     package_label: &str,
     context: &str,
-) -> Result<(), LpmError> {
+) -> Result<Vec<String>, LpmError> {
+    validate_executable_ts_entrypoints_in_dir(pkg, None, package_label, context, false)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_executable_ts_entrypoints_with_options(
+    pkg: &serde_json::Value,
+    package_label: &str,
+    context: &str,
+    cli_allow_ts_exports: bool,
+) -> Result<Vec<String>, LpmError> {
+    validate_executable_ts_entrypoints_in_dir(
+        pkg,
+        None,
+        package_label,
+        context,
+        cli_allow_ts_exports,
+    )
+}
+
+pub(crate) fn validate_executable_ts_entrypoints_in_dir(
+    pkg: &serde_json::Value,
+    source_dir: Option<&std::path::Path>,
+    package_label: &str,
+    context: &str,
+    cli_allow_ts_exports: bool,
+) -> Result<Vec<String>, LpmError> {
+    let allow_ts_exports = cli_allow_ts_exports || allow_ts_exports_from_manifest(pkg)?;
     let Some(root) = pkg.as_object() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut bin_violations: Vec<(String, String)> = Vec::new();
     let mut violations: Vec<(String, String)> = Vec::new();
+    let mut warning_entries: Vec<(String, String)> = Vec::new();
 
     for field in [
         "main", "module", "esnext", "es2015", "umd:main", "unpkg", "jsdelivr",
@@ -197,18 +282,29 @@ pub(crate) fn validate_no_executable_ts_entrypoints(
     if let Some(bin) = root.get("bin") {
         match bin {
             serde_json::Value::String(s) if is_executable_ts_entrypoint(s) => {
-                violations.push(("bin".to_string(), s.clone()));
+                bin_violations.push(("bin".to_string(), s.clone()));
             }
             serde_json::Value::Object(map) => {
                 for (bin_name, val) in map {
                     if let Some(s) = val.as_str()
                         && is_executable_ts_entrypoint(s)
                     {
-                        violations.push((format!("bin.{bin_name}"), s.to_string()));
+                        bin_violations.push((format!("bin.{bin_name}"), s.to_string()));
                     }
                 }
             }
             _ => {}
+        }
+    } else if let Some(dir) = source_dir
+        && let Some(dir_bin) = root
+            .get("directories")
+            .and_then(|d| d.get("bin"))
+            .and_then(serde_json::Value::as_str)
+    {
+        for (cmd, target) in lpm_workspace::directories_bin_entries(dir, dir_bin) {
+            if is_executable_ts_entrypoint(&target) {
+                bin_violations.push((format!("directories.bin.{cmd}"), target));
+            }
         }
     }
 
@@ -231,26 +327,96 @@ pub(crate) fn validate_no_executable_ts_entrypoints(
     }
 
     if let Some(exports) = root.get("exports") {
-        collect_conditional_ts_violations(exports, "exports", true, &mut violations);
+        collect_conditional_ts_violations(
+            exports,
+            "exports",
+            true,
+            false,
+            &mut violations,
+            &mut warning_entries,
+        );
     }
 
     if let Some(imports) = root.get("imports") {
-        collect_conditional_ts_violations(imports, "imports", true, &mut violations);
+        collect_conditional_ts_violations(
+            imports,
+            "imports",
+            true,
+            true,
+            &mut violations,
+            &mut warning_entries,
+        );
     }
 
-    if violations.is_empty() {
-        return Ok(());
+    let bin_bypass_note = if context == "deploy" {
+        "executable TypeScript `bin` / `directories.bin` targets are not bypassed by `lpm.allowTsExports`."
+    } else {
+        "executable TypeScript `bin` / `directories.bin` targets are not bypassed by `--allow-ts-exports`."
+    };
+
+    if !bin_violations.is_empty() && (allow_ts_exports || violations.is_empty()) {
+        let formatted: Vec<String> = bin_violations
+            .iter()
+            .map(|(field, target)| format!("{field} = {target:?}"))
+            .collect();
+        let msg = format!(
+            "refusing to {context} `{package_label}` with raw executable TypeScript binary entrypoint(s): {}. \
+             Build compiled JavaScript binaries and update `bin` / `directories.bin` (or `publishConfig.bin`); \
+             {bin_bypass_note}",
+            formatted.join(", ")
+        );
+        return Err(context_error(context, msg));
+    }
+
+    let mut warnings = Vec::new();
+    if !warning_entries.is_empty() {
+        let formatted: Vec<String> = warning_entries
+            .iter()
+            .map(|(field, target)| format!("{field} = {target:?}"))
+            .collect();
+        warnings.push(format!(
+            "package `{package_label}` has TypeScript target(s) in package-internal `imports` or non-Node conditions: {}",
+            formatted.join(", ")
+        ));
+    }
+
+    if violations.is_empty() && bin_violations.is_empty() {
+        return Ok(warnings);
+    }
+
+    if allow_ts_exports {
+        let formatted: Vec<String> = violations
+            .iter()
+            .map(|(field, target)| format!("{field} = {target:?}"))
+            .collect();
+        warnings.push(format!(
+            "allowing executable TypeScript entrypoint(s) for `{package_label}`: {}",
+            formatted.join(", ")
+        ));
+        return Ok(warnings);
     }
 
     let formatted: Vec<String> = violations
         .iter()
+        .chain(bin_violations.iter())
         .map(|(field, target)| format!("{field} = {target:?}"))
         .collect();
-    let msg = format!(
-        "refusing to {context} `{package_label}` with raw executable TypeScript entrypoint(s): {}. \
-         Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed).",
-        formatted.join(", ")
-    );
+    let msg = if bin_violations.is_empty() {
+        format!(
+            "refusing to {context} `{package_label}` with raw executable TypeScript entrypoint(s): {}. \
+             Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files \
+             (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed), {}",
+            formatted.join(", "),
+            ts_opt_in_hint(context),
+        )
+    } else {
+        format!(
+            "refusing to {context} `{package_label}` with raw executable TypeScript entrypoint(s): {}. \
+             Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files \
+             (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed); {bin_bypass_note}",
+            formatted.join(", "),
+        )
+    };
     Err(context_error(context, msg))
 }
 
@@ -258,17 +424,30 @@ fn collect_conditional_ts_violations(
     value: &serde_json::Value,
     path: &str,
     allow_subpath_keys: bool,
-    out: &mut Vec<(String, String)>,
+    warn_only: bool,
+    out_errors: &mut Vec<(String, String)>,
+    out_warnings: &mut Vec<(String, String)>,
 ) {
     match value {
         serde_json::Value::String(s) => {
             if is_executable_ts_entrypoint(s) {
-                out.push((path.to_string(), s.clone()));
+                if warn_only {
+                    out_warnings.push((path.to_string(), s.clone()));
+                } else {
+                    out_errors.push((path.to_string(), s.clone()));
+                }
             }
         }
         serde_json::Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
-                collect_conditional_ts_violations(item, &format!("{path}[{idx}]"), false, out);
+                collect_conditional_ts_violations(
+                    item,
+                    &format!("{path}[{idx}]"),
+                    false,
+                    warn_only,
+                    out_errors,
+                    out_warnings,
+                );
             }
         }
         serde_json::Value::Object(map) => {
@@ -276,11 +455,20 @@ fn collect_conditional_ts_violations(
                 let is_subpath =
                     allow_subpath_keys && (key.starts_with('.') || key.starts_with('#'));
                 let is_node_condition = NODE_SELECTABLE_CONDITIONS.contains(&key.as_str());
-                if !is_subpath && !is_node_condition {
+                let is_non_node_warning = NON_NODE_WARNING_CONDITIONS.contains(&key.as_str());
+                if !is_subpath && !is_node_condition && !is_non_node_warning {
                     continue;
                 }
+                let child_warn = warn_only || is_non_node_warning;
                 let child_path = format!("{path}[{key:?}]");
-                collect_conditional_ts_violations(child, &child_path, false, out);
+                collect_conditional_ts_violations(
+                    child,
+                    &child_path,
+                    false,
+                    child_warn,
+                    out_errors,
+                    out_warnings,
+                );
             }
         }
         _ => {}
@@ -330,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_config_projection_rejects_non_array_and_null_files() {
+    fn publish_config_projection_rejects_non_array_files_and_accepts_null_files() {
         let mut pkg = serde_json::json!({
             "name": "@acme/bad-files",
             "files": ["dist"],
@@ -344,11 +532,8 @@ mod tests {
             "files": ["dist"],
             "publishConfig": { "files": null }
         });
-        let null_err = apply_publish_config_projection(&mut null_files, "publish").unwrap_err();
-        assert!(
-            null_err.to_string().contains("publishConfig.files"),
-            "{null_err}"
-        );
+        assert!(apply_publish_config_projection(&mut null_files, "publish").unwrap());
+        assert!(null_files.get("files").is_none());
         assert!(is_executable_ts_entrypoint("./src/index%2Ets"));
     }
 
@@ -376,8 +561,8 @@ mod tests {
         assert!(text.contains("main = \"./src/index.ts\""), "{text}");
         assert!(text.contains("browser = \"./src/browser.ts\""), "{text}");
         assert!(
-            text.contains("imports[\"#internal\"] = \"./src/internal.ts\""),
-            "{text}"
+            !text.contains("imports[\"#internal\"]"),
+            "package-internal imports should warn instead of failing: {text}"
         );
         assert!(
             text.contains("exports[\".\"][\"import\"] = \"./src/entry.mts\""),
@@ -400,6 +585,149 @@ mod tests {
                 }
             }
         });
-        validate_no_executable_ts_entrypoints(&declarations_only, "@acme/ok", "deploy").unwrap();
+        let warnings =
+            validate_no_executable_ts_entrypoints(&declarations_only, "@acme/ok", "deploy")
+                .unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("./src/index.ts")),
+            "non-Node source condition .ts should produce a warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn publish_config_files_null_removes_top_level_files() {
+        let mut pkg = serde_json::json!({
+            "name": "@acme/null-files",
+            "files": ["dist"],
+            "publishConfig": { "files": null }
+        });
+        assert!(apply_publish_config_projection(&mut pkg, "publish").unwrap());
+        assert!(pkg.get("files").is_none(), "expected files removed: {pkg}");
+    }
+
+    #[test]
+    fn executable_ts_imports_are_downgraded_and_refusal_names_opt_in_controls() {
+        let internal_imports = serde_json::json!({
+            "name": "@acme/msw-like",
+            "main": "./dist/index.js",
+            "imports": { "#internal": "./src/internal.ts" }
+        });
+        assert!(
+            validate_no_executable_ts_entrypoints(&internal_imports, "@acme/msw-like", "publish")
+                .is_ok(),
+            "package-internal imports pointing to .ts must downgrade to a warning instead of failing"
+        );
+
+        let raw_export = serde_json::json!({
+            "name": "@acme/astro-like",
+            "exports": { "./components": "./components/index.ts" }
+        });
+        let err = validate_no_executable_ts_entrypoints(&raw_export, "@acme/astro-like", "publish")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--allow-ts-exports"),
+            "refusal must name --allow-ts-exports: {err}"
+        );
+        assert!(
+            err.contains("allowTsExports"),
+            "refusal must name lpm.allowTsExports: {err}"
+        );
+
+        let warnings = validate_executable_ts_entrypoints_with_options(
+            &raw_export,
+            "@acme/astro-like",
+            "publish",
+            true,
+        )
+        .expect("CLI --allow-ts-exports must allow executable TS exports");
+        assert!(
+            warnings.iter().any(|w| w.contains("./components/index.ts")),
+            "allowed TS exports should emit a warning: {warnings:?}"
+        );
+
+        let opt_in_pkg = serde_json::json!({
+            "name": "@acme/astro-optin",
+            "exports": { "./components": "./components/index.ts" },
+            "lpm": { "allowTsExports": true }
+        });
+        validate_no_executable_ts_entrypoints(&opt_in_pkg, "@acme/astro-optin", "publish")
+            .expect("lpm.allowTsExports: true must allow executable TS exports");
+
+        let invalid_opt_in = serde_json::json!({
+            "name": "@acme/bad-optin",
+            "lpm": { "allowTsExports": "yes" }
+        });
+        let bad_err =
+            validate_no_executable_ts_entrypoints(&invalid_opt_in, "@acme/bad-optin", "publish")
+                .unwrap_err();
+        assert!(matches!(bad_err, LpmError::PackageJson(_)), "{bad_err}");
+
+        let deploy_err =
+            validate_no_executable_ts_exports(&raw_export, "@acme/astro-like", "deploy")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            !deploy_err.contains("--allow-ts-exports"),
+            "deploy refusal must not suggest --allow-ts-exports: {deploy_err}"
+        );
+        assert!(
+            deploy_err.contains("allowTsExports"),
+            "deploy refusal must suggest lpm.allowTsExports: {deploy_err}"
+        );
+
+        let ts_bin = serde_json::json!({
+            "name": "@acme/ts-bin",
+            "bin": { "cli": "./bin/cli.ts" },
+            "lpm": { "allowTsExports": true }
+        });
+        let bin_err = validate_executable_ts_entrypoints_with_options(
+            &ts_bin,
+            "@acme/ts-bin",
+            "publish",
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bin_err.contains("not bypassed by `--allow-ts-exports`"),
+            "TS bin must remain strictly refused: {bin_err}"
+        );
+
+        let deploy_bin_err = validate_executable_ts_entrypoints_with_options(
+            &ts_bin,
+            "@acme/ts-bin",
+            "deploy",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !deploy_bin_err.contains("--allow-ts-exports")
+                && deploy_bin_err.contains("not bypassed by `lpm.allowTsExports`"),
+            "deploy TS bin refusal must never mention --allow-ts-exports: {deploy_bin_err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/tool.ts"), "console.log('hi');\n").unwrap();
+        let dir_bin_pkg = serde_json::json!({
+            "name": "@acme/dir-ts-bin",
+            "directories": { "bin": "bin" },
+            "lpm": { "allowTsExports": true }
+        });
+        let dir_bin_err = validate_executable_ts_entrypoints_in_dir(
+            &dir_bin_pkg,
+            Some(dir.path()),
+            "@acme/dir-ts-bin",
+            "publish",
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dir_bin_err.contains("directories.bin.tool.ts"),
+            "directories.bin TS target must be refused: {dir_bin_err}"
+        );
     }
 }

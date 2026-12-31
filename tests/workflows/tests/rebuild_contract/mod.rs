@@ -169,6 +169,9 @@ fn rebuild_dry_run_reports_success_and_package_count() {
           "trusted": false
         }
       ],
+      "skipped_count": 0,
+      "skipped": [],
+      "warnings": [],
       "approvals_required": []
     }
     "#);

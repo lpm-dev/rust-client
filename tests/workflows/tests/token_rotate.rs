@@ -1352,3 +1352,37 @@ async fn ctrl_c_during_a_token_rotation_ends_the_command_once_the_new_token_is_s
         "new-session-token"
     );
 }
+
+#[tokio::test]
+async fn signed_out_token_rotate_does_not_suggest_lpm_token() {
+    let project = TempProject::empty(r#"{"name":"token-rotate-signed-out","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let human = lpm_with_registry(&project, &mock.url())
+        .arg("token-rotate")
+        .output()
+        .expect("failed to run signed-out lpm token-rotate");
+    assert_eq!(human.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("lpm login"),
+        "signed-out token-rotate must advise `lpm login`, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("LPM_TOKEN"),
+        "signed-out token-rotate must not suggest `LPM_TOKEN`, got:\n{stderr}"
+    );
+
+    let json_out = lpm_with_registry(&project, &mock.url())
+        .args(["token-rotate", "--json"])
+        .output()
+        .expect("failed to run signed-out lpm token-rotate --json");
+    assert_eq!(json_out.status.code(), Some(1));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON error envelope");
+    assert_eq!(envelope["error_code"], "auth_required", "{envelope:#}");
+    assert!(
+        !String::from_utf8_lossy(&json_out.stdout).contains("LPM_TOKEN"),
+        "JSON output must not suggest LPM_TOKEN: {envelope:#}"
+    );
+}

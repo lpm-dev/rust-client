@@ -1,4 +1,6 @@
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
+#[cfg(test)]
+use clap::Parser;
 use miette::Diagnostic as _;
 
 use crate::install_ui;
@@ -8,11 +10,28 @@ use super::helpers::{
     args_for_cli_parse, argv_requests_json, argv_runs_json_only_helper, clap_help_hint_from_argv,
 };
 
+pub(super) fn parse_cli_from_args<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::FromArgMatches as _;
+    let matches = Cli::command().try_get_matches_from(args)?;
+    let registry_from_cli =
+        matches.value_source("registry") == Some(clap::parser::ValueSource::CommandLine);
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    cli.registry_from_cli = registry_from_cli;
+    if let Some(Commands::Run(run_args)) = &mut cli.command {
+        run_args.promote_leading_dash_script();
+    }
+    Ok(cli)
+}
+
 pub(super) fn parse_cli_or_exit() -> Cli {
     let args = args_for_cli_parse(std::env::args_os());
     let json_output = argv_requests_json(&args) || argv_runs_json_only_helper(&args);
     let help_hint = || clap_help_hint_from_argv(&args);
-    match Cli::try_parse_from(&args) {
+    match parse_cli_from_args(&args) {
         Ok(mut cli) => {
             if let Some(Commands::Env(args)) = &mut cli.command {
                 let mut options = true;
@@ -180,27 +199,58 @@ fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option
     }
 }
 
+fn is_broken_pipe_os_error(payload: &str) -> bool {
+    payload.contains("Broken pipe")
+        || payload.contains("os error 32")
+        || payload.contains("os error 109")
+        || payload.contains("os error 232")
+}
+
 pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
-    payload.starts_with("failed printing to stdout:")
-        && (payload.contains("Broken pipe")
-            || payload.contains("os error 32")
-            || payload.contains("os error 109")
-            || payload.contains("os error 232"))
+    payload.starts_with("failed printing to stdout:") && is_broken_pipe_os_error(payload)
+}
+
+pub fn is_stderr_broken_pipe_message(payload: &str) -> bool {
+    payload.starts_with("failed printing to stderr:") && is_broken_pipe_os_error(payload)
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        Some(*s)
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        Some(s.as_str())
+    } else {
+        None
+    }
 }
 
 pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
-    let text = if let Some(s) = payload.downcast_ref::<&str>() {
-        *s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.as_str()
-    } else {
-        return false;
-    };
-    is_stdout_broken_pipe_message(text)
+    panic_payload_text(payload).is_some_and(is_stdout_broken_pipe_message)
+}
+
+pub fn is_stderr_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    panic_payload_text(payload).is_some_and(is_stderr_broken_pipe_message)
 }
 
 pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
     is_stdout_broken_pipe_payload(info.payload())
+}
+
+pub fn is_stderr_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    is_stderr_broken_pipe_payload(info.payload())
+}
+
+/// Process exit code when a panic occurred writing to a closed stderr pipe:
+/// 141 (`128 + SIGPIPE`) on Unix, 1 on Windows — never 0 and never 101.
+pub const fn stderr_broken_pipe_exit_code() -> i32 {
+    #[cfg(unix)]
+    {
+        141
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
 }
 
 pub(crate) fn cleanup_after_broken_pipe() {
@@ -248,6 +298,9 @@ fn exit_status(error: &lpm_common::LpmError) -> i32 {
     match error {
         lpm_common::LpmError::StdoutBrokenPipe => 0,
         lpm_common::LpmError::ExitCode(code)
+        | lpm_common::LpmError::Interrupted {
+            exit_code: code, ..
+        }
         | lpm_common::LpmError::ScriptPhase { code, .. }
         | lpm_common::LpmError::ScriptWithOutput { code, .. } => *code,
         lpm_common::LpmError::Usage { .. } => USAGE_EXIT_STATUS,
@@ -371,14 +424,25 @@ fn json_error_envelope(
 /// The shared JSON error envelope for `error`, as the CLI prints it.
 pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Value {
     let mut json = match error {
-        lpm_common::LpmError::ScriptPhase { phase, code, .. } => serde_json::json!({
-            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
-            "success": false,
-            "error": error.to_string(),
-            "error_code": error.error_code(),
-            "phase": phase,
-            "exit_code": code,
-        }),
+        lpm_common::LpmError::ScriptPhase {
+            phase,
+            code,
+            package,
+            ..
+        } => {
+            let mut obj = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": error.to_string(),
+                "error_code": error.error_code(),
+                "phase": phase,
+                "exit_code": code,
+            });
+            if let Some(pkg) = package {
+                obj["package"] = serde_json::json!(pkg);
+            }
+            obj
+        }
         lpm_common::LpmError::Resolution(context) => {
             let mut detail = serde_json::Map::with_capacity(12);
             detail.insert("code".to_owned(), serde_json::json!("RESOLUTION_FAILED"));
@@ -585,6 +649,55 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "suggested_command": approval.suggested_command,
             }
         }),
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            let mut error_obj = serde_json::Map::new();
+            error_obj.insert(
+                "code".to_string(),
+                serde_json::json!("MANAGED_POLICY_DENIED"),
+            );
+            error_obj.insert("message".to_string(), serde_json::json!(denied.message));
+            error_obj.insert(
+                "policy_path".to_string(),
+                serde_json::json!(denied.policy_path),
+            );
+            error_obj.insert("control".to_string(), serde_json::json!(denied.control));
+            error_obj.insert("enforced".to_string(), serde_json::json!(denied.enforced));
+            error_obj.insert("requested".to_string(), serde_json::json!(denied.requested));
+            if let Some(source) = &denied.source {
+                error_obj.insert("source".to_string(), serde_json::json!(source));
+            }
+            if !denied.findings.is_empty() {
+                error_obj.insert("findings".to_string(), serde_json::json!(denied.findings));
+            }
+            if let Some(suggested_command) = &denied.suggested_command {
+                error_obj.insert(
+                    "suggested_command".to_string(),
+                    serde_json::json!(suggested_command),
+                );
+            }
+            serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error_code": "managed_policy_denied",
+                "error": serde_json::Value::Object(error_obj),
+            })
+        }
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": "release_age_unverifiable",
+            "error": {
+                "code": "RELEASE_AGE_UNVERIFIABLE",
+                "message": error.to_string(),
+                "package": ctx.package,
+                "version": ctx.version,
+                "registry_url": ctx.registry_url,
+                "registry_host": ctx.registry_host,
+                "reason": ctx.reason,
+                "allowed_opt_out": ctx.allowed_opt_out,
+                "managed": ctx.managed,
+            }
+        }),
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -754,6 +867,64 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             }
             json
         }
+        lpm_common::LpmError::EnvNotFound(context) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": context.message,
+                "error_code": error.error_code(),
+                "requested": context.requested,
+                "available": context.available,
+                "did_you_mean": context.did_you_mean,
+            });
+            if let Some(missing_file) = &context.missing_file {
+                json["missing_file"] = serde_json::json!(missing_file);
+            }
+            if let Some(config_key) = &context.config_key {
+                json["config_key"] = serde_json::json!(config_key);
+            }
+            json
+        }
+        lpm_common::LpmError::FmtPrettierConfigConflict(context) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": context.message,
+            "error_code": error.error_code(),
+            "prettier_config": context.prettier_config,
+            "suggested_actions": [
+                "Create .oxfmtrc.json with your formatting rules",
+                "Pass --use-oxfmt-defaults to format with Oxfmt defaults",
+            ],
+        }),
+        lpm_common::LpmError::UnknownConfigKey(info) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": format!("{error}"),
+                "error_code": error.error_code(),
+                "path": info.path,
+                "key": info.key,
+            });
+            if let Some(suggestion) = &info.did_you_mean {
+                json["did_you_mean"] = serde_json::json!(suggestion);
+            }
+            json
+        }
+        lpm_common::LpmError::InvalidCacheEnv(info) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": format!("{error}"),
+            "error_code": error.error_code(),
+            "path": info.path,
+            "pattern": info.pattern,
+        }),
+        lpm_common::LpmError::AffectedBaseNotFound { base_ref, .. } => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": format!("{error}"),
+            "error_code": error.error_code(),
+            "base_ref": base_ref,
+        }),
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -766,6 +937,10 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
     }
     if let Some(remediation) = remediation_for_error(error) {
         json["remediation"] = remediation;
+    }
+    let warnings = crate::security_approval::take_security_warnings();
+    if !warnings.is_empty() {
+        json["warnings"] = serde_json::json!(warnings);
     }
     json
 }
@@ -813,6 +988,13 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Sign in with LPM credentials before retrying.",
             Some("lpm login"),
         )),
+        lpm_common::LpmError::CredentialRequired(message) if message.contains("`lpm login`") => {
+            Some(entry(
+                "human",
+                "Sign in with LPM credentials before retrying.",
+                Some("lpm login"),
+            ))
+        }
         lpm_common::LpmError::SessionExpired => Some(entry(
             "human",
             "Re-authenticate your expired LPM session before retrying.",
@@ -831,26 +1013,50 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Provide a one-time password (OTP) to authorize this operation.",
             None,
         )),
-        lpm_common::LpmError::ConfirmationRequired { .. } => Some(entry(
-            "human",
-            "Confirm this operation interactively or pass an explicit approval flag.",
-            None,
-        )),
+        lpm_common::LpmError::ConfirmationRequired { agent_command, .. } => {
+            match agent_command.as_deref() {
+                Some(suggested) => Some(entry(
+                    "agent",
+                    "Pass `--yes` to confirm this operation non-interactively.",
+                    Some(suggested),
+                )),
+                None => Some(entry(
+                    "human",
+                    "Confirm this operation interactively or pass an explicit approval flag.",
+                    None,
+                )),
+            }
+        }
         lpm_common::LpmError::SecurityApprovalRequired(approval) => Some(entry(
             "human",
             "Human security approval is required to weaken this posture.",
             approval.suggested_command.as_deref(),
         )),
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => Some(entry(
+            "human",
+            "This setting is controlled by a managed security policy and cannot be overridden locally. Contact your administrator to update the managed policy.",
+            denied.suggested_command.as_deref(),
+        )),
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => {
+            Some(entry("human", &ctx.allowed_opt_out, None))
+        }
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => Some(entry(
             "human",
             "Review the firewall block report and explicitly approve a bypass if intended.",
             blocked.bypass_command.as_deref(),
         )),
-        lpm_common::LpmError::ArtifactUnavailable(context) => Some(entry(
-            "agent",
-            "Update the locked package pin in a mutable development environment.",
-            context.suggested_command.as_deref(),
-        )),
+        lpm_common::LpmError::ArtifactUnavailable(context) => match context.kind {
+            lpm_common::ArtifactUnavailableKind::Pinned => Some(entry(
+                "agent",
+                "Update the locked package pin in a mutable development environment.",
+                context.suggested_command.as_deref(),
+            )),
+            lpm_common::ArtifactUnavailableKind::Selected => Some(entry(
+                "agent",
+                "Verify the requested package version exists on the configured registry and retry.",
+                context.suggested_command.as_deref(),
+            )),
+        },
         lpm_common::LpmError::TyposquatSuspected(context) => Some(entry(
             "human",
             "Verify the intended package name before installing or allowlisting it.",
@@ -861,11 +1067,27 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Replace or unset the invalid LPM_TOKEN environment variable.",
             None,
         )),
-        lpm_common::LpmError::SessionsWaitTimeout(_) => Some(entry(
-            "agent",
-            "Start a dev server in this directory or increase --timeout before retrying.",
-            Some("lpm dev"),
-        )),
+        lpm_common::LpmError::SessionsWaitTimeout(message) => {
+            if message.contains("running session") || message.contains("remained not ready") {
+                Some(entry(
+                    "agent",
+                    "Inspect running sessions and available service names before retrying.",
+                    Some("lpm sessions list"),
+                ))
+            } else if message.contains("worktree `") {
+                Some(entry(
+                    "agent",
+                    "Start a dev server in this directory, pass --all to match sessions from other projects, or increase --timeout before retrying.",
+                    Some("lpm dev"),
+                ))
+            } else {
+                Some(entry(
+                    "agent",
+                    "Start a dev server or increase --timeout before retrying.",
+                    Some("lpm dev"),
+                ))
+            }
+        }
         lpm_common::LpmError::StandaloneSelfUpdate {
             recovery,
             reinstall_command,
@@ -939,6 +1161,11 @@ fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Valu
                     "Approve the requested security change",
                     command,
                 )
+            })
+        }
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            denied.suggested_command.as_deref().map(|command| {
+                crate::json_contract::command_next_steps("Install the suggested package", command)
             })
         }
         lpm_common::LpmError::StandaloneSelfUpdate {
@@ -1315,7 +1542,15 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 install_ui::yellow(&context.package_request()),
             );
             push_detail(&mut lines, "source", install_ui::cyan(&context.source));
-            push_detail(&mut lines, "lockfiles", install_ui::status_ok("preserved"));
+            push_detail(
+                &mut lines,
+                "lockfiles",
+                install_ui::status_ok(if context.lockfiles_preserved {
+                    "preserved"
+                } else {
+                    "not written"
+                }),
+            );
             if let Some(command) = &context.suggested_command {
                 push_detail(&mut lines, "command", install_ui::yellow(command));
                 lines.push(SlimErrorLine::Detail(install_ui::terminal_line!(
@@ -1376,6 +1611,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             diagnostic_lines("Tunnel domain refused", Some(message), error)
         }
         lpm_common::LpmError::Store(reason) => diagnostic_lines("Store error", Some(reason), error),
+        lpm_common::LpmError::StoreObjectIdentityUnverified(reason) => {
+            diagnostic_lines("Store object identity unverified", Some(reason), error)
+        }
         lpm_common::LpmError::ProjectFile(reason) => {
             diagnostic_lines("Project file error", Some(reason), error)
         }
@@ -1385,14 +1623,24 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::ScriptPhase {
             phase,
             code,
+            package,
             stdout,
             stderr,
         } => {
-            let mut lines = vec![SlimErrorLine::Failed(install_ui::terminal_line!(
-                "Script phase {} exited with code {}",
-                install_ui::yellow(phase),
-                install_ui::red(&code.to_string()),
-            ))];
+            let header = match package.as_deref() {
+                Some(pkg) => install_ui::terminal_line!(
+                    "Script phase {} ({}) exited with code {}",
+                    install_ui::yellow(phase),
+                    install_ui::dim(pkg.as_str()),
+                    install_ui::red(&code.to_string()),
+                ),
+                None => install_ui::terminal_line!(
+                    "Script phase {} exited with code {}",
+                    install_ui::yellow(phase),
+                    install_ui::red(&code.to_string()),
+                ),
+            };
+            let mut lines = vec![SlimErrorLine::Failed(header)];
             push_captured_output(&mut lines, "stdout", stdout);
             push_captured_output(&mut lines, "stderr", stderr);
             lines
@@ -1414,6 +1662,12 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             vec![SlimErrorLine::Failed(install_ui::terminal_line!(
                 "Process exited with code {}",
                 install_ui::red(&code.to_string()),
+            ))]
+        }
+        lpm_common::LpmError::Interrupted { message, .. } => {
+            vec![SlimErrorLine::Failed(install_ui::terminal_line!(
+                "{}",
+                message.as_str()
             ))]
         }
         lpm_common::LpmError::StdoutBrokenPipe => Vec::new(),
@@ -1575,6 +1829,63 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             };
             diagnostic_lines(heading, Some(&context.message), error)
         }
+        lpm_common::LpmError::EnvNotFound(context) => {
+            let heading = if context.missing_file.is_some() {
+                "Configured environment file not found"
+            } else {
+                "Environment not found"
+            };
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                heading,
+            ))];
+            push_untrusted_detail(&mut lines, "reason", &context.message);
+            push_untrusted_detail(&mut lines, "requested", &context.requested);
+            if let Some(missing_file) = &context.missing_file {
+                push_untrusted_detail(&mut lines, "file", missing_file);
+            }
+            if let Some(config_key) = &context.config_key {
+                push_untrusted_detail(&mut lines, "config", config_key);
+            }
+            if !context.available.is_empty() {
+                push_untrusted_detail(&mut lines, "available", &context.available.join(", "));
+            }
+            if let Some(suggestion) = &context.did_you_mean {
+                push_untrusted_detail(&mut lines, "did you mean", suggestion);
+            }
+            if context.allow_missing_env_hint {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::dim(
+                        "Pass --allow-missing-env to proceed without a matching environment, or declare it in lpm.json.",
+                    ),
+                );
+            } else if context.missing_file.is_some() {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::dim(
+                        "Create the configured file or update lpm.json (omit `file` under `environments.<name>` for CI-only environments).",
+                    ),
+                );
+            }
+            lines
+        }
+        lpm_common::LpmError::FmtPrettierConfigConflict(context) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Prettier configuration conflict",
+            ))];
+            push_untrusted_detail(&mut lines, "config", &context.prettier_config);
+            push_untrusted_detail(&mut lines, "reason", &context.message);
+            push_detail(
+                &mut lines,
+                "hint",
+                install_ui::dim(
+                    "Create .oxfmtrc.json with your formatting rules, or pass --use-oxfmt-defaults to format with Oxfmt defaults.",
+                ),
+            );
+            lines
+        }
         lpm_common::LpmError::EnvProjectRefused(reason) => {
             diagnostic_lines("This env project needs attention", Some(reason), error)
         }
@@ -1623,6 +1934,56 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::SecurityFloor(reason) => {
             diagnostic_lines("Security floor refused", Some(reason), error)
         }
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            let lpm_common::ManagedPolicyDeniedContext {
+                message,
+                policy_path,
+                control,
+                enforced,
+                requested,
+                source,
+                findings,
+                suggested_command,
+            } = denied.as_ref();
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Managed security policy denied",
+            ))];
+            push_multiline_detail(&mut lines, "reason", message);
+            push_detail(&mut lines, "policy", install_ui::cyan(policy_path));
+            push_detail(&mut lines, "control", install_ui::cyan(control));
+            push_detail(&mut lines, "enforced", install_ui::cyan(enforced));
+            push_detail(&mut lines, "requested", install_ui::yellow(requested));
+            if let Some(source) = source {
+                push_detail(&mut lines, "source", install_ui::dim(source));
+            }
+            for finding in findings {
+                push_untrusted_detail(
+                    &mut lines,
+                    "finding",
+                    &format!("{} looks like {}", finding.package, finding.similar_to),
+                );
+            }
+            if let Some(suggested_command) = suggested_command {
+                push_detail(&mut lines, "command", install_ui::yellow(suggested_command));
+            }
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Release age unverifiable",
+            ))];
+            push_untrusted_detail(
+                &mut lines,
+                "package",
+                &format!("{}@{}", ctx.package, ctx.version),
+            );
+            push_detail(&mut lines, "registry", install_ui::cyan(&ctx.registry_url));
+            push_multiline_detail(&mut lines, "reason", &ctx.reason);
+            push_multiline_detail(&mut lines, "opt-out", &ctx.allowed_opt_out);
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
         lpm_common::LpmError::SecurityApprovalStore(reason) => {
             diagnostic_lines("Security approval store refused", Some(reason), error)
         }
@@ -1656,11 +2017,39 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::FocusExcludesTarget(reason) => {
             diagnostic_lines("Worktree focus excludes target", Some(reason), error)
         }
+        lpm_common::LpmError::AffectedBaseNotFound { base_ref, detail } => {
+            let reason = format!("git base ref '{base_ref}' not found: {detail}");
+            diagnostic_lines("Affected base ref not found", Some(&reason), error)
+        }
         lpm_common::LpmError::Cron { message, .. } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
                 "Cron command failed",
             ))];
             push_multiline_detail(&mut lines, "reason", message);
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::UnknownConfigKey(info) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Unknown key in lpm.json",
+            ))];
+            push_detail(&mut lines, "path", install_ui::yellow(&info.path));
+            if let Some(suggestion) = &info.did_you_mean {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::cyan(&format!("did you mean '{suggestion}'?")),
+                );
+            }
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::InvalidCacheEnv(info) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Invalid cacheEnv entry in lpm.json",
+            ))];
+            push_detail(&mut lines, "path", install_ui::yellow(&info.path));
+            push_detail(&mut lines, "pattern", install_ui::cyan(&info.pattern));
             push_diagnostic_help(&mut lines, error);
             lines
         }
@@ -2197,6 +2586,7 @@ fn is_suppressed_security_suggestion(flag: &str) -> bool {
             | "--unverified-provenance"
             | "--unverified-provenance-all"
             | "--allow-secrets"
+            | "--allow-ts-exports"
             | "--trust-committed-approvals"
             | "--trust-manifest-hash"
             | "--no-verify-deps"
@@ -2228,21 +2618,80 @@ fn suppressed_flag_takes_value(flag: &str) -> bool {
 }
 
 fn curated_npm_flag_hint(invalid_arg: &str, command_path: &[&str]) -> Option<&'static str> {
-    let is_install_like = matches!(
-        command_path.first().copied(),
-        Some("install" | "i" | "add" | "ci" | "upgrade" | "update")
-    );
-    if !is_install_like {
-        return None;
-    }
     let flag = invalid_arg
         .trim()
         .split_once('=')
         .map_or(invalid_arg.trim(), |(f, _)| f);
+    if command_path.is_empty() {
+        return match flag {
+            "--filter" | "-F" => Some(
+                "Place `--filter <pattern>` after the subcommand (for example, `lpm run build --filter web`).",
+            ),
+            "-r" | "--recursive" => Some(
+                "Use `--all` after the subcommand to run across all workspace packages (for example, `lpm run build --all`).",
+            ),
+            _ => None,
+        };
+    }
+    if command_path.first().copied() == Some("add") {
+        return match flag {
+            "-D" | "--dev" | "--save-dev" => Some(
+                "`lpm add` copies source files into your project. To install a dev dependency, run `lpm install -D <pkg>`.",
+            ),
+            "-w" | "-W" | "--workspace-root" => Some(
+                "`lpm add` copies source files into your project. To install a workspace root dependency, run `lpm install -w <pkg>`.",
+            ),
+            "-E" | "--save-exact" | "--save" | "--no-save" | "-O" | "--save-optional"
+            | "--save-peer" => Some(
+                "`lpm add` copies source files into your project. To install package dependencies, run `lpm install <pkg>` (see `lpm install --help`).",
+            ),
+            _ => None,
+        };
+    }
+    if command_path.first().copied() == Some("run") {
+        return match flag {
+            "-r" | "--recursive" => Some(
+                "Use `--all` to run a script across all workspace packages (`lpm run <script> --all`).",
+            ),
+            "-F" => Some(
+                "Use `--filter <pattern>` after `lpm run` (for example, `lpm run build --filter web`).",
+            ),
+            "--if-present" => Some(
+                "Workspace runs (`lpm run --all <script>`) automatically skip members without the script; run `lpm run` to list available scripts.",
+            ),
+            "--silent" | "-s" => Some("Omit `--silent`, or pass `--json` for structured output."),
+            _ => None,
+        };
+    }
+    if command_path.first().copied() == Some("dlx") {
+        return match flag {
+            "-y" | "--yes" => Some("`lpm dlx` runs without a download prompt; omit `-y`."),
+            "-p" | "--package" => Some(
+                "Pass the package name directly as the first argument (`lpm dlx <pkg> [args...]`).",
+            ),
+            _ => None,
+        };
+    }
+    let is_install_like = matches!(
+        command_path.first().copied(),
+        Some("install" | "i" | "ci" | "upgrade" | "update")
+    );
+    if !is_install_like {
+        return None;
+    }
     match flag {
         "--save-exact" | "-E" => Some(
             "Use `--exact` to save an exact version in package.json (or set `save-exact = true` in lpm.toml).",
         ),
+        "-W" | "--ignore-workspace-root-check" => {
+            Some("Use `-w` (`--workspace-root`) to install a dependency at the workspace root.")
+        }
+        "--no-optional" => Some("Use `--omit=optional` to skip optional dependencies."),
+        "--latest" => Some("Use `--major` with `lpm upgrade` to upgrade across major versions."),
+        "--immutable" => {
+            Some("Use `--frozen-lockfile` (or `lpm ci`) for immutable lockfile installs.")
+        }
+        "--silent" | "-s" => Some("Omit `--silent`, or pass `--json` for structured output."),
         "--save" => Some("LPM saves packages to `dependencies` by default; omit `--save`."),
         "--no-save" => Some(
             "Use `lpm dlx <pkg>` to run a package without modifying package.json, or run `lpm install --help`.",
@@ -2292,6 +2741,24 @@ fn strip_suppressed_flags_from_usage(usage: &str) -> String {
     kept.join(" ")
 }
 
+fn is_plausible_flag_suggestion(invalid_arg: &str, suggestion: &str) -> bool {
+    let invalid = strip_usage_wrappers(invalid_arg)
+        .split_once('=')
+        .map_or(strip_usage_wrappers(invalid_arg), |(f, _)| f)
+        .trim_start_matches('-');
+    let candidate = strip_usage_wrappers(suggestion)
+        .split_once('=')
+        .map_or(strip_usage_wrappers(suggestion), |(f, _)| f)
+        .trim_start_matches('-');
+    if invalid.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    let a = invalid.to_ascii_lowercase();
+    let b = candidate.to_ascii_lowercase();
+    let max_distance = (a.chars().count().max(b.chars().count()) / 3).clamp(1, 2);
+    lpm_common::damerau_levenshtein(&a, &b) <= max_distance
+}
+
 fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
     let Some(value) = error.get(kind) else {
         return Vec::new();
@@ -2314,7 +2781,13 @@ fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> V
         _ => one_non_empty(&value.to_string()),
     };
     if kind == clap::error::ContextKind::SuggestedArg {
-        values.retain(|suggestion| !is_suppressed_security_suggestion(suggestion));
+        let invalid_arg = clap_context_first(error, clap::error::ContextKind::InvalidArg);
+        values.retain(|suggestion| {
+            !is_suppressed_security_suggestion(suggestion)
+                && invalid_arg
+                    .as_deref()
+                    .is_none_or(|invalid| is_plausible_flag_suggestion(invalid, suggestion))
+        });
     }
     values
 }
@@ -2361,6 +2834,17 @@ fn clap_error_reason(error: &clap::Error) -> String {
         }
     }
 
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        let subcommands = extract_help_subcommands(&rendered);
+        if !subcommands.is_empty() {
+            return format!(
+                "missing subcommand; expected one of: {}",
+                subcommands.join(", ")
+            );
+        }
+        return clap_error_kind_fallback(error.kind()).to_owned();
+    }
+
     for line in rendered.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
@@ -2373,6 +2857,37 @@ fn clap_error_reason(error: &clap::Error) -> String {
     }
 
     clap_error_kind_fallback(error.kind()).to_owned()
+}
+
+fn extract_help_subcommands(rendered: &str) -> Vec<&str> {
+    let mut in_commands = false;
+    let mut names = Vec::new();
+    for line in rendered.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !names.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break;
+        }
+        if let Some(first) = trimmed.split_whitespace().next()
+            && first != "help"
+            && !first.starts_with('-')
+        {
+            names.push(first.trim_end_matches(','));
+        }
+    }
+    names
 }
 
 fn clap_error_kind_fallback(kind: clap::error::ErrorKind) -> &'static str {
@@ -2429,10 +2944,18 @@ fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
         }
     }
 
-    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
-        && let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path)
-    {
-        return curated.to_owned();
+    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg) {
+        if let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path) {
+            return curated.to_owned();
+        }
+        if command_path.first().copied() == Some("run")
+            && error.kind() == clap::error::ErrorKind::UnknownArgument
+            && invalid_arg.starts_with('-')
+        {
+            return format!(
+                "To forward `{invalid_arg}` to a script, place it after a single script name (`lpm run <script> {invalid_arg}`) or after `--` (`lpm run <scripts...> -- {invalid_arg}`). Run `lpm run --help` for LPM flags."
+            );
+        }
     }
 
     if command_path.is_empty() {
@@ -3358,9 +3881,17 @@ mod tests {
         use lpm_common::LpmError;
         assert_eq!(exit_status(&LpmError::ExitCode(130)), 130);
         assert_eq!(
+            exit_status(&LpmError::Interrupted {
+                message: "Install interrupted".into(),
+                exit_code: 143,
+            }),
+            143
+        );
+        assert_eq!(
             exit_status(&LpmError::ScriptPhase {
                 phase: "postinstall".into(),
                 code: 3,
+                package: None,
                 stdout: String::new(),
                 stderr: String::new(),
             }),
@@ -3368,6 +3899,24 @@ mod tests {
         );
         assert_eq!(exit_status(&LpmError::Script("x".into())), 1);
         assert_eq!(exit_status(&LpmError::NotFound("x".into())), 1);
+    }
+
+    #[test]
+    fn interrupted_error_renders_clean_line_without_io_prefix_and_valid_json_envelope() {
+        let error = lpm_common::LpmError::Interrupted {
+            message: "Install interrupted".into(),
+            exit_code: 130,
+        };
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain, ["Install interrupted"]);
+
+        let envelope = json_error_value(&error);
+        assert_eq!(envelope["success"], false);
+        assert_eq!(envelope["error_code"], "interrupted");
+        assert_eq!(envelope["error"], "Install interrupted");
     }
 
     #[test]
@@ -3637,6 +4186,7 @@ mod tests {
         let err = lpm_common::LpmError::ScriptPhase {
             phase: "prebuild".into(),
             code: 1,
+            package: None,
             stdout: format!("out={secret}\n"),
             stderr: format!("err={secret}\n"),
         };
@@ -3801,21 +4351,349 @@ mod tests {
     }
 
     #[test]
-    fn stdout_broken_pipe_classifier_rejects_stderr_and_non_stdout_messages() {
+    fn stdio_broken_pipe_classifiers_distinguish_stdout_and_stderr() {
         assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!is_stdout_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(is_stderr_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(!is_stderr_broken_pipe_message(
             "failed printing to stdout: Broken pipe (os error 32)"
         ));
         assert!(is_stdout_broken_pipe_message(
             "failed printing to stdout: The pipe has been ended. (os error 109)"
         ));
+        assert!(is_stderr_broken_pipe_message(
+            "failed printing to stderr: The pipe has been ended. (os error 109)"
+        ));
         assert!(is_stdout_broken_pipe_message(
             "failed printing to stdout: The pipe is being closed. (os error 232)"
         ));
-        assert!(!is_stdout_broken_pipe_message(
-            "failed printing to stderr: Broken pipe (os error 32)"
+        assert!(is_stderr_broken_pipe_message(
+            "failed printing to stderr: The pipe is being closed. (os error 232)"
         ));
         assert!(!is_stdout_broken_pipe_message(
             "failed writing to child stdin: Broken pipe (os error 32)"
         ));
+        assert!(!is_stderr_broken_pipe_message(
+            "failed writing to child stdin: Broken pipe (os error 32)"
+        ));
+        assert_ne!(stderr_broken_pipe_exit_code(), 0);
+        assert_ne!(stderr_broken_pipe_exit_code(), 101);
+    }
+
+    #[test]
+    fn sessions_wait_timeout_for_running_session_suggests_sessions_list_not_lpm_dev() {
+        let running_err = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 1s waiting for service `wbe`: service was not found (running session `abcdef01` has services: web)".into(),
+        );
+        let rem = remediation_for_error(&running_err).expect("should have remediation");
+        assert_ne!(
+            rem["command"].as_str(),
+            Some("lpm dev"),
+            "must not advise starting lpm dev when a session is already running: {rem}"
+        );
+        assert_eq!(rem["command"].as_str(), Some("lpm sessions list"));
+
+        let empty_err = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 1s waiting for any running dev session: no matching session was found"
+                .into(),
+        );
+        let empty_rem = remediation_for_error(&empty_err).expect("should have remediation");
+        assert_eq!(empty_rem["command"].as_str(), Some("lpm dev"));
+    }
+
+    #[test]
+    fn credential_required_remediation_matches_lpm_login_without_hijacking_third_party_login() {
+        let tunnel_err = lpm_common::LpmError::CredentialRequired(
+            "tunnel requires a refresh-backed `lpm login` session. Run `lpm login` first.".into(),
+        );
+        let tunnel_rem = remediation_for_error(&tunnel_err).expect("tunnel auth needs remediation");
+        assert_eq!(tunnel_rem["command"].as_str(), Some("lpm login"));
+
+        for third_party in [
+            "npm registry needs credentials; run `lpm login --npm`",
+            "custom registry needs credentials; run `lpm login --login-registry https://example.com`",
+        ] {
+            let err = lpm_common::LpmError::CredentialRequired(third_party.into());
+            assert!(
+                remediation_for_error(&err).is_none(),
+                "third-party login guidance must not be hijacked to plain `lpm login`: {third_party}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cli_from_args_distinguishes_cli_registry_from_env_and_passthrough_args() {
+        let _env = crate::test_env::ScopedEnv::update([("LPM_REGISTRY_URL", None)]);
+
+        let run_passthrough =
+            parse_cli_from_args(["lpm", "run", "script", "--", "--registry", "foo"])
+                .expect("run script passthrough should parse");
+        assert!(
+            !run_passthrough.registry_from_cli,
+            "passthrough args after `lpm run <script> --` must not set registry_from_cli"
+        );
+
+        let external_script = parse_cli_from_args(["lpm", "my-script", "--registry", "foo"])
+            .expect("external script shortcut should parse");
+        assert!(
+            !external_script.registry_from_cli,
+            "external script args must not set registry_from_cli"
+        );
+
+        let dlx_passthrough =
+            parse_cli_from_args(["lpm", "dlx", "cowsay", "--", "--registry", "foo"])
+                .expect("dlx passthrough args should parse");
+        assert!(
+            !dlx_passthrough.registry_from_cli,
+            "passthrough args after `lpm dlx <pkg> --` must not set registry_from_cli"
+        );
+
+        let exec_passthrough =
+            parse_cli_from_args(["lpm", "exec", "tool", "--", "--registry", "foo"])
+                .expect("exec passthrough args should parse");
+        assert!(
+            !exec_passthrough.registry_from_cli,
+            "passthrough args after `lpm exec <cmd> --` must not set registry_from_cli"
+        );
+
+        let before_subcmd = parse_cli_from_args([
+            "lpm",
+            "--registry",
+            "https://lpm.dev",
+            "install",
+            "ms@2.1.3",
+        ])
+        .expect("global --registry before subcommand should parse");
+        assert!(before_subcmd.registry_from_cli);
+        assert_eq!(before_subcmd.registry.as_deref(), Some("https://lpm.dev"));
+
+        let after_subcmd = parse_cli_from_args([
+            "lpm",
+            "install",
+            "ms@2.1.3",
+            "--registry",
+            "http://localhost:9",
+        ])
+        .expect("global --registry after subcommand should parse");
+        assert!(after_subcmd.registry_from_cli);
+        assert_eq!(after_subcmd.registry.as_deref(), Some("http://localhost:9"));
+
+        drop(_env);
+        let _env_set = crate::test_env::ScopedEnv::update([(
+            "LPM_REGISTRY_URL",
+            Some(std::ffi::OsString::from("https://lpm.dev")),
+        )]);
+        let from_env = parse_cli_from_args(["lpm", "install", "ms@2.1.3"])
+            .expect("env-backed LPM_REGISTRY_URL should parse");
+        assert!(
+            !from_env.registry_from_cli,
+            "LPM_REGISTRY_URL env var must not be treated as an explicit CLI --registry flag"
+        );
+        assert_eq!(from_env.registry.as_deref(), Some("https://lpm.dev"));
+    }
+
+    #[test]
+    fn sessions_wait_timeout_remediation_only_suggests_all_for_worktree_scope() {
+        let scoped = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 0s waiting for worktree `/tmp/project`: no matching session was found"
+                .into(),
+        );
+        let scoped_rem = remediation_for_error(&scoped).expect("scoped remediation");
+        assert!(
+            scoped_rem["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("--all")),
+            "checkout-scoped timeout should suggest --all: {scoped_rem:#}"
+        );
+
+        for unscoped_msg in [
+            "timed out after 0s waiting for session `abc123`: no matching session was found",
+            "timed out after 0s waiting for any running dev session: no matching session was found",
+            "timed out after 0s waiting for service `web`: no matching session was found",
+        ] {
+            let err = lpm_common::LpmError::SessionsWaitTimeout(unscoped_msg.into());
+            let rem = remediation_for_error(&err).expect("unscoped remediation");
+            assert!(
+                !rem["summary"].as_str().is_some_and(|s| s.contains("--all")),
+                "unscoped timeout `{unscoped_msg}` must not suggest --all: {rem:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_subcommand_reason_lists_available_subcommands_instead_of_description() {
+        for group in ["setup", "store", "plugin"] {
+            let err = super::super::args::Cli::try_parse_from(["lpm", group])
+                .err()
+                .expect("subcommandless group should fail");
+            let reason = clap_error_reason(&err);
+            assert!(
+                reason.contains("missing subcommand") && reason.contains("expected one of:"),
+                "group `{group}` reason must list available subcommands, got: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn curated_npm_pnpm_yarn_flag_hints_cover_common_flags() {
+        assert!(
+            curated_npm_flag_hint("--filter", &[])
+                .unwrap()
+                .contains("--filter")
+        );
+        assert!(
+            curated_npm_flag_hint("-r", &["run"])
+                .unwrap()
+                .contains("--all")
+        );
+        assert!(
+            curated_npm_flag_hint("-W", &["install"])
+                .unwrap()
+                .contains("-w")
+        );
+        assert!(
+            curated_npm_flag_hint("--no-optional", &["install"])
+                .unwrap()
+                .contains("--omit=optional")
+        );
+        assert!(
+            curated_npm_flag_hint("--latest", &["upgrade"])
+                .unwrap()
+                .contains("--major")
+        );
+        assert!(
+            curated_npm_flag_hint("-y", &["dlx"])
+                .unwrap()
+                .contains("omit `-y`")
+        );
+    }
+
+    #[test]
+    fn script_phase_json_envelope_includes_workspace_member_package() {
+        let err = lpm_common::LpmError::ScriptPhase {
+            phase: "postinstall".into(),
+            code: 11,
+            package: Some(Box::new(lpm_common::error::ScriptPackageName::new("bravo"))),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let json = json_error_value(&err);
+        assert_eq!(json["error_code"], "script");
+        assert_eq!(json["phase"], "postinstall");
+        assert_eq!(json["exit_code"], 11);
+        assert_eq!(json["package"], "bravo");
+    }
+
+    #[test]
+    fn confirmation_required_defaults_to_human_unless_safe_agent_command_is_explicit() {
+        let explicit_agent = lpm_common::LpmError::ConfirmationRequired {
+            change: "create package.json".into(),
+            command: "lpm init",
+            help: "Pass `--yes` to accept defaults non-interactively.",
+            agent_command: Some("lpm init --yes".into()),
+        };
+        let rem = remediation_for_error(&explicit_agent).expect("remediation");
+        assert_eq!(rem["actor"], "agent");
+        assert_eq!(rem["command"], "lpm init --yes");
+
+        for destructive in [
+            (
+                "lpm approve-scripts",
+                "approve every blocked package",
+                "Run again with `--yes`.",
+            ),
+            (
+                "lpm unpublish",
+                "unpublish pkg@1.0.0",
+                "Run again with `--yes`.",
+            ),
+            (
+                "lpm env push",
+                "push 2 values to Vercel",
+                "Run again with `--yes`.",
+            ),
+            ("lpm env pair", "pair device", "Run again with `--yes`."),
+            (
+                "lpm ports kill",
+                "kill process on port 3000",
+                "Run again with `--yes`.",
+            ),
+            (
+                "lpm trust",
+                "prune stale trust entries",
+                "Run interactively in a terminal.",
+            ),
+        ] {
+            let err = lpm_common::LpmError::ConfirmationRequired {
+                command: destructive.0,
+                change: destructive.1.into(),
+                help: destructive.2,
+                agent_command: None,
+            };
+            let human_rem = remediation_for_error(&err).expect("remediation");
+            assert_eq!(
+                human_rem["actor"], "human",
+                "{} must remain human-gated even when help mentions --yes",
+                destructive.0
+            );
+            assert!(
+                human_rem.get("command").is_none(),
+                "{} must not suggest an automated --yes command: {human_rem}",
+                destructive.0
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_unavailable_selected_remediation_does_not_claim_locked_pin() {
+        let err = lpm_common::LpmError::ArtifactUnavailable(Box::new(
+            lpm_common::ArtifactUnavailableErrorContext {
+                package: "missing-pkg".into(),
+                version: "1.0.0".into(),
+                source: "https://registry.example".into(),
+                kind: lpm_common::ArtifactUnavailableKind::Selected,
+                lockfiles_preserved: false,
+                suggested_command: None,
+            },
+        ));
+        let rem = remediation_for_error(&err).expect("remediation");
+        assert!(
+            !rem["summary"]
+                .as_str()
+                .unwrap()
+                .contains("locked package pin"),
+            "{rem}"
+        );
+        assert!(
+            !err.to_string()
+                .contains("the existing lpm.lock was preserved"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_promotes_leading_dash_script_name_after_double_dash() {
+        let cli = parse_cli_from_args(["lpm", "run", "--", "-dash", "--flag", "1"])
+            .expect("leading-dash script after -- should parse");
+        let Some(Commands::Run(run_args)) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(run_args.scripts, vec!["-dash"]);
+        assert_eq!(run_args.args, vec!["--flag", "1"]);
+
+        let cli_with_flag = parse_cli_from_args(["lpm", "run", "--no-cache", "--", "-dash"])
+            .expect("leading-dash script with --no-cache should parse");
+        let Some(Commands::Run(run_args)) = cli_with_flag.command else {
+            panic!("expected Run command");
+        };
+        assert!(run_args.no_cache);
+        assert_eq!(run_args.scripts, vec!["-dash"]);
+        assert!(run_args.args.is_empty());
     }
 }

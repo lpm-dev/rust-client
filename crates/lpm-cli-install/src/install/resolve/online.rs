@@ -40,9 +40,12 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     /// once it releases it to download.
     pub(in crate::install) npm_firewall_released_bypasses: Arc<ReleasedFirewallBypasses>,
     pub(in crate::install) socket_firewall: super::super::socket_firewall::SocketFirewall,
-    /// The integrities a migrated lockfile recorded, which a tarball-URL
-    /// dependency is held to before it's extracted.
+    /// The integrities a lockfile recorded, which resolved packages and
+    /// tarball/Git dependencies are held to before extraction.
     pub(in crate::install) locked_integrities: Option<&'a LockedIntegrities>,
+    /// Already-parsed lockfile from pre-install validation, used lazily to
+    /// build `Recorded` integrity pins only when lockfile replay misses.
+    pub(in crate::install) validated_lockfile: Option<&'a lpm_lockfile::Lockfile>,
     /// Whether tarballs wait for the checks that run after resolution, as
     /// policy extensions and a migrated lockfile's recorded integrities
     /// require, rather than downloading while it runs.
@@ -50,6 +53,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) force: bool,
     pub(in crate::install) bypass_lockfile_reuse: bool,
     pub(in crate::install) pin_unchanged_locked_roots: bool,
+    pub(in crate::install) is_update: bool,
     pub(in crate::install) skip_tarball_prefetch: bool,
     pub(in crate::install) offline: bool,
     pub(in crate::install) omit_policy: InstallOmitPolicy,
@@ -57,6 +61,8 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) production_dependency_names: &'a HashSet<String>,
     /// The project's own workspace peers linked to their members.
     pub(in crate::install) own_peer_links: &'a [WorkspaceMemberLink],
+    /// Unshadowed required registry `peerDependencies` declared by the project itself.
+    pub(in crate::install) own_required_registry_peers: &'a HashMap<String, String>,
     pub(in crate::install) pubgrub_opt_out: bool,
     pub(in crate::install) auto_install_peers: bool,
     pub(in crate::install) resolver_policy: lpm_resolver::ResolverPolicy,
@@ -68,6 +74,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) auto_isolated_peer_conflicts: bool,
     pub(in crate::install) linker_mode: lpm_linker::LinkerMode,
     pub(in crate::install) strict_integrity: bool,
+    pub(in crate::install) verify_registry_signatures: bool,
     pub(in crate::install) streaming_fetch: bool,
     pub(in crate::install) needs_packages_for_lockfile: bool,
     pub(in crate::install) has_patches: bool,
@@ -114,6 +121,10 @@ pub(in crate::install) struct OnlineResolutionPhaseResult {
     pub(in crate::install) deferred_engine_check: Option<DeferredEngineCheck>,
     /// Scoped RAII handle when this install started a link-preclone session.
     pub(in crate::install) link_preclone_guard: Option<lpm_store::v2::LinkPrecloneSessionGuard>,
+    /// Lazily constructed recorded integrity pins when replay missed.
+    pub(in crate::install) lazy_locked_integrities: Option<Arc<LockedIntegrities>>,
+    /// Store-miss empty-deps remote tarball keys from lockfile replay.
+    pub(in crate::install) unverified_empty_deps_remote_tarballs: HashSet<String>,
 }
 
 /// A resolution and the workspace union release it keeps alive. Fields drop
@@ -166,16 +177,19 @@ pub(in crate::install) async fn run_online_resolution_phase(
         npm_firewall_released_bypasses,
         socket_firewall,
         locked_integrities,
+        validated_lockfile,
         tarball_prefetch_held,
         force,
         bypass_lockfile_reuse,
         pin_unchanged_locked_roots,
+        is_update,
         skip_tarball_prefetch,
         offline,
         omit_policy,
         root_optional_dependency_names,
         production_dependency_names,
         own_peer_links,
+        own_required_registry_peers,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy,
@@ -187,6 +201,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         auto_isolated_peer_conflicts,
         linker_mode,
         strict_integrity,
+        verify_registry_signatures,
         streaming_fetch,
         needs_packages_for_lockfile,
         has_patches,
@@ -219,6 +234,27 @@ pub(in crate::install) async fn run_online_resolution_phase(
         .map(|(name, _)| name.clone())
         .collect();
 
+    // Build `Recorded` locked integrities lazily only on replay miss (and not
+    // under `--force`, which explicitly refreshes recorded pins; migrated
+    // lockfiles stay enforced via `locked_integrities`).
+    let lazy_locked_integrities =
+        if !force && lockfile_result.is_none() && locked_integrities.is_none() {
+            if let Some(ws_pins) =
+                super::super::workspace_lockfile::lazy_recorded_locked_integrities()?
+            {
+                Some(ws_pins)
+            } else if let Some(lockfile) = validated_lockfile {
+                LockedIntegrities::from_recorded_lockfile(lockfile)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let effective_locked_integrities = locked_integrities.or(lazy_locked_integrities.as_deref());
+    let needs_packages_for_lockfile =
+        needs_packages_for_lockfile || effective_locked_integrities.is_some();
+
     let NonRegistryPreResolveResult {
         install_pkgs: tarball_url_install_pkgs,
         source_deps: mut non_registry_source_deps,
@@ -245,7 +281,17 @@ pub(in crate::install) async fn run_online_resolution_phase(
             && let Some(pinned) = pin_unchanged_locked_roots_from_lockfile(lockfile_path, deps)
         {
             *deps = pinned;
+        } else if should_pin_unchanged_locked_git_roots(force, is_update)
+            && let Some(pinned) = pin_unchanged_locked_git_roots_from_lockfile(lockfile_path, deps)
+        {
+            *deps = pinned;
         }
+        let changed_manifest_tarballs =
+            super::super::locked_integrity::changed_manifest_tarball_urls(
+                deps,
+                validated_lockfile,
+                effective_locked_integrities,
+            );
         pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -259,7 +305,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             resolver_policy.block_exotic_subdeps(),
-            locked_integrities,
+            effective_locked_integrities,
+            &changed_manifest_tarballs,
             &TarballFirewalls {
                 npm: Some(NpmFirewallPrecheck {
                     mode: npm_firewall_mode,
@@ -314,6 +361,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
     let mut initial_batch_ms: u128 = 0;
     let mut resolver_stage_timing = lpm_resolver::StageTiming::default();
     let mut fast_path_lockfile: Option<Arc<lpm_lockfile::Lockfile>> = None;
+    let mut unverified_empty_deps_remote_tarballs: HashSet<String> = HashSet::new();
     let mut lockfile_peer_context_authoritative = false;
     let mut obsolete_binary_lockfile = false;
     let mut verified_local_archives = HashMap::new();
@@ -331,6 +379,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
     let mut linker_mode = linker_mode;
     let resolve_ahead = workspace_resolution::active();
     let mut synthetic_override_roots: HashSet<String> = HashSet::new();
+    let mut v2_resolve_cache: Option<
+        Arc<HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>>,
+    > = None;
 
     let (mut packages, resolve_ms, used_lockfile, mut platform_skipped, latest_versions) =
         match lockfile_result {
@@ -347,6 +398,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                     fast_path.lockfile.ambient_peer_installs.clone();
                 removed_peers_for_lockfile = fast_path.lockfile.removed_peers.clone();
                 fast_path_lockfile = Some(fast_path.lockfile);
+                unverified_empty_deps_remote_tarballs =
+                    fast_path.unverified_empty_deps_remote_tarballs;
                 obsolete_binary_lockfile = fast_path.obsolete_binary_lockfile;
                 verified_local_archives = fast_path.verified_local_archives;
                 (fast_path.packages, 0u128, true, 0usize, HashMap::new())
@@ -419,6 +472,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 dependency_catalog_resolution_count,
                                 constrained_deps: &constrained_deps,
                                 optional_registry_roots: &optional_registry_roots,
+                                own_required_registry_peers,
                                 pkg,
                                 arc_client: &arc_client,
                                 route_table: &route_table,
@@ -428,12 +482,13 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 overrides_changed,
                                 workspace_root_provider_state_changed,
                                 force,
+                                verify_registry_signatures,
                                 auto_install_peers,
                                 strict_peer_dependencies,
                                 resolver_min_age_secs,
                                 resolver_policy: &resolver_policy,
                                 npm_fanout: incremental_npm_fanout,
-                                locked_integrities,
+                                locked_integrities: effective_locked_integrities,
                                 tarball_url_install_pkgs: &tarball_url_install_pkgs,
                                 v2_workspace_root_pre_resolve,
                                 non_registry_source_deps: &non_registry_source_deps,
@@ -523,7 +578,10 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     .flatten()
                                 {
                                     if matches!(sdep.kind, DepKind::Registry)
-                                        && sdep.registry_root.is_none()
+                                        && sdep
+                                            .registry_root
+                                            .as_deref()
+                                            .is_none_or(|k| k.starts_with(LPM_LOCAL_ROOT_PREFIX))
                                         && sdep.auto_install
                                     {
                                         match sdep.role {
@@ -556,12 +614,20 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                         };
                                         if let Some(sdeps) = source_map.get_mut(source) {
                                             for sdep in sdeps.iter_mut() {
+                                                let existing_local_root = sdep
+                                                    .registry_root
+                                                    .as_deref()
+                                                    .filter(|k| {
+                                                        k.starts_with(LPM_LOCAL_ROOT_PREFIX)
+                                                    })
+                                                    .map(str::to_string);
                                                 if !matches!(sdep.kind, DepKind::Registry)
                                                     || !matches!(
                                                         sdep.role,
                                                         SourceDepRole::Dependency
                                                     )
-                                                    || sdep.registry_root.is_some()
+                                                    || (sdep.registry_root.is_some()
+                                                        && existing_local_root.is_none())
                                                 {
                                                     continue;
                                                 }
@@ -602,6 +668,26 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                                         )
                                                     });
                                                 if !parent_matches_path_override {
+                                                    if let Some(local_key) = existing_local_root
+                                                        && alias.is_none()
+                                                        && direct_registry_root_names
+                                                            .contains(&sdep.local_name)
+                                                        && (sdep.raw_spec.trim() == "*"
+                                                            || deps
+                                                                .get(&sdep.local_name)
+                                                                .map(String::as_str)
+                                                                == Some(sdep.raw_spec.as_str()))
+                                                    {
+                                                        deps.remove(&local_key);
+                                                        constrained_deps.remove(&local_key);
+                                                        sdep.registry_root = None;
+                                                    }
+                                                    continue;
+                                                }
+                                                if let Some(local_key) = existing_local_root {
+                                                    split_shared_names
+                                                        .insert(sdep.local_name.clone());
+                                                    synthetic_override_roots.insert(local_key);
                                                     continue;
                                                 }
                                                 let has_other_dep_consumer =
@@ -666,7 +752,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     v2_source_deps_for_check.values().flatten().any(|sdep| {
                                         if !matches!(sdep.kind, DepKind::Registry)
                                             || !matches!(sdep.role, SourceDepRole::Dependency)
-                                            || sdep.registry_root.is_some()
+                                            || sdep.registry_root.as_deref().is_some_and(|k| {
+                                                !k.starts_with(LPM_LOCAL_ROOT_PREFIX)
+                                            })
                                         {
                                             return false;
                                         }
@@ -698,29 +786,46 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                         if direct_registry_root_names.contains(&shared_name) {
                                             continue;
                                         }
+                                        let mut has_surviving_local_root_dep = false;
                                         let mut surviving_dep_spec: Option<String> = None;
                                         let mut surviving_peer_spec: Option<String> = None;
                                         let mut scan_surviving = |sdeps: &[SourceDep]| {
                                             for sdep in sdeps {
-                                                if sdep.registry_root.is_none()
-                                                    && sdep.local_name == shared_name
+                                                if sdep.local_name == shared_name
                                                     && matches!(sdep.kind, DepKind::Registry)
                                                     && sdep.auto_install
                                                 {
-                                                    match sdep.role {
-                                                        SourceDepRole::Dependency
-                                                            if surviving_dep_spec.is_none() =>
+                                                    if let Some(root_key) =
+                                                        sdep.registry_root.as_deref()
+                                                    {
+                                                        if matches!(
+                                                            sdep.role,
+                                                            SourceDepRole::Dependency
+                                                        ) && !sdep.optional
+                                                            && !synthetic_override_roots
+                                                                .contains(root_key)
+                                                            && constrained_deps
+                                                                .contains_key(root_key)
                                                         {
-                                                            surviving_dep_spec =
-                                                                Some(sdep.raw_spec.clone());
+                                                            has_surviving_local_root_dep = true;
                                                         }
-                                                        SourceDepRole::Peer
-                                                            if surviving_peer_spec.is_none() =>
-                                                        {
-                                                            surviving_peer_spec =
-                                                                Some(sdep.raw_spec.clone());
+                                                    } else {
+                                                        match sdep.role {
+                                                            SourceDepRole::Dependency
+                                                                if surviving_dep_spec.is_none() =>
+                                                            {
+                                                                surviving_dep_spec =
+                                                                    Some(sdep.raw_spec.clone());
+                                                            }
+                                                            SourceDepRole::Peer
+                                                                if surviving_peer_spec
+                                                                    .is_none() =>
+                                                            {
+                                                                surviving_peer_spec =
+                                                                    Some(sdep.raw_spec.clone());
+                                                            }
+                                                            _ => {}
                                                         }
-                                                        _ => {}
                                                     }
                                                 }
                                             }
@@ -737,9 +842,14 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                                 scan_surviving(sdeps);
                                             }
                                         }
-                                        if let Some(surviving_spec) =
-                                            surviving_dep_spec.or(surviving_peer_spec)
-                                        {
+                                        let surviving_spec = if surviving_dep_spec.is_some() {
+                                            surviving_dep_spec
+                                        } else if has_surviving_local_root_dep {
+                                            None
+                                        } else {
+                                            surviving_peer_spec
+                                        };
+                                        if let Some(surviving_spec) = surviving_spec {
                                             deps.insert(
                                                 shared_name.clone(),
                                                 surviving_spec.clone(),
@@ -877,16 +987,83 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 }
                             }
                         }
+                        let active_v2_source_deps = bound_v2_source_deps
+                            .as_ref()
+                            .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                        let mut undeclared_names = promoted_workspace_registry_roots.clone();
+                        for sdeps in non_registry_source_deps
+                            .values()
+                            .chain(active_v2_source_deps.values())
+                        {
+                            for sdep in sdeps {
+                                if let Some(root_key) = &sdep.registry_root {
+                                    undeclared_names.insert(root_key.clone());
+                                }
+                            }
+                        }
+                        for key in &synthetic_override_roots {
+                            undeclared_names.insert(key.clone());
+                        }
+                        let mut own_peers: std::collections::BTreeMap<String, Vec<String>> =
+                            std::collections::BTreeMap::new();
+                        for (peer_name, spec) in own_required_registry_peers {
+                            own_peers
+                                .entry(peer_name.clone())
+                                .or_default()
+                                .push(spec.clone());
+                        }
+                        let mut sorted_source_deps: Vec<(&str, &[SourceDep])> =
+                            non_registry_source_deps
+                                .iter()
+                                .chain(active_v2_source_deps.iter())
+                                .map(|(source, sdeps)| (source.as_str(), sdeps.as_slice()))
+                                .collect();
+                        sorted_source_deps.sort_by_key(|(source, _)| *source);
+                        let mut non_overridden_source_dep_names: HashSet<&str> = HashSet::new();
+                        for (_, sdeps) in &sorted_source_deps {
+                            for sdep in *sdeps {
+                                if matches!(sdep.kind, DepKind::Registry)
+                                    && matches!(sdep.role, SourceDepRole::Dependency)
+                                    && !sdep.optional
+                                    && sdep.auto_install
+                                    && sdep.registry_root.as_deref().is_some_and(|key| {
+                                        !synthetic_override_roots.contains(key)
+                                            && constrained_deps.contains_key(key)
+                                    })
+                                {
+                                    non_overridden_source_dep_names
+                                        .insert(sdep.local_name.as_str());
+                                }
+                            }
+                        }
+                        for (_, sdeps) in sorted_source_deps {
+                            for sdep in sdeps {
+                                if matches!(sdep.kind, DepKind::Registry)
+                                    && matches!(sdep.role, SourceDepRole::Peer)
+                                    && !sdep.optional
+                                    && !constrained_deps.contains_key(&sdep.local_name)
+                                    && !non_overridden_source_dep_names
+                                        .contains(sdep.local_name.as_str())
+                                {
+                                    let ranges =
+                                        own_peers.entry(sdep.local_name.clone()).or_default();
+                                    if !ranges.contains(&sdep.raw_spec) {
+                                        ranges.push(sdep.raw_spec.clone());
+                                    }
+                                }
+                            }
+                        }
                         let mut resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
                             )
                             .with_workspace_specs(workspace_specs)
-                            .with_undeclared_names(promoted_workspace_registry_roots.clone())
+                            .with_undeclared_names(undeclared_names)
                             .with_promoted_source_parents(promoted_source_parents)
                             .with_promoted_non_direct_names(promoted_non_direct_names)
-                            .with_external_peer_providers(external_peer_providers);
+                            .with_external_peer_providers(external_peer_providers)
+                            .with_own_peers(own_peers);
                         if let Some((ref name, ref version)) = root_package_identity {
                             resolver_root_dependencies = resolver_root_dependencies
                                 .with_root_package(name.clone(), version.clone());
@@ -1450,10 +1627,44 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         };
                         initial_batch_ms = initial_batch_ms_measured;
 
-                        let held_resolution = HeldResolution {
+                        let mut held_resolution = HeldResolution {
                             result: resolve_res?,
                             _union_release: union_release,
                         };
+                        if held_resolution._union_release.is_none()
+                            && omit_policy.is_default()
+                            && !resolver_policy.has_time_cutoff()
+                            && !resolver_policy.requires_trust_history()
+                            && !resolver_policy.has_package_extensions()
+                            && override_set.is_empty()
+                            && pkg
+                                .lpm
+                                .as_ref()
+                                .is_none_or(|l| l.patched_dependencies.is_empty())
+                            && let Some(ws_root) = workspace_lockfile::active_workspace_root()
+                                .or_else(|| {
+                                    lockfile_path
+                                        .parent()
+                                        .filter(|p| {
+                                            !lpm_workspace::is_same_directory(p, project_dir)
+                                        })
+                                        .map(Path::to_path_buf)
+                                })
+                            && !crate::linker_config::resolve_effective_strict_hoist_for_project(
+                                project_dir,
+                            )
+                            && super::super::setup::resolve_dedupe_peer_dependents_for_project(
+                                project_dir,
+                            )
+                        {
+                            workspace_resolution::dedupe_single_importer_against_locked_siblings(
+                                &mut held_resolution.result,
+                                &ws_root,
+                                project_dir,
+                                &route_table,
+                                arc_client.as_ref(),
+                            );
+                        }
                         let resolve_result = &held_resolution.result;
                         let ms = resolve_start.elapsed().as_millis();
 
@@ -1482,6 +1693,59 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     .map(|(name, version)| (name.as_str(), version)),
                             );
                         applied_overrides = resolve_result.applied_overrides.clone();
+                        for warning in &resolve_result.override_warnings {
+                            let message = format!(
+                                "override `{}` could not select target `{}` for {}: {}",
+                                warning.raw_key, warning.target, warning.package, warning.reason,
+                            );
+                            if json_output {
+                                super::super::report_capture::push_structured_warning(
+                                    serde_json::json!({
+                                        "code": "override_not_applied",
+                                        "override_key": warning.raw_key,
+                                        "package": warning.package,
+                                        "target": warning.target,
+                                        "reason": warning.reason,
+                                        "message": message,
+                                    }),
+                                );
+                            } else if super::super::workspace_resolution::should_emit_human_override_warning(&message) {
+                                output::warn(&message);
+                            }
+                        }
+                        if resolver_policy.has_package_extensions() {
+                            let mut seen_ext_warnings = HashSet::new();
+                            for resolved_pkg in &resolve_result.packages {
+                                let pkg_name = resolved_pkg.package.canonical_name();
+                                let canonical_key =
+                                    lpm_resolver::CanonicalKey::from_dep_name(&pkg_name);
+                                let Some(info) = resolve_result.cache.get(&canonical_key) else {
+                                    continue;
+                                };
+                                let warnings =
+                                    info.package_extension_warnings(&resolved_pkg.version);
+                                if warnings.is_empty() {
+                                    continue;
+                                }
+                                let pkg_ver = resolved_pkg.version.to_string();
+                                for warning in warnings {
+                                    if !seen_ext_warnings.insert(warning.to_owned()) {
+                                        continue;
+                                    }
+                                    super::super::report_capture::push_structured_warning(
+                                        serde_json::json!({
+                                            "code": "package_extension_conflict",
+                                            "package": pkg_name,
+                                            "version": pkg_ver,
+                                            "message": warning,
+                                        }),
+                                    );
+                                    if !json_output {
+                                        output::warn(warning);
+                                    }
+                                }
+                            }
+                        }
                         peer_conflicts = resolve_result.peer_conflicts.clone();
 
                         let platform_skipped = resolve_result.platform_skipped;
@@ -1538,16 +1802,44 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             );
                         }
                         let latest = build_latest_versions(&resolve_result.cache);
-                        drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
-                        apply_post_resolve_directory_link_fixup_with_overrides(
+                        let mut local_source_peer_warnings = Vec::new();
+                        apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
                             &mut packages,
                             &non_registry_source_deps,
                             (!override_set.is_empty()).then_some(&override_set),
                             &applied_overrides,
                             (!synthetic_override_roots.is_empty())
                                 .then_some(&synthetic_override_roots),
+                            Some(&mut local_source_peer_warnings),
                         )?;
+                        for warning in local_source_peer_warnings {
+                            if compiled_peer_rules.ignore_missing_matches(&warning.peer) {
+                                continue;
+                            }
+                            let duplicate = peer_warnings.iter().any(|existing| {
+                                existing.package == warning.package
+                                    && existing.version == warning.version
+                                    && existing.peer == warning.peer
+                                    && existing.target == warning.target
+                                    && existing.required_range == warning.required_range
+                                    && existing.resolved_version == warning.resolved_version
+                            });
+                            if !duplicate {
+                                peer_warnings.push(warning);
+                            }
+                        }
+                        apply_local_folder_sibling_peer_scope(
+                            &mut packages,
+                            &non_registry_source_deps,
+                            Some(&resolve_result.cache),
+                        );
+                        if requested_v2_mode
+                            && !v2_workspace_root_pre_resolve.install_pkgs.is_empty()
+                        {
+                            v2_resolve_cache = Some(Arc::clone(&resolve_result.cache));
+                        }
+                        drop(held_resolution);
                         (packages, ms, false, platform_skipped, latest)
                     }
                 }
@@ -1570,13 +1862,51 @@ pub(in crate::install) async fn run_online_resolution_phase(
         };
         packages.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         dedupe_install_packages_by_identity(&mut packages)?;
-        apply_post_resolve_directory_link_fixup_with_overrides(
+        let mut v2_local_peer_warnings = Vec::new();
+        apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
             &mut packages,
             filtered_v2_source_deps.as_ref().unwrap_or(v2_source_deps),
             (!override_set.is_empty()).then_some(&override_set),
             &applied_overrides,
             (!synthetic_override_roots.is_empty()).then_some(&synthetic_override_roots),
+            Some(&mut v2_local_peer_warnings),
         )?;
+        if !v2_local_peer_warnings.is_empty() {
+            let compiled_peer_rules = match pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules) {
+                Some(r) => {
+                    CompiledPeerRules::compile(&r.ignore_missing, &r.allowed_versions, &r.allow_any)
+                        .map_err(|e| {
+                            LpmError::PackageJson(format!("invalid lpm.peerDependencyRules: {e}"))
+                        })?
+                }
+                None => CompiledPeerRules::default(),
+            };
+            for warning in v2_local_peer_warnings {
+                if compiled_peer_rules.ignore_missing_matches(&warning.peer) {
+                    continue;
+                }
+                let duplicate = peer_warnings.iter().any(|existing| {
+                    existing.package == warning.package
+                        && existing.version == warning.version
+                        && existing.peer == warning.peer
+                        && existing.target == warning.target
+                        && existing.required_range == warning.required_range
+                        && existing.resolved_version == warning.resolved_version
+                });
+                if !duplicate {
+                    peer_warnings.push(warning);
+                }
+            }
+        }
+        let v2_cache = v2_resolve_cache.take();
+        if !used_lockfile {
+            apply_local_folder_sibling_peer_scope(
+                &mut packages,
+                filtered_v2_source_deps.as_ref().unwrap_or(v2_source_deps),
+                v2_cache.as_deref(),
+            );
+        }
+        drop(v2_cache);
     }
     strip_internal_source_override_roots(&mut packages, &synthetic_override_roots);
     if requested_v2_mode && !used_lockfile && !promoted_workspace_registry_roots.is_empty() {
@@ -1663,6 +1993,16 @@ pub(in crate::install) async fn run_online_resolution_phase(
             production_dependency_names,
         )
         .await?;
+    let root_required_peers: HashSet<&str> = pkg
+        .peer_dependencies
+        .keys()
+        .filter(|name| {
+            !pkg.peer_dependencies_meta
+                .get(name.as_str())
+                .is_some_and(|meta| meta.optional)
+        })
+        .map(String::as_str)
+        .collect();
     let member_links: HashSet<&str> = own_peer_links
         .iter()
         .map(|peer| peer.link_name.as_str())
@@ -1671,6 +2011,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         &mut packages,
         &mut ambient_peer_installs_for_lockfile,
         &declared_dependencies,
+        &root_required_peers,
         &member_links,
     )?;
     // Copy-on-filter: only clone `packages` for lockfile persistence right
@@ -1717,7 +2058,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         )?;
         merge_workspace_member_links(workspace_member_deps, replayed);
     }
-    if strict_integrity {
+    if strict_integrity && !used_lockfile {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }
     if retain_unfiltered_for_lockfile
@@ -1742,6 +2083,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
         && !npm_firewall_mode.disables_tarball_prefetch()
         && !tarball_prefetch_held
         && !socket_active
+        && !packages
+            .iter()
+            .any(|p| p.integrity.is_none() && install_package_is_registry_source(p))
         && !store_v2_handle
             .as_deref()
             .is_some_and(|store_v2| top_registry_packages_present_in_store_v2(&packages, store_v2))
@@ -1763,7 +2107,10 @@ pub(in crate::install) async fn run_online_resolution_phase(
             fetch_extract_limiter.clone(),
             install_accounting,
             streaming_fetch,
-            ArtifactSelection::from_used_lockfile(used_lockfile),
+            ArtifactSelection::from_lockfile_state(
+                used_lockfile,
+                super::super::workspace_lockfile::active_lockfile_path(project_dir).exists(),
+            ),
             streaming_fetch.then(|| v2_streaming_lane.clone()),
             Some(&packages),
         ));
@@ -1782,26 +2129,62 @@ pub(in crate::install) async fn run_online_resolution_phase(
         engine_check_timing,
         &ambient_peer_installs_for_lockfile,
     )?;
-    retain_peer_issues_for_packages(
+    let root_identity = Some((
+        pkg.name.as_deref().unwrap_or("<root>"),
+        pkg.version.as_deref().unwrap_or("0.0.0"),
+    ));
+    retain_peer_issues_for_packages_with_root(
         &mut peer_warnings,
         &mut peer_conflicts,
         &packages,
         &resolver_providers,
+        root_identity,
     );
+    if !own_required_registry_peers.is_empty() {
+        let compiled_peer_rules = match pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules) {
+            Some(r) => {
+                CompiledPeerRules::compile(&r.ignore_missing, &r.allowed_versions, &r.allow_any)
+                    .map_err(|e| {
+                        LpmError::PackageJson(format!("invalid lpm.peerDependencyRules: {e}"))
+                    })?
+            }
+            None => CompiledPeerRules::default(),
+        };
+        let own_warnings = check_own_required_peers_for_install(
+            pkg,
+            own_required_registry_peers,
+            &packages,
+            &compiled_peer_rules,
+        );
+        for warning in own_warnings {
+            let duplicate = peer_warnings.iter().any(|existing| {
+                existing.package == warning.package
+                    && existing.version == warning.version
+                    && existing.peer == warning.peer
+                    && existing.target == warning.target
+                    && existing.required_range == warning.required_range
+                    && existing.resolved_version == warning.resolved_version
+            });
+            if !duplicate {
+                peer_warnings.push(warning);
+            }
+        }
+    }
 
     if !used_lockfile && peer_conflict_auto_isolation_allowed {
         auto_isolated_peer_conflicts = !peer_conflicts.is_empty();
         linker_mode = if auto_isolated_peer_conflicts {
-            if matches!(configured_linker_mode, lpm_linker::LinkerMode::Hoisted) && !json_output {
-                output::info("Peer conflicts detected; using isolated linker for this install.");
+            if lpm_store::StoreVersion::from_env() == lpm_store::StoreVersion::V1 {
+                lpm_linker::LinkerMode::Isolated
+            } else {
+                lpm_linker::LinkerMode::Linked
             }
-            lpm_linker::LinkerMode::Isolated
         } else {
             configured_linker_mode
         };
     }
 
-    if !strict_integrity {
+    if !strict_integrity && !used_lockfile {
         enforce_registry_integrity_policy(&packages, false, json_output)?;
     }
     if !json_output {
@@ -1906,6 +2289,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
         linker_mode,
         deferred_engine_check,
         link_preclone_guard,
+        lazy_locked_integrities,
+        unverified_empty_deps_remote_tarballs,
     })
 }
 
@@ -1966,7 +2351,11 @@ fn top_registry_packages_present_in_store_v2(
     let is_present = |package: &InstallPackage| {
         package.integrity.as_deref().is_some_and(|integrity| {
             let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-            store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
+            store_v2.has_object_or_adopted_for_package(
+                checked.as_deref().unwrap_or(integrity),
+                &package.name,
+                &package.version,
+            )
         })
     };
     if !top[..top_len].iter().flatten().all(|pkg| is_present(pkg)) {
@@ -1988,7 +2377,32 @@ fn pin_unchanged_locked_roots_from_lockfile(
     deps: &HashMap<String, String>,
 ) -> Option<HashMap<String, String>> {
     workspace_lockfile::with_existing_projection_packages(lockfile_path, |prior, prior_packages| {
-        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps)
+        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps, false)
+    })
+    .flatten()
+}
+
+pub(in crate::install) fn should_pin_unchanged_locked_git_roots(
+    force: bool,
+    is_update: bool,
+) -> bool {
+    !force && !is_update
+}
+
+pub(in crate::install) fn pin_unchanged_locked_git_roots_from_lockfile(
+    lockfile_path: &Path,
+    deps: &HashMap<String, String>,
+) -> Option<HashMap<String, String>> {
+    if !deps.values().any(|spec| {
+        matches!(
+            lpm_resolver::Specifier::parse(spec),
+            Ok(lpm_resolver::Specifier::Git { .. })
+        )
+    }) {
+        return None;
+    }
+    workspace_lockfile::with_existing_projection_packages(lockfile_path, |prior, prior_packages| {
+        pin_unchanged_locked_roots_in_projection(prior, prior_packages, deps, true)
     })
     .flatten()
 }
@@ -1997,6 +2411,7 @@ fn pin_unchanged_locked_roots_in_projection(
     prior: &lpm_lockfile::Lockfile,
     prior_packages: &[&lpm_lockfile::LockedPackage],
     deps: &HashMap<String, String>,
+    git_only: bool,
 ) -> Option<HashMap<String, String>> {
     let importer = prior.importers.get(".")?;
     let mut pinned: Option<HashMap<String, String>> = None;
@@ -2041,6 +2456,7 @@ fn pin_unchanged_locked_roots_in_projection(
                     }
                 })
             }
+            _ if git_only => None,
             Ok(lpm_resolver::Specifier::Tarball {
                 url,
                 integrity: None,
@@ -2137,6 +2553,8 @@ mod tests {
             manifest_fingerprint: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             tarball_url: None,
             metadata_checked_for_tarball: false,
             peers: Vec::new(),
@@ -2148,20 +2566,30 @@ mod tests {
 
     #[test]
     fn online_warm_probe_deduplicates_peer_instances_and_rejects_missing_integrity() {
+        let build_mini_tgz = |name: &str, version: &str| {
+            let manifest = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut archive = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "package/package.json", manifest.as_bytes())
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap()
+        };
         let lpm_dir = tempfile::tempdir().unwrap();
         let lpm_root = lpm_common::LpmRoot::from_dir(lpm_dir.path());
         let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
-        let sri_a = lpm_common::integrity::Integrity::from_bytes(
-            lpm_common::integrity::HashAlgorithm::Sha512,
-            b"pkg-a",
-        )
-        .to_string();
+        let tgz_a = build_mini_tgz("a", "1.0.0");
+        let tgz_b = build_mini_tgz("b", "1.0.0");
+        let (_, sri_a, _) = store_v2.extract_object_from_bytes(&tgz_a, None).unwrap();
         let sri_b = lpm_common::integrity::Integrity::from_bytes(
             lpm_common::integrity::HashAlgorithm::Sha512,
-            b"pkg-b",
+            &tgz_b,
         )
         .to_string();
-        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_a).unwrap()).unwrap();
 
         // Missing integrity on all registry packages must not be treated as warm.
         let missing_integrity = vec![test_registry_package("a", "1.0.0", None)];
@@ -2193,8 +2621,9 @@ mod tests {
             &store_v2
         ));
 
-        // When every probed package exists in store_v2, the probe reports warm.
-        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_b).unwrap()).unwrap();
+        // When every probed package exists with matching identity in store_v2, the probe reports warm.
+        let (_, sri_b_stored, _) = store_v2.extract_object_from_bytes(&tgz_b, None).unwrap();
+        assert_eq!(sri_b_stored, sri_b);
         let present_b = test_registry_package("b", "1.0.0", Some(&sri_b));
         assert!(top_registry_packages_present_in_store_v2(
             &[dup_a1, dup_a2, dup_a3, present_b],
@@ -2314,7 +2743,7 @@ mod tests {
             ("range-dep".to_string(), "^1.0.0".to_string()),
         ]);
 
-        let pinned = pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps)
+        let pinned = pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps, false)
             .expect("unchanged git, tarball, and dist-tag roots must pin");
         assert_eq!(
             pinned.get("gh-dep").map(String::as_str),
@@ -2335,6 +2764,18 @@ mod tests {
             "normal semver ranges must stay unpinned so dedupe can collapse them"
         );
 
+        let git_only_pinned =
+            pin_unchanged_locked_roots_in_projection(&prior, &packages, &deps, true)
+                .expect("git-only mode must still pin unchanged git branch deps");
+        assert_eq!(
+            git_only_pinned.get("gh-dep").map(String::as_str),
+            Some(format!("git+https://github.com/acme/widget.git#{sha}").as_str())
+        );
+        assert_eq!(
+            git_only_pinned.get("tag-dep").map(String::as_str),
+            Some("legacy")
+        );
+
         // An explicit GitHub commit SHA that differs from the stale lockfile must NOT be overridden.
         let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
         let mut stale_prior = prior.clone();
@@ -2352,9 +2793,28 @@ mod tests {
             format!("git+https://github.com/acme/widget.git#{other_sha}"),
         )]);
         assert!(
-            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps)
+            pin_unchanged_locked_roots_in_projection(&stale_prior, &packages, &stale_deps, false)
                 .is_none(),
             "stale lockfile commit must not override a mismatched explicit GitHub SHA"
+        );
+
+        // `lpm update` sets `is_update = true`, allowing floating Git branch/tag dependencies
+        // to advance, while `lpm dedupe --strategy highest` (`is_update = false`) preserves
+        // unchanged locked Git commits.
+        assert!(should_pin_unchanged_locked_git_roots(false, false));
+        assert!(!should_pin_unchanged_locked_git_roots(false, true));
+        assert!(!should_pin_unchanged_locked_git_roots(true, false));
+        assert!(!should_pin_unchanged_locked_git_roots(true, true));
+
+        // When no dependency is a Git specifier, git-only pinning returns None immediately
+        // without opening the lockfile.
+        let non_git_deps = HashMap::from_iter([("ms".to_string(), "^2.1.3".to_string())]);
+        assert!(
+            pin_unchanged_locked_git_roots_from_lockfile(
+                Path::new("/nonexistent/path/lpm.lock"),
+                &non_git_deps,
+            )
+            .is_none()
         );
     }
 }

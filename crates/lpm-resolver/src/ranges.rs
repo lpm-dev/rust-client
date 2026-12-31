@@ -130,6 +130,24 @@ impl NpmRange {
         self.dist_tags.is_none() && self.parsed.is_any()
     }
 
+    /// Returns `true` when every version satisfying `self` is guaranteed to
+    /// satisfy `other`. Fails closed (`false`) for dist-tags or fallback ranges.
+    #[inline]
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        self.dist_tags.is_none()
+            && other.dist_tags.is_none()
+            && self.parsed.is_subset_of(&other.parsed)
+    }
+
+    /// Returns `true` when no version can satisfy both `self` and `other`.
+    /// Fails closed (`false`) for dist-tags or fallback ranges.
+    #[inline]
+    pub fn is_disjoint_from(&self, other: &Self) -> bool {
+        self.dist_tags.is_none()
+            && other.dist_tags.is_none()
+            && self.parsed.is_disjoint_from(&other.parsed)
+    }
+
     /// Check if a version satisfies this range.
     #[inline]
     pub fn satisfies(&self, version: &NpmVersion) -> bool {
@@ -151,7 +169,9 @@ impl NpmRange {
             return tagged_version == Some(version);
         }
         if spec.extra.is_empty() && spec.primary == "latest" {
-            self.satisfies(version) && tagged_version.is_none_or(|latest| version <= latest)
+            tagged_version == Some(version)
+                || (self.satisfies(version)
+                    && tagged_version.is_none_or(|latest| version <= latest))
         } else {
             tagged_version == Some(version)
         }
@@ -234,6 +254,76 @@ impl NpmRange {
             })
             .map(|v| (Included(v.clone()), Included(v.clone())))
             .collect()
+    }
+
+    /// Whether this range and `other` can both be satisfied by at least one
+    /// common version under npm semver discrete-boundary and prerelease-tuple
+    /// rules. Returns `true` conservatively for dist-tags or exotic ranges
+    /// that cannot be intersected statically.
+    pub fn ranges_overlap(&self, other: &Self) -> bool {
+        if self.dist_tags.is_some() || other.dist_tags.is_some() {
+            return true;
+        }
+        if let Some(exact) = self.exact_version_ref() {
+            return other.satisfies(exact);
+        }
+        if let Some(exact) = other.exact_version_ref() {
+            return self.satisfies(exact);
+        }
+        let left_alts: Vec<&str> = self.raw.split("||").map(str::trim).collect();
+        let right_alts: Vec<&str> = other.raw.split("||").map(str::trim).collect();
+        for &left_raw in &left_alts {
+            let Ok(left_range) = lpm_semver::parse_node_semver_range(left_raw) else {
+                return true;
+            };
+            let left_pre = extract_prerelease_witnesses(left_raw);
+            for &right_raw in &right_alts {
+                let Ok(right_range) = lpm_semver::parse_node_semver_range(right_raw) else {
+                    return true;
+                };
+                let Some(inter) = left_range.intersect(&right_range) else {
+                    continue;
+                };
+                if let Some(min_ver) = inter.min_version() {
+                    if let Ok(candidate) = NpmVersion::parse(&min_ver.to_string()) {
+                        if self.satisfies(&candidate) && other.satisfies(&candidate) {
+                            return true;
+                        }
+                        if candidate.is_prerelease()
+                            && let Ok(stable_floor) = NpmVersion::parse(&format!(
+                                "{}.{}.{}",
+                                min_ver.major, min_ver.minor, min_ver.patch
+                            ))
+                            && self.satisfies(&stable_floor)
+                            && other.satisfies(&stable_floor)
+                        {
+                            return true;
+                        }
+                    } else {
+                        if min_ver.is_prerelease()
+                            && let Ok(stable_floor) = NpmVersion::parse(&format!(
+                                "{}.{}.{}",
+                                min_ver.major, min_ver.minor, min_ver.patch
+                            ))
+                            && self.satisfies(&stable_floor)
+                            && other.satisfies(&stable_floor)
+                        {
+                            return true;
+                        }
+                        if try_overflow_bump_witnesses(min_ver.major, min_ver.minor, self, other) {
+                            return true;
+                        }
+                    }
+                }
+                let right_pre = extract_prerelease_witnesses(right_raw);
+                for candidate in left_pre.iter().chain(right_pre.iter()) {
+                    if self.satisfies(candidate) && other.satisfies(candidate) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Create a `Ranges<NpmVersion>` using heuristic bounds (no available version list).
@@ -488,6 +578,75 @@ impl fmt::Display for NpmRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.raw)
     }
+}
+
+fn try_overflow_bump_witnesses(major: u64, minor: u64, left: &NpmRange, right: &NpmRange) -> bool {
+    let mut constructed_any = false;
+    if major <= node_semver::MAX_SAFE_INTEGER
+        && let Some(next_minor) = minor
+            .checked_add(1)
+            .filter(|&m| m <= node_semver::MAX_SAFE_INTEGER)
+        && let Ok(witness) = NpmVersion::parse(&format!("{major}.{next_minor}.0"))
+    {
+        constructed_any = true;
+        if left.satisfies(&witness) && right.satisfies(&witness) {
+            return true;
+        }
+    }
+    if let Some(next_major) = major
+        .checked_add(1)
+        .filter(|&m| m <= node_semver::MAX_SAFE_INTEGER)
+        && let Ok(witness) = NpmVersion::parse(&format!("{next_major}.0.0"))
+    {
+        constructed_any = true;
+        if left.satisfies(&witness) && right.satisfies(&witness) {
+            return true;
+        }
+    }
+    // If integer-limit overflow prevented constructing any valid witness,
+    // fall back conservatively rather than falsely reporting disjoint ranges.
+    !constructed_any
+}
+
+fn extract_prerelease_witnesses(alternative: &str) -> Vec<NpmVersion> {
+    let mut witnesses = Vec::new();
+    for token in alternative.split_whitespace() {
+        let operand = token
+            .trim_start_matches(['<', '>', '=', '~', '^'])
+            .trim_start_matches('v');
+        if !operand.contains('-') {
+            continue;
+        }
+        let Ok(ver) = NpmVersion::parse(operand) else {
+            continue;
+        };
+        if !ver.is_prerelease() {
+            continue;
+        }
+        let raw_ver = ver.to_string();
+        witnesses.push(ver);
+        if let Some((core, pre)) = raw_ver.split_once('-') {
+            if let Ok(sub) = NpmVersion::parse(&format!("{core}-{pre}.0")) {
+                witnesses.push(sub);
+            }
+            if let Ok(floor) = NpmVersion::parse(&format!("{core}-0")) {
+                witnesses.push(floor);
+            }
+            if let Some((head, tail)) = pre.rsplit_once('.')
+                && let Ok(num) = tail.parse::<u64>()
+                && let Some(next_num) = num.checked_add(1)
+                && let Ok(bumped) = NpmVersion::parse(&format!("{core}-{head}.{next_num}"))
+            {
+                witnesses.push(bumped);
+            } else if let Ok(num) = pre.parse::<u64>()
+                && let Some(next_num) = num.checked_add(1)
+                && let Ok(bumped) = NpmVersion::parse(&format!("{core}-{next_num}"))
+            {
+                witnesses.push(bumped);
+            }
+        }
+    }
+    witnesses
 }
 
 #[cfg(test)]
@@ -831,10 +990,11 @@ mod tests {
         let alpha_older = NpmVersion::parse("11.37.2-alpha.0").unwrap();
         let stable = NpmVersion::parse("1.0.0").unwrap();
 
-        // Standard node-semver range semantics remain unchanged for `NpmRange::satisfies`
-        // and `"latest"` on packages that have stable releases.
+        // Standard node-semver range semantics remain unchanged for `NpmRange::satisfies`;
+        // explicit `latest` matches a prerelease only when `dist-tags.latest` points to it.
         assert!(!star.satisfies(&alpha));
-        assert!(!latest.satisfies_with_dist_tag(&alpha, Some(&alpha)));
+        assert!(latest.satisfies_with_dist_tag(&alpha, Some(&alpha)));
+        assert!(!latest.satisfies_with_dist_tag(&alpha, Some(&stable)));
 
         // Prerelease-only package: `*` and `latest` match prereleases.
         let prerelease_only = crate::provider::CachedPackageInfo::from_manifest_versions(
@@ -950,6 +1110,131 @@ mod tests {
             latest
                 .to_pubgrub_ranges_with_dist_tag(&avail, None)
                 .contains(&alpha)
+        );
+    }
+
+    #[test]
+    fn latest_dist_tag_selects_prerelease_latest_while_preserving_stable_fallback() {
+        let latest = NpmRange::parse_registry_spec("latest").unwrap();
+        let star = NpmRange::parse("*").unwrap();
+        let stable = NpmVersion::parse("0.17.4").unwrap();
+        let prerelease_latest = NpmVersion::parse("1.0.0-beta.15").unwrap();
+        let newer_prerelease = NpmVersion::parse("2.0.0-alpha.1").unwrap();
+
+        assert!(
+            latest.satisfies_with_dist_tag(&prerelease_latest, Some(&prerelease_latest)),
+            "explicit latest tag pointing to a prerelease must satisfy that prerelease"
+        );
+        assert!(
+            latest.satisfies_with_dist_tag(&stable, Some(&prerelease_latest)),
+            "older stable version must remain eligible for cooldown fallback under latest"
+        );
+        assert!(
+            !latest.satisfies_with_dist_tag(&newer_prerelease, Some(&prerelease_latest)),
+            "untagged newer prerelease must not satisfy latest"
+        );
+        assert!(
+            !latest.satisfies_with_dist_tag(&prerelease_latest, Some(&stable)),
+            "prerelease must not satisfy latest when latest points to a stable release"
+        );
+        assert!(
+            !star.satisfies(&prerelease_latest),
+            "plain wildcard `*` must still reject prereleases"
+        );
+    }
+
+    #[test]
+    fn ranges_overlap_enforces_discrete_boundaries_and_prerelease_tuple_eligibility() {
+        let caret_18_1 = NpmRange::parse("^18.1.0").unwrap();
+        let pre_18_2 = NpmRange::parse(">=18.2.0-beta.1 <18.2.0").unwrap();
+        assert!(
+            !pre_18_2.ranges_overlap(&caret_18_1) && !caret_18_1.ranges_overlap(&pre_18_2),
+            "prerelease-only window on 18.2.0 has no version admissible by ^18.1.0"
+        );
+
+        let pre_18_2_wide = NpmRange::parse(">=18.2.0-alpha.1 <19.0.0").unwrap();
+        assert!(
+            pre_18_2_wide.ranges_overlap(&caret_18_1) && caret_18_1.ranges_overlap(&pre_18_2_wide),
+            ">=18.2.0-alpha.1 <19.0.0 and ^18.1.0 overlap at stable 18.2.0"
+        );
+        assert!(
+            pre_18_2.ranges_overlap(&pre_18_2_wide),
+            "two ranges sharing the 18.2.0 prerelease tuple must overlap"
+        );
+
+        let pre_18_2_strict = NpmRange::parse(">18.2.0-beta.1 <18.2.0").unwrap();
+        assert!(
+            pre_18_2_strict.ranges_overlap(&pre_18_2_wide),
+            "strict prerelease lower bound with shared tuple must overlap"
+        );
+
+        let lt_18_1_2 = NpmRange::parse("<18.1.2").unwrap();
+        let gt_18_1_1 = NpmRange::parse(">18.1.1").unwrap();
+        assert!(
+            !lt_18_1_2.ranges_overlap(&gt_18_1_1) && !gt_18_1_1.ranges_overlap(&lt_18_1_2),
+            "discrete empty gap between >18.1.1 and <18.1.2 has no shared version"
+        );
+
+        let lt_18_1_3 = NpmRange::parse("<18.1.3").unwrap();
+        assert!(
+            lt_18_1_3.ranges_overlap(&gt_18_1_1),
+            ">18.1.1 and <18.1.3 overlap at 18.1.2"
+        );
+
+        let union_left = NpmRange::parse(">=18.2.0-beta.1 <18.2.0 || ^19.0.0").unwrap();
+        let union_right = NpmRange::parse("^18.1.0 || ^19.0.0").unwrap();
+        assert!(
+            union_left.ranges_overlap(&union_right),
+            "union ranges must check all OR alternatives and match at ^19.0.0"
+        );
+    }
+
+    #[test]
+    fn ranges_overlap_handles_integer_limit_overflow_witnesses() {
+        let caret_1_0 = NpmRange::parse("^1.0.0").unwrap();
+        let gt_max_patch = NpmRange::parse(">1.0.900719925474099").unwrap();
+        assert!(
+            gt_max_patch.ranges_overlap(&caret_1_0) && caret_1_0.ranges_overlap(&gt_max_patch),
+            ">1.0.900719925474099 and ^1.0.0 both accept 1.1.0"
+        );
+
+        let gte_1_0 = NpmRange::parse(">=1.0.0").unwrap();
+        let gt_max_minor_patch = NpmRange::parse(">1.900719925474099.900719925474099").unwrap();
+        assert!(
+            gt_max_minor_patch.ranges_overlap(&gte_1_0)
+                && gte_1_0.ranges_overlap(&gt_max_minor_patch),
+            ">1.900719925474099.900719925474099 and >=1.0.0 both accept 2.0.0"
+        );
+
+        let gt_all_max =
+            NpmRange::parse(">900719925474099.900719925474099.900719925474099").unwrap();
+        assert!(
+            gt_all_max.ranges_overlap(&gte_1_0) && gte_1_0.ranges_overlap(&gt_all_max),
+            "overflow preventing witness construction must conservatively return true"
+        );
+
+        // Values above node_semver::MAX_SAFE_INTEGER are rejected at parse time.
+        assert!(NpmRange::parse(">1.0.9007199254740991").is_err());
+
+        // Empty intersections with no lower bound (`min_version() == None`) must
+        // return false even when the other side contains a MAX_SAFE_INTEGER bound.
+        let empty_or_high =
+            NpmRange::parse("<0.0.0 || >=900719925474099.900719925474099.0").unwrap();
+        let below_high = NpmRange::parse("<900719925474099.900719925474099.0").unwrap();
+        assert!(
+            !empty_or_high.ranges_overlap(&below_high)
+                && !below_high.ranges_overlap(&empty_or_high),
+            "<0.0.0 || >=MAX.MAX.0 and <MAX.MAX.0 share no version"
+        );
+
+        // A MAX_LENGTH prerelease lower bound whose `.0` successor exceeds MAX_LENGTH
+        // still overlaps `<1.2.4` at the stable floor `1.2.3`.
+        let long_pre = format!(">1.2.3-{}", "a".repeat(249));
+        let gt_long_pre = NpmRange::parse(&long_pre).unwrap();
+        let lt_1_2_4 = NpmRange::parse("<1.2.4").unwrap();
+        assert!(
+            gt_long_pre.ranges_overlap(&lt_1_2_4) && lt_1_2_4.ranges_overlap(&gt_long_pre),
+            "long prerelease lower bound near MAX_LENGTH overlaps <1.2.4 at stable floor 1.2.3"
         );
     }
 }

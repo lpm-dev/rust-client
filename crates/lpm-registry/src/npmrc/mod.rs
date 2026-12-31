@@ -83,8 +83,10 @@ mod parse;
 mod types;
 
 pub use config::NpmrcConfig;
-pub use discovery::{LayerDiscovery, project_npmrc_dir};
+pub use discovery::{LayerDiscovery, LayeredNpmrcSetting, project_npmrc_dir};
+pub(crate) use types::validate_pem_root_with_prefix;
 pub use types::{
     AuthScope, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryKind, RegistryTarget,
-    TaggedBool, TaggedPath, TaggedRoot, TlsOverrides,
+    ReplaceRegistryHost, TaggedBool, TaggedPackageImportMethod, TaggedPath,
+    TaggedReplaceRegistryHost, TaggedRoot, TlsOverrides,
 };

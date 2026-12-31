@@ -311,6 +311,13 @@ pub enum ResolveError {
         detail: String,
     },
 
+    #[error("{detail}")]
+    PackageExtensionConflict {
+        package: String,
+        version: String,
+        detail: String,
+    },
+
     #[error("package {package} was not found: {detail}")]
     PackageNotFound { package: String, detail: String },
 

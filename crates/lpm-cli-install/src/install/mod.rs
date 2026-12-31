@@ -39,26 +39,32 @@ pub use host::register_install_host;
 mod lifecycle;
 mod linking;
 pub(crate) use linking::package_name_glob_matches;
+pub(crate) use linking::read_optional_dep_slots_from_pkg_dir;
 pub use linking::security_policy_with_workspace_denials;
 mod locked_integrity;
 mod lockfile;
 pub use lockfile::{
     RootOverrideSnapshots, compile_package_extensions, compute_importer_override_snapshots,
-    compute_root_override_snapshots,
+    compute_root_override_snapshots, is_runtime_checksum_conflict_error,
+    sync_locked_runtimes_in_existing_lockfile,
 };
 mod lockfile_libc;
 mod manifest;
+mod materialization_policy;
+pub use materialization_policy::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
+    MaterializationPolicyReport, enforce_materialization_policies, registry_source_for_route,
+};
 pub(crate) mod member_closure;
 mod optional_peer_unification;
 mod package;
 mod patches;
 mod peer;
 pub mod policy_extensions;
-mod ready_file_admission;
 mod recursive;
 pub use recursive::explicit_workspace_install_concurrency;
 mod replay;
-mod report_capture;
+pub mod report_capture;
 mod reporting;
 mod resolve;
 pub mod root_versions;
@@ -74,13 +80,14 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 mod timing;
+pub(crate) use timing::registry_signature_verification_enabled;
 mod validation;
 mod workspace;
-pub(crate) use workspace::in_recursive_install;
+pub(crate) use workspace::{in_recursive_install, version_satisfies_parsed};
 pub mod workspace_lockfile;
 pub mod workspace_materialization;
 mod workspace_project_state;
-mod workspace_resolution;
+pub(crate) mod workspace_resolution;
 pub use workspace_resolution::register_allocator_trimmer;
 
 use accounting::*;
@@ -116,13 +123,22 @@ pub use firewall::{
 pub use github_source::download_github_archive_to_file;
 pub use github_source::github_archive_url;
 use gitignore::*;
+pub use gitignore::{
+    GitignoreUpdateStatus, RootGitignoreCoverage, ensure_gitignore_ignores_lpm, find_git_repo_root,
+    gitignore_covers_lpm_dir, gitignore_covers_lpm_dir_bytes,
+    gitignore_covers_lpm_dir_bytes_scoped, inspect_project_gitignore_coverage,
+    inspect_root_gitignore_coverage, project_lpm_covered_by_gitignore, root_gitignore_covers_lpm,
+};
 use lifecycle::*;
 use linking::*;
 use lockfile::*;
 pub use lockfile::{
-    expand_override_map_references, expand_resolution_map_references,
-    filter_unsupported_pnpm_overrides_for_context, filter_unsupported_yarn_resolutions,
-    filter_unsupported_yarn_resolutions_for_context,
+    collect_unsupported_override_warnings_for_manifest,
+    collect_unsupported_override_warnings_for_manifest_with_lazy_workspace,
+    collect_unsupported_yarn_resolution_warnings,
+    collect_unsupported_yarn_resolution_warnings_for_manifest, expand_override_map_references,
+    expand_resolution_map_references, filter_unsupported_pnpm_overrides_for_context,
+    filter_unsupported_yarn_resolutions, filter_unsupported_yarn_resolutions_for_context,
 };
 pub use lockfile::{requested_range_for_locked_lookup, select_locked_root_package};
 #[cfg(test)]
@@ -145,11 +161,15 @@ use policy_extensions::{
     policy_extensions_disable_tarball_prefetch,
     reject_remote_tarball_url_deps_with_policy_extensions, run_policy_extensions,
 };
-pub use recursive::{RecursiveInstallOptions, run_recursive_workspace_install};
+pub use recursive::{
+    RecursiveInstallOptions, run_recursive_workspace_install,
+    select_filtered_workspace_project_mask,
+};
 pub use replay::{ReplayStop, running_install_options};
 use reporting::*;
 use resolve::experimental as experimental_resolver;
 use resolve::*;
+pub use setup::auto_install_peers_enabled;
 pub use setup::validate_dependency_free_dev_config;
 use setup::*;
 use skills::*;
@@ -157,7 +177,9 @@ pub use socket_firewall::SocketMaterialization;
 pub use source_resolution::registry_source_url_for;
 use source_resolution::*;
 use state::*;
-pub use state::{UnrepeatableInstall, dev_dependency_engine_key};
+pub use state::{
+    UnrepeatableInstall, dev_dependency_engine_key, dev_dependency_engine_key_with_workspace_hint,
+};
 use test_support::{
     maybe_test_audit_after_install_should_fail, maybe_test_panic,
     maybe_test_pause_before_local_materialization,
@@ -226,6 +248,48 @@ fn is_from_its_registry(
     }
 }
 
+/// Whether a locked registry package from another mirror may still retain its
+/// locked version during resolution because `lpm.lock` records a valid SRI
+/// hash that `LockedIntegrities` will enforce against the active mirror.
+fn is_cross_mirror_registry_with_valid_integrity(package: &lpm_lockfile::LockedPackage) -> bool {
+    if package.name.starts_with("@lpm.dev/") {
+        return false;
+    }
+    let is_registry = matches!(
+        package.source_kind(),
+        Some(Ok(lpm_lockfile::Source::Registry { .. })) | None
+    );
+    if !is_registry {
+        return false;
+    }
+    package
+        .integrity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|sri| lpm_common::Sri::parse(sri).is_ok())
+}
+
+#[derive(Clone)]
+struct LockedVersionSets {
+    exact: Arc<lpm_resolver::PreferredVersionSet>,
+    preferred: Arc<lpm_resolver::PreferredVersionSet>,
+    has_cross_mirror: bool,
+}
+
+impl LockedVersionSets {
+    fn empty() -> Self {
+        let empty = Arc::new(lpm_resolver::PreferredVersionSet::new(
+            lpm_resolver::PreferredVersionMap::default(),
+        ));
+        Self {
+            exact: Arc::clone(&empty),
+            preferred: empty,
+            has_cross_mirror: false,
+        }
+    }
+}
+
 fn apply_preferred_versions_with_patches<V>(
     resolver_policy: lpm_resolver::ResolverPolicy,
     preferred_versions: &Arc<lpm_resolver::PreferredVersionSet>,
@@ -262,15 +326,35 @@ fn apply_preferred_versions_with_patches<V>(
 
 /// The version of each package the lockfile has from its registry, read once
 /// per routing/registry configuration for all members of a workspace that share it.
+#[cfg(test)]
 fn locked_versions(
     project_dir: &Path,
     lockfile_path: &Path,
     routes: &RouteTable,
     client: &lpm_registry::RegistryClient,
-) -> Arc<lpm_resolver::PreferredVersionSet> {
-    struct LockedVersionsCache(
-        std::sync::Mutex<HashMap<String, Arc<lpm_resolver::PreferredVersionSet>>>,
-    );
+) -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+    Ok(locked_and_preferred_versions(project_dir, lockfile_path, routes, client)?.exact)
+}
+
+/// Locked versions preferred during online resolution, including cross-mirror
+/// registry entries backed by a valid recorded SRI hash.
+#[cfg(test)]
+fn preferred_locked_versions(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+    Ok(locked_and_preferred_versions(project_dir, lockfile_path, routes, client)?.preferred)
+}
+
+fn locked_and_preferred_versions(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+) -> Result<LockedVersionSets, LpmError> {
+    struct LockedVersionsCache(std::sync::Mutex<HashMap<String, LockedVersionSets>>);
     let active_path = workspace_lockfile::active_lockfile_path(project_dir);
     let effective_path = if lockfile_path.exists() {
         lockfile_path
@@ -278,34 +362,66 @@ fn locked_versions(
         active_path.as_path()
     };
     let collect_from_packages = |packages: &[&lpm_lockfile::LockedPackage]| {
-        let mut versions = lpm_resolver::PreferredVersionMap::default();
+        let mut exact = lpm_resolver::PreferredVersionMap::default();
+        let mut cross_mirror = lpm_resolver::PreferredVersionMap::default();
         for &package in packages {
-            if is_from_its_registry(package, routes, client)
-                && let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version)
-            {
-                versions
-                    .entry(lpm_resolver::CanonicalKey::from_dep_name(&package.name))
-                    .or_default()
-                    .push(version);
+            let is_exact = is_from_its_registry(package, routes, client);
+            let is_cross_mirror =
+                !is_exact && is_cross_mirror_registry_with_valid_integrity(package);
+            if !(is_exact || is_cross_mirror) {
+                continue;
+            }
+            let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version) else {
+                continue;
+            };
+            let key = lpm_resolver::CanonicalKey::from_dep_name(&package.name);
+            if is_exact {
+                exact.entry(key).or_default().push(version);
+            } else {
+                cross_mirror.entry(key).or_default().push(version);
             }
         }
-        for versions in versions.values_mut() {
+        for versions in exact.values_mut() {
             versions.sort_unstable_by(|a, b| b.cmp(a));
             versions.dedup();
         }
-        Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
+        if cross_mirror.is_empty() {
+            let exact = Arc::new(lpm_resolver::PreferredVersionSet::new(exact));
+            return LockedVersionSets {
+                preferred: Arc::clone(&exact),
+                exact,
+                has_cross_mirror: false,
+            };
+        }
+        let mut preferred = exact.clone();
+        for (key, versions) in cross_mirror {
+            preferred.entry(key).or_default().extend(versions);
+        }
+        for versions in preferred.values_mut() {
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            versions.dedup();
+        }
+        LockedVersionSets {
+            exact: Arc::new(lpm_resolver::PreferredVersionSet::new(exact)),
+            preferred: Arc::new(lpm_resolver::PreferredVersionSet::new(preferred)),
+            has_cross_mirror: true,
+        }
     };
-    let read_workspace_full = || {
-        workspace_lockfile::with_existing_workspace_packages(effective_path, collect_from_packages)
-            .unwrap_or_else(|| {
-                Arc::new(lpm_resolver::PreferredVersionSet::new(
-                    lpm_resolver::PreferredVersionMap::default(),
-                ))
-            })
+    let read_workspace_full = || -> Result<LockedVersionSets, LpmError> {
+        Ok(workspace_lockfile::with_existing_workspace_packages(
+            effective_path,
+            collect_from_packages,
+        )
+        .unwrap_or_else(LockedVersionSets::empty))
     };
-    let read_standalone = || {
-        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
-            .or_else(|_| workspace_lockfile::read_project(project_dir));
+    let read_standalone = || -> Result<LockedVersionSets, LpmError> {
+        let lockfile = match workspace_lockfile::read_full_shared(effective_path) {
+            Ok(lockfile) => Ok(lockfile),
+            Err(err) if validation::is_lockfile_not_found(&err) => {
+                workspace_lockfile::read_project(project_dir).map(Arc::new)
+            }
+            Err(err) => Err(err),
+        };
         match lockfile {
             Ok(lockfile) => {
                 let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
@@ -313,11 +429,10 @@ fn locked_versions(
                     .iter()
                     .chain(lockfile.workspace_packages.values())
                     .collect();
-                collect_from_packages(&packages)
+                Ok(collect_from_packages(&packages))
             }
-            Err(_) => Arc::new(lpm_resolver::PreferredVersionSet::new(
-                lpm_resolver::PreferredVersionMap::default(),
-            )),
+            Err(err) if validation::is_lockfile_not_found(&err) => Ok(LockedVersionSets::empty()),
+            Err(err) => Err(validation::unreadable_lockfile_error(effective_path, &err)),
         }
     };
     match crate::workspace_discovery_cache::active_workspace(project_dir) {
@@ -343,20 +458,271 @@ fn locked_versions(
                 .get(&cache_key)
                 .cloned()
             {
-                return cached;
+                return Ok(cached);
             }
-            let computed = read_workspace_full();
+            let computed = read_workspace_full()?;
             let mut guard = cache
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(
-                guard
-                    .entry(cache_key)
-                    .or_insert_with(|| Arc::clone(&computed)),
-            )
+            Ok(guard
+                .entry(cache_key)
+                .or_insert_with(|| computed.clone())
+                .clone())
         }
-        _ => read_standalone(),
+        _ => match workspace_lockfile::with_existing_workspace_packages(
+            effective_path,
+            collect_from_packages,
+        ) {
+            Some(versions) => Ok(versions),
+            None => read_standalone(),
+        },
+    }
+}
+
+fn load_direct_pins_for_install(
+    project_dir: &Path,
+    deps: &HashMap<String, String>,
+    loaded_lockfile: Option<&lpm_lockfile::Lockfile>,
+    lockfile_is_migrated: bool,
+    preferred_versions: &lpm_resolver::PreferredVersionSet,
+    excluded: &HashSet<lpm_resolver::CanonicalKey>,
+) -> Option<lpm_resolver::DirectPinSet> {
+    let mut map = lpm_resolver::DirectPinMap::default();
+    if lockfile_is_migrated {
+        let importer_pins = if workspace_lockfile::active() {
+            workspace_lockfile::active_migrated_direct_pins()
+        } else {
+            lpm_migrate::read_migrate_pins(project_dir).and_then(|mut all| all.remove("."))
+        };
+        if let Some(importer_pins) = importer_pins {
+            for (local_name, raw_ver) in importer_pins {
+                let target_canonical = deps
+                    .get(&local_name)
+                    .and_then(|spec| lpm_resolver::ranges::parse_npm_alias(spec))
+                    .map_or_else(
+                        || lpm_resolver::CanonicalKey::from_dep_name(&local_name),
+                        |alias| lpm_resolver::CanonicalKey::from_dep_name(&alias.target),
+                    );
+                if excluded.contains(&target_canonical)
+                    || excluded.contains(&lpm_resolver::CanonicalKey::from_dep_name(&local_name))
+                {
+                    continue;
+                }
+                if let Ok(version) = lpm_resolver::NpmVersion::parse(&raw_ver) {
+                    map.insert(local_name, version);
+                }
+            }
+        }
+    } else if let Some(lockfile) = loaded_lockfile
+        && let Some(locked_importer) = lockfile.importers.get(".")
+        && !lockfile.root_resolutions.is_empty()
+    {
+        for (local_name, current_spec) in deps {
+            let locked_spec = locked_importer
+                .dependencies
+                .get(local_name)
+                .or_else(|| locked_importer.dev_dependencies.get(local_name))
+                .or_else(|| locked_importer.optional_dependencies.get(local_name));
+            if locked_spec.map(String::as_str) != Some(current_spec.as_str()) {
+                continue;
+            }
+            let alias = lpm_resolver::ranges::parse_npm_alias(current_spec);
+            let parsed_range = match alias.as_ref() {
+                Some(alias) => lpm_resolver::ranges::NpmRange::parse_registry_spec(&alias.range),
+                None => lpm_resolver::ranges::NpmRange::parse_registry_spec(current_spec),
+            };
+            let Ok(parsed) = parsed_range else {
+                continue;
+            };
+            if parsed.is_dist_tag_union_with_semver() {
+                continue;
+            }
+            let target_canonical = match alias.as_ref() {
+                Some(alias) => lpm_resolver::CanonicalKey::from_dep_name(&alias.target),
+                None => lpm_resolver::CanonicalKey::from_dep_name(local_name),
+            };
+            if excluded.contains(&target_canonical)
+                || excluded.contains(&lpm_resolver::CanonicalKey::from_dep_name(local_name))
+            {
+                continue;
+            }
+            if let Some(root_res) = lockfile.root_resolutions.get(local_name)
+                && let Ok(version) = lpm_resolver::NpmVersion::parse(&root_res.version)
+                && preferred_versions
+                    .get(&target_canonical)
+                    .is_some_and(|versions| versions.contains(&version))
+            {
+                map.insert(local_name.clone(), version);
+            }
+        }
+    }
+    (!map.is_empty()).then(|| lpm_resolver::DirectPinSet::new(map))
+}
+
+fn load_edge_pins_for_install(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+    loaded_lockfile: Option<&lpm_lockfile::Lockfile>,
+    excluded: &HashSet<lpm_resolver::CanonicalKey>,
+) -> Option<Arc<lpm_resolver::EdgePinSet>> {
+    type LockfileStamp = (u64, u128);
+    type EdgePinsCacheEntry = (LockfileStamp, Option<Arc<lpm_resolver::EdgePinSet>>);
+    struct WorkspaceEdgePinsCache(std::sync::Mutex<HashMap<String, EdgePinsCacheEntry>>);
+
+    let collect_unfiltered =
+        |packages: &[&lpm_lockfile::LockedPackage]| -> Option<Arc<lpm_resolver::EdgePinSet>> {
+            let mut map = lpm_resolver::EdgePinMap::default();
+            let mut targets = lpm_resolver::EdgePinTargetMap::default();
+            for &parent in packages {
+                let parent_allowed = is_from_its_registry(parent, routes, client)
+                    || is_cross_mirror_registry_with_valid_integrity(parent);
+                if !parent_allowed {
+                    continue;
+                }
+                let Ok(parent_version) = lpm_resolver::NpmVersion::parse(&parent.version) else {
+                    continue;
+                };
+                let parent_canonical = lpm_resolver::CanonicalKey::from_dep_name(&parent.name);
+                for dep_spec in &parent.dependencies {
+                    let Some((dep_local, dep_ver_str)) = dep_spec.rsplit_once('@') else {
+                        continue;
+                    };
+                    if dep_local.is_empty() || dep_ver_str.is_empty() {
+                        continue;
+                    }
+                    let Ok(dep_version) = lpm_resolver::NpmVersion::parse(dep_ver_str) else {
+                        continue;
+                    };
+                    let target_name = parent
+                        .alias_dependencies
+                        .iter()
+                        .find(|pair| pair[0] == dep_local)
+                        .map_or(dep_local, |pair| pair[1].as_str());
+                    let target_canonical = lpm_resolver::CanonicalKey::from_dep_name(target_name);
+                    let key = (
+                        parent_canonical.clone(),
+                        parent_version.clone(),
+                        dep_local.to_string(),
+                    );
+                    targets.entry(key.clone()).or_insert(target_canonical);
+                    map.entry(key).or_default().push(dep_version);
+                }
+            }
+            (!map.is_empty())
+                .then(|| Arc::new(lpm_resolver::EdgePinSet::with_targets(map, targets)))
+        };
+
+    let active_path = workspace_lockfile::active_lockfile_path(project_dir);
+    let effective_path = if lockfile_path.exists() {
+        lockfile_path
+    } else {
+        active_path.as_path()
+    };
+
+    let lockfile_stamp = |path: &Path| -> (u64, u128) {
+        std::fs::metadata(path).ok().map_or((0, 0), |meta| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (meta.len(), mtime)
+        })
+    };
+    let same_lockfile_path = |left: &Path, right: &Path| -> bool {
+        left == right
+            || matches!(
+                (std::fs::canonicalize(left), std::fs::canonicalize(right)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+
+    let unfiltered = match crate::workspace_discovery_cache::active_workspace(project_dir) {
+        Some(workspace)
+            if same_lockfile_path(
+                effective_path,
+                &workspace.root.join(lpm_lockfile::LOCKFILE_NAME),
+            ) =>
+        {
+            let stamp = lockfile_stamp(effective_path);
+            let cache_key = format!(
+                "{}\0{}\0{}",
+                routes.routing_fingerprint(),
+                client.base_url(),
+                client.npm_registry_url(),
+            );
+            let cache = match crate::workspace_discovery_cache::memoized(&workspace, || {
+                Ok::<_, std::convert::Infallible>(WorkspaceEdgePinsCache(std::sync::Mutex::new(
+                    HashMap::new(),
+                )))
+            }) {
+                Ok(cache) => cache,
+                Err(never) => match never {},
+            };
+            if let Some((cached_stamp, cached_value)) = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+                .cloned()
+                && cached_stamp == stamp
+            {
+                cached_value
+            } else {
+                let computed = workspace_lockfile::with_existing_workspace_packages(
+                    effective_path,
+                    collect_unfiltered,
+                )
+                .flatten();
+                let mut guard = cache
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Replace the previous stamp in place so stale lockfile
+                // generations are evicted rather than retained indefinitely.
+                guard.insert(cache_key, (stamp, computed.clone()));
+                computed
+            }
+        }
+        _ => {
+            if let Some(pins) = workspace_lockfile::with_existing_workspace_packages(
+                effective_path,
+                collect_unfiltered,
+            )
+            .flatten()
+            {
+                Some(pins)
+            } else if let Some(lockfile) = loaded_lockfile
+                && (!lockfile.packages.is_empty() || !lockfile.workspace_packages.is_empty())
+            {
+                let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+                    .packages
+                    .iter()
+                    .chain(lockfile.workspace_packages.values())
+                    .collect();
+                collect_unfiltered(&packages)
+            } else {
+                workspace_lockfile::read_full_shared(effective_path)
+                    .ok()
+                    .and_then(|lockfile| {
+                        let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+                            .packages
+                            .iter()
+                            .chain(lockfile.workspace_packages.values())
+                            .collect();
+                        collect_unfiltered(&packages)
+                    })
+            }
+        }
+    }?;
+
+    if excluded.is_empty() {
+        Some(unfiltered)
+    } else {
+        unfiltered.without_packages(excluded).map(Arc::new)
     }
 }
 
@@ -578,6 +944,108 @@ impl InstallOutcome<()> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CliRegistryLpmOnlyNotice {
+    pub registry: String,
+    pub npm_registry: String,
+    pub message: String,
+}
+
+tokio::task_local! {
+    static CI_SUBCOMMAND_ACTIVE: bool;
+    static CLI_REGISTRY_LPM_ONLY_NOTICE: Option<CliRegistryLpmOnlyNotice>;
+}
+
+pub async fn scope_ci_subcommand<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CI_SUBCOMMAND_ACTIVE.scope(true, future).await
+}
+
+pub async fn scope_cli_registry_notice<F>(
+    notice: Option<CliRegistryLpmOnlyNotice>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    CLI_REGISTRY_LPM_ONLY_NOTICE.scope(notice, future).await
+}
+
+pub(crate) fn maybe_warn_cli_registry_lpm_only(json_output: bool) {
+    let notice = CLI_REGISTRY_LPM_ONLY_NOTICE
+        .try_with(Option::clone)
+        .ok()
+        .flatten();
+    let Some(notice) = notice else {
+        return;
+    };
+    if json_output {
+        report_capture::push_structured_warning(serde_json::json!({
+            "code": "cli_registry_lpm_only",
+            "registry": notice.registry,
+            "npm_registry": notice.npm_registry,
+            "message": notice.message,
+        }));
+    } else {
+        output::warn(&notice.message);
+    }
+}
+
+pub(crate) fn is_ci_subcommand() -> bool {
+    CI_SUBCOMMAND_ACTIVE
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+pub(crate) fn frozen_mismatch_hint() -> &'static str {
+    if is_ci_subcommand() {
+        "run `lpm install` locally and commit lpm.lock"
+    } else {
+        "run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile"
+    }
+}
+
+pub fn is_node_env_production() -> bool {
+    std::env::var_os("NODE_ENV").as_deref() == Some(std::ffi::OsStr::new("production"))
+}
+
+pub fn manifest_content_has_dev_dependencies(content: &str) -> bool {
+    let stripped = lpm_common::strip_utf8_bom_str(content);
+    if !stripped.contains("\"devDependencies\"") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(stripped)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("devDependencies")?
+                .as_object()
+                .map(|m| !m.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+pub fn maybe_warn_node_env_production_ignored(
+    omit_policy: InstallOmitPolicy,
+    has_dev_dependencies: bool,
+    json_output: bool,
+) {
+    if omit_policy.dev || !has_dev_dependencies || !is_node_env_production() {
+        return;
+    }
+    let message = "NODE_ENV=production is set, but LPM installs devDependencies by default; pass `--prod` (or `--omit=dev`) to omit them.";
+    if json_output {
+        report_capture::push_structured_warning(serde_json::json!({
+            "code": "node_env_production_ignored",
+            "message": message,
+        }));
+    } else {
+        output::warn(message);
+    }
+}
+
 fn run_silent_audit_fix_install<'fut>(
     client: &'fut RegistryClient,
     project_dir: &'fut Path,
@@ -585,6 +1053,71 @@ fn run_silent_audit_fix_install<'fut>(
     frozen_mode: FrozenLockfileMode,
 ) -> lpm_common::BoxFuture<'fut, InstallOutcome> {
     Box::pin(async move {
+        let is_workspace_root = match lpm_workspace::find_workspace_root(project_dir) {
+            Ok(Some(root)) => lpm_workspace::is_same_directory(&root, project_dir),
+            Ok(None) => false,
+            Err(error) => {
+                return InstallOutcome {
+                    result: Err(LpmError::Workspace(format!(
+                        "failed to inspect workspace layout: {error}"
+                    ))),
+                    firewall_bypassed: FirewallBypassRecord::default(),
+                };
+            }
+        };
+        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
+        if is_workspace_root {
+            let result = recursive::run_recursive_workspace_install(
+                client,
+                project_dir,
+                &[],
+                &[],
+                &[],
+                &[],
+                false,
+                RecursiveInstallOptions {
+                    json_output: true,
+                    emit_summary: false,
+                    offline,
+                    frozen_lockfile: frozen_mode,
+                    force: false,
+                    allow_new: false,
+                    strict_integrity: false,
+                    no_engine_strict: false,
+                    strict_peer_dependencies_override: None,
+                    linker_override: None,
+                    lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Config,
+                    no_security_summary: true,
+                    auto_build: false,
+                    script_policy_override: None,
+                    advisor_override: None,
+                    min_release_age_override: None,
+                    min_release_age_exclude: Vec::new(),
+                    resolution_mode_override: None,
+                    drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
+                    verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                    omit_policy: InstallOmitPolicy::default(),
+                    strict_sandbox: false,
+                    no_sandbox: false,
+                    verbose: false,
+                    audit_after_install: false,
+                    timing: false,
+                    workspace_concurrency: None,
+                    firewall_bypass_report: Some(Arc::clone(&firewall_bypass_report)),
+                    skip_root_lifecycle: false,
+                    dedupe_options: None,
+                    before_cutoff_nanos: None,
+                    respect_focus: false,
+                    suppress_phantom_warning: false,
+                },
+            )
+            .await;
+            report_capture::clear_pending_structured_warnings();
+            return InstallOutcome {
+                result,
+                firewall_bypassed: firewall_bypass_report.take(),
+            };
+        }
         let lpm_root = match lpm_common::LpmRoot::from_env() {
             Ok(lpm_root) => lpm_root,
             Err(error) => {
@@ -594,7 +1127,6 @@ fn run_silent_audit_fix_install<'fut>(
                 };
             }
         };
-        let firewall_bypass_report = Arc::new(FirewallBypassReport::default());
         let result = run_with_options_with_lpm_root(
             client,
             project_dir,
@@ -634,6 +1166,7 @@ fn run_silent_audit_fix_install<'fut>(
             lpm_root,
         )
         .await;
+        report_capture::clear_pending_structured_warnings();
         InstallOutcome {
             result,
             firewall_bypassed: firewall_bypass_report.take(),
@@ -713,6 +1246,10 @@ pub struct InstallExpectations {
     dedupe_options: Option<DedupeInstallOptions>,
     before_cutoff_nanos: Option<i128>,
     extra_declared_deps: Vec<String>,
+    suppress_phantom_warning: bool,
+    trusted_dependencies_override: Option<lpm_workspace::TrustedDependencies>,
+    allow_unused_patch_selectors: HashSet<String>,
+    dedupe_identical_overlapping_range_patches: bool,
 }
 
 impl InstallExpectations {
@@ -725,7 +1262,10 @@ impl InstallExpectations {
         policy_extension_configs: &[policy_extensions::PolicyExtensionConfig],
     ) -> bool {
         policy_extensions_disable_tarball_prefetch(policy_extension_configs)
-            || self.locked_integrities.is_some()
+            || self
+                .locked_integrities
+                .as_deref()
+                .is_some_and(LockedIntegrities::is_migrated)
             || self
                 .dedupe_options
                 .as_ref()
@@ -740,23 +1280,29 @@ pub struct ExpectedInstallRoot {
     pub integrity: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn importer_matches_manifest_preflight(
     importer: &str,
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
     workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
+    lockfile_scoped_peers: bool,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
 ) -> bool {
     validation::validate_frozen_importer_manifest_preflight(
         importer,
+        Some(project_dir),
         package,
         workspace_root,
         workspace,
         locked,
+        lockfile_scoped_peers,
         global_auto_install_peers,
         resolution_mode,
+        None,
     )
     .is_ok()
 }
@@ -794,6 +1340,20 @@ pub struct InstallCallerContext<'a> {
     /// Additional declared dependency names (e.g. devDependencies stripped during `lpm deploy`)
     /// so phantom-dependency checks do not flag intentionally omitted declarations.
     pub extra_declared_deps: Vec<String>,
+    /// Suppress install's built-in phantom dependency warning (used by `lpm migrate`,
+    /// which runs a broader post-migration phantom scan and prints its own report).
+    pub suppress_phantom_warning: bool,
+    /// Optional override for `lpm.trustedDependencies` when the caller pruned
+    /// omitted dependencies while keeping `policy_project_dir` anchored at the
+    /// source workspace member.
+    pub trusted_dependencies_override: Option<lpm_workspace::TrustedDependencies>,
+    /// Patch selectors permitted to remain unused during this install (e.g.
+    /// speculative patches carried into a lockfile-less deploy).
+    pub allow_unused_patch_selectors: HashSet<String>,
+    /// Allow overlapping range patches that share identical patch content to
+    /// resolve deterministically (used by lockfile-less `lpm deploy` before
+    /// post-install selector reconciliation).
+    pub dedupe_identical_overlapping_range_patches: bool,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -811,6 +1371,10 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 }
@@ -831,6 +1395,10 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 
@@ -850,6 +1418,10 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 
@@ -869,7 +1441,21 @@ impl<'a> InstallCallerContext<'a> {
             resolution_mode_override: None,
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
+    }
+
+    pub fn with_dedupe_options(mut self, options: Option<DedupeInstallOptions>) -> Self {
+        self.dedupe_options = options;
+        self
+    }
+
+    pub fn with_suppress_phantom_warning(mut self, suppress: bool) -> Self {
+        self.suppress_phantom_warning = suppress;
+        self
     }
 
     pub fn with_before_cutoff_nanos(mut self, before_cutoff_nanos: Option<i128>) -> Self {
@@ -1400,9 +1986,11 @@ fn run_with_options_with_discovery_bypasses<'fut>(
     discovery_firewall_bypasses: Option<cli_sources::DiscoveryFirewallBypasses>,
 ) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
     Box::pin(async move {
-        let effective_target =
-            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
-                .target;
+        let effective_target = lpm_common::platform::current_scoped_target_platform()
+            .unwrap_or_else(|| {
+                lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                    .target
+            });
         lpm_common::platform::scope_target_platform(
             effective_target,
             crate::install_recovery::with_discard_manifest_conflicts(force, async move {
@@ -1454,14 +2042,27 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                     },
                 )
                 .await?;
-                boxed_future(|| {
-                    member_closure::install_workspace_dependency_members(
-                        client,
-                        project_dir,
-                        closure_options.clone(),
-                    )
-                })
-                .await?;
+                let had_unpublished_staged_manifest = caller_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.manifest_finalizer.as_ref())
+                    .is_some_and(|fin| {
+                        fin.staged.has_unpublished_changes()
+                            && !fin.finalized.load(std::sync::atomic::Ordering::Acquire)
+                    });
+                let staged_finalized_flag = caller_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.manifest_finalizer.as_ref())
+                    .map(|fin| fin.finalized);
+                if !had_unpublished_staged_manifest {
+                    boxed_future(|| {
+                        member_closure::install_workspace_dependency_members(
+                            client,
+                            project_dir,
+                            closure_options.clone(),
+                        )
+                    })
+                    .await?;
+                }
                 let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
                     run_install_pipeline(
                         client,
@@ -1503,6 +2104,20 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                 }));
                 if dependency_skills_deferred() {
                     let result = pipeline.await;
+                    if result.is_ok()
+                        && had_unpublished_staged_manifest
+                        && staged_finalized_flag
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        boxed_future(|| {
+                            member_closure::install_workspace_dependency_members(
+                                client,
+                                project_dir,
+                                closure_options.clone(),
+                            )
+                        })
+                        .await?;
+                    }
                     return boxed_future(|| {
                         install_graph_linked_members_after(
                             client,
@@ -1517,6 +2132,20 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                 let capture = report_capture::new_capture();
                 let result = report_capture::scope(capture.clone(), pipeline).await;
                 let installed = result.is_ok();
+                if installed
+                    && had_unpublished_staged_manifest
+                    && staged_finalized_flag
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    boxed_future(|| {
+                        member_closure::install_workspace_dependency_members(
+                            client,
+                            project_dir,
+                            closure_options.clone(),
+                        )
+                    })
+                    .await?;
+                }
                 let result = boxed_future(|| {
                     install_graph_linked_members_after(
                         client,
@@ -1857,6 +2486,11 @@ async fn run_install_pipeline(
                         dedupe_options: context.dedupe_options,
                         before_cutoff_nanos: context.before_cutoff_nanos,
                         extra_declared_deps: context.extra_declared_deps,
+                        suppress_phantom_warning: context.suppress_phantom_warning,
+                        trusted_dependencies_override: context.trusted_dependencies_override,
+                        allow_unused_patch_selectors: context.allow_unused_patch_selectors,
+                        dedupe_identical_overlapping_range_patches: context
+                            .dedupe_identical_overlapping_range_patches,
                     },
                 )
             })
@@ -1921,7 +2555,10 @@ async fn run_install_pipeline(
             )));
         }
     }
-    host::install_host().ensure_no_pending_release_transaction(&transaction_root)?;
+    let holds_install_lock =
+        workspace_lockfile::current_task_holds_install_lock_for(&transaction_root);
+    host::install_host()
+        .ensure_no_pending_release_transaction_for_install(&transaction_root, holds_install_lock)?;
     validation::validate_project_layout(project_dir)?;
     if expectations
         .dedupe_options
@@ -1932,7 +2569,7 @@ async fn run_install_pipeline(
         crate::install_state::forget_copied_local_folders(project_dir);
     }
     // `--force` probes Node again, so a reinstall can always refresh the version.
-    let node_versions = if force {
+    let mut node_versions = if force {
         crate::engine_check::NodeVersionReuse::refreshing()
     } else {
         crate::engine_check::NodeVersionReuse::recorded(state::observed_node_from_install_state(
@@ -1940,6 +2577,58 @@ async fn run_install_pipeline(
         ))
     };
     let mut refreshed_target_platform = None;
+    let effective_frozen = match frozen_lockfile {
+        FrozenLockfileMode::Always => true,
+        FrozenLockfileMode::Never => false,
+        FrozenLockfileMode::Auto => install_running_in_ci(),
+    };
+    // Rosetta / cross-arch PATH alignment: when the project explicitly pins a
+    // Node version that is not yet installed locally and the ambient PATH Node
+    // runs under a different CPU architecture than the host (for example x64
+    // Node under Rosetta on Apple Silicon), prepare the pinned managed Node up
+    // front so platform-specific optional dependencies match the runtime that
+    // `lpm run` will execute.
+    if !offline
+        && expectations
+            .dedupe_options
+            .as_ref()
+            .is_none_or(|opts| opts.output_mode != InstallOutputMode::CaptureOnly)
+        && lpm_common::platform::detect_libc() != Some("musl")
+        && crate::commands::run::has_explicit_node_runtime_selector(policy_project_dir)
+    {
+        let current_effective =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir);
+        if current_effective.target.cpu != lpm_common::platform::host_npm_cpu() {
+            match crate::commands::run::prepare_node_runtime_for_engine_fallback(
+                policy_project_dir,
+                effective_frozen,
+            )
+            .await
+            {
+                Ok(lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins))
+                    if !bins.is_empty() =>
+                {
+                    lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                    refreshed_target_platform = Some(
+                        lpm_runtime::effective_runtime::detect_effective_runtime_for_project_fresh(
+                            project_dir,
+                        )
+                        .target,
+                    );
+                    node_versions = crate::engine_check::NodeVersionReuse::refreshing();
+                }
+                Ok(_) => {}
+                Err(runtime_err) if should_propagate_cross_arch_runtime_error(&runtime_err) => {
+                    return Err(runtime_err);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "could not prepare pinned Node for cross-arch PATH alignment: {error}"
+                    );
+                }
+            }
+        }
+    }
     let dependency_engine_policy = Arc::new(
         match crate::engine_check::prepare_dependency_policy_in_context(
             project_dir,
@@ -1960,11 +2649,6 @@ async fn run_install_pipeline(
                         policy_project_dir,
                     ) =>
             {
-                let effective_frozen = match frozen_lockfile {
-                    FrozenLockfileMode::Always => true,
-                    FrozenLockfileMode::Never => false,
-                    FrozenLockfileMode::Auto => install_running_in_ci(),
-                };
                 match crate::commands::run::prepare_node_runtime_for_engine_fallback(
                     policy_project_dir,
                     effective_frozen,
@@ -1990,7 +2674,7 @@ async fn run_install_pipeline(
                         )?
                     }
                     Ok(_) => return Err(err),
-                    Err(runtime_err @ (LpmError::Lockfile(_) | LpmError::InstallPolicy(_))) => {
+                    Err(runtime_err) if should_propagate_cross_arch_runtime_error(&runtime_err) => {
                         return Err(runtime_err);
                     }
                     Err(runtime_err) if lpm_common::platform::detect_libc() == Some("musl") => {
@@ -2032,7 +2716,7 @@ async fn run_install_pipeline(
         command_report: expectations.firewall_bypass_report.as_deref(),
         json_output,
     };
-    let install = lpm_common::with_shared_lock_async(
+    let install = lpm_common::with_shared_lock_async_readonly_fallback(
         store_lock_path,
         assert_send_install_future(run_with_options_under_store_lock(
             client,
@@ -2433,8 +3117,153 @@ async fn run_with_options_under_store_lock(
     manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<InstallCompletion, LpmError> {
+    run_with_options_under_store_lock_inner(
+        client,
+        project_dir,
+        policy_project_dir,
+        expectations,
+        released_firewall_bypasses,
+        json_output,
+        offline,
+        frozen_lockfile,
+        force,
+        allow_new,
+        strict_integrity,
+        dependency_engine_policy,
+        strict_peer_dependencies_override,
+        linker_override,
+        lpm_skills_preference,
+        no_security_summary,
+        auto_build,
+        target_set,
+        direct_versions_out,
+        requested_add_count,
+        script_policy_override,
+        advisor_override,
+        min_release_age_override,
+        min_release_age_exclude,
+        resolution_mode_override,
+        drift_ignore_policy,
+        verify_policy,
+        omit_policy,
+        strict_sandbox,
+        no_sandbox,
+        verbose,
+        audit_after_install,
+        timing,
+        compatibility_bin_names,
+        emit_install_report,
+        reserve_stdout,
+        preloaded_route_table,
+        manifest_finalizer,
+        lpm_root,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_options_under_store_lock_inner(
+    client: &RegistryClient,
+    project_dir: &Path,
+    policy_project_dir: &Path,
+    expectations: &InstallExpectations,
+    released_firewall_bypasses: &Arc<ReleasedFirewallBypasses>,
+    json_output: bool,
+    offline: bool,
+    frozen_lockfile: FrozenLockfileMode,
+    force: bool,
+    allow_new: bool,
+    strict_integrity: bool,
+    dependency_engine_policy: Arc<crate::engine_check::DependencyEnginePolicy>,
+    strict_peer_dependencies_override: Option<bool>,
+    linker_override: Option<lpm_linker::LinkerMode>,
+    lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
+    no_security_summary: bool,
+    auto_build: bool,
+    target_set: Option<&[String]>,
+    direct_versions_out: Option<&mut HashMap<String, lpm_semver::Version>>,
+    requested_add_count: Option<usize>,
+    script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    advisor_override: Option<String>,
+    min_release_age_override: Option<u64>,
+    min_release_age_exclude: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
+    verify_policy: crate::provenance_fetch::VerifyPolicy,
+    omit_policy: InstallOmitPolicy,
+    strict_sandbox: bool,
+    no_sandbox: bool,
+    verbose: bool,
+    audit_after_install: bool,
+    timing: bool,
+    compatibility_bin_names: &[String],
+    emit_install_report: bool,
+    reserve_stdout: bool,
+    preloaded_route_table: Option<RouteTable>,
+    mut manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
+    lpm_root: &lpm_common::LpmRoot,
+    allow_cold_empty_tarball_replay: bool,
+) -> Result<InstallCompletion, LpmError> {
     let start = Instant::now();
     let install_accounting = ManagedInstallAccounting;
+    struct PostFetchManifestGuard<'b> {
+        staged: Option<&'b manifest::StagedManifest>,
+        rebased_original: Option<&'b std::sync::Mutex<Option<Vec<u8>>>>,
+        written: Option<manifest::PreFetchWrittenManifest>,
+    }
+    impl PostFetchManifestGuard<'_> {
+        fn take(&mut self) -> Option<manifest::PreFetchWrittenManifest> {
+            self.written.take()
+        }
+    }
+    impl Drop for PostFetchManifestGuard<'_> {
+        fn drop(&mut self) {
+            if let (Some(staged), Some(pre_fetch)) = (self.staged, self.written.take()) {
+                manifest::reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+                    staged,
+                    &pre_fetch,
+                    |bytes| {
+                        if let Some(slot) = self.rebased_original {
+                            *slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(bytes.to_vec());
+                        }
+                    },
+                );
+            }
+        }
+    }
+    let inherited_pre_fetch_written = manifest_finalizer
+        .as_mut()
+        .and_then(|f| f.pre_fetch_written.take());
+    let mut pre_fetch_written_manifest = PostFetchManifestGuard {
+        staged: manifest_finalizer.as_ref().map(|f| f.staged),
+        rebased_original: manifest_finalizer.as_ref().and_then(|f| f.rebased_original),
+        written: inherited_pre_fetch_written,
+    };
+    let has_unpublished_staged_manifest = manifest_finalizer.as_ref().is_some_and(|finalizer| {
+        finalizer.staged.has_unpublished_changes()
+            && !finalizer
+                .finalized
+                .load(std::sync::atomic::Ordering::Acquire)
+    });
+    let staged_declared_names: Vec<String> = if has_unpublished_staged_manifest {
+        manifest_finalizer
+            .as_ref()
+            .map(|finalizer| {
+                finalizer
+                    .staged
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let InstallSetupContext {
         timing_detail_mode,
         emit_timing,
@@ -2452,7 +3281,7 @@ async fn run_with_options_under_store_lock(
         pkg_json_path,
         lockfile_path,
         frozen_lockfile_active,
-        pkg,
+        mut pkg,
         npm_firewall_mode,
         socket_firewall,
         effective_min_age_secs,
@@ -2460,7 +3289,10 @@ async fn run_with_options_under_store_lock(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries,
         release_age_setting,
+        effective_posture,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,
@@ -2471,31 +3303,72 @@ async fn run_with_options_under_store_lock(
         strict_peer_dependencies,
         pubgrub_opt_out,
         configured_linker_mode,
+        package_import_method,
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,
         store_version,
-        manifest_deps,
+        mut manifest_deps,
         mut root_optional_dependency_names,
-        production_dependency_names,
+        mut production_dependency_names,
         strict_deps_imports,
-    } = prepare_install_setup_context(InstallSetupInput {
-        project_dir,
-        policy_project_dir,
-        firewall_bypass_root: expectations.firewall_bypass_root.as_deref(),
-        json_output,
-        frozen_lockfile,
-        allow_new,
-        strict_peer_dependencies_override,
-        linker_override,
-        min_release_age_override,
-        min_release_age_exclude,
-        resolution_mode_override,
-        timing,
-        extra_declared_deps: &expectations.extra_declared_deps,
+    } = strict_deps::with_staged_declared_deps(&staged_declared_names, || {
+        prepare_install_setup_context(InstallSetupInput {
+            project_dir,
+            policy_project_dir,
+            firewall_bypass_root: expectations.firewall_bypass_root.as_deref(),
+            json_output,
+            frozen_lockfile,
+            allow_new,
+            strict_peer_dependencies_override,
+            linker_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            resolution_mode_override,
+            timing,
+            extra_declared_deps: &expectations.extra_declared_deps,
+            emit_notices: true,
+            trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
+        })
     })?;
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && has_unpublished_staged_manifest
+    {
+        finalizer.staged.overlay_staged_package(&mut pkg)?;
+        manifest_deps = manifest::manifest_install_deps(&pkg);
+        manifest::normalize_jsr_manifest_deps(&mut manifest_deps)?;
+        root_optional_dependency_names = pkg.optional_dependencies.keys().cloned().collect();
+        production_dependency_names = pkg
+            .dependencies
+            .keys()
+            .chain(pkg.optional_dependencies.keys())
+            .chain(pkg.peer_dependencies.keys().filter(|name| {
+                !pkg.dev_dependencies.contains_key(*name)
+                    && !pkg
+                        .peer_dependencies_meta
+                        .get(*name)
+                        .is_some_and(|meta| meta.optional)
+            }))
+            .cloned()
+            .collect();
+        reject_remote_tarball_url_deps_with_policy_extensions(
+            &policy_extension_configs,
+            &manifest_deps,
+        )?;
+    }
     if frozen_lockfile_active {
         workspace_lockfile::mark_active_install_frozen();
+    }
+    if !workspace::in_recursive_install() {
+        if !workspace_lockfile::active() {
+            report_capture::clear_pending_structured_warnings();
+        }
+        maybe_warn_node_env_production_ignored(
+            omit_policy,
+            !pkg.dev_dependencies.is_empty(),
+            json_output,
+        );
+        maybe_warn_cli_registry_lpm_only(json_output);
     }
     let caller_policy_package = if policy_project_dir != project_dir
         && policy_project_dir.join("package.json").is_file()
@@ -2543,10 +3416,34 @@ async fn run_with_options_under_store_lock(
         effective_min_age_secs,
         release_age_checks_locked_versions,
         &minimum_release_age_exclude,
+        &release_age_allow_unverifiable_registries,
         allow_new,
         resolution_mode,
         before_cutoff_nanos,
     );
+    let security_verification_freshness =
+        crate::install_state::build_security_verification_freshness(
+            &effective_posture,
+            &global_config,
+            verify_registry_signatures,
+            resolver_trust_policy,
+            trust_policy_ignore_after_secs,
+            &trust_policy_exclude,
+            false,
+        )?;
+    let recorded_security_verification_key_owned =
+        if crate::install_state::security_verification_proof_withheld_for_exceptions(
+            &effective_posture,
+            &verify_policy,
+            &drift_ignore_policy,
+        ) {
+            crate::install_state::security_verification_withheld_key(
+                &security_verification_freshness.key,
+            )
+        } else {
+            security_verification_freshness.key.clone()
+        };
+    let recorded_security_verification_key = recorded_security_verification_key_owned.as_str();
     let bypass_lockfile_reuse = expectations
         .dedupe_options
         .as_ref()
@@ -2564,6 +3461,7 @@ async fn run_with_options_under_store_lock(
         setup_install_state_ms: wf_setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
         completed: freshness_completion,
+        direct_versions: freshness_direct_versions,
     } = run_install_freshness_phase(InstallFreshnessInput {
         client,
         lpm_root,
@@ -2577,7 +3475,10 @@ async fn run_with_options_under_store_lock(
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
         policy_extension_configs: &policy_extension_configs,
-        force: force || bypass_lockfile_reuse || skip_node_modules_mutation,
+        force: force
+            || bypass_lockfile_reuse
+            || skip_node_modules_mutation
+            || has_unpublished_staged_manifest,
         offline,
         frozen_lockfile: frozen_lockfile_active,
         no_skills,
@@ -2591,9 +3492,14 @@ async fn run_with_options_under_store_lock(
         security_analysis_policy,
         dependency_engine_policy: dependency_engine_policy.as_ref(),
         release_age_policy_key: release_age_policy_key.as_deref(),
+        security_verification_freshness: &security_verification_freshness,
         store_version,
         compatibility_bin_names,
         requested_add_count,
+        script_policy_override,
+        auto_build,
+        audit_after_install,
+        global_config: &global_config,
         json_output,
         emit_timing,
         timing_detail_mode,
@@ -2605,6 +3511,9 @@ async fn run_with_options_under_store_lock(
     })
     .await?;
     if let Some(completion) = freshness_completion {
+        if let Some(out) = direct_versions_out {
+            out.extend(freshness_direct_versions);
+        }
         return Ok(completion);
     }
     if !skip_node_modules_mutation {
@@ -2648,16 +3557,23 @@ async fn run_with_options_under_store_lock(
     // schema for this surface yet — callers will learn the additions
     // via `lpm trust diff` once that lands in chunk C).
     if !json_output {
-        let current_snapshot = crate::trust_snapshot::TrustSnapshot::capture_current(
-            policy_package.lpm.as_ref().map_or(
-                &lpm_workspace::TrustedDependencies::Legacy(Vec::new()),
-                |l| &l.trusted_dependencies,
-            ),
-        );
+        let empty_trusted = lpm_workspace::TrustedDependencies::Legacy(Vec::new());
+        let effective_trusted = expectations
+            .trusted_dependencies_override
+            .as_ref()
+            .unwrap_or_else(|| {
+                policy_package
+                    .lpm
+                    .as_ref()
+                    .map_or(&empty_trusted, |l| &l.trusted_dependencies)
+            });
+        let current_snapshot =
+            crate::trust_snapshot::TrustSnapshot::capture_current(effective_trusted);
         let previous_snapshot = crate::trust_snapshot::read_snapshot(project_dir);
         let additions = current_snapshot.diff_additions(previous_snapshot.as_ref());
         if let Some(notice) = crate::trust_snapshot::format_new_bindings_notice(&additions) {
-            output::info(&notice);
+            let lines: Vec<&str> = notice.lines().collect();
+            install_ui::phase_untrusted_lines(&lines);
         }
     }
 
@@ -2749,6 +3665,12 @@ async fn run_with_options_under_store_lock(
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
 
     let direct_dependency_snapshot = deps.clone();
+    let own_required_registry_peers = collect_own_required_registry_peers(
+        &pkg,
+        &deps,
+        &own_workspace_peers,
+        workspace.as_deref(),
+    );
     let minimum_release_age_exclude: std::collections::HashSet<_> =
         crate::release_age_config::parse_release_age_exclusions(
             "resolved minimum-release-age exclusions",
@@ -2793,13 +3715,17 @@ async fn run_with_options_under_store_lock(
         mut override_set,
         package_extensions,
         local_override_targets,
-    } = prepare_override_resolution_state(OverrideResolutionInput {
-        package: &pkg,
-        workspace_root: workspace_root_for_overrides.as_deref(),
-        workspace: workspace.as_deref(),
-        project_dir: Some(project_dir),
-        catalog_resolutions: &mut catalog_resolutions,
-    })?;
+        unsupported_warnings: override_resolution_warnings,
+    } = lockfile::prepare_override_resolution_state_with_warnings(
+        OverrideResolutionInput {
+            package: &pkg,
+            workspace_root: workspace_root_for_overrides.as_deref(),
+            workspace: workspace.as_deref(),
+            project_dir: Some(project_dir),
+            catalog_resolutions: &mut catalog_resolutions,
+        },
+        !json_output && !expectations.suppress_phantom_warning,
+    )?;
 
     // Manifest-side compatibility warnings (pnpm overrides / patches
     // / peer rules drift, ignored other-PM `engines.*` keys) fire from
@@ -2840,11 +3766,13 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         overrides_match_lockfile,
+        loaded_lockfile: validated_lockfile,
     } = validate_install_lockfile_state(LockfileValidationInput {
         project_dir,
         lockfile_path: &lockfile_path,
         package: &pkg,
         workspace_root_package: workspace_root_for_overrides.as_deref(),
+        workspace_root_dir: workspace.as_deref().map(|ws| ws.root.as_path()),
         lpm_overrides: &lpm_overrides,
         overrides: overrides.as_ref(),
         resolutions: resolutions.as_ref(),
@@ -2854,46 +3782,70 @@ async fn run_with_options_under_store_lock(
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
         frozen_lockfile_active,
+        offline,
         force,
         json_output,
     })?;
 
-    if !omit_policy.is_default() && !skip_node_modules_mutation {
-        match std::fs::remove_file(project_dir.join(".lpm/install-hash")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(LpmError::Io(error)),
+    if (force || !omit_policy.is_default()) && !skip_node_modules_mutation {
+        lpm_common::try_remove_project_state_file_nofollow(project_dir, "install-hash")
+            .map_err(LpmError::Io)?;
+        if let Some(ws) = workspace.as_deref() {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws.root)?;
+        } else if let Ok(Some(ws_root)) =
+            crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws_root)?;
+        }
+    } else if !workspace::in_recursive_install() && !skip_node_modules_mutation {
+        // A non-recursive install inside a workspace mutates one importer's
+        // ownership manifest without rewriting the workspace-wide sync-noop
+        // snapshot; clear that snapshot so read-only freshness checks fall
+        // through to per-importer content hashes.
+        if let Some(ws) = workspace.as_deref() {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws.root)?;
+        } else if let Ok(Some(ws_root)) =
+            crate::workspace_discovery_cache::find_workspace_root(project_dir)
+        {
+            sync_noop::remove_workspace_sync_noop_state_checked(&ws_root)?;
         }
     }
 
     if deps.is_empty()
+        && own_required_registry_peers.is_empty()
         && workspace_member_deps.is_empty()
         && direct_workspace_member_deps.is_empty()
     {
         let mut empty_unused_patches = Vec::new();
         let prior_patch_state = patch_state::read_state(project_dir);
         if !current_patches.is_empty() {
-            if !allow_unused_patches {
-                let key = current_patches.keys().min().expect("non-empty patches");
-                return Err(LpmError::NotFound(format!(
-                    "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
-                )));
-            }
+            let patch_ctx = workspace_lockfile::PatchBaseContext::for_project(project_dir);
             let mut sorted_keys: Vec<&String> = current_patches.keys().collect();
             sorted_keys.sort();
-            let mut verified_sha256: HashMap<&str, String> = HashMap::new();
-            for key in sorted_keys {
-                let entry = &current_patches[key];
-                let actual_sha256 = match verified_sha256.get(entry.path.as_str()) {
+            let mut verified_sha256: HashMap<(std::path::PathBuf, &str), String> = HashMap::new();
+            for key in &sorted_keys {
+                let entry = &current_patches[*key];
+                let deferred = patch_ctx.is_deferred(key);
+                let allowed_selector = expectations
+                    .allow_unused_patch_selectors
+                    .contains(key.as_str());
+                if !deferred && !allow_unused_patches && !allowed_selector {
+                    return Err(LpmError::NotFound(format!(
+                        "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
+                    )));
+                }
+                let base_dir = patch_ctx.patch_base_dir(key);
+                let cache_key = (base_dir.to_path_buf(), entry.path.as_str());
+                let actual_sha256 = match verified_sha256.get(&cache_key) {
                     Some(sha256) => sha256.as_str(),
                     None => {
                         let computed =
-                            crate::patch_fs::patch_artifact_sha256(project_dir, &entry.path)?;
-                        verified_sha256.insert(entry.path.as_str(), computed);
-                        verified_sha256[entry.path.as_str()].as_str()
+                            crate::patch_fs::patch_artifact_sha256(base_dir, &entry.path)?;
+                        verified_sha256.insert(cache_key.clone(), computed);
+                        verified_sha256[&cache_key].as_str()
                     }
                 };
-                if let Some(record) = current_lockfile_patches.get(key)
+                if let Some(record) = current_lockfile_patches.get(*key)
                     && actual_sha256 != record.sha256
                 {
                     return Err(LpmError::Patch(format!(
@@ -2901,11 +3853,13 @@ async fn run_with_options_under_store_lock(
                         entry.path, record.sha256, actual_sha256
                     )));
                 }
-                empty_unused_patches.push(key.clone());
-                if !json_output {
-                    output::warn(&format!(
-                        "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
-                    ));
+                if !deferred {
+                    empty_unused_patches.push((*key).clone());
+                    if !allowed_selector && !json_output {
+                        output::warn(&format!(
+                            "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
+                        ));
+                    }
                 }
             }
             if !frozen_lockfile_active && !offline {
@@ -2930,6 +3884,8 @@ async fn run_with_options_under_store_lock(
                 empty_lockfile
                     .importers
                     .insert(".".to_string(), current_importer_snapshot.clone());
+                empty_lockfile.metadata.scoped_peers =
+                    empty_lockfile.has_peer_or_local_directory_state();
                 if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
                     let wrote = lockfile::persist_lockfile_without_linking(
                         &empty_lockfile,
@@ -2960,7 +3916,7 @@ async fn run_with_options_under_store_lock(
         if defer_project_linker_layout_maintenance {
             maintain_project_linker_layout(project_dir, json_output);
         }
-        let warnings = install_project_skills(ProjectSkills {
+        let mut warnings = install_project_skills(ProjectSkills {
             client,
             project_dir,
             dependencies: &[],
@@ -2970,6 +3926,9 @@ async fn run_with_options_under_store_lock(
             json_output,
         })
         .await;
+        if json_output {
+            warnings.extend(override_resolution_warnings);
+        }
         let wrote_empty_lockfile =
             run_empty_dependency_install_phase(EmptyDependencyInstallInput {
                 project_dir,
@@ -2999,6 +3958,7 @@ async fn run_with_options_under_store_lock(
                 own_workspace_peers: &own_workspace_peers,
                 omit_policy,
                 release_age_policy_key: release_age_policy_key.as_deref(),
+                security_verification_key: Some(recorded_security_verification_key),
                 resolution_mode,
             })
             .await?;
@@ -3017,6 +3977,8 @@ async fn run_with_options_under_store_lock(
                     .importers
                     .insert(".".to_string(), current_importer_snapshot.clone());
                 empty_lockfile.patches = current_lockfile_patches.clone();
+                empty_lockfile.metadata.scoped_peers =
+                    empty_lockfile.has_peer_or_local_directory_state();
                 *slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3117,7 +4079,7 @@ async fn run_with_options_under_store_lock(
     .with_package_extensions(Arc::clone(&package_extensions))
     .with_resolution_mode(resolution_mode)
     .with_before_cutoff_nanos(before_cutoff_nanos);
-    let resolver_policy = if let Some(preferred_versions) = expectations
+    let mut resolver_policy = if let Some(preferred_versions) = expectations
         .dedupe_options
         .as_ref()
         .and_then(|opts| opts.preferred_versions.as_ref())
@@ -3194,42 +4156,61 @@ async fn run_with_options_under_store_lock(
                 .dedupe_options
                 .as_ref()
                 .is_some_and(|opts| opts.output_mode != InstallOutputMode::Full),
+            resolver_policy: &resolver_policy,
+            security_verification_key: Some(recorded_security_verification_key),
         })
         .await
         // An offline install sends no Pool report.
         .map(|()| InstallCompletion::confirmed());
     }
 
-    let lockfile_result = select_lockfile_install_plan(LockfileSelectionInput {
-        lockfile_path: &lockfile_path,
-        deps: &direct_dependency_snapshot,
-        optional_root_names: &root_optional_dependency_names,
-        catalog_resolutions: lockfile::CatalogResolutions::new(
-            &catalog_resolutions,
-            dependency_catalog_resolution_count,
-        ),
-        workspace: workspace.as_deref(),
-        route_table: &route_table,
-        client,
-        gate_stats: &gate_stats,
-        frozen_lockfile_active,
-        force: (force && !reuse_fresh_lockfile)
-            || bypass_lockfile_reuse
-            || root_versions::active(project_dir),
-        overrides_changed: override_drift.changed(),
-        workspace_root_provider_state_changed,
-        importer_snapshot_changed,
-        required_member_sources: &required_member_sources,
-        linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
-        member_copies: &member_copies,
-        members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
-        is_add_invocation,
-        auto_install_peers,
-        block_exotic_subdeps,
-        before_cutoff_nanos,
-        workspace_members: all_workspace_members,
-        json_output,
-    })?;
+    let mut lockfile_result =
+        lockfile::select_lockfile_install_plan_deferring_frozen_before(LockfileSelectionInput {
+            lockfile_path: &lockfile_path,
+            deps: &direct_dependency_snapshot,
+            optional_root_names: &root_optional_dependency_names,
+            catalog_resolutions: lockfile::CatalogResolutions::new(
+                &catalog_resolutions,
+                dependency_catalog_resolution_count,
+            ),
+            workspace: workspace.as_deref(),
+            route_table: &route_table,
+            client,
+            gate_stats: &gate_stats,
+            frozen_lockfile_active,
+            force: (force && !reuse_fresh_lockfile)
+                || bypass_lockfile_reuse
+                || root_versions::active(project_dir),
+            overrides_changed: override_drift.changed(),
+            workspace_root_provider_state_changed,
+            importer_snapshot_changed,
+            required_member_sources: &required_member_sources,
+            linked_member_dirs: &|| workspace::project_linked_member_dirs(project_dir),
+            member_copies: &member_copies,
+            members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
+            is_add_invocation,
+            overrides: Some(&override_set),
+            auto_install_peers,
+            allow_cold_empty_tarball_replay,
+            lpm_root,
+            store_version,
+            block_exotic_subdeps,
+            before_cutoff_nanos,
+            workspace_members: all_workspace_members,
+            json_output,
+        })?;
+    if frozen_lockfile_active
+        && before_cutoff_nanos.is_some()
+        && let Some(candidate) = lockfile_result.as_mut()
+    {
+        lockfile::hydrate_and_enforce_before_cutoff(
+            &mut candidate.packages,
+            client,
+            &route_table,
+            before_cutoff_nanos,
+        )
+        .await?;
+    }
     let _withheld_record = lockfile_result
         .as_ref()
         .filter(|fast| !fast.linked_member_copies.is_empty())
@@ -3298,11 +4279,12 @@ async fn run_with_options_under_store_lock(
         if store_version.uses_virtual_store() {
             Some(
                 if let Some(coordinator) = workspace_materialization::current() {
-                    let shared = coordinator.shared_v2_store(
+                    let shared = coordinator.shared_v2_store_with_import_method(
                         lpm_root,
                         store_version,
                         object_integrity_policy,
                         security_analysis_policy,
+                        package_import_method,
                     );
                     if force {
                         std::sync::Arc::new(
@@ -3323,7 +4305,7 @@ async fn run_with_options_under_store_lock(
                             object_integrity_policy,
                             security_analysis_policy,
                         )
-                        .with_readonly_hardlink_objects(true)
+                        .with_package_import_method(package_import_method)
                         .with_warm_link_index_bypassed(force)
                         .with_force_reverify(force),
                     )
@@ -3355,7 +4337,10 @@ async fn run_with_options_under_store_lock(
 
     let experimental_resolver_requested = experimental_resolver::enabled()
         && policy_project_dir == project_dir
-        && expectations.locked_integrities.is_none()
+        && !expectations
+            .locked_integrities
+            .as_deref()
+            .is_some_and(LockedIntegrities::is_migrated)
         && !bypass_lockfile_reuse
         && !skip_node_modules_mutation
         && !resolver_policy.has_preferred_versions()
@@ -3438,6 +4423,16 @@ async fn run_with_options_under_store_lock(
             },
         )?
     {
+        let is_update = expectations
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.is_update);
+        if resolve::online::should_pin_unchanged_locked_git_roots(force, is_update)
+            && let Some(pinned) =
+                resolve::online::pin_unchanged_locked_git_roots_from_lockfile(&lockfile_path, &deps)
+        {
+            deps = pinned;
+        }
         let NonRegistryPreResolveResult {
             install_pkgs: mut spike_pre_resolved_install_pkgs,
             source_deps: mut spike_pre_resolved_source_deps,
@@ -3460,6 +4455,7 @@ async fn run_with_options_under_store_lock(
             auto_install_peers,
             block_exotic_subdeps,
             None,
+            &HashSet::new(),
             &TarballFirewalls {
                 npm: None,
                 socket: &socket_firewall,
@@ -3546,22 +4542,26 @@ async fn run_with_options_under_store_lock(
         .await;
     }
 
-    let _signing_secret =
-        (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
     let fetch_coord: Arc<FetchCoordinator> = workspace_materialization::current()
         .map_or_else(FetchCoordinator::new_install_session, |coordinator| {
             coordinator.fetch_coordinator()
         });
 
-    let mut resolver_policy = resolver_policy;
+    let standalone_lockfile_is_migrated = validated_lockfile.as_ref().is_some_and(|lf| {
+        lf.metadata.resolved_with.as_deref() == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+    });
+    let lockfile_is_migrated =
+        workspace_lockfile::has_migrated_staging() || standalone_lockfile_is_migrated;
     if lockfile_result.is_none() {
+        let has_lockfile = workspace_lockfile::exists(&lockfile_path)
+            || workspace_lockfile::has_migrated_staging();
         let needs_release_age_kept = release_age_setting.is_some()
             && resolver_min_age_secs > 0
             && !release_age_checks_locked_versions;
         let needs_implicit_locked_preferred = !force
             && !bypass_lockfile_reuse
             && !resolver_policy.has_preferred_versions()
-            && workspace_lockfile::exists(&lockfile_path)
+            && has_lockfile
             && locked_importer_resolution_mode_matches(project_dir, resolution_mode);
 
         if let Some(setting) = release_age_setting
@@ -3572,12 +4572,17 @@ async fn run_with_options_under_store_lock(
         }
 
         if needs_release_age_kept || needs_implicit_locked_preferred {
-            let locked = locked_versions(project_dir, &lockfile_path, &route_table, &arc_client);
+            let locked_sets = locked_and_preferred_versions(
+                project_dir,
+                &lockfile_path,
+                &route_table,
+                &arc_client,
+            )?;
             if needs_release_age_kept {
                 resolver_policy =
-                    resolver_policy.with_release_age_kept_versions(Arc::clone(&locked));
+                    resolver_policy.with_release_age_kept_versions(Arc::clone(&locked_sets.exact));
             }
-            if needs_implicit_locked_preferred && !locked.is_empty() {
+            if needs_implicit_locked_preferred && !locked_sets.preferred.is_empty() {
                 let mut excluded_staged = HashSet::new();
                 if let Some(finalizer) = manifest_finalizer.as_ref() {
                     for entry in &finalizer.staged.entries {
@@ -3594,15 +4599,50 @@ async fn run_with_options_under_store_lock(
                         }
                     }
                 }
-                let preferred = locked
+                let preferred = locked_sets
+                    .preferred
                     .without_packages(&excluded_staged)
                     .map(Arc::new)
-                    .unwrap_or(locked);
+                    .unwrap_or(locked_sets.preferred);
+                // Keep locked-version enforcement active globally for exact-registry
+                // `(package, version)` pairs, while allowing cross-mirror versions to
+                // act as soft preferences so partial or full mirror switches resolve
+                // cleanly without weakening anti-downgrade checks on active registries.
                 resolver_policy = apply_preferred_versions_with_patches(
                     resolver_policy,
                     &preferred,
                     &current_patches,
-                );
+                )
+                .with_enforced_locked_versions(true);
+                if locked_sets.has_cross_mirror {
+                    let enforced = locked_sets
+                        .exact
+                        .without_packages(&excluded_staged)
+                        .map(Arc::new)
+                        .unwrap_or(locked_sets.exact);
+                    resolver_policy = resolver_policy.with_enforced_locked_versions_set(enforced);
+                }
+                if let Some(direct_pins) = load_direct_pins_for_install(
+                    project_dir,
+                    &deps,
+                    validated_lockfile.as_deref(),
+                    lockfile_is_migrated,
+                    &preferred,
+                    &excluded_staged,
+                ) {
+                    resolver_policy =
+                        resolver_policy.with_direct_preferred_versions(Arc::new(direct_pins));
+                }
+                if let Some(edge_pins) = load_edge_pins_for_install(
+                    project_dir,
+                    &lockfile_path,
+                    &route_table,
+                    &arc_client,
+                    validated_lockfile.as_deref(),
+                    &excluded_staged,
+                ) {
+                    resolver_policy = resolver_policy.with_edge_preferred_versions(edge_pins);
+                }
             }
         }
     }
@@ -3644,6 +4684,7 @@ async fn run_with_options_under_store_lock(
         npm_firewall_released_bypasses: Arc::clone(released_firewall_bypasses),
         socket_firewall: socket_firewall.clone(),
         locked_integrities: expectations.locked_integrities.as_deref(),
+        validated_lockfile: validated_lockfile.as_deref(),
         tarball_prefetch_held: expectations.hold_tarball_prefetch(&policy_extension_configs),
         force,
         bypass_lockfile_reuse,
@@ -3651,12 +4692,17 @@ async fn run_with_options_under_store_lock(
             .dedupe_options
             .as_ref()
             .is_some_and(|opts| opts.pin_unchanged_locked_roots),
+        is_update: expectations
+            .dedupe_options
+            .as_ref()
+            .is_some_and(|opts| opts.is_update),
         skip_tarball_prefetch: skip_node_modules_mutation,
         offline,
         omit_policy,
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
         own_peer_links: &own_workspace_peers.links,
+        own_required_registry_peers: &own_required_registry_peers,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy: resolver_policy.clone(),
@@ -3666,6 +4712,7 @@ async fn run_with_options_under_store_lock(
         auto_isolated_peer_conflicts,
         linker_mode,
         strict_integrity,
+        verify_registry_signatures,
         streaming_fetch,
         needs_packages_for_lockfile: expectations.locked_integrities.is_some()
             || !current_patches.is_empty()
@@ -3712,7 +4759,89 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         deferred_engine_check,
         link_preclone_guard,
+        lazy_locked_integrities,
+        unverified_empty_deps_remote_tarballs,
     } = online_resolution?;
+    let _signing_secret =
+        (!skip_node_modules_mutation).then(crate::build_state::SigningSecretPreparation::start);
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && finalizer.staged.has_deferred_buffer()
+        && !finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        finalizer.staged.validate_deferred_disk_manifest()?;
+    }
+    let mut concurrent_manifest_dep_drift = false;
+    let mut pre_fetch_structured_warnings: Vec<serde_json::Value> = Vec::new();
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && finalizer.staged.has_deferred_buffer()
+        && !finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let mut direct_versions = packages_for_lockfile
+            .as_deref()
+            .map(collect_direct_versions)
+            .unwrap_or_default();
+        direct_versions.extend(collect_direct_versions(&packages));
+        direct_versions.extend(workspace::declared_member_versions(
+            &workspace_member_deps,
+            &own_workspace_peers.declared,
+        ));
+        let finalized =
+            manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+                finalizer.staged,
+                &direct_versions,
+                finalizer.save_flags,
+                finalizer.save_config,
+                finalizer.catalog_policy,
+                json_output,
+                |bytes| finalizer.rebase_rollback_snapshot(bytes),
+                || finalizer.mark_manifest_written(),
+            )?;
+        pre_fetch_structured_warnings.extend(finalized.warnings);
+        if let (Some(written_doc), Some(written_fingerprint)) =
+            (finalized.written_doc, finalized.written_fingerprint)
+        {
+            pre_fetch_written_manifest.written = Some(manifest::PreFetchWrittenManifest {
+                baseline_doc: finalized.baseline_doc,
+                written_doc,
+                written_fingerprint,
+            });
+        }
+        if finalized.concurrent_dep_drift {
+            concurrent_manifest_dep_drift = true;
+        } else if finalized.doc_mutated {
+            manifest::refresh_finalized_manifest_lockfile_state(
+                client,
+                &route_table,
+                project_dir,
+                &pkg_json_path,
+                workspace.as_deref(),
+                false,
+                auto_install_peers,
+                packages_for_lockfile.as_deref().unwrap_or(&packages),
+                &applied_overrides,
+                &mut override_catalog_resolutions,
+                &mut current_importer_snapshot,
+                &mut catalog_resolutions,
+                &mut dependency_catalog_resolution_count,
+                &mut override_set,
+            )
+            .await?;
+        }
+        finalizer
+            .finalized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(finalizer) = manifest_finalizer.as_ref() {
+        finalizer.mark_disk_mutated();
+    }
+    let active_locked_integrities = expectations
+        .locked_integrities
+        .as_deref()
+        .or(lazy_locked_integrities.as_deref());
     if !used_lockfile && requested_add_count.is_none() {
         warn_lowest_direct_unbounded_ranges(
             &direct_dependency_snapshot,
@@ -3724,19 +4853,65 @@ async fn run_with_options_under_store_lock(
         current_importer_snapshot.workspace_root_peer_providers_fingerprint = Some(fingerprint);
     }
 
+    let manifest_tarball_fragments =
+        locked_integrity::collect_manifest_tarball_fragments(&direct_dependency_snapshot);
+    let changed_manifest_tarballs = locked_integrity::changed_manifest_tarball_urls(
+        &direct_dependency_snapshot,
+        validated_lockfile.as_deref(),
+        active_locked_integrities,
+    );
+
     // Registry signatures cover the integrity the registry published, which
     // a recorded integrity may replace below for the fetch to verify.
-    let packages_as_published = (verify_registry_signatures
-        && expectations.locked_integrities.is_some())
-    .then(|| packages.clone());
-    let published_integrities = expectations
-        .locked_integrities
-        .as_ref()
-        .map(|locked| {
+    // On warm/cold replay of a non-migrated recorded lockfile, the packages
+    // already came straight from `lpm.lock`, so skip `locked.apply` and its
+    // `packages.clone()` overhead.
+    let should_apply_locked_integrities =
+        active_locked_integrities.is_some_and(|locked| !used_lockfile || locked.is_migrated());
+    let mut packages_as_published =
+        (verify_registry_signatures && should_apply_locked_integrities).then(|| packages.clone());
+    let (published_integrities, mut also_verify_integrities) =
+        if should_apply_locked_integrities && let Some(locked) = active_locked_integrities {
             let lockfile_snapshot = packages_for_lockfile.get_or_insert_with(|| packages.clone());
-            locked.apply(&mut packages, lockfile_snapshot)
-        })
-        .transpose()?;
+            let (published, also_verify) = locked.apply(
+                &mut packages,
+                lockfile_snapshot,
+                &changed_manifest_tarballs,
+                verify_registry_signatures,
+                !skip_node_modules_mutation,
+            )?;
+            (Some(published), also_verify)
+        } else {
+            (None, locked_integrity::AlsoVerifyIntegrities::default())
+        };
+    // For replayed remote tarball URLs whose manifest declares `#sha1-` /
+    // `#sha256-` / `#sha384-` (including multiple aliases with distinct
+    // fragments) while `lpm.lock` stores `sha512-...`, verify downloaded bytes
+    // against EVERY declared fragment in addition to the locked hash.
+    if used_lockfile && !manifest_tarball_fragments.is_empty() {
+        for package in &packages {
+            let Ok(lpm_lockfile::Source::Tarball { url }) = package.source_kind() else {
+                continue;
+            };
+            let Some(fragments) = manifest_tarball_fragments.get(&url) else {
+                continue;
+            };
+            for declared in fragments {
+                let already_contained = package.integrity.as_deref().is_some_and(|locked| {
+                    let Ok(declared_sri) = lpm_common::Sri::parse(declared) else {
+                        return false;
+                    };
+                    let Ok(locked_sri) = lpm_common::Sri::parse(locked) else {
+                        return false;
+                    };
+                    locked_sri.strongest_digests_contained_in(&declared_sri)
+                });
+                if !already_contained {
+                    also_verify_integrities.insert(install_pkg_key(package), declared.clone());
+                }
+            }
+        }
+    }
     if let Some(expected) = &expectations.root {
         let matches = packages.iter().any(|package| {
             package.is_direct
@@ -3768,6 +4943,9 @@ async fn run_with_options_under_store_lock(
     };
     let mut install_warnings =
         verify_lpm_install_access(arc_client.as_ref(), &packages, json_output).await?;
+    if json_output {
+        install_warnings.extend(override_resolution_warnings);
+    }
 
     let policy_extension_stats = run_policy_extensions(
         &policy_extension_configs,
@@ -3835,17 +5013,48 @@ async fn run_with_options_under_store_lock(
         report.record(stats);
     }
     let socket_verdicts = socket_check.settle().await.report(json_output)?;
+    // Hydrate any locked registry rows that are missing `integrity` BEFORE
+    // spawning `fetch_overlap_join` or running signature verification, so both
+    // signature checks and tarball downloads verify the exact same digest.
+    let repaired_integrity_keys = if used_lockfile {
+        let missing = manifest::hydrate_missing_lockfile_integrities(
+            &arc_client,
+            &route_table,
+            &mut packages,
+            packages_for_lockfile.as_deref_mut(),
+            packages_as_published.as_deref_mut(),
+            strict_integrity,
+            frozen_lockfile_active,
+            json_output,
+        )
+        .await?;
+        enforce_registry_integrity_policy(&packages, strict_integrity, json_output)?;
+        // Preserve hydrated signed metadata (e.g. sha384 or multi-hash
+        // `dist.integrity` paired with registry signatures) on mutable repair
+        // so fetch writebacks do not overwrite a signed pin with sha512.
+        if !missing.is_empty() && !frozen_lockfile_active && packages_for_lockfile.is_none() {
+            packages_for_lockfile = Some(packages.clone());
+        }
+        missing
+    } else {
+        HashSet::new()
+    };
+
     // When a single-project lockfile replay can fuse cold tarball extraction
     // straight into `links/<graph-key>/` inside `run_online_fetch_phase` (which
     // starts immediately below with `v2_plan` built), skip the pre-plan
     // `fetch_overlap` task when registry signature verification isn't running,
     // so every package takes the zero-double-staging fused path.
+    let defer_for_unverified_tarball_check =
+        used_lockfile && !unverified_empty_deps_remote_tarballs.is_empty();
     let defer_to_fused_v2_fetch = !verify_registry_signatures
+        && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !skip_node_modules_mutation
         && !force
         && used_lockfile
         && lockfile_peer_context_authoritative
         && !(used_lockfile && strict_peer_dependencies)
+        && !defer_for_unverified_tarball_check
         && current_patches.is_empty()
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
         && packages.iter().all(|p| {
@@ -3861,7 +5070,23 @@ async fn run_with_options_under_store_lock(
         && store_v2_handle
             .as_deref()
             .is_some_and(lpm_store::v2::Store::fused_cold_extract_supported);
+    let release_age_may_reject_unverifiable = !allow_new
+        && release_age_strict
+        && effective_min_age_secs > 0
+        && (!used_lockfile || release_age_checks_locked_versions)
+        && packages.iter().any(|p| {
+            !p.is_lpm
+                && release_age_policy_applies_to_install_package(release_age_policy, p)
+                && install_package_is_registry_source(p)
+                && matches!(
+                    p.publish_time_evidence(),
+                    lpm_resolver::PublishTimeEvidence::MissingTimestamp
+                )
+        });
     if post_firewall_fetch_overlap_allowed
+        && also_verify_integrities.is_empty()
+        && !release_age_may_reject_unverifiable
+        && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !defer_to_fused_v2_fetch
         && fetch_overlap_join.is_none()
         && !packages.is_empty()
@@ -3880,7 +5105,10 @@ async fn run_with_options_under_store_lock(
             fetch_extract_limiter.clone(),
             install_accounting,
             streaming_fetch,
-            ArtifactSelection::from_used_lockfile(used_lockfile),
+            ArtifactSelection::from_lockfile_state(
+                used_lockfile,
+                workspace_lockfile::active_lockfile_path(project_dir).exists(),
+            ),
             streaming_fetch.then(|| v2_streaming_lane.clone()),
             None,
         ));
@@ -3896,13 +5124,52 @@ async fn run_with_options_under_store_lock(
     );
 
     if verify_registry_signatures {
-        enforce_registry_signature_policy(
+        if let Some(published) = packages_as_published.as_deref_mut() {
+            enforce_registry_signature_policy(
+                Arc::clone(&arc_client),
+                &route_table,
+                published,
+                json_output,
+                true,
+                registry_signature_timings.clone(),
+            )
+            .await?;
+            for (pkg, pub_pkg) in packages.iter_mut().zip(published.iter()) {
+                if pkg.integrity.is_none()
+                    && let Some(sri) = pub_pkg.integrity.as_ref()
+                {
+                    pkg.integrity = Some(sri.clone());
+                }
+            }
+        } else {
+            enforce_registry_signature_policy(
+                Arc::clone(&arc_client),
+                &route_table,
+                &mut packages,
+                json_output,
+                true,
+                registry_signature_timings.clone(),
+            )
+            .await?;
+        }
+    }
+    if used_lockfile && resolver_trust_policy.is_no_downgrade() {
+        let trust_candidates: Vec<crate::trust_policy_config::TrustPolicyCandidate> = packages
+            .iter()
+            .map(|p| crate::trust_policy_config::TrustPolicyCandidate {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                source: p.source.clone(),
+                published_at: p.registry_published_at.clone(),
+                is_lpm: p.is_lpm,
+            })
+            .collect();
+        crate::trust_policy_config::enforce_trust_policy_on_candidates(
             Arc::clone(&arc_client),
             &route_table,
-            packages_as_published.as_deref().unwrap_or(&packages),
-            json_output,
-            true,
-            registry_signature_timings.clone(),
+            &trust_candidates,
+            &resolver_policy,
+            false,
         )
         .await?;
     }
@@ -3912,6 +5179,7 @@ async fn run_with_options_under_store_lock(
         .as_ref()
         .is_some_and(|opts| opts.is_update);
     if bypass_lockfile_reuse && !is_update && !current_patches.is_empty() {
+        let patch_ctx = workspace_lockfile::PatchBaseContext::for_project(project_dir);
         let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
         for key in current_patches.keys() {
             let present = key.rsplit_once('@').is_some_and(|(name, version)| {
@@ -3919,23 +5187,34 @@ async fn run_with_options_under_store_lock(
                     .iter()
                     .any(|pkg| pkg.name == name && pkg.version == version)
             });
-            if !present {
+            let deferred = patch_ctx.is_deferred(key);
+            if present {
+                if deferred {
+                    workspace_lockfile::record_matched_root_patch(key);
+                }
+            } else if !deferred {
                 return Err(LpmError::Lockfile(format!(
                     "{key} declared in lpm.patchedDependencies would be removed by deduplication — remove the stale registration with `lpm patch-remove {key}`"
                 )));
             }
         }
     }
+    if !current_patches.is_empty() {
+        let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
+        let allowed_unused_selectors = (!expectations.allow_unused_patch_selectors.is_empty())
+            .then_some(&expectations.allow_unused_patch_selectors);
+        check_unused_patches_for_lockfile(
+            &current_patches,
+            lockfile_pkgs.iter(),
+            None,
+            Some(&current_lockfile_patches),
+            allowed_unused_selectors,
+            expectations.dedupe_identical_overlapping_range_patches,
+            allow_unused_patches,
+            json_output || !skip_node_modules_mutation,
+        )?;
+    }
     if skip_node_modules_mutation {
-        if !current_patches.is_empty() {
-            let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
-            check_unused_patches_for_lockfile(
-                &current_patches,
-                lockfile_pkgs.iter(),
-                allow_unused_patches,
-                json_output,
-            )?;
-        }
         if let Some(check) = deferred_engine_check {
             for warning in check.verdict().await? {
                 dependency_engine_policy.warn_dependency_mismatch(&warning);
@@ -3986,9 +5265,14 @@ async fn run_with_options_under_store_lock(
                 }
             }
         });
-        if let Some(locked_integrities) = expectations.locked_integrities.as_deref() {
+        if let Some(locked_integrities) = active_locked_integrities {
             for pkg in &mut lockfile_pkgs {
-                if let Some(held) = locked_integrities.held_integrity(pkg)? {
+                if let Some(held) = locked_integrities
+                    .held_integrity_for_lockfile_only(pkg, &changed_manifest_tarballs)?
+                {
+                    if pkg.integrity.as_deref() != Some(held.as_str()) {
+                        pkg.registry_signatures.clear();
+                    }
                     pkg.integrity = Some(held);
                 }
             }
@@ -4015,35 +5299,45 @@ async fn run_with_options_under_store_lock(
             .collect();
         let empty_urls = HashMap::new();
         let empty_pins = HashMap::new();
-        let lockfile = lockfile::build_fresh_resolved_lockfile(&OnlineLockfileWritePhaseInput {
-            project_dir,
-            lockfile_path: &lockfile_path,
-            used_lockfile: false,
-            resolved_with,
-            auto_isolated_peer_conflicts,
-            packages_for_lockfile: &lockfile_pkgs,
-            deps: &deps,
-            ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
-            removed_peers_for_lockfile: &removed_peers_for_lockfile,
-            catalog_resolutions: &catalog_resolutions,
-            dependency_catalog_resolution_count,
-            linked_member_versions: &linked_member_versions,
-            override_catalog_resolutions: &override_catalog_resolutions,
-            applied_overrides: &applied_overrides,
-            current_lockfile_patches: &current_lockfile_patches,
-            current_importer_snapshot: &current_importer_snapshot,
-            verified_provenance: &verified_provenance_for_lockfile,
-            frozen_lockfile_active,
-            fast_path_lockfile: None,
-            fresh_urls: &empty_urls,
-            proven_pins: &empty_pins,
-            unrecordable_tarball_hints: gate_stats
-                .query_string
-                .load(std::sync::atomic::Ordering::Relaxed),
-            obsolete_binary_lockfile,
-            skip_write_when_unchanged: true,
-            json_output,
-        })?;
+        let empty_repaired = HashMap::new();
+        let record_publish_times = before_cutoff_nanos.is_some()
+            || effective_min_age_secs > 0
+            || release_age_checks_locked_versions
+            || verify_registry_signatures
+            || resolver_trust_policy.is_no_downgrade();
+        let lockfile = lockfile::build_fresh_resolved_lockfile_with_publish_time_policy(
+            &OnlineLockfileWritePhaseInput {
+                project_dir,
+                lockfile_path: &lockfile_path,
+                used_lockfile: false,
+                resolved_with,
+                auto_isolated_peer_conflicts,
+                packages_for_lockfile: &lockfile_pkgs,
+                deps: &deps,
+                ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+                removed_peers_for_lockfile: &removed_peers_for_lockfile,
+                catalog_resolutions: &catalog_resolutions,
+                dependency_catalog_resolution_count,
+                linked_member_versions: &linked_member_versions,
+                override_catalog_resolutions: &override_catalog_resolutions,
+                applied_overrides: &applied_overrides,
+                current_lockfile_patches: &current_lockfile_patches,
+                current_importer_snapshot: &current_importer_snapshot,
+                verified_provenance: &verified_provenance_for_lockfile,
+                frozen_lockfile_active,
+                fast_path_lockfile: None,
+                fresh_urls: &empty_urls,
+                proven_pins: &empty_pins,
+                repaired_integrities: &empty_repaired,
+                unrecordable_tarball_hints: gate_stats
+                    .query_string
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                obsolete_binary_lockfile,
+                skip_write_when_unchanged: true,
+                json_output,
+            },
+            record_publish_times,
+        )?;
         if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
             let wrote = lockfile::persist_lockfile_without_linking(&lockfile, &lockfile_path)?;
             if wrote
@@ -4134,6 +5428,7 @@ async fn run_with_options_under_store_lock(
         if strict_deps_mode != "loose"
             && !skip_phantom_scan_in_frozen
             && !json_output
+            && (!expectations.suppress_phantom_warning || strict_deps_mode == "strict")
             && strict_deps_imports.is_none()
         {
             let scan_dir = project_dir.to_path_buf();
@@ -4172,11 +5467,16 @@ async fn run_with_options_under_store_lock(
             .lpm
             .as_ref()
             .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
-        let policy_dir_has_trusted = policy_project_dir != project_dir
-            && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
-                .ok()
-                .and_then(|root_pkg| root_pkg.lpm)
-                .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let policy_dir_has_trusted = match &expectations.trusted_dependencies_override {
+            Some(trusted) => !trusted.is_empty(),
+            None => {
+                policy_project_dir != project_dir
+                    && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
+                        .ok()
+                        .and_then(|root_pkg| root_pkg.lpm)
+                        .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty())
+            }
+        };
         let defer_detach = matches!(
             effective_policy,
             Some(crate::script_policy_config::ScriptPolicy::Deny)
@@ -4203,12 +5503,17 @@ async fn run_with_options_under_store_lock(
         .iter()
         .map(|member| member.name.clone())
         .collect();
+    let retry_drift_ignore_policy = (defer_for_unverified_tarball_check && !frozen_lockfile_active)
+        .then(|| drift_ignore_policy.clone());
+    let retry_verify_policy = (defer_for_unverified_tarball_check && !frozen_lockfile_active)
+        .then(|| verify_policy.clone());
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
         route_table: route_table.clone(),
         project_dir,
         policy_project_dir,
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
         self_package_name: pkg.name.as_deref(),
         packages,
         packages_for_lockfile,
@@ -4228,13 +5533,16 @@ async fn run_with_options_under_store_lock(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
+        dedupe_identical_overlapping_range_patches: expectations
+            .dedupe_identical_overlapping_range_patches,
         lockfile_provenance: &lockfile_provenance,
         trust_policy: &resolver_policy,
         used_lockfile,
         verified_local_archives,
         fresh_non_registry_materialized,
         lockfile_peer_context_authoritative,
-        defer_link_for_peer_validation: used_lockfile && strict_peer_dependencies,
+        defer_link_for_peer_validation: (used_lockfile && strict_peer_dependencies)
+            || defer_for_unverified_tarball_check,
         force,
         force_security_floor,
         allow_new,
@@ -4242,6 +5550,8 @@ async fn run_with_options_under_store_lock(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries: &release_age_allow_unverifiable_registries,
         release_age_setting,
         minimum_release_age_exclude: &minimum_release_age_exclude,
         drift_ignore_policy,
@@ -4265,6 +5575,12 @@ async fn run_with_options_under_store_lock(
             && !policy_extensions_disable_tarball_prefetch(&policy_extension_configs)
             && !verify_registry_signatures,
         workspace_member_names: &workspace_member_names,
+        also_verify_integrities: Arc::new(also_verify_integrities.into_map()),
+        unverified_empty_deps_remote_tarballs: &unverified_empty_deps_remote_tarballs,
+        override_set: &override_set,
+        auto_install_peers,
+        frozen_lockfile_active,
+        ambient_peer_installs: &ambient_peer_installs_for_lockfile,
     }));
     let OnlineFetchPhaseResult {
         packages,
@@ -4292,6 +5608,9 @@ async fn run_with_options_under_store_lock(
         fresh_urls,
         proven_pins,
         blocked_set_prefetch,
+        mut structured_warnings,
+        needs_fresh_resolution_for_tarball_deps,
+        skipped_optional_downloads,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
         Some(check) => {
@@ -4303,6 +5622,73 @@ async fn run_with_options_under_store_lock(
         }
         None => fetch_phase.await?,
     };
+    if needs_fresh_resolution_for_tarball_deps {
+        if !allow_cold_empty_tarball_replay {
+            return Err(LpmError::Lockfile(
+                "locked remote tarball still requires fresh resolution after bounded retry".into(),
+            ));
+        }
+        // A legacy empty-deps remote tarball row in `lpm.lock` was fetched into
+        // the store and found to declare required unbundled dependencies. Re-run
+        // once with cold empty-tarball replay disabled so fresh resolution
+        // discovers its dependencies and updates `lpm.lock`.
+        drop(link_preclone_guard);
+        drop(_withheld_record);
+        let retry_released = OPEN_RELEASES.open();
+        let _retry_bypass_notice = UnsettledFirewallBypassNotice {
+            released: &retry_released,
+            command_report: expectations.firewall_bypass_report.as_deref(),
+            json_output,
+        };
+        return Box::pin(run_with_options_under_store_lock_inner(
+            client,
+            project_dir,
+            policy_project_dir,
+            expectations,
+            &retry_released,
+            json_output,
+            offline,
+            frozen_lockfile,
+            force,
+            allow_new,
+            strict_integrity,
+            dependency_engine_policy,
+            strict_peer_dependencies_override,
+            linker_override,
+            lpm_skills_preference,
+            no_security_summary,
+            auto_build,
+            target_set,
+            direct_versions_out,
+            requested_add_count,
+            script_policy_override,
+            advisor_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            resolution_mode_override,
+            retry_drift_ignore_policy.expect("captured when defer_for_unverified_tarball_check"),
+            retry_verify_policy.expect("captured when defer_for_unverified_tarball_check"),
+            omit_policy,
+            strict_sandbox,
+            no_sandbox,
+            verbose,
+            audit_after_install,
+            timing,
+            compatibility_bin_names,
+            emit_install_report,
+            reserve_stdout,
+            Some(route_table),
+            {
+                if let Some(finalizer) = manifest_finalizer.as_mut() {
+                    finalizer.pre_fetch_written = pre_fetch_written_manifest.take();
+                }
+                manifest_finalizer
+            },
+            lpm_root,
+            false,
+        ))
+        .await;
+    }
     if let Some(published) = &published_integrities {
         let lockfile_packages = packages_for_lockfile.get_or_insert_with(|| packages.clone());
         published.restore(lockfile_packages);
@@ -4356,7 +5742,12 @@ async fn run_with_options_under_store_lock(
     let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref()
         && all_packages.len() != packages.len()
     {
-        let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
+        let mut targets = registered_patch_targets(
+            &current_patches,
+            all_packages.iter(),
+            Some(&current_lockfile_patches),
+            expectations.dedupe_identical_overlapping_range_patches,
+        )?;
         retain_omitted_patch_targets(&mut targets, packages.iter());
         targets
     } else {
@@ -4389,6 +5780,8 @@ async fn run_with_options_under_store_lock(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
+        dedupe_identical_overlapping_range_patches: expectations
+            .dedupe_identical_overlapping_range_patches,
         unified_optional_peer_ids: &unified_optional_peer_ids,
     })
     .await?;
@@ -4458,6 +5851,9 @@ async fn run_with_options_under_store_lock(
         lpm_root,
         frozen_lockfile_active || offline,
         allow_unused_patches,
+        (!expectations.allow_unused_patch_selectors.is_empty())
+            .then_some(&expectations.allow_unused_patch_selectors),
+        expectations.dedupe_identical_overlapping_range_patches,
         json_output,
     )?;
     if !frozen_lockfile_active && !offline {
@@ -4465,6 +5861,7 @@ async fn run_with_options_under_store_lock(
             &mut current_lockfile_patches,
             &applied_patches,
             &omitted_patch_targets,
+            expectations.dedupe_identical_overlapping_range_patches,
         );
     }
 
@@ -4542,6 +5939,7 @@ async fn run_with_options_under_store_lock(
         lpm_root,
         scriptless_store,
         blocked_set_prefetch: blocked_set_prefetch.as_deref(),
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
     })
     .await?;
 
@@ -4560,7 +5958,11 @@ async fn run_with_options_under_store_lock(
     let strict_deps = explicit_strict_deps.unwrap_or("warn");
 
     let skip_phantom_scan_in_frozen = frozen_lockfile_active && explicit_strict_deps.is_none();
-    if strict_deps != "loose" && !skip_phantom_scan_in_frozen && !json_output {
+    if strict_deps != "loose"
+        && !skip_phantom_scan_in_frozen
+        && !json_output
+        && (!expectations.suppress_phantom_warning || strict_deps == "strict")
+    {
         let installed_names: std::collections::HashSet<String> = packages
             .iter()
             .map(|p| p.name.clone())
@@ -4604,7 +6006,7 @@ async fn run_with_options_under_store_lock(
         let reportable_phantoms: Vec<&crate::intelligence::PhantomImport> =
             phantom_result.phantom_imports.iter().collect();
 
-        if !reportable_phantoms.is_empty() {
+        if !reportable_phantoms.is_empty() && !expectations.suppress_phantom_warning {
             eprintln!();
             let member_label = if policy_project_dir != project_dir {
                 let rel_member = project_dir
@@ -4792,26 +6194,68 @@ async fn run_with_options_under_store_lock(
         .await,
     );
 
-    let mut finalized_in_pipeline = false;
-    if let Some(finalizer) = manifest_finalizer {
-        let mut direct_versions = collect_direct_versions(&packages);
-        direct_versions.extend(workspace::declared_member_versions(
-            &workspace_member_deps,
-            &own_workspace_peers.declared,
-        ));
-        let doc_mutated = manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
-            finalizer.staged,
-            &direct_versions,
-            finalizer.save_flags,
-            finalizer.save_config,
-            finalizer.catalog_policy,
-        )?;
-        let cleaned = if finalizer.cleanup_unused_catalogs {
-            cleanup_unused_catalogs_after_install(project_dir)?
+    if !pre_fetch_structured_warnings.is_empty() {
+        structured_warnings.extend(pre_fetch_structured_warnings);
+    }
+    let mut finalized_in_pipeline = manifest_finalizer.as_ref().is_some_and(|finalizer| {
+        finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    if let Some(ref finalizer) = manifest_finalizer {
+        let doc_mutated = if !finalized_in_pipeline {
+            let mut direct_versions = packages_for_lockfile
+                .as_deref()
+                .map(collect_direct_versions)
+                .unwrap_or_default();
+            direct_versions.extend(collect_direct_versions(&packages));
+            direct_versions.extend(workspace::declared_member_versions(
+                &workspace_member_deps,
+                &own_workspace_peers.declared,
+            ));
+            let finalized =
+                manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+                    finalizer.staged,
+                    &direct_versions,
+                    finalizer.save_flags,
+                    finalizer.save_config,
+                    finalizer.catalog_policy,
+                    json_output,
+                    |bytes| finalizer.rebase_rollback_snapshot(bytes),
+                    || finalizer.mark_manifest_written(),
+                )?;
+            structured_warnings.extend(finalized.warnings);
+            if finalized.concurrent_dep_drift {
+                concurrent_manifest_dep_drift = true;
+            }
+            finalized.doc_mutated
+        } else if let Some(ref pre_fetch) = pre_fetch_written_manifest.take() {
+            let reconciled = manifest::reconcile_post_fetch_concurrent_manifest_edit(
+                finalizer.staged,
+                pre_fetch,
+                json_output,
+                |bytes| finalizer.rebase_rollback_snapshot(bytes),
+            )?;
+            structured_warnings.extend(reconciled.warnings);
+            if reconciled.concurrent_dep_drift {
+                concurrent_manifest_dep_drift = true;
+            }
+            reconciled.doc_mutated
         } else {
             false
         };
-        if doc_mutated || cleaned {
+        let cleaned = if finalizer.cleanup_unused_catalogs {
+            cleanup_unused_catalogs_after_install_with_hook(project_dir, |written_path| {
+                if catalog::same_manifest_path(written_path, &finalizer.staged.pkg_json_path) {
+                    finalizer.mark_manifest_written();
+                } else {
+                    finalizer.mark_disk_mutated();
+                }
+            })?
+        } else {
+            false
+        };
+        if (doc_mutated || cleaned) && !concurrent_manifest_dep_drift {
             manifest::refresh_finalized_manifest_lockfile_state(
                 client,
                 &route_table,
@@ -4840,38 +6284,70 @@ async fn run_with_options_under_store_lock(
         .iter()
         .map(|member| (member.link_name.clone(), member.version.clone()))
         .collect();
-    let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
-        project_dir,
-        lockfile_path: &lockfile_path,
-        used_lockfile,
-        resolved_with,
-        auto_isolated_peer_conflicts,
-        packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
-        deps: &deps,
-        ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
-        removed_peers_for_lockfile: &removed_peers_for_lockfile,
-        catalog_resolutions: &catalog_resolutions,
-        dependency_catalog_resolution_count,
-        linked_member_versions: &linked_member_versions,
-        override_catalog_resolutions: &override_catalog_resolutions,
-        applied_overrides: &applied_overrides,
-        current_lockfile_patches: &current_lockfile_patches,
-        current_importer_snapshot: &current_importer_snapshot,
-        verified_provenance: &verified_provenance_for_lockfile,
-        frozen_lockfile_active,
-        fast_path_lockfile,
-        fresh_urls: &fresh_urls,
-        proven_pins: &proven_pins,
-        unrecordable_tarball_hints: gate_stats
-            .query_string
-            .load(std::sync::atomic::Ordering::Relaxed),
-        obsolete_binary_lockfile,
-        skip_write_when_unchanged: expectations.dedupe_options.is_some(),
-        json_output,
-    })?;
+    let repaired_integrities: HashMap<String, String> = if repaired_integrity_keys.is_empty() {
+        HashMap::new()
+    } else {
+        packages_for_lockfile
+            .as_deref()
+            .unwrap_or(&packages)
+            .iter()
+            .filter_map(|p| {
+                let key = install_pkg_key(p);
+                if !repaired_integrity_keys.contains(&key) {
+                    return None;
+                }
+                let sri = p.integrity.as_ref()?;
+                Some((key, sri.clone()))
+            })
+            .collect()
+    };
+    let record_publish_times = before_cutoff_nanos.is_some()
+        || effective_min_age_secs > 0
+        || release_age_checks_locked_versions
+        || verify_registry_signatures
+        || resolver_trust_policy.is_no_downgrade();
+    let lockfile_write_result = lockfile::run_online_lockfile_write_phase_with_publish_time_policy(
+        OnlineLockfileWritePhaseInput {
+            project_dir,
+            lockfile_path: &lockfile_path,
+            used_lockfile,
+            resolved_with,
+            auto_isolated_peer_conflicts,
+            packages_for_lockfile: packages_for_lockfile.as_deref().unwrap_or(&packages),
+            deps: &deps,
+            ambient_peer_installs_for_lockfile: &ambient_peer_installs_for_lockfile,
+            removed_peers_for_lockfile: &removed_peers_for_lockfile,
+            catalog_resolutions: &catalog_resolutions,
+            dependency_catalog_resolution_count,
+            linked_member_versions: &linked_member_versions,
+            override_catalog_resolutions: &override_catalog_resolutions,
+            applied_overrides: &applied_overrides,
+            current_lockfile_patches: &current_lockfile_patches,
+            current_importer_snapshot: &current_importer_snapshot,
+            verified_provenance: &verified_provenance_for_lockfile,
+            frozen_lockfile_active,
+            fast_path_lockfile,
+            fresh_urls: &fresh_urls,
+            proven_pins: &proven_pins,
+            repaired_integrities: &repaired_integrities,
+            unrecordable_tarball_hints: gate_stats
+                .query_string
+                .load(std::sync::atomic::Ordering::Relaxed),
+            obsolete_binary_lockfile,
+            skip_write_when_unchanged: expectations.dedupe_options.is_some(),
+            json_output,
+        },
+        record_publish_times,
+    )?;
     drop(packages_for_lockfile);
     let wf_tail_lockfile_write_ms = lockfile_write_result.write_ms;
     let wf_tail_lockfile_write_count = lockfile_write_result.write_count;
+    if wf_tail_lockfile_write_count > 0
+        && !workspace_lockfile::active()
+        && standalone_lockfile_is_migrated
+    {
+        lpm_migrate::remove_migrate_pins(project_dir);
+    }
     if let Some(opts) = expectations.dedupe_options.as_ref() {
         opts.linked_node_modules
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4895,6 +6371,8 @@ async fn run_with_options_under_store_lock(
     let OnlineAutoBuildPhaseResult {
         blocked_capture,
         bin_linked,
+        optional_failures,
+        omitted_optional_indices,
     } = run_online_auto_build_phase(OnlineAutoBuildPhaseInput {
         project_dir,
         policy_project_dir,
@@ -4921,10 +6399,31 @@ async fn run_with_options_under_store_lock(
         blocked_set_metadata: &blocked_set_metadata,
         requested_capabilities: &install_requested_capabilities,
         user_bound: &install_user_bound,
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
     })
     .await?;
     drop(v2_plan);
     drop(link_targets);
+    let filtered_packages_after_optional: Option<Vec<InstallPackage>> =
+        if optional_failures.is_empty() && omitted_optional_indices.is_empty() {
+            None
+        } else {
+            for opt_fail in &optional_failures {
+                install_warnings.push(opt_fail.warning_message());
+                structured_warnings.push(opt_fail.structured_warning_json());
+            }
+            Some(
+                packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !omitted_optional_indices.contains(idx))
+                    .map(|(_, pkg)| pkg.clone())
+                    .collect(),
+            )
+        };
+    let effective_packages: &[InstallPackage] = filtered_packages_after_optional
+        .as_deref()
+        .unwrap_or(&packages);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;
         // The relink after the build reconciled node_modules, which drops
@@ -5039,11 +6538,21 @@ async fn run_with_options_under_store_lock(
     // An unconfirmed attribution is the command's error, so the install
     // reports nothing of its own: `--json` prints only that error.
     if emit_install_report && completion.is_confirmed() {
+        let staged_add_names: Option<Vec<String>> = manifest_finalizer.as_ref().map(|finalizer| {
+            finalizer
+                .staged
+                .entries
+                .iter()
+                .filter(|entry| !matches!(entry.kind, manifest::StagedKind::Skipped))
+                .map(|entry| entry.name.clone())
+                .collect()
+        });
         emit_online_install_report(OnlineInstallReportInput {
             project_dir,
             lockfile_path: &lockfile_path,
-            packages: &packages,
+            packages: effective_packages,
             warnings: &install_warnings,
+            structured_warnings: &structured_warnings,
             downloaded,
             cached,
             link_result: &link_result,
@@ -5108,6 +6617,7 @@ async fn run_with_options_under_store_lock(
             v2_link_task_timings,
             slow_package_timings: &slow_package_timings,
             pre_install_direct_versions: &pre_install_direct_versions,
+            staged_add_names: staged_add_names.as_deref(),
             latest_versions: &latest_versions,
             is_add_invocation,
             verbose,
@@ -5140,7 +6650,15 @@ async fn run_with_options_under_store_lock(
     // delegated to `write_install_hash`, which also captures
     // manifest mtimes into the v2 file format so the next up-to-date
     // check can take the mtime fast path.
-    if omit_policy.is_default() {
+    if skipped_optional_downloads || concurrent_manifest_dep_drift {
+        // Skip recording an up-to-date install-hash, omit-state, or workspace
+        // sync-noop record when optional packages were transiently skipped or
+        // `package.json` dependencies changed concurrently, so the next install
+        // reconciles cleanly instead of reporting up-to-date.
+        let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
+        crate::install_state::remove_omit_install_state(project_dir);
+        workspace::mark_recursive_install_records_withheld();
+    } else if omit_policy.is_default() {
         let proof_context = if !catalogs_cleaned
             && (direct_versions_out.is_none() || finalized_in_pipeline)
             && policy_project_dir == project_dir
@@ -5169,6 +6687,7 @@ async fn run_with_options_under_store_lock(
             security_analysis_policy,
             dependency_engine_policy.as_ref(),
             release_age_policy_key.as_deref(),
+            Some(recorded_security_verification_key),
             proof_context,
         );
         crate::install_state::remove_omit_install_state(project_dir);
@@ -5180,6 +6699,7 @@ async fn run_with_options_under_store_lock(
             object_integrity_policy,
             security_analysis_policy,
             resolution_mode,
+            Some(recorded_security_verification_key),
         );
     }
 
@@ -5248,7 +6768,7 @@ fn is_unbounded_lowest_direct_range(spec: &str) -> bool {
         return true;
     }
     if range_trimmed.starts_with("workspace:")
-        || range_trimmed.starts_with("file:")
+        || lpm_resolver::specifier::local_file_specifier_path(range_trimmed).is_some()
         || range_trimmed.starts_with("link:")
         || range_trimmed.starts_with("http://")
         || range_trimmed.starts_with("https://")
@@ -5328,6 +6848,57 @@ fn warn_lowest_direct_unbounded_ranges(
     ));
 }
 
+fn collect_own_required_registry_peers(
+    pkg: &lpm_workspace::PackageJson,
+    deps: &HashMap<String, String>,
+    own_workspace_peers: &workspace::OwnWorkspacePeers,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let self_name = pkg.name.as_deref();
+    let catalogs = workspace.map_or(&pkg.catalogs, |ws| &ws.root_package.catalogs);
+    for (peer_name, raw_spec) in &pkg.peer_dependencies {
+        if self_name == Some(peer_name.as_str())
+            || deps.contains_key(peer_name)
+            || pkg.dependencies.contains_key(peer_name)
+            || pkg.dev_dependencies.contains_key(peer_name)
+            || pkg.optional_dependencies.contains_key(peer_name)
+            || own_workspace_peers
+                .links
+                .iter()
+                .any(|link| link.link_name == *peer_name)
+            || pkg
+                .peer_dependencies_meta
+                .get(peer_name)
+                .is_some_and(|meta| meta.optional)
+        {
+            continue;
+        }
+        let resolved_spec = if raw_spec.trim().starts_with("catalog:") {
+            match lpm_workspace::resolve_catalog_reference(peer_name, raw_spec, catalogs) {
+                Ok(Some(resolved)) => resolved.to_owned(),
+                _ => continue,
+            }
+        } else {
+            raw_spec.clone()
+        };
+        if matches!(
+            lpm_resolver::Specifier::parse(&resolved_spec),
+            Ok(lpm_resolver::Specifier::SemverRange(_) | lpm_resolver::Specifier::NpmAlias { .. })
+        ) {
+            out.insert(peer_name.clone(), resolved_spec);
+        }
+    }
+    out
+}
+
+fn should_propagate_cross_arch_runtime_error(error: &LpmError) -> bool {
+    matches!(
+        error,
+        LpmError::Lockfile(_) | LpmError::InstallPolicy(_) | LpmError::IntegrityMismatch { .. }
+    ) || lpm_runtime::download::is_locked_checksum_or_sidecar_error(error)
+}
+
 #[cfg(test)]
 mod lowest_direct_range_warning_tests {
     use super::is_unbounded_lowest_direct_range;
@@ -5404,5 +6975,33 @@ mod lowest_direct_range_warning_tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn cross_arch_runtime_alignment_propagates_security_and_integrity_errors() {
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Runtime(
+                ".nvmrc requires Node 22: failed to install Node.js 22.14.0: integrity mismatch: expected aaa, got bbb"
+                    .to_string(),
+            )
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Runtime(
+                "lpm.lock pins node@22.14.0 with checksums, but checksum mismatch".to_string(),
+            )
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::IntegrityMismatch {
+                subject: None,
+                expected: "a".to_string(),
+                actual: "b".to_string(),
+            }
+        ));
+        assert!(super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Lockfile("corrupt lockfile".to_string())
+        ));
+        assert!(!super::should_propagate_cross_arch_runtime_error(
+            &lpm_common::LpmError::Network("temporary offline failure".to_string())
+        ));
     }
 }

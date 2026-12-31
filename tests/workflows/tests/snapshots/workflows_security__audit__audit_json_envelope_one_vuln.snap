@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/audit.rs
+source: tests/workflows/tests/harnesses/../audit.rs
 expression: envelope
 ---
 {
@@ -61,5 +61,8 @@ expression: envelope
   ],
   "ignored_vulnerabilities": [],
   "expired_ignores": [],
-  "unused_ignores": []
+  "unused_ignores": [],
+  "policy_failures": [
+    "vulnerabilities"
+  ]
 }

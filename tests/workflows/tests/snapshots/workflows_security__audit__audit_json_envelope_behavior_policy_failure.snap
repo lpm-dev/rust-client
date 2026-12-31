@@ -1,0 +1,78 @@
+---
+source: tests/workflows/tests/harnesses/../audit.rs
+expression: envelope
+---
+{
+  "success": true,
+  "behavioral_coverage": {
+    "complete": true,
+    "scanned_packages": 1,
+    "partial_packages": 0,
+    "unavailable_packages": 0,
+    "not_installed_packages": 0,
+    "packages": []
+  },
+  "manager": "lpm",
+  "degraded": false,
+  "osv_degraded": false,
+  "osv_degraded_reason": null,
+  "scanned": 1,
+  "checked_lpm": 0,
+  "packages_with_issues": 1,
+  "total_issues": 1,
+  "total_capabilities": 1,
+  "osv_vulnerabilities": 0,
+  "ignored_osv_vulnerabilities": 0,
+  "counts": {
+    "critical": 0,
+    "high": 0,
+    "moderate": 0,
+    "low": 0,
+    "info": 1
+  },
+  "packages": [
+    {
+      "name": "eval-cap",
+      "version": "1.0.0",
+      "instance_id": "[INSTANCE_ID]",
+      "path": "[PACKAGE_PATH]",
+      "quality_score": null,
+      "capabilities": [
+        {
+          "rule_id": "eval",
+          "name": "eval()",
+          "policy_severity": "high",
+          "source": "local",
+          "evidence": [
+            {
+              "ruleId": "eval",
+              "path": "index.js",
+              "line": 1,
+              "column": 43,
+              "excerpt": "module.exports = function run(s) { return eval(s); };\n",
+              "reason": "Source pattern indicates a capability; execution is not established.",
+              "fileContext": "source"
+            }
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "severity": "info",
+          "category": "supply-chain",
+          "message": "trivial package",
+          "source": "local",
+          "rule_id": "trivial",
+          "evidence": []
+        }
+      ]
+    }
+  ],
+  "vulnerabilities": [],
+  "ignored_vulnerabilities": [],
+  "expired_ignores": [],
+  "unused_ignores": [],
+  "policy_failures": [
+    "behavior"
+  ]
+}

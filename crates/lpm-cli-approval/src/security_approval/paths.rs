@@ -11,7 +11,7 @@ pub fn security_dir() -> Result<PathBuf, LpmError> {
     Ok(lpm_common::LpmRoot::from_env()?.root().join("security"))
 }
 
-pub(super) fn approved_posture_path() -> Result<PathBuf, LpmError> {
+pub fn approved_posture_path() -> Result<PathBuf, LpmError> {
     Ok(security_dir()?.join("approved-posture.json"))
 }
 

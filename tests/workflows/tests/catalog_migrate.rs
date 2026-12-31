@@ -42,6 +42,7 @@ async fn catalog_migrate_hoists_shared_deps_preserving_format_idempotency_and_fr
     let mock = MockRegistry::start().await;
     mount_pkg(&mock, "shared-pkg", "1.0.0").await;
     mount_pkg(&mock, "single-ws-pkg", "1.0.0").await;
+    mount_pkg(&mock, "peer-shared", "1.0.0").await;
     let tarball_2 = make_tarball_from_pkg_json(
         serde_json::json!({ "name": "conflict-pkg", "version": "2.0.0", "main": "index.js" }),
         &[("index.js", b"module.exports = 'conflict-pkg@2.0.0';\n")],
@@ -260,7 +261,8 @@ fn catalog_migrate_allow_conflict_latest_unifies_comparable_ranges_and_skips_tag
         r#"{
   "name": "@ws/a",
   "dependencies": {
-    "semver-conflict": "^1.2.0",
+    "semver-conflict": "^2.2.0",
+    "major-conflict": "^1.2.0",
     "tag-conflict": "^1.0.0"
   }
 }
@@ -272,6 +274,7 @@ fn catalog_migrate_allow_conflict_latest_unifies_comparable_ranges_and_skips_tag
   "name": "@ws/b",
   "dependencies": {
     "semver-conflict": "^2.4.0",
+    "major-conflict": "^2.0.0",
     "tag-conflict": "latest"
   }
 }
@@ -294,9 +297,20 @@ fn catalog_migrate_allow_conflict_latest_unifies_comparable_ranges_and_skips_tag
     assert_eq!(json["migrated"][0]["package"], "semver-conflict");
     assert_eq!(json["migrated"][0]["specifier"], "^2.4.0");
     assert_eq!(json["migrated"][0]["conflict_resolved"], true);
-    assert_eq!(json["conflict_count"], 1);
-    assert_eq!(json["conflicts"][0]["package"], "tag-conflict");
-    assert_eq!(json["conflicts"][0]["reason"], "non_comparable_specifiers");
+    assert_eq!(json["conflict_count"], 2);
+    let conflicts = json["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c["package"] == "major-conflict" && c["reason"] == "non_comparable_specifiers"),
+        "cross-major conflicts must not be silently unified: {conflicts:?}"
+    );
+    assert!(
+        conflicts
+            .iter()
+            .any(|c| c["package"] == "tag-conflict" && c["reason"] == "non_comparable_specifiers"),
+        "tag conflicts must not be unified: {conflicts:?}"
+    );
 }
 
 #[test]
@@ -464,9 +478,9 @@ fn catalog_migrate_rejects_non_workspace_and_invalid_arguments() {
         .args(["--json", "catalog", "migrate", "--min-workspaces", "0"])
         .output()
         .unwrap();
-    assert!(!zero_min.status.success());
+    assert_eq!(zero_min.status.code(), Some(2));
     let zero_json: serde_json::Value = serde_json::from_slice(&zero_min.stdout).unwrap();
-    assert_eq!(zero_json["error_code"], "config");
+    assert_eq!(zero_json["error_code"], "usage");
 
     let bad_cat = lpm(&standalone)
         .args(["--json", "catalog", "migrate", "--catalog", "catalog:foo"])
@@ -770,7 +784,7 @@ fn catalog_migrate_include_peer_never_narrows_peer_ranges_and_skips_prereleases(
         "packages/b/package.json",
         r#"{
   "name": "@ws/b",
-  "devDependencies": { "react": "^19.0.0", "beta-lib": "^2.0.0-beta.1" },
+  "devDependencies": { "react": "^18.3.1", "beta-lib": "^2.0.0-beta.1" },
   "peerDependencies": { "react": ">=18" }
 }
 "#,
@@ -790,7 +804,7 @@ fn catalog_migrate_include_peer_never_narrows_peer_ranges_and_skips_prereleases(
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["migrated_count"], 1);
     assert_eq!(json["migrated"][0]["package"], "react");
-    assert_eq!(json["migrated"][0]["specifier"], "^19.0.0");
+    assert_eq!(json["migrated"][0]["specifier"], "^18.3.1");
     assert_eq!(json["conflict_count"], 1);
     assert_eq!(json["conflicts"][0]["package"], "beta-lib");
 

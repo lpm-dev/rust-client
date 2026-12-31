@@ -2353,3 +2353,145 @@ async fn native_force_add_identical_file_and_subsequent_update_restores_user_ori
     assert_eq!(project.read_file("custom/Source.ts"), "// USER\n");
     assert!(!project.file_exists("lpm-sources.json"));
 }
+
+#[tokio::test]
+async fn removing_the_last_owned_dev_dependency_restores_the_original_manifest() {
+    let mock = MockRegistry::start().await;
+    let dep_tarball = make_tarball_from_pkg_json(
+        json!({"name":"types-helper","version":"1.0.0","main":"index.js"}),
+        &[("index.js", b"module.exports = 1;\n")],
+    );
+    let dep_meta = mock
+        .mount_full_package_metadata_routes(
+            "types-helper",
+            "1.0.0",
+            &[("1.0.0", json!({}), Some(dep_tarball))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![dep_meta]).await;
+
+    let src_tarball = make_source_pkg_tarball(
+        "dev-dep-widget",
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [{
+                "src": "widget.ts",
+                "dest": "widget.ts",
+                "devDependencies": ["types-helper@^1.0.0"]
+            }]
+        }),
+        &[("widget.ts", b"export const widget = 1;\n")],
+    );
+    mock.with_package("dev-dep-widget", "1.0.0", &src_tarball)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "dev-dep-widget",
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let pkg_after_add: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert_eq!(pkg_after_add["devDependencies"]["types-helper"], "^1.0.0");
+
+    let remove_out = lpm(&project)
+        .args(["remove", "dev-dep-widget", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        remove_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove_out.stdout),
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&remove_out.stdout).unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["dependenciesRemoved"], json!(["types-helper"]));
+    insta::assert_json_snapshot!(body, @r#"
+    {
+      "success": true,
+      "package": "dev-dep-widget",
+      "removed": [
+        "src/components/widget.ts"
+      ],
+      "dependenciesRemoved": [
+        "types-helper"
+      ]
+    }
+    "#);
+
+    let pkg_after_remove: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert!(
+        pkg_after_remove.get("devDependencies").is_none(),
+        "empty LPM-created devDependencies section must be removed: {pkg_after_remove}"
+    );
+}
+
+#[tokio::test]
+async fn existing_empty_dev_dependencies_survive_source_add_and_remove() {
+    let mock = MockRegistry::start().await;
+    let dep_tarball = make_tarball_from_pkg_json(
+        json!({"name":"types-keep","version":"1.0.0","main":"index.js"}),
+        &[("index.js", b"module.exports = 1;\n")],
+    );
+    let dep_meta = mock
+        .mount_full_package_metadata_routes(
+            "types-keep",
+            "1.0.0",
+            &[("1.0.0", json!({}), Some(dep_tarball))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![dep_meta]).await;
+
+    let src_tarball = make_source_pkg_tarball(
+        "dev-dep-keep-empty",
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [{
+                "src": "widget.ts",
+                "dest": "widget.ts",
+                "devDependencies": ["types-keep@^1.0.0"]
+            }]
+        }),
+        &[("widget.ts", b"export const widget = 1;\n")],
+    );
+    mock.with_package("dev-dep-keep-empty", "1.0.0", &src_tarball)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0","devDependencies":{}}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "dev-dep-keep-empty",
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    lpm(&project)
+        .args(["remove", "dev-dep-keep-empty"])
+        .assert()
+        .success();
+
+    let pkg_after_remove: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert_eq!(
+        pkg_after_remove.get("devDependencies"),
+        Some(&json!({})),
+        "pre-existing empty user devDependencies must survive: {pkg_after_remove}"
+    );
+}

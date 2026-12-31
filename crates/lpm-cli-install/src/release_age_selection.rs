@@ -253,11 +253,23 @@ fn resolve_range_against_versions(
     let req = VersionReq::parse(spec).map_err(|e| {
         LpmError::InvalidVersionRange(format!("could not parse version token '{spec}': {e}"))
     })?;
-    let matched = if policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect {
-        allowed.iter().find(|version| req.matches(version))
-    } else {
-        allowed.iter().rev().find(|version| req.matches(version))
+    let is_deprecated = |version: &Version| {
+        metadata
+            .versions
+            .get(&version.to_string())
+            .is_some_and(lpm_registry::VersionMetadata::is_deprecated)
     };
+    let select_matching = |allow_deprecated: bool| {
+        let matches = |version: &&Version| {
+            req.matches(version) && (allow_deprecated || !is_deprecated(version))
+        };
+        if policy.resolution_mode() == lpm_resolver::ResolutionMode::LowestDirect {
+            allowed.iter().find(matches)
+        } else {
+            allowed.iter().rev().find(matches)
+        }
+    };
+    let matched = select_matching(false).or_else(|| select_matching(true));
     if let Some(version) = matched {
         return Ok(version.to_string());
     }
@@ -388,12 +400,19 @@ pub fn allowed_version_index(
         .map(str::to_string)
         .or_else(|| {
             let prefer_stable = tagged_latest.as_ref().is_none_or(|v| !v.is_prerelease());
-            let find_below_latest = |require_stable: bool| {
+            let is_deprecated = |version: &Version| {
+                metadata
+                    .versions
+                    .get(&version.to_string())
+                    .is_some_and(lpm_registry::VersionMetadata::is_deprecated)
+            };
+            let find_below_latest = |require_stable: bool, allow_deprecated: bool| {
                 versions
                     .iter()
                     .rev()
                     .find(|version| {
                         (!require_stable || !version.is_prerelease())
+                            && (allow_deprecated || !is_deprecated(version))
                             && tagged_latest
                                 .as_ref()
                                 .is_none_or(|latest| *version <= latest)
@@ -401,9 +420,12 @@ pub fn allowed_version_index(
                     .map(ToString::to_string)
             };
             if prefer_stable {
-                find_below_latest(true).or_else(|| find_below_latest(false))
+                find_below_latest(true, false)
+                    .or_else(|| find_below_latest(true, true))
+                    .or_else(|| find_below_latest(false, false))
+                    .or_else(|| find_below_latest(false, true))
             } else {
-                find_below_latest(false)
+                find_below_latest(false, false).or_else(|| find_below_latest(false, true))
             }
         });
     if let Some(latest) = latest {
@@ -502,18 +524,6 @@ pub fn hydrate_release_times_if_needed<'fut>(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
-
-        if policy.before_cutoff_nanos().is_none()
-            && let Some(version) = metadata
-                .versions
-                .keys()
-                .find(|version| !metadata.time.contains_key(*version))
-        {
-            return Err(LpmError::Registry(format!(
-                "registry returned incomplete release-time metadata for '{}@{version}'",
-                metadata.name
-            )));
-        }
         Ok(())
     })
 }
@@ -969,6 +979,105 @@ mod tests {
             latest_allowed_version(&metadata, &policy).as_deref(),
             Some("1.9.0")
         );
+        assert_eq!(
+            latest_allowed_version_or_policy_error(&metadata, &policy).unwrap(),
+            "1.9.0"
+        );
+    }
+
+    #[test]
+    fn range_selection_prefers_non_deprecated_over_higher_deprecated_version() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "tool",
+            "dist-tags": { "latest": "1.9.0" },
+            "versions": {
+                "1.5.0": { "name": "tool", "version": "1.5.0" },
+                "1.9.0": { "name": "tool", "version": "1.9.0", "deprecated": "broken release" }
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::default();
+
+        assert_eq!(
+            resolve_version_spec_with_policy(&metadata, "^1.0.0", &policy).unwrap(),
+            "1.5.0"
+        );
+        assert_eq!(
+            resolve_version_spec_with_policy(&metadata, "1.9.0", &policy).unwrap(),
+            "1.9.0",
+            "explicit exact deprecated version must still resolve"
+        );
+        assert_eq!(
+            resolve_version_spec_with_policy(&metadata, "latest", &policy).unwrap(),
+            "1.9.0",
+            "explicit dist-tag must still resolve"
+        );
+    }
+
+    #[test]
+    fn range_selection_falls_back_to_deprecated_when_all_matches_are_deprecated() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "old-tool",
+            "dist-tags": { "latest": "1.2.0" },
+            "versions": {
+                "1.0.0": { "name": "old-tool", "version": "1.0.0", "deprecated": "old" },
+                "1.2.0": { "name": "old-tool", "version": "1.2.0", "deprecated": "also old" }
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::default();
+
+        assert_eq!(
+            resolve_version_spec_with_policy(&metadata, "^1.0.0", &policy).unwrap(),
+            "1.2.0"
+        );
+    }
+
+    #[test]
+    fn lowest_direct_range_selection_prefers_non_deprecated_lowest_version() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "tool",
+            "dist-tags": { "latest": "1.5.0" },
+            "versions": {
+                "1.0.0": { "name": "tool", "version": "1.0.0", "deprecated": "withdrawn" },
+                "1.2.0": { "name": "tool", "version": "1.2.0" },
+                "1.5.0": { "name": "tool", "version": "1.5.0" }
+            }
+        }))
+        .unwrap();
+        let policy = ResolverPolicy::default()
+            .with_resolution_mode(lpm_resolver::ResolutionMode::LowestDirect);
+
+        assert_eq!(
+            resolve_version_spec_with_policy(&metadata, "^1.0.0", &policy).unwrap(),
+            "1.2.0"
+        );
+    }
+
+    #[test]
+    fn bare_before_fallback_prefers_deprecated_stable_over_prerelease() {
+        let metadata: PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "stable-over-pre",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": {
+                "1.9.0": {
+                    "name": "stable-over-pre",
+                    "version": "1.9.0",
+                    "deprecated": "superseded by 2.0.0"
+                },
+                "2.0.0-rc.1": { "name": "stable-over-pre", "version": "2.0.0-rc.1" },
+                "2.0.0": { "name": "stable-over-pre", "version": "2.0.0" }
+            },
+            "time": {
+                "1.9.0": "2025-01-01T00:00:00.000Z",
+                "2.0.0-rc.1": "2025-06-01T00:00:00.000Z",
+                "2.0.0": "2026-06-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap();
+        let cutoff = lpm_resolver::parse_before_cutoff_nanos("2026-01-01").unwrap();
+        let policy = ResolverPolicy::default().with_before_cutoff_nanos(Some(cutoff));
+
         assert_eq!(
             latest_allowed_version_or_policy_error(&metadata, &policy).unwrap(),
             "1.9.0"

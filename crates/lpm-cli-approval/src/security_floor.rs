@@ -579,6 +579,110 @@ pub fn reject_looser_block_exotic_subdeps_write(
     )
 }
 
+fn parse_npmrc_package_import_method_content(
+    content: &str,
+    source_label: &str,
+) -> Result<Option<lpm_common::PackageImportMethod>, LpmError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let env_lookup = |name: &str| std::env::var(name).ok();
+    let mut warnings = Vec::new();
+    let mut expanded_bytes = 0usize;
+    let mut raw_found: Option<String> = None;
+
+    for setting in lpm_common::parse_npmrc_ini_settings(content, source_label, &mut warnings) {
+        let name = lpm_common::interpolate_npmrc_env(&setting.key, &env_lookup)
+            .map_err(|err| LpmError::Config(format!("{source_label}: {err}")))?;
+        expanded_bytes = expanded_bytes.saturating_add(name.len());
+        if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+            return Err(LpmError::Config(format!(
+                "{source_label}: npm configuration environment expansion exceeds the {}-byte limit",
+                lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES
+            )));
+        }
+        if name.as_ref() != lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+            continue;
+        }
+        for raw_value in setting.values {
+            let value = lpm_common::interpolate_npmrc_env(raw_value.value.as_ref(), &env_lookup)
+                .map_err(|err| LpmError::Config(format!("{source_label}: {err}")))?;
+            expanded_bytes = expanded_bytes.saturating_add(value.len());
+            if expanded_bytes > lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES {
+                return Err(LpmError::Config(format!(
+                    "{source_label}: npm configuration environment expansion exceeds the {}-byte limit",
+                    lpm_common::NPMRC_INTERPOLATED_VALUE_CAP_BYTES
+                )));
+            }
+            if !value.is_empty() {
+                raw_found = Some(value.into_owned());
+            }
+        }
+    }
+
+    raw_found
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(&raw, source_label))
+        .transpose()
+}
+
+fn read_user_npmrc_package_import_method()
+-> Result<Option<lpm_common::PackageImportMethod>, LpmError> {
+    let home = lpm_common::npm_home_dir();
+    let open = |path: &std::path::Path| {
+        lpm_common::read_text_regular_file_capped_with_metadata(
+            path,
+            lpm_common::NPMRC_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()
+        .filter(|(_, meta)| lpm_common::npmrc_layer_permissions_safe_for_routing(meta, false))
+    };
+    let user_path = lpm_common::npm_user_config_path(home.as_deref());
+    let user_opened = user_path.as_deref().and_then(open);
+    let user_ref = user_opened
+        .as_ref()
+        .map(|(content, meta)| (content.as_str(), meta));
+    if let Some((content, _)) = user_ref {
+        let label = user_path
+            .as_deref()
+            .map_or_else(|| "~/.npmrc".to_string(), |p| p.display().to_string());
+        if let Some(method) = parse_npmrc_package_import_method_content(content, &label)? {
+            return Ok(Some(method));
+        }
+    }
+    let global_path =
+        lpm_common::npm_global_config_path_from_user_config(home.as_deref(), user_ref);
+    if let Some((content, _)) = open(&global_path) {
+        let label = global_path.display().to_string();
+        return parse_npmrc_package_import_method_content(&content, &label);
+    }
+    Ok(None)
+}
+
+pub fn reject_looser_package_import_method_write(
+    global: &GlobalConfig,
+    requested: lpm_common::PackageImportMethod,
+) -> Result<(), LpmError> {
+    if !force_security_floor_enabled(global) {
+        return Ok(());
+    }
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    let user_floor = match global.get_package_import_method()? {
+        Some(method) => Some(method),
+        None => read_user_npmrc_package_import_method()?,
+    };
+    let mut floor = user_floor.unwrap_or(lpm_common::PackageImportMethod::Auto);
+    if let Some(managed) = effective.managed_floors.package_import_method {
+        floor = floor.stricter(managed);
+    }
+    if requested.loosens(floor) {
+        return Err(LpmError::SecurityFloor(format!(
+            "cannot lower `{}` from `{}` to `{}` while `force-security-floor = true` is set in ~/.lpm/config.toml.",
+            lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+            floor.as_str(),
+            requested.as_str(),
+        )));
+    }
+    Ok(())
+}
+
 pub fn current_firewall_floor(
     global: &GlobalConfig,
 ) -> Result<lpm_cli_config::npm_firewall_config::NpmFirewallMode, LpmError> {
@@ -1027,5 +1131,70 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn npmrc_import_method_parser_handles_bom_inline_comments_env_interpolation_and_fails_closed() {
+        // UTF-8 BOM + inline `#` comment.
+        let bom_hash = "\u{feff}package-import-method=copy # harden\n";
+        assert_eq!(
+            parse_npmrc_package_import_method_content(bom_hash, "~/.npmrc").unwrap(),
+            Some(lpm_common::PackageImportMethod::Copy)
+        );
+
+        // Inline `;` comment + `clone-or-copy` alias.
+        let semi_comment = "package-import-method=clone-or-copy ; note\n";
+        assert_eq!(
+            parse_npmrc_package_import_method_content(semi_comment, "~/.npmrc").unwrap(),
+            Some(lpm_common::PackageImportMethod::Clone)
+        );
+
+        // `${VAR}` env interpolation matches `NpmrcConfig::read_setting_layers`.
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = dir.path().join("missing-policy.toml");
+        let user_npmrc = dir.path().join("user.npmrc");
+        std::fs::write(
+            &user_npmrc,
+            "\u{feff}package-import-method=${LPM_TEST_FLOOR_IMPORT_METHOD} # env floor\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&user_npmrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                Some(user_npmrc.as_os_str().to_os_string()),
+            ),
+            ("LPM_TEST_FLOOR_IMPORT_METHOD", Some("copy".into())),
+        ]);
+
+        let global =
+            GlobalConfig::from_value(toml::from_str("force-security-floor = true\n").unwrap())
+                .unwrap();
+        let err = reject_looser_package_import_method_write(
+            &global,
+            lpm_common::PackageImportMethod::Auto,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LpmError::SecurityFloor(_)), "{err}");
+
+        // Invalid value in `~/.npmrc` must fail closed rather than falling back to Auto.
+        std::fs::write(&user_npmrc, "package-import-method=bogus-mode\n").unwrap();
+        let invalid_err = reject_looser_package_import_method_write(
+            &global,
+            lpm_common::PackageImportMethod::Auto,
+        )
+        .unwrap_err();
+        assert!(matches!(invalid_err, LpmError::Config(_)), "{invalid_err}");
     }
 }

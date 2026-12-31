@@ -1,7 +1,7 @@
 use super::config::NpmrcConfig;
 use super::types::{
-    AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue,
-    TrustedProjectAuthScopes,
+    AuthScope, RegistryTarget, ReplaceRegistryHost, TaggedBool, TaggedPackageImportMethod,
+    TaggedPath, TaggedReplaceRegistryHost, TaggedRoot, TaggedValue, TrustedProjectAuthScopes,
 };
 use lpm_common::{
     TLS_MATERIAL_FILE_SIZE_CAP_BYTES, interpolate_npmrc_env, parse_npmrc_ini_settings,
@@ -91,6 +91,8 @@ impl NpmrcConfig {
     ) -> Self {
         let mut cfg = NpmrcConfig::default();
         let mut emitted_credential_refusal = false;
+        let mut scope_registry_last_line: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
 
         // Strip leading UTF-8 BOM if present. Some Windows editors save
         // .npmrc with one and npm tolerates it.
@@ -251,6 +253,7 @@ impl NpmrcConfig {
                         lineno: raw_value.line,
                         assigned: raw_value.assigned,
                     },
+                    &mut scope_registry_last_line,
                     &mut cfg,
                 );
             }
@@ -410,6 +413,7 @@ fn project_layer_env_expansion_is_sensitive(key: &str) -> bool {
     if matches!(
         key,
         "registry"
+            | "replace-registry-host"
             | "cafile"
             | "ca"
             | "certfile"
@@ -437,7 +441,9 @@ fn project_layer_env_expansion_is_sensitive(key: &str) -> bool {
 }
 
 fn is_registry_routing_key(key: &str) -> bool {
-    key == "registry" || (key.starts_with('@') && key.ends_with(":registry"))
+    key == "registry"
+        || key == "replace-registry-host"
+        || (key.starts_with('@') && key.ends_with(":registry"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -598,7 +604,7 @@ fn evaluate_project_auth_scope(
 fn is_unscoped_legacy_auth_key(key: &str) -> bool {
     matches!(
         key,
-        "_auth" | "_authToken" | "username" | "_password" | "email" | "certfile" | "keyfile"
+        "_auth" | "_authToken" | "username" | "_password" | "certfile" | "keyfile"
     )
 }
 
@@ -853,7 +859,13 @@ struct ApplyContext<'a> {
     assigned: bool,
 }
 
-fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &mut NpmrcConfig) {
+fn classify_and_apply(
+    key: &str,
+    value: &str,
+    context: ApplyContext<'_>,
+    scope_registry_last_line: &mut std::collections::HashMap<String, usize>,
+    cfg: &mut NpmrcConfig,
+) {
     let ApplyContext {
         diagnostic_key,
         source_label,
@@ -867,19 +879,25 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
     if key.starts_with('@')
         && let Some(scope) = key.strip_suffix(":registry")
     {
+        let scope_lower = scope.to_ascii_lowercase();
+        let applies_in_order = scope_registry_last_line
+            .get(&scope_lower)
+            .is_none_or(|&prev_line| lineno >= prev_line);
         if value.is_empty() {
-            cfg.push_warning(source_label, || {
-                format!(
-                    "{source_label}:{lineno}: empty registry URL for {}; skipped",
-                    quoted_or(shown().as_deref(), "a scope")
-                )
-            });
+            if applies_in_order {
+                scope_registry_last_line.insert(scope_lower.clone(), lineno);
+                cfg.scope_registries.remove(&scope_lower);
+                cfg.cleared_scope_registries.insert(scope_lower);
+            }
             return;
         }
         match RegistryTarget::from_npmrc_url(value) {
             Ok(target) => {
-                cfg.scope_registries
-                    .insert(scope.to_ascii_lowercase(), target);
+                if applies_in_order {
+                    scope_registry_last_line.insert(scope_lower.clone(), lineno);
+                    cfg.cleared_scope_registries.remove(&scope_lower);
+                    cfg.scope_registries.insert(scope_lower, target);
+                }
             }
             Err(error) => {
                 cfg.push_error(source_label, || format!("{source_label}:{lineno}: {error}"))
@@ -891,17 +909,29 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
     // Default registry.
     if key == "registry" {
         if value.is_empty() {
-            cfg.push_warning(source_label, || {
-                format!("{source_label}:{lineno}: empty registry URL; skipped")
-            });
+            if is_project_layer {
+                cfg.push_warning(source_label, || {
+                    format!("{source_label}:{lineno}: empty registry URL; skipped")
+                });
+                return;
+            }
+            cfg.default_registry = None;
+            cfg.default_registry_cleared = true;
             return;
         }
         match RegistryTarget::from_npmrc_url(value) {
-            Ok(target) => cfg.default_registry = Some(target),
+            Ok(target) => {
+                cfg.default_registry_cleared = false;
+                cfg.default_registry = Some(target);
+            }
             Err(error) => {
                 cfg.push_error(source_label, || format!("{source_label}:{lineno}: {error}"))
             }
         }
+        return;
+    }
+
+    if key == "email" {
         return;
     }
 
@@ -1243,6 +1273,57 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
             }
             None => cfg.push_warning(source_label, || {
                 format!("{source_label}:{lineno}: hoist expects true or false; skipped")
+            }),
+        }
+        return;
+    }
+    if key == "dedupe-peer-dependents" {
+        match parse_npmrc_bool_value(value) {
+            Some(parsed) => {
+                cfg.dedupe_peer_dependents = Some(TaggedBool {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_warning(source_label, || {
+                format!(
+                    "{source_label}:{lineno}: dedupe-peer-dependents expects true or false; skipped"
+                )
+            }),
+        }
+        return;
+    }
+    if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+        match lpm_common::PackageImportMethod::parse_npmrc(value) {
+            Some(parsed) => {
+                cfg.package_import_method = Some(TaggedPackageImportMethod {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_error(source_label, || {
+                format!(
+                    "{source_label}:{lineno}: invalid `package-import-method` value '{value}'; must be one of: auto | hardlink | clone | copy | clone-or-copy"
+                )
+            }),
+        }
+        return;
+    }
+    if key == "replace-registry-host" {
+        match ReplaceRegistryHost::parse_npmrc(value) {
+            Some(parsed) => {
+                cfg.replace_registry_host = Some(TaggedReplaceRegistryHost {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_error(source_label, || {
+                format!(
+                    "{source_label}:{lineno}: invalid `replace-registry-host` value; must be `always`, `npmjs`, `never`, or a valid registry hostname"
+                )
             }),
         }
         return;
@@ -2027,8 +2108,11 @@ mod tests {
     #[test]
     fn common_scope_names_with_digits_stay_quoted() {
         for (line, shown) in [
-            ("@n8n:registry=", "'@n8n:registry'"),
-            ("@auth0:registry=", "'@auth0:registry'"),
+            ("@n8n:regsitry=https://npm.example.test/", "'@n8n:regsitry'"),
+            (
+                "@auth0:regsitry=https://npm.example.test/",
+                "'@auth0:regsitry'",
+            ),
             (
                 "@web3:regsitry=https://npm.example.test/",
                 "'@web3:regsitry'",
@@ -2080,10 +2164,7 @@ mod tests {
             "3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6071".to_owned(),
             "a1b2c3d4.e5f6a7b8_c9d0e1f2".to_owned(),
         ] {
-            for line in [
-                format!("@{scope}:registry="),
-                format!("@{scope}:regsitry=https://npm.example.test/"),
-            ] {
+            for line in [format!("@{scope}:regsitry=https://npm.example.test/")] {
                 for strict in [false, true] {
                     let cfg = NpmrcConfig::parse(
                         &format!("strict-npmrc={strict}\n{line}\n"),
@@ -2715,7 +2796,7 @@ mod tests {
             "user/.npmrc",
             &no_env,
         );
-        assert_eq!(cfg.errors.len(), 5, "errors: {:?}", cfg.errors);
+        assert_eq!(cfg.errors.len(), 4, "errors: {:?}", cfg.errors);
         assert!(
             cfg.errors
                 .iter()
@@ -3752,5 +3833,326 @@ mod tests {
                 "unenforced security/runtime key {unenforced_security_key:?} must not be silently swallowed"
             );
         }
+    }
+
+    #[test]
+    fn npmrc_parses_package_import_method_and_clone_or_copy_alias_and_rejects_unknown() {
+        let cfg = NpmrcConfig::parse("package-import-method=clone-or-copy\n", "test", &no_env);
+        assert!(cfg.errors.is_empty(), "unexpected errors: {:?}", cfg.errors);
+        assert_eq!(
+            cfg.package_import_method.as_ref().map(|m| m.value),
+            Some(lpm_common::PackageImportMethod::Clone)
+        );
+
+        let cfg_copy = NpmrcConfig::parse("package-import-method=copy\n", "test", &no_env);
+        assert!(cfg_copy.errors.is_empty());
+        assert_eq!(
+            cfg_copy.package_import_method.as_ref().map(|m| m.value),
+            Some(lpm_common::PackageImportMethod::Copy)
+        );
+
+        let cfg_invalid = NpmrcConfig::parse("package-import-method=bogus\n", "test", &no_env);
+        assert!(
+            !cfg_invalid.errors.is_empty(),
+            "unknown package-import-method must record a parse error"
+        );
+    }
+
+    #[test]
+    fn npmrc_parses_replace_registry_host_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("always", ReplaceRegistryHost::Always),
+            ("npmjs", ReplaceRegistryHost::Npmjs),
+            ("never", ReplaceRegistryHost::Never),
+            ("ALWAYS", ReplaceRegistryHost::Always),
+        ] {
+            let cfg =
+                NpmrcConfig::parse(&format!("replace-registry-host={raw}\n"), "test", &no_env);
+            assert!(cfg.errors.is_empty(), "errors for {raw}: {:?}", cfg.errors);
+            assert_eq!(
+                cfg.replace_registry_host.as_ref().map(|v| v.value.clone()),
+                Some(expected)
+            );
+        }
+
+        // Single-label internal hostnames, underscore hostnames, and explicit ports are valid.
+        for valid_host in [
+            "verdaccio",
+            "verdaccio:4873",
+            "nexus",
+            "my_nexus.corp",
+            "registry.example:443",
+            "[::1]:4873",
+            "127.0.0.1:4873",
+        ] {
+            let cfg = NpmrcConfig::parse(
+                &format!("replace-registry-host={valid_host}\n"),
+                "test",
+                &no_env,
+            );
+            assert!(
+                cfg.errors.is_empty(),
+                "expected valid host `{valid_host}`, got errors: {:?}",
+                cfg.errors
+            );
+            assert!(cfg.replace_registry_host.is_some());
+        }
+
+        // Explicit `:443` port pin must not match non-443 ports.
+        let pin_443 = ReplaceRegistryHost::parse_npmrc("registry.example:443")
+            .expect("explicit :443 host must parse");
+        assert!(
+            pin_443.matches_url(&reqwest::Url::parse("https://registry.example/a.tgz").unwrap())
+        );
+        assert!(
+            pin_443
+                .matches_url(&reqwest::Url::parse("https://registry.example:443/a.tgz").unwrap())
+        );
+        assert!(
+            !pin_443
+                .matches_url(&reqwest::Url::parse("https://registry.example:8443/a.tgz").unwrap())
+        );
+        assert!(
+            !pin_443
+                .matches_url(&reqwest::Url::parse("http://registry.example:8080/a.tgz").unwrap())
+        );
+        assert!(
+            !pin_443.matches_url(&reqwest::Url::parse("http://registry.example/a.tgz").unwrap())
+        );
+
+        for bad in [
+            "123456",
+            "0x7f000001",
+            "https://registry.example/path",
+            "registry.example/path",
+            "user:pass@registry.example",
+            "registry.example:0",
+            "registry.example:99999",
+            "bad host",
+            "",
+        ] {
+            let invalid =
+                NpmrcConfig::parse(&format!("replace-registry-host={bad}\n"), "test", &no_env);
+            assert!(
+                invalid
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("replace-registry-host")),
+                "invalid replace-registry-host `{bad}` must record a parse error: {:?}",
+                invalid.errors
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_unscoped_email_is_ignored_even_in_strict_mode() {
+        for strict in [false, true] {
+            let cfg = NpmrcConfig::parse(
+                &format!("strict-npmrc={strict}\nemail=legacy@example.test\n"),
+                "user/.npmrc",
+                &no_env,
+            );
+            assert!(
+                cfg.errors.is_empty(),
+                "strict={strict}: unexpected errors: {:?}",
+                cfg.errors
+            );
+            assert!(
+                cfg.warnings.is_empty(),
+                "strict={strict}: unexpected warnings: {:?}",
+                cfg.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn empty_registry_and_scope_registry_clear_inherited_and_intra_file_mappings() {
+        // Set -> clear and clear -> set within one file.
+        let single = NpmrcConfig::parse(
+            "registry=https://first.example/\n\
+             registry=\n\
+             @Corp:registry=https://corp.example/\n\
+             @corp:registry=\n\
+             @keep:registry=\n\
+             @KEEP:registry=https://keep.example/\n",
+            "single",
+            &no_env,
+        );
+        assert!(single.errors.is_empty(), "errors: {:?}", single.errors);
+        assert!(
+            single.warnings.is_empty(),
+            "warnings: {:?}",
+            single.warnings
+        );
+        assert!(single.default_registry.is_none());
+        assert!(!single.scope_registries.contains_key("@corp"));
+        assert_eq!(
+            single
+                .scope_registries
+                .get("@keep")
+                .map(|t| t.base_url.as_ref()),
+            Some("https://keep.example")
+        );
+
+        // Cross-layer clearing: global sets -> user clears -> project may re-set or leave cleared.
+        let mut acc = NpmrcConfig::parse_layer(
+            "registry=https://global.example/\n\
+             @corp:registry=https://global-corp.example/\n\
+             @team:registry=https://global-team.example/\n",
+            "global",
+            &no_env,
+        );
+        let user = NpmrcConfig::parse_layer(
+            "registry=\n\
+             @CORP:registry=\n\
+             @team:registry=\n",
+            "user",
+            &no_env,
+        );
+        let project = NpmrcConfig::parse_layer(
+            "@team:registry=https://project-team.example/\n",
+            "project",
+            &no_env,
+        );
+        acc.merge_over(user);
+        acc.merge_over(project);
+        acc.finalize();
+
+        assert!(acc.errors.is_empty(), "errors: {:?}", acc.errors);
+        assert!(acc.warnings.is_empty(), "warnings: {:?}", acc.warnings);
+        assert!(acc.default_registry.is_none());
+        assert!(!acc.scope_registries.contains_key("@corp"));
+        assert_eq!(
+            acc.scope_registries
+                .get("@team")
+                .map(|t| t.base_url.as_ref()),
+            Some("https://project-team.example")
+        );
+    }
+
+    #[test]
+    fn replace_registry_host_blocks_project_env_expansion_redacts_invalid_value_and_accepts_hostname()
+     {
+        // Project-layer env expansion on replace-registry-host must fail closed.
+        let secret_val = "s3cr3t-host-leak";
+        let pairs = [("HOST_VAR", secret_val)];
+        let env = fixed_env(&pairs);
+        let proj_env = NpmrcConfig::parse_layer_with_options(
+            "replace-registry-host=${HOST_VAR}\n",
+            "project/.npmrc",
+            None,
+            true,
+            &env,
+        );
+        assert!(
+            !proj_env.errors.is_empty() && !proj_env.security_warnings.is_empty(),
+            "project-layer env expansion for replace-registry-host must be refused: errors={:?} warnings={:?}",
+            proj_env.errors,
+            proj_env.security_warnings
+        );
+        assert!(
+            proj_env
+                .errors
+                .iter()
+                .chain(&proj_env.security_warnings)
+                .all(|msg| !msg.contains(secret_val)),
+            "refusal must not leak expanded env value"
+        );
+
+        // Invalid value diagnostic must NOT echo raw value.
+        let invalid_secret = "user:super-secret-token@registry.example";
+        let invalid = NpmrcConfig::parse(
+            &format!("replace-registry-host={invalid_secret}\n"),
+            "test",
+            &no_env,
+        );
+        assert!(
+            invalid
+                .errors
+                .iter()
+                .any(|e| e.contains("replace-registry-host")),
+            "expected invalid replace-registry-host error: {:?}",
+            invalid.errors
+        );
+        assert!(
+            invalid
+                .errors
+                .iter()
+                .all(|e| !e.contains("super-secret-token")),
+            "invalid replace-registry-host diagnostic must omit raw value: {:?}",
+            invalid.errors
+        );
+
+        // Exact registry hostname is accepted.
+        let host_cfg = NpmrcConfig::parse(
+            "replace-registry-host=registry.corp.internal\n",
+            "test",
+            &no_env,
+        );
+        assert!(host_cfg.errors.is_empty(), "errors: {:?}", host_cfg.errors);
+        assert!(host_cfg.replace_registry_host.is_some());
+    }
+
+    #[test]
+    fn mixed_case_scope_registry_clears_follow_source_line_order_and_project_empty_registry_warns()
+    {
+        // Mixed-case scope assignments and clears must apply in exact line order.
+        let mixed = NpmrcConfig::parse(
+            "@corp:registry=https://a.example/\n\
+             @Corp:registry=https://b.example/\n\
+             @corp:registry=\n",
+            "mixed",
+            &no_env,
+        );
+        assert!(mixed.errors.is_empty(), "errors: {:?}", mixed.errors);
+        assert!(
+            !mixed.scope_registries.contains_key("@corp"),
+            "later line clear must win over earlier mixed-case set: {:?}",
+            mixed.scope_registries
+        );
+
+        let mixed_reset = NpmrcConfig::parse(
+            "@corp:registry=https://a.example/\n\
+             @Corp:registry=\n\
+             @corp:registry=https://c.example/\n",
+            "mixed-reset",
+            &no_env,
+        );
+        assert_eq!(
+            mixed_reset
+                .scope_registries
+                .get("@corp")
+                .map(|t| t.base_url.as_ref()),
+            Some("https://c.example")
+        );
+
+        // Project-layer empty `registry=` must warn and skip without clearing user mirror!
+        let mut acc = NpmrcConfig::parse_layer(
+            "registry=https://mirror.corp.internal/\n@corp:registry=https://corp.internal/\n",
+            "user/.npmrc",
+            &no_env,
+        );
+        let project = NpmrcConfig::parse_layer_with_options(
+            "registry=\n@corp:registry=\n",
+            "project/.npmrc",
+            None,
+            true,
+            &no_env,
+        );
+        acc.merge_over(project);
+        acc.finalize();
+        assert_eq!(
+            acc.default_registry.as_ref().map(|t| t.base_url.as_ref()),
+            Some("https://mirror.corp.internal"),
+            "empty project registry= must NOT clear inherited user mirror"
+        );
+        assert!(
+            !acc.warnings.is_empty(),
+            "empty project registry= should warn"
+        );
+        assert!(
+            !acc.scope_registries.contains_key("@corp"),
+            "empty project @scope:registry= still clears inherited scope registry"
+        );
     }
 }

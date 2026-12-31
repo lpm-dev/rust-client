@@ -34,8 +34,9 @@ pub fn resolve_timezone(tz: Option<&str>) -> Result<TimeZone, CronError> {
 /// Return the next instant strictly after `after` matching `expr` in `tz`.
 ///
 /// DST rules (matching `jiff`'s `Disambiguation::Compatible`):
-/// - Spring-forward gaps: a scheduled local time inside the skipped hour fires
-///   once at the first valid instant after the gap.
+/// - Spring-forward gaps: a scheduled local time inside the skipped interval is
+///   shifted forward by the gap duration (for example, 02:30 becomes 03:30 in a
+///   1-hour jump) and fires once.
 /// - Fall-back overlaps: a scheduled local time occurring twice fires once, at
 ///   the first (earlier-offset) occurrence.
 pub fn next_fire_after(expr: &CronExpr, after: Timestamp, tz: &TimeZone) -> Option<ZonedDateTime> {
@@ -105,9 +106,10 @@ pub fn next_fire_after(expr: &CronExpr, after: Timestamp, tz: &TimeZone) -> Opti
                         }
                         _ => {}
                     }
-                    // Within a single hour without crossing a fold boundary,
-                    // strictly larger minutes yield strictly larger instants.
-                    break;
+                    // Keep scanning remaining minutes in this hour: during a
+                    // sub-hour spring-forward gap (e.g. a 30-minute jump), an
+                    // earlier civil minute shifted past the gap can map to a
+                    // later instant than a valid minute later in the same hour.
                 }
             }
         }
@@ -260,7 +262,8 @@ pub fn latest_fire_in(
                         }
                         _ => {}
                     }
-                    break;
+                    // Keep scanning remaining minutes in this hour for the same
+                    // sub-hour DST gap reason as `next_fire_after`.
                 }
             }
         }
@@ -383,5 +386,32 @@ mod tests {
         let end: Timestamp = "2026-06-17T00:00:00Z".parse().unwrap();
         let latest = latest_fire_in(&expr, start, end, 48 * 3600, &tz).unwrap();
         assert_eq!(latest.timestamp(), end);
+    }
+
+    #[test]
+    fn half_hour_clock_change_keeps_the_later_minute() {
+        // Australia/Lord_Howe springs forward by 30 minutes on 2027-10-03 at 02:00 -> 02:30.
+        // Civil 02:15 shifts +30m to 02:45+11:00, while civil 02:30 is valid at 02:30+11:00
+        // (15 minutes earlier than 02:45+11:00). Both must fire in chronological order.
+        let expr = CronExpr::parse("15,30 2 3 10 *").unwrap();
+        let tz = TimeZone::get("Australia/Lord_Howe").unwrap();
+        let after: Timestamp = "2027-10-02T15:00:00Z".parse().unwrap(); // 2027-10-03 01:30+10:30
+        let fires = next_n_fires(&expr, after, &tz, 2);
+        assert_eq!(fires.len(), 2);
+        assert_eq!(
+            fires[0].to_string(),
+            "2027-10-03T02:30:00+11:00[Australia/Lord_Howe]"
+        );
+        assert_eq!(
+            fires[1].to_string(),
+            "2027-10-03T02:45:00+11:00[Australia/Lord_Howe]"
+        );
+
+        let window_end = "2027-10-02T15:35:00Z".parse::<Timestamp>().unwrap(); // 02:35+11:00
+        let latest = latest_fire_in(&expr, after, window_end, 3600, &tz).unwrap();
+        assert_eq!(
+            latest.to_string(),
+            "2027-10-03T02:30:00+11:00[Australia/Lord_Howe]"
+        );
     }
 }

@@ -9,11 +9,11 @@ use crate::commands::manifest_metadata::{
 use crate::install_ui;
 use clap::ValueEnum;
 use lpm_common::LpmError;
-use lpm_lockfile::{LockedPackage, Lockfile};
-use lpm_security::behavioral::manifest::license_expression_is_copyleft;
+use lpm_lockfile::{ImporterScope, ImporterSet, LockedPackage, Lockfile};
+use lpm_security::license::licenses_are_copyleft as shared_licenses_are_copyleft;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::BufWriter;
 use std::path::Path;
 
@@ -79,14 +79,15 @@ pub async fn run(
     query: Option<&crate::commands::query::QuerySelector>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let selected = Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-        LpmError::NotFound(format!(
-            "no usable lpm.lock found. Run `lpm install` before listing licenses: {e}"
-        ))
-    })?;
-    let mut selected_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
-    if selected.importer != "." {
-        selected_dir.push(&selected.importer);
+    let mut importer_set = ImporterSet::read(project_dir, ImporterScope::SelectedOrAllAtRoot)
+        .map_err(|e| {
+            LpmError::NotFound(format!(
+                "no usable lpm.lock found. Run `lpm install` before listing licenses: {e}"
+            ))
+        })?;
+    let selected_dir = importer_set.selected_dir();
+    if importer_set.selected_importer() == "." {
+        apply_workspace_focus_and_verify_installed(&mut importer_set)?;
     }
     let query_match_set = match query {
         Some(selector) => {
@@ -97,7 +98,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
-                    include_workspace_members: false,
+                    include_workspace_members: importer_set.covers_workspace(),
                 },
             )
             .await?;
@@ -107,14 +108,31 @@ pub async fn run(
         None => None,
     };
     let root_json = read_json_file(&selected_dir.join("package.json"))?;
-    let inventory = build_inventory(
-        &selected_dir,
-        root_json,
-        &selected.lockfile,
-        fail_on,
-        deny,
-        query_match_set.as_ref(),
-    )?;
+    let inventory = if importer_set.covers_workspace() {
+        build_workspace_inventory(
+            &importer_set,
+            root_json,
+            fail_on,
+            deny,
+            query_match_set.as_ref(),
+        )?
+    } else {
+        let lockfile = importer_set
+            .project(importer_set.selected_importer())
+            .map_err(|e| {
+                LpmError::NotFound(format!(
+                    "no usable lpm.lock found. Run `lpm install` before listing licenses: {e}"
+                ))
+            })?;
+        build_inventory(
+            &selected_dir,
+            root_json,
+            &lockfile,
+            fail_on,
+            deny,
+            query_match_set.as_ref(),
+        )?
+    };
     let summary = policy_summary(&inventory);
 
     if json_output {
@@ -128,6 +146,254 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+pub(crate) fn apply_workspace_focus_and_verify_installed(
+    importer_set: &mut ImporterSet,
+) -> Result<(), LpmError> {
+    let root_dir = importer_set.root_dir().to_path_buf();
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&root_dir) else {
+        return Ok(());
+    };
+    if !lpm_workspace::is_same_directory(&workspace.root, &root_dir) {
+        return Ok(());
+    }
+    let active_focus_indices: Option<HashSet<usize>> =
+        if crate::workspace_focus::has_potential_focus_near(&workspace.root) {
+            let graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+            let focus = crate::workspace_focus::resolve_workspace_focus(&workspace, &graph)?;
+            focus.active.then_some(focus.member_indices)
+        } else {
+            None
+        };
+
+    let full_importers = &importer_set.full_lockfile().as_lockfile().importers;
+    let mut in_scope_members = HashSet::new();
+    let mut uninstalled_members = Vec::new();
+    for (idx, member) in workspace.members.iter().enumerate() {
+        if let Some(ref focused) = active_focus_indices
+            && !focused.contains(&idx)
+        {
+            continue;
+        }
+        let Some(rel) = workspace_member_importer_key(&workspace.root, &member.path) else {
+            continue;
+        };
+        in_scope_members.insert(rel.clone());
+        if !full_importers.contains_key(&rel) {
+            uninstalled_members.push(rel);
+        }
+    }
+    if !uninstalled_members.is_empty() {
+        uninstalled_members.sort();
+        return Err(LpmError::NotFound(format!(
+            "workspace member(s) not installed in lpm.lock: {}. Run `lpm install` at the workspace root first.",
+            uninstalled_members.join(", ")
+        )));
+    }
+    if active_focus_indices.is_some() && importer_set.covers_workspace() {
+        importer_set.retain_importers(|imp| imp == "." || in_scope_members.contains(imp));
+    }
+    Ok(())
+}
+
+pub(crate) fn workspace_member_importer_key(
+    workspace_root: &Path,
+    member_path: &Path,
+) -> Option<String> {
+    let rel = member_path.strip_prefix(workspace_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_str()?);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn build_workspace_inventory(
+    importer_set: &ImporterSet,
+    root_json: Value,
+    fail_on: &[LicenseFailOn],
+    deny: &[String],
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+) -> Result<LicenseInventory, LpmError> {
+    let root_dir = importer_set.root_dir();
+    let root_metadata = extract_manifest_metadata(&root_json);
+    let root = RootLicense {
+        name: root_project_name(&root_json, root_dir),
+        version: root_json
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|version| !version.is_empty())
+            .unwrap_or("0.0.0")
+            .to_string(),
+        licenses: root_metadata.licenses.clone(),
+        license_expression: license_expression(&root_metadata),
+        missing: license_is_missing(&root_metadata.licenses),
+        copyleft: licenses_are_copyleft(&root_metadata.licenses),
+    };
+
+    let denied_policy = normalize_policy_values(deny);
+    let fail_on_policy = fail_on.iter().copied().collect::<BTreeSet<_>>();
+    if query_filter.is_some_and(|set| set.matched.is_empty()) {
+        return Ok(LicenseInventory {
+            root,
+            packages: Vec::new(),
+            denied_policy,
+            fail_on_policy,
+        });
+    }
+
+    let denied_lookup: BTreeSet<String> = denied_policy
+        .iter()
+        .map(|value| normalize_license(value))
+        .collect();
+    type LicensePackageKey = (String, String, Option<String>);
+    type CombinedLicenseEntry = (LockedPackage, ManifestMetadata, LicenseScope);
+    let mut combined: BTreeMap<LicensePackageKey, CombinedLicenseEntry> = BTreeMap::new();
+
+    let member_projections: Vec<(
+        String,
+        std::sync::Arc<lpm_lockfile::Lockfile>,
+        Option<lpm_lockfile::MergedMemberProjection>,
+    )> = if query_filter.is_some() {
+        let merged = importer_set.merge().map_err(|e| {
+            LpmError::Lockfile(format!(
+                "failed to merge workspace lockfile {}: {e}",
+                importer_set.lockfile_path().display()
+            ))
+        })?;
+        merged
+            .members
+            .into_iter()
+            .map(|member| {
+                let imp = member.importer.clone();
+                let lf = std::sync::Arc::clone(&member.lockfile);
+                (imp, lf, Some(member))
+            })
+            .collect()
+    } else {
+        let mut projections = Vec::with_capacity(importer_set.importers().len());
+        for importer_key in importer_set.importers() {
+            let lockfile = importer_set.project(importer_key).map_err(|e| {
+                LpmError::Lockfile(format!(
+                    "failed to project importer `{importer_key}` from {}: {e}",
+                    importer_set.lockfile_path().display()
+                ))
+            })?;
+            projections.push((importer_key.clone(), std::sync::Arc::new(lockfile), None));
+        }
+        projections
+    };
+
+    for (importer_key, member_lockfile, merged_member) in &member_projections {
+        let importer_key = importer_key.as_str();
+        let member_dir = importer_set.importer_dir(importer_key);
+        let member_lockfile = member_lockfile.as_ref();
+        if member_lockfile.packages.is_empty() {
+            continue;
+        }
+        let member_json = if importer_key == "." {
+            root_json.clone()
+        } else {
+            read_json_file(&member_dir.join("package.json"))?
+        };
+        let indexes = PackageIndexes::new(&member_lockfile.packages);
+        let roots = selected_roots(&member_json, member_lockfile, &indexes);
+        let adjacency = package_adjacency(&member_lockfile.packages, &indexes);
+        let local_metadata = match query_filter {
+            Some(match_set) => {
+                let include = |package: &LockedPackage| {
+                    let instance_id = merged_member.as_ref().map_or(package.instance_id, |m| {
+                        m.remapped_optional_instance_id(package.instance_id)
+                    });
+                    match_set.matches_locked_package_for_importer(
+                        package,
+                        instance_id,
+                        importer_key,
+                    )
+                };
+                crate::commands::manifest_metadata::read_installed_manifest_metadata_with_graph_filtered(
+                    &member_dir,
+                    member_lockfile,
+                    &indexes,
+                    &roots,
+                    &adjacency,
+                    Some(&include),
+                )
+            }
+            None => read_installed_manifest_metadata_with_graph(
+                &member_dir,
+                member_lockfile,
+                &indexes,
+                &roots,
+                &adjacency,
+            ),
+        }
+        .map_err(|err| {
+            if importer_key == "." {
+                err
+            } else {
+                LpmError::NotFound(format!(
+                    "workspace member `{importer_key}` is not installed: {err}"
+                ))
+            }
+        })?;
+        let scopes = package_scopes_from_graph(member_lockfile, &roots, &adjacency);
+
+        for (index, package) in member_lockfile.packages.iter().enumerate() {
+            if local_metadata.is_platform_skipped(package) {
+                continue;
+            }
+            if query_filter.is_some_and(|set| {
+                let instance_id = merged_member.as_ref().map_or(package.instance_id, |m| {
+                    m.remapped_optional_instance_id(package.instance_id)
+                });
+                !set.matches_locked_package_for_importer(package, instance_id, importer_key)
+            }) {
+                continue;
+            }
+            let scope = scopes.get(index).copied().flatten().unwrap_or({
+                if package.optional {
+                    LicenseScope::Optional
+                } else {
+                    LicenseScope::Excluded
+                }
+            });
+            let normalized_source = package
+                .source
+                .as_deref()
+                .map(|src| lpm_lockfile::normalize_source_for_importer(importer_key, src));
+            let key = (
+                package.name.clone(),
+                package.version.clone(),
+                normalized_source,
+            );
+            let meta = local_metadata.get(package).cloned().unwrap_or_default();
+            combined
+                .entry(key)
+                .and_modify(|(_, existing_meta, existing_scope)| {
+                    if scope > *existing_scope {
+                        *existing_scope = scope;
+                    }
+                    existing_meta.merge_missing_from(&meta);
+                })
+                .or_insert_with(|| (package.clone(), meta, scope));
+        }
+    }
+
+    let packages = combined
+        .into_values()
+        .map(|(package, meta, scope)| {
+            package_license(&package, Some(&meta), scope.as_str(), &denied_lookup)
+        })
+        .collect();
+
+    Ok(LicenseInventory {
+        root,
+        packages,
+        denied_policy,
+        fail_on_policy,
+    })
 }
 
 fn build_inventory(
@@ -493,9 +759,7 @@ fn license_expression(metadata: &ManifestMetadata) -> String {
 }
 
 fn licenses_are_copyleft(licenses: &[String]) -> bool {
-    licenses
-        .iter()
-        .any(|license| license_expression_is_copyleft(license))
+    shared_licenses_are_copyleft(licenses)
 }
 
 fn license_is_missing(licenses: &[String]) -> bool {

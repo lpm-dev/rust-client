@@ -1,0 +1,28 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: snapshot_payload
+---
+{
+  "warnings": [
+    "package.json has 1 top-level `overrides` or `resolutions` value that LPM ignores: `overrides.debug` (nested object)",
+    "override `ms@^2` could not select target `99.0.0` for ms: no published version matches the target"
+  ],
+  "warning_details": [
+    {
+      "code": "unsupported_override_values",
+      "message": "package.json has 1 top-level `overrides` or `resolutions` value that LPM ignores: `overrides.debug` (nested object)",
+      "remediation": "use string targets and parent selectors such as `parent>dependency`. LPM does not apply npm's nested-object override values.",
+      "entries": [
+        "`overrides.debug` (nested object)"
+      ]
+    },
+    {
+      "code": "override_not_applied",
+      "override_key": "ms@^2",
+      "package": "ms",
+      "target": "99.0.0",
+      "reason": "no published version matches the target",
+      "message": "override `ms@^2` could not select target `99.0.0` for ms: no published version matches the target"
+    }
+  ]
+}

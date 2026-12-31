@@ -842,32 +842,34 @@ pub(crate) fn install_ca_bytes(cert_pem: &[u8], display_path: &Path) -> Result<(
 /// in the user trust store. Identity check, not CN substring match — a planted cert
 /// with the same CN but a different fingerprint reads as "not installed."
 pub fn is_ca_installed(ca_cert_path: &Path) -> Result<bool, LpmError> {
-    let expected = cert::fingerprint_sha256(ca_cert_path)?;
-    let expected_hex = cert::fingerprint_hex(&expected);
-
     if let Some(trust_store_path) = test_trust_store_path() {
+        let expected = cert::fingerprint_sha256(ca_cert_path)?;
+        let expected_hex = cert::fingerprint_hex(&expected);
         return is_ca_installed_test(&expected_hex, &trust_store_path);
     }
 
     #[cfg(target_os = "macos")]
     {
-        Ok(is_ca_installed_macos(&expected_hex)? && is_ca_trusted_macos(ca_cert_path)?)
+        let _ = cert::fingerprint_sha256(ca_cert_path)?;
+        is_ca_trusted_macos(ca_cert_path)
     }
 
     #[cfg(target_os = "linux")]
     {
+        let _ = cert::fingerprint_sha256(ca_cert_path)?;
         is_ca_installed_linux(ca_cert_path)
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = cert::fingerprint_sha256(ca_cert_path)?;
         let sha1 = cert::fingerprint_sha1(ca_cert_path)?;
         is_ca_installed_windows(&cert::fingerprint_hex(&sha1))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = ca_cert_path;
+        let _ = cert::fingerprint_sha256(ca_cert_path)?;
         Ok(false)
     }
 }
@@ -876,13 +878,13 @@ pub(crate) fn is_ca_installed_bytes(
     cert_pem: &[u8],
     _display_path: &Path,
 ) -> Result<bool, LpmError> {
-    let expected_hex = cert::fingerprint_hex(&cert::fingerprint_sha256_bytes(cert_pem)?);
+    let expected = cert::fingerprint_sha256_bytes(cert_pem)?;
     if let Some(trust_store_path) = test_trust_store_path() {
+        let expected_hex = cert::fingerprint_hex(&expected);
         return is_ca_installed_test(&expected_hex, &trust_store_path);
     }
     #[cfg(target_os = "macos")]
-    return Ok(is_ca_installed_macos(&expected_hex)?
-        && with_verified_certificate_file(cert_pem, _display_path, is_ca_trusted_macos)?);
+    return with_verified_certificate_file(cert_pem, _display_path, is_ca_trusted_macos);
     #[cfg(target_os = "linux")]
     return is_ca_installed_linux_bytes(cert_pem);
     #[cfg(target_os = "windows")]
@@ -1005,6 +1007,13 @@ pub(crate) fn uninstall_ca_bytes(cert_pem: &[u8], display_path: &Path) -> Result
         }
     };
     if is_ca_installed_bytes(cert_pem, display_path)? {
+        #[cfg(target_os = "macos")]
+        if test_trust_store_path().is_none() && !is_ca_installed_macos(&expected_hex)? {
+            return Err(LpmError::Cert(format!(
+                "the certificate from {} is still trusted by an administrator or system trust store (such as the System keychain or a management profile); remove it with administrator privileges",
+                display_path.display()
+            )));
+        }
         return Err(LpmError::Cert(format!(
             "trust store still contains the certificate from {} after removal",
             display_path.display()
@@ -2756,6 +2765,31 @@ mod macos_trust_tests {
         std::fs::write(&path, output.stdout).unwrap();
 
         assert!(is_ca_trusted_macos(&path).unwrap());
+    }
+
+    #[test]
+    fn administrator_trusted_ca_is_reported_as_trusted() {
+        let _serial = crate::test_env_lock();
+        let output = Command::new(SECURITY_EXECUTABLE)
+            .args(["find-certificate", "-c", "ISRG Root X1", "-p"])
+            .arg("/System/Library/Keychains/SystemRootCertificates.keychain")
+            .output()
+            .unwrap();
+        if !output.status.success() || output.stdout.is_empty() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system-root.pem");
+        std::fs::write(&path, &output.stdout).unwrap();
+
+        assert!(
+            is_ca_installed(&path).unwrap(),
+            "a CA trusted by macOS outside the user login keychain must be reported as trusted"
+        );
+        assert!(
+            is_ca_installed_bytes(&output.stdout, &path).unwrap(),
+            "in-memory macOS trust check must accept administrator/system-trusted CAs"
+        );
     }
 
     #[test]

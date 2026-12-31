@@ -79,6 +79,26 @@ fn current_plugin_platform() -> Result<lpm_runtime::platform::Platform, LpmError
         .map_err(|unsupported| LpmError::Plugin(unsupported.to_string()))
 }
 
+/// Platform cache and release-asset key for standalone managed plugins.
+///
+/// Linux musl hosts (Alpine) resolve to `linux-x64-musl` / `linux-arm64-musl`
+/// so musl binaries are selected and never collide with glibc binaries in a
+/// shared `LPM_HOME`.
+pub fn plugin_platform_key(platform: &lpm_runtime::platform::Platform) -> String {
+    plugin_platform_key_with_libc(platform, lpm_common::platform::detect_libc())
+}
+
+pub(crate) fn plugin_platform_key_with_libc(
+    platform: &lpm_runtime::platform::Platform,
+    libc: Option<&str>,
+) -> String {
+    if platform.os == "linux" && libc == Some("musl") {
+        format!("{}-{}-musl", platform.os, platform.arch)
+    } else {
+        platform.to_string()
+    }
+}
+
 /// Ensure a plugin is installed for the current platform and return
 /// the path to its binary.
 ///
@@ -121,7 +141,7 @@ pub fn try_cached_plugin_sync(
     };
 
     let platform = current_plugin_platform()?;
-    let platform_str = platform.to_string();
+    let platform_str = plugin_platform_key(&platform);
 
     let platform_dir = store::plugin_platform_dir(def.name, &version, &platform_str)?;
     let bin_path = platform_dir.join(def.binary_name);
@@ -161,7 +181,7 @@ pub fn ensure_plugin<'fut>(
         };
 
         let platform = current_plugin_platform()?;
-        let platform_str = platform.to_string();
+        let platform_str = plugin_platform_key(&platform);
 
         let force = std::env::var("LPM_FORCE_TOOL_INSTALL").is_ok_and(|v| v == "true" || v == "1");
 
@@ -221,7 +241,7 @@ async fn install_locked(
     quiet: bool,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
 ) -> Result<PathBuf, LpmError> {
-    let platform_str = platform.to_string();
+    let platform_str = plugin_platform_key(platform);
     let bin_path = store::plugin_binary_path(def.name, version, &platform_str, def.binary_name)?;
     let sidecar_path = store::plugin_sidecar_path(def.name, version, &platform_str)?;
 
@@ -352,6 +372,15 @@ fn emit_verified_checksum_event(
     }
 }
 
+/// Result of updating a managed plugin binary, including any non-fatal
+/// upstream check failure so callers can render color-aware warnings and
+/// structured JSON fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginUpdateOutcome {
+    pub version: String,
+    pub check_error: Option<String>,
+}
+
 /// Update a plugin to the latest version GitHub currently lists.
 ///
 /// Strict ordering: peek upstream, then download-and-verify, then —
@@ -370,24 +399,37 @@ fn emit_verified_checksum_event(
 pub fn update_plugin<'fut>(
     plugin_name: &'fut str,
 ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
-    Box::pin(async move { update_plugin_with_optional_observer(plugin_name, None, None).await })
+    Box::pin(async move {
+        update_plugin_outcome_with_optional_observer(plugin_name, None, None)
+            .await
+            .map(|outcome| outcome.version)
+    })
+}
+
+pub fn update_plugin_outcome<'fut>(
+    plugin_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
+    Box::pin(
+        async move { update_plugin_outcome_with_optional_observer(plugin_name, None, None).await },
+    )
 }
 
 pub fn update_plugin_with_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
     observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
+        update_plugin_outcome_with_optional_observer(plugin_name, None, Some(observer)).await
     })
 }
 
 pub fn update_plugin_with_prefetched_latest<'fut>(
     plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), None).await
+        update_plugin_outcome_with_optional_observer(plugin_name, Some(prefetched_latest), None)
+            .await
     })
 }
 
@@ -395,18 +437,22 @@ pub fn update_plugin_with_prefetched_latest_and_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
     observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer))
-            .await
+        update_plugin_outcome_with_optional_observer(
+            plugin_name,
+            Some(prefetched_latest),
+            Some(observer),
+        )
+        .await
     })
 }
 
-async fn update_plugin_with_optional_observer(
+async fn update_plugin_outcome_with_optional_observer(
     plugin_name: &str,
     prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
-) -> Result<String, LpmError> {
+) -> Result<PluginUpdateOutcome, LpmError> {
     let def = registry::get_plugin(plugin_name)
         .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
 
@@ -422,22 +468,17 @@ async fn run_update_under_lock(
     def: &registry::PluginDef,
     prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
-) -> Result<String, LpmError> {
+) -> Result<PluginUpdateOutcome, LpmError> {
     let latest_res = match prefetched_latest {
         Some(res) => res,
         None => versions::peek_latest_from_github(def).await,
     };
-    let target = match latest_res {
-        Ok(v) => v,
+    let (target, check_error) = match latest_res {
+        Ok(v) => (v, None),
         Err(e) => {
-            eprintln!(
-                "  \x1b[33m⚠\x1b[0m Failed to check for {} updates: {e}",
-                def.name,
-            );
-            // Fall back to the already-resolved version. Re-running
-            // ensure-style verification on the existing binary is a
-            // no-op when it's already healthy on disk.
-            versions::get_latest_version(def).await
+            // Fall back to the already-resolved version without printing raw
+            // ANSI directly from the library; callers render structured output.
+            (versions::get_latest_version(def).await, Some(e))
         }
     };
 
@@ -464,7 +505,10 @@ async fn run_update_under_lock(
     // and a follow-up `lpm plugin update` will retry the approval.
     versions::approve_version(def.name, &target)?;
 
-    Ok(target)
+    Ok(PluginUpdateOutcome {
+        version: target,
+        check_error,
+    })
 }
 
 /// Find the newest installed version of a plugin whose binary is
@@ -485,7 +529,7 @@ pub fn find_installed_for_current_platform(
     binary_name: &str,
 ) -> Option<(String, PathBuf)> {
     let plugins_root = store::plugins_dir().ok()?;
-    let platform = lpm_runtime::platform::Platform::detect().ok()?.to_string();
+    let platform = plugin_platform_key(&lpm_runtime::platform::Platform::detect().ok()?);
     lpm_common::with_shared_lock(store::plugin_update_lock_path(plugin_name).ok()?, || {
         Ok(find_installed_for_current_platform_at(
             &plugins_root,
@@ -880,5 +924,50 @@ mod tests {
             find_installed_for_current_platform_at(root, "oxlint", "oxlint", "darwin-arm64", true)
                 .unwrap();
         assert_eq!(version, "1.58.0");
+    }
+
+    #[test]
+    fn plugin_platform_key_selects_musl_suffix_on_linux_musl_hosts() {
+        let linux_x64 = lpm_runtime::platform::Platform {
+            os: "linux",
+            arch: "x64",
+        };
+        let linux_arm64 = lpm_runtime::platform::Platform {
+            os: "linux",
+            arch: "arm64",
+        };
+        let darwin_arm64 = lpm_runtime::platform::Platform {
+            os: "darwin",
+            arch: "arm64",
+        };
+        assert_eq!(
+            plugin_platform_key_with_libc(&linux_x64, Some("musl")),
+            "linux-x64-musl"
+        );
+        assert_eq!(
+            plugin_platform_key_with_libc(&linux_arm64, Some("musl")),
+            "linux-arm64-musl"
+        );
+        assert_eq!(
+            plugin_platform_key_with_libc(&linux_x64, Some("glibc")),
+            "linux-x64"
+        );
+        assert_eq!(
+            plugin_platform_key_with_libc(&darwin_arm64, Some("musl")),
+            "darwin-arm64"
+        );
+        for name in ["oxlint", "oxfmt"] {
+            let def = registry::get_plugin(name).unwrap();
+            for key in ["linux-x64-musl", "linux-arm64-musl"] {
+                let asset = registry::resolve_platform_asset(def, key)
+                    .unwrap_or_else(|| panic!("{name} missing asset for {key}"));
+                assert!(asset.contains("musl"), "{name} {key} -> {asset}");
+                assert_eq!(
+                    registry::resolve_checksum(def, key).map(str::len),
+                    Some(64),
+                    "{name} missing checksum for {key}"
+                );
+            }
+        }
     }
 }

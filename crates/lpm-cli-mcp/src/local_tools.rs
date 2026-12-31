@@ -145,11 +145,30 @@ pub(super) fn definitions() -> &'static [Tool] {
             {
                 "name": "lpm_audit",
                 "title": "Audit a project's dependencies",
-                "description": "Check a project's installed dependencies with `lpm audit`: known vulnerabilities, behavior such as eval or shell use, AI security findings, quality, and lifecycle scripts. Findings don't make the call fail. Returns the command's JSON report.",
+                "description": "Check a project's installed dependencies with `lpm audit`: known vulnerabilities, behavior such as eval or shell use, AI security findings, quality, and lifecycle scripts. Findings don't make the call fail. Defaults to a compact summary (`detail: \"summary\"`); pass `detail: \"full\"` for the complete CLI JSON report.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "projectPath": { "type": "string", "description": PROJECT_PATH }
+                        "projectPath": { "type": "string", "description": PROJECT_PATH },
+                        "detail": {
+                            "type": "string",
+                            "enum": ["summary", "full"],
+                            "description": "Report detail level: \"summary\" (default) keeps all vulnerabilities, counts, coverage, and non-capability issues while collapsing capabilities by rule; \"full\" returns the full CLI JSON report."
+                        },
+                        "failOn": {
+                            "type": "string",
+                            "enum": ["vuln", "behavior", "all"],
+                            "description": "Optional `--fail-on` policy passed to `lpm audit` (e.g., \"vuln\" skips source scanning and only checks vulnerabilities)."
+                        },
+                        "level": {
+                            "type": "string",
+                            "enum": ["info", "low", "moderate", "medium", "high", "critical"],
+                            "description": "Optional minimum severity (`--level`) for reported findings."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional `lpm query` selector (`--query`) restricting which installed packages are audited."
+                        }
                     },
                     "required": ["projectPath"],
                     "additionalProperties": false
@@ -190,10 +209,65 @@ struct AddArguments {
     config: Option<BTreeMap<String, String>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuditDetail {
+    #[default]
+    Summary,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuditFailOn {
+    Vuln,
+    Behavior,
+    All,
+}
+
+impl AuditFailOn {
+    fn as_flag_value(self) -> &'static str {
+        match self {
+            Self::Vuln => "vuln",
+            Self::Behavior => "behavior",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuditLevelArg {
+    Info,
+    Low,
+    Moderate,
+    Medium,
+    High,
+    Critical,
+}
+
+impl AuditLevelArg {
+    fn as_flag_value(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Moderate => "moderate",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AuditArguments {
     project_path: String,
+    #[serde(default)]
+    detail: AuditDetail,
+    fail_on: Option<AuditFailOn>,
+    level: Option<AuditLevelArg>,
+    query: Option<String>,
 }
 
 /// A local tool call, checked and ready to run once its project, as given,
@@ -202,6 +276,7 @@ struct AuditArguments {
 struct Invocation {
     project: PathBuf,
     args: Vec<String>,
+    audit_detail: Option<AuditDetail>,
 }
 
 pub(super) struct LocalTools {
@@ -277,6 +352,7 @@ impl LocalTools {
             return tool_error(format!("`{}` is unavailable", tool.name()));
         };
         let project_for_mask = invocation.project.clone();
+        let audit_detail = invocation.audit_detail;
         let token = self.token.as_ref().map(ExposeSecret::expose_secret);
         match run(
             &self.executable,
@@ -304,7 +380,13 @@ impl LocalTools {
                         reason: error.to_string(),
                     }
                 });
-                result_of_with_masking_state(tool, &command, &output, &masking_state)
+                result_of_with_masking_state_and_detail(
+                    tool,
+                    &command,
+                    &output,
+                    &masking_state,
+                    audit_detail,
+                )
             }
             Ok(Ran::TimedOut) => tool_error(format!(
                 "`{command}` didn't finish within {} minutes and was stopped.",
@@ -334,6 +416,7 @@ fn invocation(tool: LocalTool, arguments: JsonObject) -> Result<Invocation, Stri
                     package_spec(&arguments.name, arguments.version.as_deref(), None)?,
                     "--json".to_owned(),
                 ],
+                audit_detail: None,
             })
         }
         LocalTool::Add => {
@@ -366,13 +449,34 @@ fn invocation(tool: LocalTool, arguments: JsonObject) -> Result<Invocation, Stri
             Ok(Invocation {
                 project: PathBuf::from(arguments.project_path),
                 args,
+                audit_detail: None,
             })
         }
         LocalTool::Audit => {
             let arguments: AuditArguments = serde_json::from_value(arguments).map_err(invalid)?;
+            let mut args = vec!["audit".to_owned(), "--json".to_owned()];
+            if let Some(fail_on) = arguments.fail_on {
+                args.push(format!("--fail-on={}", fail_on.as_flag_value()));
+            }
+            if let Some(level) = arguments.level {
+                args.push(format!("--level={}", level.as_flag_value()));
+            }
+            if let Some(query) = &arguments.query {
+                let query = query.trim();
+                if query.is_empty()
+                    || query.chars().count() > MAX_ARGUMENT_CHARS
+                    || query.chars().any(|c| c.is_control())
+                {
+                    return Err(
+                        "query must be a non-empty selector without control characters.".to_owned(),
+                    );
+                }
+                args.push(format!("--query={query}"));
+            }
             Ok(Invocation {
                 project: PathBuf::from(arguments.project_path),
-                args: vec!["audit".to_owned(), "--json".to_owned()],
+                args,
+                audit_detail: Some(arguments.detail),
             })
         }
     }
@@ -708,18 +812,29 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+#[cfg(all(test, unix))]
 fn result_of_with_masking_state(
     tool: LocalTool,
     command: &str,
     output: &std::process::Output,
     masking_state: &lpm_runner::script::ProjectMaskingState,
 ) -> CallToolResult {
+    result_of_with_masking_state_and_detail(tool, command, output, masking_state, None)
+}
+
+fn result_of_with_masking_state_and_detail(
+    tool: LocalTool,
+    command: &str,
+    output: &std::process::Output,
+    masking_state: &lpm_runner::script::ProjectMaskingState,
+    audit_detail: Option<AuditDetail>,
+) -> CallToolResult {
     match masking_state {
         lpm_runner::script::ProjectMaskingState::Unprotected => {
-            result_of(tool, command, output, None)
+            result_of_with_detail(tool, command, output, None, audit_detail)
         }
         lpm_runner::script::ProjectMaskingState::Protected(patterns) => {
-            result_of(tool, command, output, patterns.as_ref())
+            result_of_with_detail(tool, command, output, patterns.as_ref(), audit_detail)
         }
         lpm_runner::script::ProjectMaskingState::FailClosed { kind, reason } => {
             tracing::warn!(
@@ -750,11 +865,22 @@ fn result_of_with_masking_state(
 /// The tool result for a command that ran to the end: its JSON output, which
 /// is an error when the command reports failure. `lpm audit` exits 1 when it
 /// finds problems, which is its report, not a failure.
+#[cfg(all(test, unix))]
 fn result_of(
     tool: LocalTool,
     command: &str,
     output: &std::process::Output,
     extra_patterns: Option<&Arc<lpm_common::secret_mask::PatternSet>>,
+) -> CallToolResult {
+    result_of_with_detail(tool, command, output, extra_patterns, None)
+}
+
+fn result_of_with_detail(
+    tool: LocalTool,
+    command: &str,
+    output: &std::process::Output,
+    extra_patterns: Option<&Arc<lpm_common::secret_mask::PatternSet>>,
+    audit_detail: Option<AuditDetail>,
 ) -> CallToolResult {
     let parsed = (output.stdout.len() < OUTPUT_LIMIT)
         .then(|| {
@@ -783,11 +909,21 @@ fn result_of(
     let needs_json_mask = extra_patterns
         .is_some_and(|p| lpm_common::secret_mask::matches_any(p, trimmed.as_bytes()))
         || lpm_common::secret_mask::matches_any_active(trimmed.as_bytes());
+    let summarize =
+        tool == LocalTool::Audit && !failed && matches!(audit_detail, Some(AuditDetail::Summary));
+
+    // Secret masking always runs before summary projection so no secret value
+    // can survive into collapsed capability labels or issue entries.
     let text = if needs_json_mask {
         match serde_json::from_str::<serde_json::Value>(trimmed) {
             Ok(mut value) => {
                 lpm_common::secret_mask::mask_json_value_with(extra_patterns, &mut value);
-                serde_json::to_string(&value).unwrap_or_else(|_| {
+                let final_value = if summarize {
+                    summarize_audit_report(&value)
+                } else {
+                    value
+                };
+                serde_json::to_string(&final_value).unwrap_or_else(|_| {
                     lpm_common::secret_mask::mask_str_with_active(extra_patterns, trimmed)
                         .into_owned()
                 })
@@ -795,6 +931,12 @@ fn result_of(
             Err(_) => {
                 lpm_common::secret_mask::mask_str_with_active(extra_patterns, trimmed).into_owned()
             }
+        }
+    } else if summarize {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(value) => serde_json::to_string(&summarize_audit_report(&value))
+                .unwrap_or_else(|_| trimmed.to_owned()),
+            Err(_) => trimmed.to_owned(),
         }
     } else {
         trimmed.to_owned()
@@ -804,6 +946,162 @@ fn result_of(
     } else {
         CallToolResult::success(vec![ContentBlock::text(text)])
     }
+}
+
+const MAX_CAPABILITY_SAMPLE_PACKAGES: usize = 5;
+
+/// Collapse a masked `lpm audit --json` report into a compact summary while
+/// preserving all vulnerabilities, counts, coverage, policy fields, and
+/// non-capability issues (without code-excerpt evidence).
+fn summarize_audit_report(full: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = full.as_object() else {
+        return full.clone();
+    };
+    if !obj.contains_key("packages") && !obj.contains_key("vulnerabilities") {
+        return full.clone();
+    }
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "detail".to_owned(),
+        serde_json::Value::String("summary".to_owned()),
+    );
+
+    for key in [
+        "success",
+        "behavioral_coverage",
+        "manager",
+        "degraded",
+        "osv_degraded",
+        "osv_degraded_reason",
+        "scanned",
+        "checked_lpm",
+        "packages_with_issues",
+        "total_issues",
+        "total_capabilities",
+        "osv_vulnerabilities",
+        "ignored_osv_vulnerabilities",
+        "counts",
+        "vulnerabilities",
+        "ignored_vulnerabilities",
+        "expired_ignores",
+        "unused_ignores",
+        "incomplete_ignores",
+        "ignores_disabled",
+        "unused_ignores_checked",
+        "ignore_policy_failures",
+        "policy_failures",
+    ] {
+        if let Some(value) = obj.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+
+    let mut truncated = false;
+    let mut issue_packages: Vec<serde_json::Value> = Vec::new();
+    let mut cap_groups: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+
+    if let Some(packages) = obj.get("packages").and_then(serde_json::Value::as_array) {
+        for pkg in packages {
+            let Some(pkg_obj) = pkg.as_object() else {
+                continue;
+            };
+            let name = pkg_obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let version = pkg_obj
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let pkg_label = if version.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}@{version}")
+            };
+
+            if let Some(caps) = pkg_obj
+                .get("capabilities")
+                .and_then(serde_json::Value::as_array)
+            {
+                for cap in caps {
+                    truncated = true;
+                    let rule_id = cap
+                        .get("rule_id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| cap.get("name").and_then(serde_json::Value::as_str))
+                        .unwrap_or("unknown");
+                    let entry = cap_groups
+                        .entry(rule_id.to_owned())
+                        .or_insert_with(|| (0, Vec::new()));
+                    entry.0 += 1;
+                    if entry.1.len() < MAX_CAPABILITY_SAMPLE_PACKAGES
+                        && !entry.1.contains(&pkg_label)
+                    {
+                        entry.1.push(pkg_label.clone());
+                    }
+                }
+            }
+
+            if let Some(issues) = pkg_obj.get("issues").and_then(serde_json::Value::as_array)
+                && !issues.is_empty()
+            {
+                let mut stripped_issues = Vec::with_capacity(issues.len());
+                for issue in issues {
+                    if let Some(issue_obj) = issue.as_object() {
+                        let mut clean_issue = serde_json::Map::new();
+                        for (k, v) in issue_obj {
+                            if k == "evidence" {
+                                if v.as_array().is_some_and(|arr| !arr.is_empty()) {
+                                    truncated = true;
+                                }
+                                continue;
+                            }
+                            clean_issue.insert(k.clone(), v.clone());
+                        }
+                        stripped_issues.push(serde_json::Value::Object(clean_issue));
+                    }
+                }
+                let mut clean_pkg = serde_json::Map::new();
+                for field in ["name", "version", "instance_id", "path", "quality_score"] {
+                    if let Some(v) = pkg_obj.get(field) {
+                        clean_pkg.insert(field.to_owned(), v.clone());
+                    }
+                }
+                clean_pkg.insert(
+                    "issues".to_owned(),
+                    serde_json::Value::Array(stripped_issues),
+                );
+                issue_packages.push(serde_json::Value::Object(clean_pkg));
+            }
+        }
+    }
+
+    let mut capabilities: Vec<(String, usize, Vec<String>)> = cap_groups
+        .into_iter()
+        .map(|(rule_id, (count, pkgs))| (rule_id, count, pkgs))
+        .collect();
+    capabilities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let capabilities_json: Vec<serde_json::Value> = capabilities
+        .into_iter()
+        .map(|(rule_id, count, packages)| {
+            serde_json::json!({
+                "rule_id": rule_id,
+                "count": count,
+                "packages": packages,
+            })
+        })
+        .collect();
+
+    out.insert(
+        "packages".to_owned(),
+        serde_json::Value::Array(issue_packages),
+    );
+    out.insert(
+        "capabilities".to_owned(),
+        serde_json::Value::Array(capabilities_json),
+    );
+    out.insert("truncated".to_owned(), serde_json::Value::Bool(truncated));
+    serde_json::Value::Object(out)
 }
 
 #[cfg(test)]
@@ -1031,6 +1329,16 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code as u32),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_audit_with_findings_is_its_report_not_a_failure() {
@@ -1115,6 +1423,7 @@ mod tests {
             Invocation {
                 project: project.path().to_path_buf(),
                 args: Vec::new(),
+                audit_detail: None,
             },
             None,
             Duration::from_millis(300),
@@ -1213,6 +1522,7 @@ mod tests {
             Invocation {
                 project: project.path().to_path_buf(),
                 args: Vec::new(),
+                audit_detail: None,
             },
             None,
             Duration::from_secs(60),
@@ -1267,6 +1577,7 @@ mod tests {
             Invocation {
                 project: project.path().to_path_buf(),
                 args: vec![r#"{"success":true}"#.to_owned()],
+                audit_detail: None,
             },
             None,
             Duration::from_secs(60),
@@ -1300,6 +1611,7 @@ mod tests {
             Invocation {
                 project: project.path().to_path_buf(),
                 args: vec!["30".to_owned()],
+                audit_detail: None,
             },
             None,
             Duration::from_secs(60),
@@ -1487,5 +1799,146 @@ mod tests {
             bc_text.contains("lpm.json could not be parsed"),
             "{bc_text}"
         );
+    }
+
+    #[test]
+    fn audit_arguments_map_optional_filters_and_default_to_summary() {
+        let project = tempfile::tempdir().unwrap();
+        let default_inv = invocation(
+            LocalTool::Audit,
+            arguments(json!({ "projectPath": project.path().to_str().unwrap() })),
+        )
+        .unwrap();
+        assert_eq!(default_inv.args, ["audit", "--json"]);
+        assert_eq!(default_inv.audit_detail, Some(AuditDetail::Summary));
+
+        let filtered_inv = invocation(
+            LocalTool::Audit,
+            arguments(json!({
+                "projectPath": project.path().to_str().unwrap(),
+                "detail": "full",
+                "failOn": "vuln",
+                "level": "high",
+                "query": ":prod"
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            filtered_inv.args,
+            [
+                "audit",
+                "--json",
+                "--fail-on=vuln",
+                "--level=high",
+                "--query=:prod"
+            ]
+        );
+        assert_eq!(filtered_inv.audit_detail, Some(AuditDetail::Full));
+    }
+
+    #[test]
+    fn audit_summary_collapses_large_capability_payload_after_secret_masking() {
+        let secret = "sk-live-secret-token-99887766";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("MCP_AUDIT_SECRET", secret),
+        ]);
+        let excerpt = "x".repeat(400);
+        let mut packages = Vec::new();
+        for i in 0..400 {
+            packages.push(json!({
+                "name": format!("dep-{i}"),
+                "version": "1.0.0",
+                "instance_id": format!("id-{i}"),
+                "path": format!("node_modules/dep-{i}"),
+                "quality_score": null,
+                "capabilities": [{
+                    "rule_id": if i % 2 == 0 { "eval" } else { "network" },
+                    "name": "capability",
+                    "policy_severity": "high",
+                    "source": "local",
+                    "evidence": [{ "path": "index.js", "line": 1, "excerpt": excerpt }]
+                }],
+                "issues": if i == 0 {
+                    vec![json!({
+                        "severity": "critical",
+                        "category": "behavior",
+                        "message": format!("token {secret}"),
+                        "source": "local",
+                        "rule_id": "credential-exfil",
+                        "evidence": [{ "path": "leak.js", "line": 1, "excerpt": secret }]
+                    })]
+                } else {
+                    vec![]
+                }
+            }));
+        }
+        let full_report = json!({
+            "success": true,
+            "behavioral_coverage": { "complete": true, "scanned_packages": 400 },
+            "manager": "lpm",
+            "degraded": false,
+            "osv_degraded": false,
+            "osv_degraded_reason": null,
+            "scanned": 400,
+            "checked_lpm": 0,
+            "packages_with_issues": 1,
+            "total_issues": 1,
+            "total_capabilities": 400,
+            "osv_vulnerabilities": 1,
+            "ignored_osv_vulnerabilities": 0,
+            "counts": { "critical": 1, "high": 1, "moderate": 0, "low": 0, "info": 0 },
+            "packages": packages,
+            "vulnerabilities": [{
+                "package": "dep-0",
+                "version": "1.0.0",
+                "id": "GHSA-0001",
+                "summary": "critical vuln",
+                "severity": "HIGH"
+            }],
+            "ignored_vulnerabilities": [],
+            "expired_ignores": [],
+            "unused_ignores": []
+        });
+        let raw_json = serde_json::to_string(&full_report).unwrap();
+        assert!(
+            raw_json.len() > 200_000,
+            "fixture should represent a large full report ({} bytes)",
+            raw_json.len()
+        );
+
+        let summarized = result_of_with_detail(
+            LocalTool::Audit,
+            "lpm audit",
+            &output(1, &raw_json, ""),
+            Some(&patterns),
+            Some(AuditDetail::Summary),
+        );
+        assert_eq!(summarized.is_error, Some(false));
+        let text = summarized.content[0]
+            .as_text()
+            .expect("expected text content")
+            .text
+            .as_str();
+        assert!(
+            text.len() < 4_096,
+            "summary must remain compact on a 400-package fixture (got {} bytes)",
+            text.len()
+        );
+        assert!(
+            !text.contains(secret),
+            "secret must be masked before summary"
+        );
+        assert!(text.contains("[hidden:MCP_AUDIT_SECRET]"), "{text}");
+
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["detail"], "summary");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["vulnerabilities"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["packages"].as_array().unwrap().len(), 1);
+        assert!(parsed["packages"][0]["issues"][0].get("evidence").is_none());
+        let caps = parsed["capabilities"].as_array().unwrap();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0]["count"], 200);
+        assert_eq!(caps[0]["packages"].as_array().unwrap().len(), 5);
     }
 }

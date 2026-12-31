@@ -10906,14 +10906,15 @@ async fn a_registry_peer_the_project_declares_reaches_no_member_once_nothing_ins
         r#"{
   "name": "@fixture/app",
   "version": "1.0.0",
-  "peerDependencies": { "req-peer": "1.0.0" }
+  "peerDependencies": { "req-peer": "1.0.0" },
+  "peerDependenciesMeta": { "req-peer": { "optional": true } }
 }"#,
     );
     break_the_helper(&project, "@fixture/helper");
 
     assert_install_succeeded(
         &install_with(&project, &mock, "packages/app", "v2", &[]),
-        "the app's own peer is never installed for itself",
+        "the app's optional peer is not installed on its own",
     );
 }
 
@@ -12848,4 +12849,1713 @@ async fn frozen_lockfile_rejects_silent_clean_git_merge_with_ghost_workspace_imp
     );
     let frozen_json: serde_json::Value = serde_json::from_slice(&frozen.stdout).unwrap();
     assert_eq!(frozen_json["error_code"], "lockfile", "{frozen_json}");
+}
+
+#[tokio::test]
+async fn member_only_and_filtered_installs_borrow_locked_sibling_optional_peers_and_skip_member_overrides()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-core",
+            "version": "19.1.0",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = 'rx@19.1.0';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-dom",
+            "version": "19.1.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "19.1.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'dom+' + require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-router",
+            "version": "7.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0", "rx-dom": "^19.0.0" },
+            "peerDependenciesMeta": { "rx-dom": { "optional": true } }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'router+' + require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "locked-donor-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "m1",
+                r#"{ "name": "@ws/m1", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{ "name": "@ws/m2", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm2';\n",
+            ),
+            (
+                "m3",
+                r#"{ "name": "@ws/m3", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm3';\n",
+            ),
+        ],
+    );
+
+    // 1. Seed full recursive lockfile: all 3 members dedupe rx-router with rx-dom
+    //    into a single virtual store entry.
+    install_in(&project, &mock, "", &["--recursive"]);
+    let full_lock =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    for member in ["packages/m1", "packages/m2", "packages/m3"] {
+        let proj = full_lock.project_importer(member).unwrap();
+        let router = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "rx-router")
+            .unwrap();
+        assert!(
+            router.peer_targets.contains_key("rx-dom"),
+            "full install must dedupe rx-router with optional peer rx-dom for {member}"
+        );
+    }
+    let count_router_vstore_entries = || -> usize {
+        std::fs::read_dir(project.path().join("node_modules/.lpm"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("rx-router@7.0.0+"))
+            .count()
+    };
+    assert_eq!(
+        count_router_vstore_entries(),
+        1,
+        "full install must unify rx-router into 1 virtual store entry"
+    );
+
+    // Strip tarball URL on rx-dom in lpm.lock (re-absorbing importers so
+    // content-addressed workspace package keys remain valid) to verify borrowed
+    // rows with `tarball == None` still pass verification and resolve cleanly.
+    let mut rebuilt = lpm_lockfile::Lockfile::new();
+    for importer in full_lock.importers.keys() {
+        let mut proj = full_lock.project_importer(importer).unwrap();
+        for pkg in &mut proj.packages {
+            if pkg.name == "rx-dom" {
+                pkg.tarball = None;
+                pkg.registry_published_at
+                    .get_or_insert_with(|| "2020-01-01T00:00:00.000Z".to_string());
+            }
+        }
+        rebuilt.absorb_importer(importer, proj).unwrap();
+    }
+    rebuilt.write_all(&project.path().join("lpm.lock")).unwrap();
+
+    // 2. Member-only install inside `packages/m2` with `--force` must borrow rx-dom from locked m1.
+    install_in(&project, &mock, "packages/m2", &["--force"]);
+    let after_member =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    let m2_proj = after_member.project_importer("packages/m2").unwrap();
+    let m2_router = m2_proj
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        m2_router.peer_targets.contains_key("rx-dom"),
+        "member-only install inside packages/m2 must borrow optional peer rx-dom from locked m1"
+    );
+    let m2_dom = m2_proj
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-dom")
+        .unwrap();
+    assert!(
+        m2_dom.registry_published_at.is_some(),
+        "borrowed rx-dom must preserve registry-published-at"
+    );
+
+    // 3. Single `--filter @ws/m2 --force` AND multi-target `--filter @ws/m2 --filter @ws/m3 --force`
+    //    must keep 1 shared rx-router instance across all 3 members.
+    install_in(
+        &project,
+        &mock,
+        "",
+        &["--recursive", "--filter", "@ws/m2", "--force"],
+    );
+    install_in(
+        &project,
+        &mock,
+        "",
+        &[
+            "--recursive",
+            "--filter",
+            "@ws/m2",
+            "--filter",
+            "@ws/m3",
+            "--force",
+        ],
+    );
+    let after_multi =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    for member in ["packages/m1", "packages/m2", "packages/m3"] {
+        let proj = after_multi.project_importer(member).unwrap();
+        let router = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "rx-router")
+            .unwrap();
+        assert!(
+            router.peer_targets.contains_key("rx-dom"),
+            "multi-target --filter must borrow locked sibling m1 so {member} keeps rx-router bound to rx-dom"
+        );
+    }
+    assert_eq!(
+        count_router_vstore_entries(),
+        1,
+        "multi-target --filter must keep rx-router unified into 1 virtual store entry"
+    );
+
+    // 4. Negative security check: a locked sibling with member-local overrides must NOT donate.
+    let override_ws = TempProject::empty(
+        r#"{
+  "name": "override-donor-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &override_ws,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" },
+  "overrides": { "rx-core": "19.1.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{ "name": "@ws/m2", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm2';\n",
+            ),
+        ],
+    );
+    install_in(&override_ws, &mock, "packages/m1", &[]);
+    install_in(&override_ws, &mock, "packages/m2", &[]);
+    let ov_lock =
+        lpm_lockfile::Lockfile::read_from_file(&override_ws.path().join("lpm.lock")).unwrap();
+    let ov_m2 = ov_lock.project_importer("packages/m2").unwrap();
+    let ov_m2_router = ov_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !ov_m2_router.peer_targets.contains_key("rx-dom"),
+        "member-only install must not borrow from a locked sibling that has member-local overrides"
+    );
+}
+
+#[tokio::test]
+async fn legacy_workspace_lockfile_with_package_row_peers_refreshes_and_peerless_ci_catches_dedupe_drift()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-core",
+            "version": "18.3.1",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = '18.3.1';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-hooks",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^18.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+    mount_registry_packages(&mock, &[("leaf-plain", "1.0.0")]).await;
+
+    // Part A: Legacy workspace lockfile where peer state exists ONLY on package
+    // rows (no importer peerDependencies) and all `scoped-peers = true` markers
+    // are absent must refresh on `lpm install --recursive`, write `scoped-peers = true`,
+    // and hit workspace-sync-noop (`up_to_date: true`) on repeat install.
+    let ws = TempProject::empty(
+        r#"{
+  "name": "legacy-ws-rows",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws,
+        &[
+            (
+                "app",
+                r#"{ "name": "@ws/app", "version": "1.0.0", "dependencies": { "rx-core": "18.3.1", "rx-hooks": "1.0.0" } }"#,
+                "module.exports = require('rx-hooks');\n",
+            ),
+            (
+                "plain",
+                r#"{ "name": "@ws/plain", "version": "1.0.0", "dependencies": { "leaf-plain": "1.0.0" } }"#,
+                "module.exports = require('leaf-plain');\n",
+            ),
+        ],
+    );
+    install_in(&ws, &mock, "", &["--recursive"]);
+    let orig_lock = ws.read_file("lpm.lock");
+    assert!(
+        orig_lock.contains("scoped-peers = true"),
+        "fresh workspace lockfile must contain scoped-peers = true:\n{orig_lock}"
+    );
+
+    let legacy_lock = orig_lock.replace("scoped-peers = true\n", "");
+    assert!(!legacy_lock.contains("scoped-peers"));
+    ws.write_file("lpm.lock", &legacy_lock);
+    let _ = std::fs::remove_file(ws.path().join(".lpm/workspace-sync-noop.json"));
+
+    install_in(&ws, &mock, "", &["--recursive"]);
+    let refreshed_lock = ws.read_file("lpm.lock");
+    assert!(
+        refreshed_lock.contains("scoped-peers = true"),
+        "mutable recursive install must refresh legacy workspace lockfile with package-row peers:\n{refreshed_lock}"
+    );
+    assert!(
+        ws.path().join(".lpm/workspace-sync-noop.json").is_file(),
+        "workspace sync-noop state must be written once scoped-peers is refreshed"
+    );
+    let repeat = install_output(&ws, &mock, "", &["--recursive", "--json"]);
+    assert_install_succeeded(&repeat, "repeat recursive install after refresh");
+    let repeat_json: serde_json::Value = serde_json::from_slice(&repeat.stdout).unwrap();
+    assert_eq!(
+        repeat_json["up_to_date"], true,
+        "repeat recursive install must hit workspace sync-noop: {repeat_json}"
+    );
+
+    // Part B: Modern peerless project adding explicit `lpm.dedupePeerDependents = false`
+    // without refreshing `lpm.lock` must fail `lpm ci` until refreshed.
+    let peerless = TempProject::empty(
+        r#"{
+  "name": "peerless-app",
+  "version": "1.0.0",
+  "dependencies": { "leaf-plain": "1.0.0" }
+}"#,
+    );
+    install_in(&peerless, &mock, "", &[]);
+    peerless.write_file(
+        "package.json",
+        r#"{
+  "name": "peerless-app",
+  "version": "1.0.0",
+  "dependencies": { "leaf-plain": "1.0.0" },
+  "lpm": { "dedupePeerDependents": false }
+}"#,
+    );
+    let ci_drift = lpm_with_registry(&peerless, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run ci after adding dedupePeerDependents=false");
+    assert!(
+        !ci_drift.status.success(),
+        "lpm ci must reject adding explicit dedupePeerDependents=false on a modern peerless project without lockfile refresh"
+    );
+    install_in(&peerless, &mock, "", &[]);
+    let ci_after = lpm_with_registry(&peerless, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run ci after refreshing lockfile");
+    assert_install_succeeded(&ci_after, "lpm ci must succeed after refreshing lockfile");
+}
+
+#[tokio::test]
+async fn locked_sibling_donor_borrowing_respects_recipient_overrides_and_release_age_policies() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "rx-core", "version": "19.1.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '19.1.0';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-dom",
+            "version": "19.1.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0" }
+        }),
+        &[("index.js", b"module.exports = 'dom-19';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-router",
+            "version": "7.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0", "rx-dom": ">=18" },
+            "peerDependenciesMeta": { "rx-dom": { "optional": true } }
+        }),
+        &[("index.js", b"module.exports = 'router-7';\n".as_slice())],
+    )
+    .await;
+
+    // Part A: Recipient member with overrides (`rx-dom: 18.0.0`) must NOT borrow
+    // `rx-dom@19.1.0` from locked sibling `m1` on `--filter` or direct member install.
+    let ws_ov = TempProject::empty(
+        r#"{
+  "name": "recipient-override-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws_ov,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{
+  "name": "@ws/m2",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" },
+  "overrides": { "rx-dom": "18.0.0" }
+}"#,
+                "module.exports = 'm2';\n",
+            ),
+            (
+                "m3",
+                r#"{
+  "name": "@ws/m3",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm3';\n",
+            ),
+        ],
+    );
+    install_in(&ws_ov, &mock, "packages/m1", &[]);
+    // Positive control: plain m3 borrows rx-dom@19.1.0 from locked sibling m1.
+    install_in(&ws_ov, &mock, "packages/m3", &[]);
+    install_in(
+        &ws_ov,
+        &mock,
+        "",
+        &["--recursive", "--filter", "@ws/m2", "--force"],
+    );
+    let ov_lock = lpm_lockfile::Lockfile::read_from_file(&ws_ov.path().join("lpm.lock")).unwrap();
+    let ov_m3 = ov_lock.project_importer("packages/m3").unwrap();
+    let ov_m3_router = ov_m3
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        ov_m3_router.peer_targets.contains_key("rx-dom"),
+        "positive control: plain member m3 must borrow rx-dom from locked sibling m1"
+    );
+    let ov_m2 = ov_lock.project_importer("packages/m2").unwrap();
+    let ov_m2_router = ov_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !ov_m2_router.peer_targets.contains_key("rx-dom"),
+        "recipient with overrides must not borrow rx-dom@19.1.0 from locked sibling m1"
+    );
+
+    // Part B: Recipient member installed with `--before` (active time cutoff)
+    // must skip locked-sibling donor borrowing instead of pulling rx-dom from m1.
+    let ws_before = TempProject::empty(
+        r#"{
+  "name": "recipient-before-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws_before,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{
+  "name": "@ws/m2",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm2';\n",
+            ),
+        ],
+    );
+    install_in(&ws_before, &mock, "packages/m1", &[]);
+    install_in(
+        &ws_before,
+        &mock,
+        "packages/m2",
+        &["--before", "2026-01-01T00:00:00Z", "--force"],
+    );
+    let before_lock =
+        lpm_lockfile::Lockfile::read_from_file(&ws_before.path().join("lpm.lock")).unwrap();
+    let before_m2 = before_lock.project_importer("packages/m2").unwrap();
+    let before_m2_router = before_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !before_m2_router.peer_targets.contains_key("rx-dom"),
+        "recipient with --before time cutoff must not borrow post-cutoff rx-dom@19.1.0 from locked sibling m1"
+    );
+}
+
+#[tokio::test]
+async fn consolidated_workspace_replay_json_matches_per_target_security_and_deduplicated_linked_count()
+ {
+    let mock = MockRegistry::start().await;
+    let shared_tgz = make_tarball("shared-replay-lib", "1.0.0");
+    let extra_tgz = make_tarball("extra-replay-lib", "1.0.0");
+    mock.with_package("shared-replay-lib", "1.0.0", &shared_tgz)
+        .await;
+    mock.with_package("extra-replay-lib", "1.0.0", &extra_tgz)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-json-parity-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "shared-replay-lib": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "shared-replay-lib": "1.0.0", "extra-replay-lib": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile and global CAS store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let clear_workspace_node_modules = |root: &std::path::Path| {
+        for rel in [
+            "node_modules",
+            "packages/a/node_modules",
+            "packages/b/node_modules",
+            ".lpm/install-hash",
+            "packages/a/.lpm/install-hash",
+            "packages/b/.lpm/install-hash",
+            "packages/a/.lpm/build-state.json",
+            "packages/b/.lpm/build-state.json",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = root.join(rel);
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    };
+
+    // Run 1: consolidated warm replay (under default config, proving the
+    // consolidated path actually ran via tracing target `lpm_workspace_replay`).
+    clear_workspace_node_modules(project.path());
+    let consolidated_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        consolidated_out.status.success(),
+        "consolidated warm replay failed:\n{}",
+        String::from_utf8_lossy(&consolidated_out.stderr)
+    );
+    let consolidated_stderr = String::from_utf8_lossy(&consolidated_out.stderr);
+    assert!(
+        consolidated_stderr.contains("consolidated_workspace_warm_replay_used"),
+        "default-config workspace warm replay must actually execute the consolidated replay path; stderr:\n{consolidated_stderr}"
+    );
+    let consolidated_json: serde_json::Value =
+        serde_json::from_slice(&consolidated_out.stdout).unwrap();
+
+    // Run 2: standard per-target warm replay (LPM_SERIAL_LINK=1 bypasses consolidated path).
+    clear_workspace_node_modules(project.path());
+    let per_target_out = lpm_with_registry(&project, &mock.url())
+        .env("LPM_SERIAL_LINK", "1")
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        per_target_out.status.success(),
+        "per-target warm replay failed:\n{}",
+        String::from_utf8_lossy(&per_target_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&per_target_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "LPM_SERIAL_LINK=1 run must take the per-target path"
+    );
+    let per_target_json: serde_json::Value =
+        serde_json::from_slice(&per_target_out.stdout).unwrap();
+
+    assert_eq!(
+        consolidated_json["linked"].as_u64(),
+        per_target_json["linked"].as_u64(),
+        "top-level linked count must be deduplicated identically to per-target replay:\nconsolidated={consolidated_json}\nper_target={per_target_json}"
+    );
+    assert_eq!(
+        consolidated_json["linked"].as_u64(),
+        Some(2),
+        "2 unique packages (shared-replay-lib + extra-replay-lib) must report linked=2, not 3"
+    );
+
+    let c_targets = consolidated_json["targets"].as_array().unwrap();
+    let p_targets = per_target_json["targets"].as_array().unwrap();
+    assert_eq!(c_targets.len(), p_targets.len());
+    for (ct, pt) in c_targets.iter().zip(p_targets.iter()) {
+        assert_eq!(ct["name"], pt["name"]);
+        assert_eq!(
+            ct["used_lockfile"], pt["used_lockfile"],
+            "targets[].used_lockfile must match per-target output for {} (omitted on zero-dep targets)",
+            ct["name"]
+        );
+        assert_eq!(
+            ct["security"], pt["security"],
+            "targets[].security must match per-target output for {}",
+            ct["name"]
+        );
+    }
+
+    // Empty member build-state.json must still be written so `lpm approve-scripts --list` exits 0.
+    for dir in [
+        project.path().to_path_buf(),
+        project.path().join("packages/a"),
+        project.path().join("packages/b"),
+    ] {
+        let list = lpm(&project)
+            .current_dir(&dir)
+            .args(["approve-scripts", "--list"])
+            .output()
+            .unwrap();
+        assert!(
+            list.status.success(),
+            "approve-scripts --list must exit 0 in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&list.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidated_workspace_replay_bails_for_scripted_deps_and_global_script_policy() {
+    let mock = MockRegistry::start().await;
+    let marker_file = "postinstall-ran.txt";
+    let scripted_pkg_json = serde_json::json!({
+        "name": "scripted-ws-dep",
+        "version": "1.0.0",
+        "scripts": {
+            "postinstall": format!("node -e \"require('fs').writeFileSync('{marker_file}','ok')\"")
+        }
+    });
+    let scripted_tgz = make_tarball_from_pkg_json(scripted_pkg_json, &[]);
+    let plain_tgz = make_tarball("plain-ws-dep", "1.0.0");
+    mock.with_package("scripted-ws-dep", "1.0.0", &scripted_tgz)
+        .await;
+    mock.with_package("plain-ws-dep", "1.0.0", &plain_tgz).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-scripts-parity-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "scripted-ws-dep": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "plain-ws-dep": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let clear_workspace_node_modules = |root: &std::path::Path| {
+        for rel in [
+            "node_modules",
+            "packages/a/node_modules",
+            "packages/b/node_modules",
+            ".lpm/install-hash",
+            "packages/a/.lpm/install-hash",
+            "packages/b/.lpm/install-hash",
+            "packages/a/.lpm/build-state.json",
+            "packages/b/.lpm/build-state.json",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = root.join(rel);
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    };
+
+    // 1. Warm replay under default deny must bail to full path, print blocked-script
+    //    notice, and allow `lpm approve-scripts --list` to exit 0 in packages/a.
+    clear_workspace_node_modules(project.path());
+    let deny_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        deny_out.status.success(),
+        "warm replay under deny failed:\n{}",
+        String::from_utf8_lossy(&deny_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&deny_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "workspace with scripted dependency must bail out of consolidated replay"
+    );
+    let deny_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&deny_out.stdout),
+        String::from_utf8_lossy(&deny_out.stderr)
+    );
+    assert!(
+        deny_combined.contains("blocked") || deny_combined.contains("approve-scripts"),
+        "scripted dep under deny must emit blocked-script notice; got:\n{deny_combined}"
+    );
+    let list_out = lpm(&project)
+        .current_dir(project.path().join("packages/a"))
+        .args(["approve-scripts", "--list"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "approve-scripts --list must exit 0:\n{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&list_out.stdout).contains("scripted-ws-dep"),
+        "approve-scripts --list must list blocked scripted-ws-dep"
+    );
+
+    // 2. Warm replay with authorized global `script-policy = "allow"` must bail
+    //    out of consolidated replay and execute the package postinstall script.
+    let lpm_dir = project.home().join(".lpm");
+    let security_dir = lpm_dir.join("security");
+    std::fs::create_dir_all(&security_dir).unwrap();
+    let secret = [42u8; 32];
+    std::fs::write(security_dir.join("signing-secret.hex"), hex::encode(secret)).unwrap();
+    let posture_payload = serde_json::json!({
+        "schema_version": 1,
+        "updated_at": lpm_common::Timestamp::now().to_rfc3339(),
+        "script_policy": "allow",
+        "minimum_release_age_secs": 86400,
+        "minimum_release_age_exclude": [],
+        "release_age_policy": "direct",
+        "sandbox_mode": "none",
+        "sandbox_allow_degraded": false,
+        "sigstore_verify": "deny",
+        "typosquat_guard": "default",
+    });
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&secret).unwrap();
+    mac.update(&serde_json::to_vec(&posture_payload).unwrap());
+    let envelope = serde_json::json!({
+        "payload": posture_payload,
+        "signature": hex::encode(mac.finalize().into_bytes()),
+    });
+    std::fs::write(
+        security_dir.join("approved-posture.json"),
+        serde_json::to_string_pretty(&envelope).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "script-policy = \"allow\"\n").unwrap();
+    clear_workspace_node_modules(project.path());
+    let allow_out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-sandbox",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        allow_out.status.success(),
+        "warm replay under global script-policy=allow failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&allow_out.stdout),
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&allow_out.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "global script-policy=allow must bail out of consolidated replay"
+    );
+    let ran_marker = project
+        .path()
+        .join("packages/a/node_modules/scripted-ws-dep")
+        .join(marker_file);
+    assert!(
+        ran_marker.is_file(),
+        "global script-policy = \"allow\" must execute scripted-ws-dep postinstall on warm replay"
+    );
+}
+
+#[tokio::test]
+async fn consolidated_workspace_replay_bails_and_enforces_no_downgrade_trust_policy() {
+    let mock = MockRegistry::start().await;
+    let dep_tgz = make_tarball("trust-checked-pkg", "1.0.0");
+    let plain_tgz = make_tarball("plain-sibling-pkg", "1.0.0");
+
+    // Publish 1.0.0 WITHOUT attestations while 0.9.0 had trusted publisher
+    // (provenance/attestations) so `trust-policy = "no-downgrade"` refuses 1.0.0.
+    let old_tgz = make_tarball("trust-checked-pkg", "0.9.0");
+    let dep_integrity = compute_integrity(&dep_tgz);
+    let old_integrity = compute_integrity(&old_tgz);
+    let uri = mock.url();
+    let full_packument = serde_json::json!({
+        "name": "trust-checked-pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "time": {
+            "0.9.0": "2024-01-01T00:00:00.000Z",
+            "1.0.0": "2025-01-01T00:00:00.000Z"
+        },
+        "versions": {
+            "0.9.0": {
+                "name": "trust-checked-pkg",
+                "version": "0.9.0",
+                "_npmUser": { "name": "GitHub Actions", "trustedPublisher": { "id": "github", "oidcConfigId": "oidc:1" } },
+                "dist": {
+                    "tarball": format!("{uri}/trust-checked-pkg/-/trust-checked-pkg-0.9.0.tgz"),
+                    "integrity": old_integrity,
+                    "attestations": {
+                        "url": format!("{uri}/-/npm/v1/attestations/trust-checked-pkg@0.9.0"),
+                        "provenance": { "predicateType": "https://slsa.dev/provenance/v1" }
+                    }
+                }
+            },
+            "1.0.0": {
+                "name": "trust-checked-pkg",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{uri}/trust-checked-pkg/-/trust-checked-pkg-1.0.0.tgz"),
+                    "integrity": dep_integrity
+                }
+            }
+        }
+    });
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    Mock::given(method("GET"))
+        .and(path("/trust-checked-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&full_packument))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trust-checked-pkg/-/trust-checked-pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(dep_tgz))
+        .mount(mock.server())
+        .await;
+    mock.with_package("plain-sibling-pkg", "1.0.0", &plain_tgz)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "replay-trust-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "trust-checked-pkg": "1.0.0" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "plain-sibling-pkg": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & warm store without trust-policy.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // First verify that BEFORE enabling trust-policy, warm replay actually takes
+    // the consolidated replay path (confirming trust-policy is what triggers bailout).
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let baseline = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        baseline.status.success(),
+        "baseline warm replay failed:\n{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&baseline.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "baseline workspace warm replay must use consolidated path before trust-policy is enabled"
+    );
+
+    // Enable `trust-policy = "no-downgrade"` and clear workspace node_modules.
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(
+        lpm_dir.join("config.toml"),
+        "trust-policy = \"no-downgrade\"\n",
+    )
+    .unwrap();
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&refused.stderr)
+            .contains("consolidated_workspace_warm_replay_used"),
+        "trust-policy=no-downgrade must bail out of consolidated replay"
+    );
+    assert!(
+        !refused.status.success(),
+        "warm workspace replay must refuse downgraded package under trust-policy = no-downgrade:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        combined.to_ascii_lowercase().contains("trust")
+            || combined.to_ascii_lowercase().contains("downgrade"),
+        "refusal message should explain trust downgrade; got:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn filtered_workspace_replay_omitting_root_bails_when_root_has_cleanup_unused_catalogs() {
+    let mock = MockRegistry::start().await;
+    let dep_tgz = make_tarball("cat-dep-a", "1.0.0");
+    let dep_b_tgz = make_tarball("cat-dep-b", "1.0.0");
+    mock.with_package("cat-dep-a", "1.0.0", &dep_tgz).await;
+    mock.with_package("cat-dep-b", "1.0.0", &dep_b_tgz).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "filtered-root-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "cat-dep-a": "1.0.0",
+    "unused-cat-entry": "1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "a",
+                r#"{
+  "name": "@ws/a",
+  "version": "1.0.0",
+  "dependencies": { "cat-dep-a": "catalog:" }
+}"#,
+                "module.exports = 'a';\n",
+            ),
+            (
+                "b",
+                r#"{
+  "name": "@ws/b",
+  "version": "1.0.0",
+  "dependencies": { "cat-dep-b": "1.0.0" }
+}"#,
+                "module.exports = 'b';\n",
+            ),
+        ],
+    );
+
+    // Prime lockfile & store.
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    // Re-add an unused catalog entry to root, clear member node_modules, and run
+    // filtered install omitting root (`--filter './packages/*'`).
+    project.write_file(
+        "package.json",
+        r#"{
+  "name": "filtered-root-policy-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "cat-dep-a": "1.0.0",
+    "unused-cat-entry": "1.0.0"
+  },
+  "lpm": {
+    "cleanupUnusedCatalogs": true
+  }
+}"#,
+    );
+    for rel in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+        ".lpm/install-hash",
+        "packages/a/.lpm/install-hash",
+        "packages/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = project.path().join(rel);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args([
+            "install",
+            "--filter",
+            "./packages/*",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "filtered workspace replay failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("consolidated_workspace_warm_replay_used"),
+        "filtered replay omitting root must bail out of consolidated replay when root enables cleanupUnusedCatalogs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_workspace_member_warns_on_install_and_up_to_date_and_names_target_in_error() {
+    use std::os::unix::fs::symlink;
+
+    let external_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        external_dir.path().join("package.json"),
+        r#"{"name":"@ext/linked-lib","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "symlink-member-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+    symlink(
+        external_dir.path(),
+        project.path().join("packages/linked-lib"),
+    )
+    .unwrap();
+
+    let ext_str = external_dir.path().to_string_lossy().to_string();
+    let redact_warnings = |warnings: &serde_json::Value| -> serde_json::Value {
+        let mut cloned = warnings.clone();
+        if let Some(arr) = cloned.as_array_mut() {
+            for item in arr {
+                if let Some(target) = item.get("target").and_then(|v| v.as_str()) {
+                    item["target"] = serde_json::json!(target.replace(&ext_str, "<EXTERNAL_DIR>"));
+                }
+                if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
+                    item["message"] = serde_json::json!(msg.replace(&ext_str, "<EXTERNAL_DIR>"));
+                }
+            }
+        }
+        cloned
+    };
+
+    // 1. Fresh install emits structured warning in JSON.
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "fresh install with symlinked member");
+    let first_json = support::assertions::parse_json_output(&first.stdout);
+    let first_warnings = first_json["warning_details"]
+        .as_array()
+        .expect("fresh install must emit warning_details");
+    let symlink_warnings: Vec<_> = first_warnings
+        .iter()
+        .filter(|w| w["code"] == "workspace_member_symlink_skipped")
+        .cloned()
+        .collect();
+    assert_eq!(symlink_warnings.len(), 1, "{first_json:#}");
+    assert_eq!(symlink_warnings[0]["path"], "packages/linked-lib");
+    assert_eq!(symlink_warnings[0]["target"], ext_str);
+    assert!(
+        first_json["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("packages/linked-lib"))
+            })),
+        "fresh install must also include human-readable warning string: {first_json:#}"
+    );
+    insta::assert_json_snapshot!(
+        redact_warnings(&serde_json::Value::Array(symlink_warnings)),
+        @r#"
+    [
+      {
+        "code": "workspace_member_symlink_skipped",
+        "path": "packages/linked-lib",
+        "target": "<EXTERNAL_DIR>",
+        "message": "Skipped symlinked workspace member 'packages/linked-lib' (target: '<EXTERNAL_DIR>'); workspace members must be real directories inside the workspace root. Move the package to a real path or use a `link:` dependency."
+      }
+    ]
+    "#
+    );
+
+    // 2. Up-to-date fast path STILL emits the structured warning in JSON.
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "up-to-date install with symlinked member");
+    let second_json = support::assertions::parse_json_output(&second.stdout);
+    assert_eq!(second_json["up_to_date"], true, "{second_json:#}");
+    let noop_warnings: Vec<_> = second_json["warning_details"]
+        .as_array()
+        .expect("up-to-date report must emit warning_details")
+        .iter()
+        .filter(|w| w["code"] == "workspace_member_symlink_skipped")
+        .cloned()
+        .collect();
+    assert_eq!(noop_warnings.len(), 1, "{second_json:#}");
+    assert_eq!(noop_warnings[0]["path"], "packages/linked-lib");
+    assert!(
+        second_json["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("packages/linked-lib"))
+            })),
+        "up-to-date report must also include human-readable warning string: {second_json:#}"
+    );
+    insta::assert_json_snapshot!(
+        redact_warnings(&serde_json::Value::Array(noop_warnings)),
+        @r#"
+    [
+      {
+        "code": "workspace_member_symlink_skipped",
+        "path": "packages/linked-lib",
+        "target": "<EXTERNAL_DIR>",
+        "message": "Skipped symlinked workspace member 'packages/linked-lib' (target: '<EXTERNAL_DIR>'); workspace members must be real directories inside the workspace root. Move the package to a real path or use a `link:` dependency."
+      }
+    ]
+    "#
+    );
+
+    // 3. `lpm doctor --json` surfaces `workspace_member_symlink_skipped`.
+    let doctor = lpm(&project).args(["doctor", "--json"]).output().unwrap();
+    let doctor_json = support::assertions::parse_json_output(&doctor.stdout);
+    let doctor_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "workspace_member_symlink_skipped")
+        .unwrap_or_else(|| {
+            panic!("expected workspace_member_symlink_skipped check: {doctor_json:#}")
+        });
+    assert_eq!(doctor_check["severity"], "warn");
+
+    // 4. `workspace:*` dependency on the skipped symlinked package names the skipped symlink and target.
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ext/linked-lib":"workspace:*"}}"#,
+    );
+    let failed = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("packages/linked-lib")
+            && stderr.contains(&ext_str)
+            && stderr.contains("link:"),
+        "error should name skipped symlink path, target, and suggest link:, got:\n{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deleted_workspace_member_dangling_symlink_is_cleaned_up_on_reinstall() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "dangling-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"1.0.0","private":true}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*"}}"#,
+    );
+
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "initial workspace install");
+    let link_path = project.path().join("packages/app/node_modules/@ws/lib");
+    assert!(
+        std::fs::symlink_metadata(&link_path).is_ok(),
+        "expected workspace member link"
+    );
+
+    // Delete member and remove dependency, then reinstall.
+    std::fs::remove_dir_all(project.path().join("packages/lib")).unwrap();
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "reinstall after deleting workspace member");
+    assert!(
+        std::fs::symlink_metadata(&link_path).is_err(),
+        "dangling symlink for deleted workspace member must be removed"
+    );
+}
+
+#[test]
+fn non_semver_workspace_member_version_links_cleanly() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "non-semver-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"private","private":true}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*"}}"#,
+    );
+
+    let out = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&out, "workspace install with non-semver member version");
+    assert!(
+        project
+            .path()
+            .join("packages/app/node_modules/@ws/lib/package.json")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_in_workspace_member_dir_rejected_before_linking_node_modules() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "backslash-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/good/package.json",
+        r#"{"name":"@ws/good","version":"1.0.0","private":true}"#,
+    );
+    let bad_dir = project.path().join("packages").join(r"bad\name");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(
+        bad_dir.join("package.json"),
+        r#"{"name":"@ws/bad","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let out = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("backslash") && stderr.contains(r"bad\name"),
+        "expected backslash error naming offending folder, got:\n{stderr}"
+    );
+    assert!(
+        !project.path().join("packages/good/node_modules").exists(),
+        "rejection must happen before linking node_modules"
+    );
+}
+
+#[tokio::test]
+async fn workspace_root_commands_cover_member_dependencies_end_to_end() {
+    let mock = MockRegistry::start().await;
+    let alpha_tarball = make_tarball("alpha", "1.0.0");
+    let beta_tarball = make_tarball("beta", "2.0.0");
+    mock.with_package("alpha", "1.0.0", &alpha_tarball).await;
+    mock.with_package("beta", "2.0.0", &beta_tarball).await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "root-coverage-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    project.write_file(
+        "packages/lib/package.json",
+        r#"{"name":"@ws/lib","version":"1.0.0","private":true,"dependencies":{"alpha":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*","beta":"^2.0.0"}}"#,
+    );
+
+    let install = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&install, "workspace install for root coverage");
+
+    // 1. `lpm licenses --json` at root sees both member dependencies.
+    let licenses_out = lpm(&project).args(["licenses", "--json"]).output().unwrap();
+    assert!(
+        licenses_out.status.success(),
+        "licenses failed: {}",
+        String::from_utf8_lossy(&licenses_out.stderr)
+    );
+    let licenses_str = String::from_utf8_lossy(&licenses_out.stdout);
+    assert!(
+        licenses_str.contains("\"alpha\"") && licenses_str.contains("\"beta\""),
+        "licenses at workspace root must include member deps:\n{licenses_str}"
+    );
+
+    // 2. `lpm sbom` at root sees both member dependencies.
+    let sbom_out = lpm(&project).args(["sbom"]).output().unwrap();
+    assert!(
+        sbom_out.status.success(),
+        "sbom failed: {}",
+        String::from_utf8_lossy(&sbom_out.stderr)
+    );
+    let sbom_str = String::from_utf8_lossy(&sbom_out.stdout);
+    assert!(
+        sbom_str.contains("\"alpha\"") && sbom_str.contains("\"beta\""),
+        "sbom at workspace root must include member deps:\n{sbom_str}"
+    );
+
+    // 3. `lpm graph --json` and `lpm why alpha --json` at root traverse member deps.
+    let graph_out = lpm(&project).args(["graph", "--json"]).output().unwrap();
+    assert!(
+        graph_out.status.success(),
+        "graph failed: {}",
+        String::from_utf8_lossy(&graph_out.stderr)
+    );
+    let graph_str = String::from_utf8_lossy(&graph_out.stdout);
+    assert!(
+        graph_str.contains("\"alpha\"") && graph_str.contains("\"beta\""),
+        "graph at workspace root must include member deps:\n{graph_str}"
+    );
+
+    let why_out = lpm(&project)
+        .args(["why", "alpha", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        why_out.status.success(),
+        "why alpha failed: {}",
+        String::from_utf8_lossy(&why_out.stderr)
+    );
+    let why_str = String::from_utf8_lossy(&why_out.stdout);
+    assert!(
+        why_str.contains("alpha"),
+        "why at workspace root must find member dep alpha:\n{why_str}"
+    );
+
+    // 4. `lpm query` at root sees member deps and `--against lpm.lock` reports zero `:added`.
+    let query_all = lpm(&project)
+        .args(["query", "*", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        query_all.status.success(),
+        "query * failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&query_all.stdout),
+        String::from_utf8_lossy(&query_all.stderr)
+    );
+    let query_all_str = String::from_utf8_lossy(&query_all.stdout);
+    assert!(
+        query_all_str.contains("\"alpha\"") && query_all_str.contains("\"beta\""),
+        "query * at workspace root must include member deps:\n{query_all_str}"
+    );
+
+    let query_added = lpm(&project)
+        .args(["query", ":added", "--against", "lpm.lock", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        query_added.status.success(),
+        "query :added --against failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&query_added.stdout),
+        String::from_utf8_lossy(&query_added.stderr)
+    );
+    let query_added_json = support::assertions::parse_json_output(&query_added.stdout);
+    assert_eq!(
+        query_added_json["count"].as_u64(),
+        Some(0),
+        "workspace members must not falsely report as :added against identical lpm.lock: {query_added_json:#}"
+    );
+
+    // 5. `lpm doctor --json` catches member lockfile drift when a member adds an unlocked dep.
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true,"dependencies":{"@ws/lib":"workspace:*","beta":"^2.0.0","gamma":"^1.0.0"}}"#,
+    );
+    let doctor_out = lpm(&project).args(["doctor", "--json"]).output().unwrap();
+    let doctor_json = support::assertions::parse_json_output(&doctor_out.stdout);
+    let sync_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("deps_sync_"))
+        })
+        .expect("expected deps_sync check in doctor output");
+    assert_ne!(
+        sync_check["severity"], "pass",
+        "doctor at workspace root must flag member lockfile drift: {sync_check:#}"
+    );
+    assert!(
+        sync_check["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("packages/app")),
+        "doctor drift check must name drifted member packages/app: {sync_check:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_symlinked_literal_member_with_real_dir_invalidates_up_to_date() {
+    use std::os::unix::fs::symlink;
+
+    let external_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        external_dir.path().join("package.json"),
+        r#"{"name":"@ws/literal-lib","version":"1.0.0","private":true}"#,
+    )
+    .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "literal-symlink-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/app", "packages/literal-lib"]
+}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0","private":true}"#,
+    );
+    symlink(
+        external_dir.path(),
+        project.path().join("packages/literal-lib"),
+    )
+    .unwrap();
+
+    let first = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&first, "initial install with literal symlinked member");
+
+    let second = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&second, "up-to-date install with literal symlinked member");
+    let second_json = support::assertions::parse_json_output(&second.stdout);
+    assert_eq!(second_json["up_to_date"], true, "{second_json:#}");
+
+    // Replace the symlink with a real directory containing a workspace member.
+    std::fs::remove_file(project.path().join("packages/literal-lib")).unwrap();
+    project.write_file(
+        "packages/literal-lib/package.json",
+        r#"{"name":"@ws/literal-lib","version":"1.0.0","private":true}"#,
+    );
+
+    let third = lpm(&project)
+        .args([
+            "install",
+            "--json",
+            "--no-skills",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert_install_succeeded(&third, "install after replacing symlink with real dir");
+    let third_json = support::assertions::parse_json_output(&third.stdout);
+    assert_ne!(
+        third_json["up_to_date"], true,
+        "replacing symlinked literal member with real directory must invalidate up-to-date: {third_json:#}"
+    );
+    assert!(
+        third_json["warning_details"]
+            .as_array()
+            .is_none_or(|arr| arr
+                .iter()
+                .all(|w| w["code"] != "workspace_member_symlink_skipped")),
+        "warning must disappear once symlink is replaced by a real directory: {third_json:#}"
+    );
 }

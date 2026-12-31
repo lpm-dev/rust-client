@@ -1,0 +1,54 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: "serde_json::json!({ \"yarn_pnp\": pnp_json, \"nx_pnpm\": nx_json, })"
+---
+{
+  "yarn_pnp": {
+    "success": true,
+    "dry_run": true,
+    "source": "yarn",
+    "source_version": 1,
+    "package_count": 3,
+    "integrity_count": 3,
+    "skipped": [],
+    "skipped_count": 0,
+    "warnings": [
+      "detected Yarn PnP file(s) (.pnp.cjs, .pnp.loader.mjs, .pnp.data.json); migration will back them up to `.lpm/migrate-backup/` and remove them so bundlers like esbuild resolve packages from `node_modules`"
+    ],
+    "warning_count": 1,
+    "workspace_members": 0,
+    "registry_changes": [],
+    "pnpm_overrides_to_translate": 0,
+    "pnpm_patches_to_translate": 0,
+    "pnpm_peer_rules_to_translate": 0,
+    "pnpm_audit_ignores_to_translate": 0,
+    "pnpm_package_extensions_to_translate": 0,
+    "pnp_files_to_remove": [
+      ".pnp.cjs",
+      ".pnp.loader.mjs",
+      ".pnp.data.json"
+    ]
+  },
+  "nx_pnpm": {
+    "success": true,
+    "dry_run": true,
+    "source": "pnpm",
+    "source_version": 9,
+    "package_count": 2,
+    "integrity_count": 2,
+    "skipped": [],
+    "skipped_count": 0,
+    "warnings": [
+      "detected Nx workspace (`nx.json`) with `pnpm-lock.yaml`; migration will back up `pnpm-lock.yaml` to `.lpm/migrate-backup/` and remove it because Nx fails while `pnpm-lock.yaml` exists without `node_modules/.modules.yaml`"
+    ],
+    "warning_count": 1,
+    "workspace_members": 0,
+    "registry_changes": [],
+    "pnpm_overrides_to_translate": 0,
+    "pnpm_patches_to_translate": 0,
+    "pnpm_peer_rules_to_translate": 0,
+    "pnpm_audit_ignores_to_translate": 0,
+    "pnpm_package_extensions_to_translate": 0,
+    "removed_source_lockfile_planned": "pnpm-lock.yaml"
+  }
+}

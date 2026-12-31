@@ -137,6 +137,67 @@ impl ScriptPolicyConfig {
         }
         Ok(config)
     }
+
+    /// Construct script policy config directly from an already-parsed
+    /// `package.json > lpm` section without re-reading or re-parsing
+    /// `package.json` from disk.
+    pub fn from_lpm_config(
+        lpm: Option<&lpm_workspace::LpmConfig>,
+    ) -> Result<Self, lpm_common::LpmError> {
+        let Some(lpm) = lpm else {
+            return Ok(Self::default());
+        };
+        if lpm.script_policy.is_none() && lpm.triage_advisor.is_none() && lpm.scripts.is_none() {
+            return Ok(Self::default());
+        }
+        let policy = lpm
+            .script_policy
+            .as_ref()
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    lpm_common::LpmError::PackageJson(format!(
+                        "package.json > lpm > scriptPolicy: {error}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let triage_advisor = lpm
+            .triage_advisor
+            .as_ref()
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    lpm_common::LpmError::PackageJson(format!(
+                        "package.json > lpm > triageAdvisor: {error}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let scripts = lpm
+            .scripts
+            .as_ref()
+            .map(|value| {
+                value.as_object().ok_or_else(|| {
+                    lpm_common::LpmError::PackageJson(
+                        "package.json > lpm > scripts must be an object".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        let mut config = Self {
+            policy,
+            triage_advisor,
+            ..Self::default()
+        };
+        if let Some(scripts) = scripts {
+            config.auto_build =
+                script_config_field(scripts, "autoBuild", "lpm > scripts")?.unwrap_or(false);
+            config.deny_all =
+                script_config_field(scripts, "denyAll", "lpm > scripts")?.unwrap_or(false);
+            config.trusted_scopes =
+                script_config_field(scripts, "trustedScopes", "lpm > scripts")?.unwrap_or_default();
+        }
+        Ok(config)
+    }
 }
 
 fn script_config_field<T: serde::de::DeserializeOwned>(

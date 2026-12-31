@@ -1,0 +1,17 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: snapshot_payload
+---
+{
+  "warnings": [
+    "--registry https://lpm.dev configures the LPM.dev registry only; npm packages use [MOCK_NPM_REGISTRY] (set NPM_CONFIG_REGISTRY or .npmrc to override the npm registry)"
+  ],
+  "warning_details": [
+    {
+      "code": "cli_registry_lpm_only",
+      "registry": "https://lpm.dev",
+      "npm_registry": "[MOCK_NPM_REGISTRY]",
+      "message": "--registry https://lpm.dev configures the LPM.dev registry only; npm packages use [MOCK_NPM_REGISTRY] (set NPM_CONFIG_REGISTRY or .npmrc to override the npm registry)"
+    }
+  ]
+}

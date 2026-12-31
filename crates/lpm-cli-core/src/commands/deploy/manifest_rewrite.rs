@@ -223,10 +223,25 @@ fn remove_manifest_section(doc: &mut serde_json::Value, section: &str) -> usize 
     count
 }
 
+#[cfg(test)]
 pub(in crate::commands::deploy) fn apply_dependency_selection_to_manifest_path(
     manifest_path: &Path,
     mode: DependencyMode,
     no_optional: bool,
+) -> Result<ManifestSelectionStats, LpmError> {
+    apply_dependency_selection_to_manifest_path_in_workspace(manifest_path, mode, no_optional, None)
+}
+
+fn apply_dependency_selection_to_manifest_path_in_workspace(
+    manifest_path: &Path,
+    mode: DependencyMode,
+    no_optional: bool,
+    self_check: Option<(
+        &HashMap<PathBuf, WorkspaceNode>,
+        &lpm_workspace::WorkspaceTargetIndex<'_>,
+        &Path,
+        WorkspaceNode,
+    )>,
 ) -> Result<ManifestSelectionStats, LpmError> {
     let mut doc = read_manifest_value(manifest_path)?;
     let mut stats = ManifestSelectionStats::default();
@@ -264,11 +279,80 @@ pub(in crate::commands::deploy) fn apply_dependency_selection_to_manifest_path(
             remove_manifest_section(&mut doc, "optionalDependencies");
     }
 
-    if let Some(name) = doc
+    let owner_name = doc
         .get("name")
         .and_then(|value| value.as_str())
-        .map(str::to_owned)
-    {
+        .map(str::to_owned);
+    if let Some((canonical_nodes, target_index, source_dir, source_node)) = self_check {
+        let owner_label = owner_name
+            .clone()
+            .unwrap_or_else(|| source_dir.display().to_string());
+        for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            if let Some(deps) = doc.get(section).and_then(|value| value.as_object()) {
+                for (dep_name, value) in deps {
+                    let Some(spec) = value.as_str() else {
+                        continue;
+                    };
+                    if !spec.trim().starts_with("workspace:") {
+                        continue;
+                    }
+                    let target = resolve_deploy_workspace_target(
+                        canonical_nodes,
+                        target_index,
+                        source_dir,
+                        dep_name,
+                        spec,
+                    );
+                    let target_node = match target {
+                        lpm_workspace::WorkspaceDependencyTarget::Member(idx) => {
+                            Some(WorkspaceNode::Member(idx))
+                        }
+                        lpm_workspace::WorkspaceDependencyTarget::Root => Some(WorkspaceNode::Root),
+                        _ => None,
+                    };
+                    if target_node == Some(source_node) {
+                        return Err(LpmError::Workspace(format!(
+                            "workspace member `{owner_label}` depends on itself via {section}.{dep_name} = `{spec}`"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(deps) = doc
+            .get_mut("devDependencies")
+            .and_then(|value| value.as_object_mut())
+        {
+            let self_dev_keys: Vec<String> = deps
+                .iter()
+                .filter_map(|(dep_name, value)| {
+                    let spec = value.as_str()?;
+                    if !spec.trim().starts_with("workspace:") {
+                        return None;
+                    }
+                    let target = resolve_deploy_workspace_target(
+                        canonical_nodes,
+                        target_index,
+                        source_dir,
+                        dep_name,
+                        spec,
+                    );
+                    let target_node = match target {
+                        lpm_workspace::WorkspaceDependencyTarget::Member(idx) => {
+                            Some(WorkspaceNode::Member(idx))
+                        }
+                        lpm_workspace::WorkspaceDependencyTarget::Root => Some(WorkspaceNode::Root),
+                        _ => None,
+                    };
+                    (target_node == Some(source_node)).then(|| dep_name.clone())
+                })
+                .collect();
+            for dep_name in self_dev_keys {
+                if deps.remove(&dep_name).is_some() {
+                    stats.dev_dependencies_stripped += 1;
+                }
+            }
+        }
+    } else if let Some(name) = owner_name {
         for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
             if let Some(spec) = doc
                 .get(section)
@@ -308,12 +392,34 @@ pub(in crate::commands::deploy) fn apply_dependency_selection_to_manifest_path(
     Ok(stats)
 }
 
+#[cfg(test)]
 pub(in crate::commands::deploy) fn apply_dependency_selection_to_deploy_manifest(
     output_dir: &Path,
     mode: DependencyMode,
     no_optional: bool,
 ) -> Result<ManifestSelectionStats, LpmError> {
     apply_dependency_selection_to_manifest_path(&output_dir.join("package.json"), mode, no_optional)
+}
+
+pub(in crate::commands::deploy) fn apply_dependency_selection_to_deploy_manifest_in_closure(
+    output_dir: &Path,
+    closure: &WorkspaceClosure,
+    mode: DependencyMode,
+    no_optional: bool,
+) -> Result<ManifestSelectionStats, LpmError> {
+    let target_index = lpm_workspace::WorkspaceTargetIndex::new(&closure.workspace);
+    let (_, root_source_dir, _) = workspace_node_info(&closure.workspace, closure.root_node);
+    apply_dependency_selection_to_manifest_path_in_workspace(
+        &output_dir.join("package.json"),
+        mode,
+        no_optional,
+        Some((
+            &closure.canonical_nodes,
+            &target_index,
+            root_source_dir,
+            closure.root_node,
+        )),
+    )
 }
 
 pub(in crate::commands::deploy) fn preserve_deploy_resolution_mode_in_manifest(
@@ -349,67 +455,230 @@ pub(in crate::commands::deploy) fn preserve_deploy_resolution_mode_in_manifest(
     write_manifest_value(&manifest_path, &doc)
 }
 
+/// Preserve workspace-root `lpm.autoInstallPeers` into a deployed standalone
+/// `package.json` when the member manifest does not explicitly set it, so
+/// `lpm deploy`'s pruned lockfile and standalone install match workspace
+/// peer-resolution policy.
+pub(in crate::commands::deploy) fn preserve_deploy_auto_install_peers_in_manifest(
+    output_dir: &Path,
+    workspace_auto_install_peers: Option<bool>,
+) -> Result<(), LpmError> {
+    let Some(inherited) = workspace_auto_install_peers else {
+        return Ok(());
+    };
+    let manifest_path = output_dir.join("package.json");
+    let mut doc = read_manifest_value(&manifest_path)?;
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let existing = root
+        .get("lpm")
+        .and_then(|lpm| lpm.get("autoInstallPeers"))
+        .and_then(serde_json::Value::as_bool);
+    if existing.is_some() {
+        return Ok(());
+    }
+    let lpm_entry = root
+        .entry("lpm".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(lpm_obj) = lpm_entry.as_object_mut() else {
+        return Ok(());
+    };
+    lpm_obj.insert(
+        "autoInstallPeers".to_string(),
+        serde_json::Value::Bool(inherited),
+    );
+    write_manifest_value(&manifest_path, &doc)
+}
+
 fn workspace_dependencies_for_package(
     pkg: &lpm_workspace::PackageJson,
     mode: DependencyMode,
     no_optional: bool,
     catalogs: &HashMap<String, HashMap<String, String>>,
-) -> Result<Vec<(String, String)>, LpmError> {
-    let mut dependencies = match mode {
-        DependencyMode::Production => pkg.dependencies.clone(),
-        DependencyMode::Development => pkg
-            .dev_dependencies
-            .iter()
-            .filter(|(name, _)| Some(name.as_str()) != pkg.name.as_deref())
-            .map(|(name, spec)| (name.clone(), spec.clone()))
-            .collect(),
-    };
-    for (name, spec) in &pkg.optional_dependencies {
-        if !no_optional && matches!(mode, DependencyMode::Production) {
-            dependencies.insert(name.clone(), spec.clone());
-        } else {
-            dependencies.remove(name);
+) -> Result<Vec<(&'static str, String, String)>, LpmError> {
+    let mut entries: Vec<(&'static str, String, String)> = Vec::new();
+    match mode {
+        DependencyMode::Production => {
+            let mut deps = pkg.dependencies.clone();
+            for name in pkg.optional_dependencies.keys() {
+                deps.remove(name);
+            }
+            lpm_workspace::resolve_catalog_protocol(&mut deps, catalogs)
+                .map_err(|error| LpmError::Workspace(error.to_string()))?;
+            for (name, spec) in deps {
+                if spec.trim().starts_with("workspace:") {
+                    entries.push(("dependencies", name, spec));
+                }
+            }
+            if !no_optional {
+                let mut optional = pkg.optional_dependencies.clone();
+                lpm_workspace::resolve_catalog_protocol(&mut optional, catalogs)
+                    .map_err(|error| LpmError::Workspace(error.to_string()))?;
+                for (name, spec) in optional {
+                    if spec.trim().starts_with("workspace:") {
+                        entries.push(("optionalDependencies", name, spec));
+                    }
+                }
+            }
+        }
+        DependencyMode::Development => {
+            let mut dev = pkg.dev_dependencies.clone();
+            for name in pkg.optional_dependencies.keys() {
+                dev.remove(name);
+            }
+            lpm_workspace::resolve_catalog_protocol(&mut dev, catalogs)
+                .map_err(|error| LpmError::Workspace(error.to_string()))?;
+            for (name, spec) in dev {
+                if spec.trim().starts_with("workspace:") {
+                    entries.push(("devDependencies", name, spec));
+                }
+            }
         }
     }
-    // Peers can require sources outside the selected installation roots.
-    // Resolve each section separately so an ordinary dependency does not hide
-    // a workspace peer declaration under the same name.
-    lpm_workspace::resolve_catalog_protocol(&mut dependencies, catalogs)
-        .map_err(|error| LpmError::Workspace(error.to_string()))?;
     let mut peers = pkg.peer_dependencies.clone();
     lpm_workspace::resolve_catalog_protocol(&mut peers, catalogs)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
-    Ok(dependencies
-        .into_iter()
-        .chain(peers)
-        .filter(|(_, spec)| spec.starts_with("workspace:"))
-        .collect())
+    for (name, spec) in peers {
+        if spec.trim().starts_with("workspace:") {
+            entries.push(("peerDependencies", name, spec));
+        }
+    }
+    Ok(entries)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::commands::deploy) enum WorkspaceNode {
+    Root,
+    Member(usize),
+}
+
+fn canonical_member_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| super::paths::lexical_normalize(path))
+}
+
+pub(in crate::commands::deploy) fn build_canonical_workspace_nodes(
+    workspace: &lpm_workspace::Workspace,
+) -> HashMap<PathBuf, WorkspaceNode> {
+    let mut map = HashMap::with_capacity(workspace.members.len() + 1);
+    map.insert(canonical_member_key(&workspace.root), WorkspaceNode::Root);
+    for (idx, member) in workspace.members.iter().enumerate() {
+        map.insert(
+            canonical_member_key(&member.path),
+            WorkspaceNode::Member(idx),
+        );
+    }
+    map
+}
+
+/// Strictly resolve a `workspace:` dependency spec for deploy: relative
+/// `workspace:` paths must match an exact workspace member root (or workspace
+/// root), never a subdirectory nested inside a member.
+pub(in crate::commands::deploy) fn resolve_deploy_workspace_target(
+    canonical_nodes: &HashMap<PathBuf, WorkspaceNode>,
+    target_index: &lpm_workspace::WorkspaceTargetIndex<'_>,
+    from_dir: &Path,
+    dep_key: &str,
+    spec: &str,
+) -> lpm_workspace::WorkspaceDependencyTarget {
+    let trimmed = spec.trim();
+    if let Some(rel) = lpm_workspace::workspace_relative_path(trimmed) {
+        let target_path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            from_dir.join(rel)
+        };
+        let target_key = canonical_member_key(&target_path);
+        return match canonical_nodes.get(&target_key).copied() {
+            Some(WorkspaceNode::Member(idx)) => {
+                lpm_workspace::WorkspaceDependencyTarget::Member(idx)
+            }
+            Some(WorkspaceNode::Root) => lpm_workspace::WorkspaceDependencyTarget::Root,
+            None => lpm_workspace::WorkspaceDependencyTarget::Missing,
+        };
+    }
+    target_index.resolve(from_dir, dep_key, trimmed)
+}
+
+fn workspace_node_info(
+    workspace: &lpm_workspace::Workspace,
+    node: WorkspaceNode,
+) -> (&lpm_workspace::PackageJson, &Path, String) {
+    match node {
+        WorkspaceNode::Root => {
+            let label = workspace
+                .root_package
+                .name
+                .clone()
+                .unwrap_or_else(|| workspace.root.display().to_string());
+            (&workspace.root_package, workspace.root.as_path(), label)
+        }
+        WorkspaceNode::Member(idx) => {
+            let member = &workspace.members[idx];
+            let label = member
+                .package
+                .name
+                .clone()
+                .unwrap_or_else(|| member.path.display().to_string());
+            (&member.package, member.path.as_path(), label)
+        }
+    }
+}
+
+fn format_ambiguous_workspace_target_error(
+    owner_label: &str,
+    dependency: &str,
+    spec: &str,
+    target_name: &str,
+    paths: &[PathBuf],
+) -> LpmError {
+    let folders = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    LpmError::Workspace(format!(
+        "deploy: {owner_label:?} dependency {dependency:?} (`{spec}`) is ambiguous — multiple workspace members share name {target_name:?}: {folders}. Use a relative `workspace:` path or give each member a unique name."
+    ))
 }
 
 /// The workspace packages a deploy copies besides the member, each with its
 /// destination and the files it copies from it, chosen before anything is
 /// written.
 pub(in crate::commands::deploy) struct WorkspaceClosure {
-    providers: Vec<(PathBuf, MemberSelection)>,
-    destination_by_name: HashMap<String, PathBuf>,
-    catalogs: HashMap<String, HashMap<String, String>>,
+    workspace: lpm_workspace::Workspace,
+    canonical_nodes: HashMap<PathBuf, WorkspaceNode>,
+    root_node: WorkspaceNode,
+    providers: Vec<(WorkspaceNode, PathBuf, MemberSelection)>,
+    destination_by_node: HashMap<WorkspaceNode, PathBuf>,
 }
 
 impl WorkspaceClosure {
+    pub(in crate::commands::deploy) fn workspace(&self) -> &lpm_workspace::Workspace {
+        &self.workspace
+    }
+
     pub(in crate::commands::deploy) fn provider_source_dirs(&self) -> Vec<PathBuf> {
         self.providers
             .iter()
-            .map(|(_, selection)| selection.src_dir().to_path_buf())
+            .map(|(_, _, selection)| selection.src_dir().to_path_buf())
+            .collect()
+    }
+
+    pub(in crate::commands::deploy) fn warnings(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|(_, _, selection)| selection.warnings().iter().cloned())
             .collect()
     }
 }
 
-/// The [`WorkspaceClosure`] `root_member_name` needs in a deploy to
+/// The [`WorkspaceClosure`] `root_member_dir` needs in a deploy to
 /// `output_dir`, writing nothing.
 pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
     output_dir: &Path,
     source_cwd: &Path,
-    root_member_name: &str,
+    root_member_dir: &Path,
     mode: DependencyMode,
     no_optional: bool,
     mut secrets: Option<&mut DeploySecretScan>,
@@ -422,90 +691,129 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
             )
         })?;
 
-    let mut members_by_name: HashMap<&str, (&lpm_workspace::PackageJson, &Path)> = workspace
-        .members
-        .iter()
-        .filter_map(|member| {
-            Some((
-                member.package.name.as_deref()?,
-                (&member.package, member.path.as_path()),
+    let canonical_nodes = build_canonical_workspace_nodes(&workspace);
+    let root_member_key = canonical_member_key(root_member_dir);
+    let root_node = canonical_nodes
+        .get(&root_member_key)
+        .copied()
+        .ok_or_else(|| {
+            LpmError::Workspace(format!(
+                "deploy: workspace member at {} was not found in workspace {}",
+                root_member_dir.display(),
+                workspace.root.display()
             ))
-        })
-        .collect();
-    if let Some(name) = workspace.root_package.name.as_deref() {
-        members_by_name.insert(name, (&workspace.root_package, workspace.root.as_path()));
-    }
+        })?;
 
-    let mut queue = VecDeque::from([(root_member_name, mode)]);
+    let target_index = lpm_workspace::WorkspaceTargetIndex::new(&workspace);
+    let mut queue = VecDeque::from([(root_node, mode)]);
     let mut visited = HashSet::new();
-    while let Some((name, selection)) = queue.pop_front() {
-        if !visited.insert(name) {
+    while let Some((node, selection)) = queue.pop_front() {
+        if !visited.insert(node) {
             continue;
         }
-        let (package, _) = members_by_name.get(name).ok_or_else(|| {
-            LpmError::Workspace(format!("deploy: workspace provider {name:?} was not found"))
-        })?;
-        for (dependency, spec) in workspace_dependencies_for_package(
+        let (package, node_dir, node_label) = workspace_node_info(&workspace, node);
+        for (section, dependency, spec) in workspace_dependencies_for_package(
             package,
             selection,
             no_optional,
             &workspace.root_package.catalogs,
         )? {
-            let target_name = lpm_workspace::parse_workspace_protocol(&dependency, &spec)
-                .map_or(dependency.as_str(), |(target, _)| target);
-            let (provider, _) = members_by_name.get(target_name).ok_or_else(|| {
-                LpmError::Workspace(format!(
-                    "deploy: {name:?} requires missing workspace provider {target_name:?}"
-                ))
-            })?;
-            lpm_workspace::validate_workspace_protocol_version(
-                target_name,
+            let target_node = match resolve_deploy_workspace_target(
+                &canonical_nodes,
+                &target_index,
+                node_dir,
+                &dependency,
                 &spec,
-                provider.version.as_deref().unwrap_or("0.0.0"),
-            )
-            .map_err(|error| LpmError::Workspace(format!("deploy: {error}")))?;
-            if !visited.contains(target_name) {
-                let provider_name = provider
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| LpmError::Workspace("workspace provider has no name".into()))?;
-                queue.push_back((provider_name, DependencyMode::Production));
+            ) {
+                lpm_workspace::WorkspaceDependencyTarget::Member(idx) => WorkspaceNode::Member(idx),
+                lpm_workspace::WorkspaceDependencyTarget::Root => WorkspaceNode::Root,
+                lpm_workspace::WorkspaceDependencyTarget::Ambiguous { name, paths } => {
+                    return Err(format_ambiguous_workspace_target_error(
+                        &node_label,
+                        &dependency,
+                        &spec,
+                        &name,
+                        &paths,
+                    ));
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Missing
+                | lpm_workspace::WorkspaceDependencyTarget::NotLocal => {
+                    let target_label = lpm_workspace::parse_workspace_protocol(&dependency, &spec)
+                        .map_or(spec.as_str(), |(target, _)| target);
+                    return Err(LpmError::Workspace(format!(
+                        "deploy: {node_label:?} requires missing workspace provider {target_label:?}"
+                    )));
+                }
+            };
+            if target_node == node {
+                if section == "devDependencies" {
+                    continue;
+                }
+                return Err(LpmError::Workspace(format!(
+                    "workspace member `{node_label}` depends on itself via {section}.{dependency} = `{spec}`"
+                )));
+            }
+            let (provider, _, _) = workspace_node_info(&workspace, target_node);
+            if lpm_workspace::workspace_relative_path(&spec).is_none() {
+                let target_name = lpm_workspace::parse_workspace_protocol(&dependency, &spec)
+                    .map_or(dependency.as_str(), |(target, _)| target);
+                lpm_workspace::validate_workspace_protocol_version(
+                    target_name,
+                    &spec,
+                    provider.version.as_deref().unwrap_or("0.0.0"),
+                )
+                .map_err(|error| LpmError::Workspace(format!("deploy: {error}")))?;
+            }
+            if !visited.contains(&target_node) {
+                queue.push_back((target_node, DependencyMode::Production));
             }
         }
     }
-    visited.remove(root_member_name);
-    let mut selected_names: Vec<&str> = visited.into_iter().collect();
-    selected_names.sort_unstable();
-    let mut destination_by_name = HashMap::with_capacity(selected_names.len() + 1);
-    destination_by_name.insert(root_member_name.to_string(), output_dir.to_path_buf());
+
+    visited.remove(&root_node);
+    let mut selected_nodes: Vec<(PathBuf, WorkspaceNode)> = visited
+        .into_iter()
+        .map(|node| {
+            let (_, dir, _) = workspace_node_info(&workspace, node);
+            (canonical_member_key(dir), node)
+        })
+        .collect();
+    selected_nodes.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut destination_by_node = HashMap::with_capacity(selected_nodes.len() + 1);
+    destination_by_node.insert(root_node, output_dir.to_path_buf());
     // Sibling destinations keep a nested provider's copy from landing in an
     // earlier one.
-    for (index, name) in selected_names.iter().enumerate() {
-        destination_by_name.insert(
-            (*name).to_string(),
+    for (index, (_, node)) in selected_nodes.iter().enumerate() {
+        destination_by_node.insert(
+            *node,
             output_dir
                 .join(DEPLOY_WORKSPACE_DIR)
                 .join(format!("provider-{index:06}")),
         );
     }
 
-    let mut providers = Vec::with_capacity(selected_names.len());
-    for name in &selected_names {
-        let (_, source_dir) = members_by_name.get(name).ok_or_else(|| {
-            LpmError::Internal(format!("deploy: workspace provider {name:?} disappeared"))
-        })?;
-        let destination = destination_by_name.get(*name).ok_or_else(|| {
-            LpmError::Internal(format!("deploy: missing destination for {name:?}"))
+    let mut providers = Vec::with_capacity(selected_nodes.len());
+    for (_, node) in &selected_nodes {
+        let (_, source_dir, provider_label) = workspace_node_info(&workspace, *node);
+        let destination = destination_by_node.get(node).ok_or_else(|| {
+            LpmError::Internal(format!(
+                "deploy: missing destination for workspace provider at {}",
+                source_dir.display()
+            ))
         })?;
         providers.push((
+            *node,
             destination.clone(),
-            select_member_source(source_dir, Some(name), secrets.as_deref_mut())?,
+            select_member_source(source_dir, Some(&provider_label), secrets.as_deref_mut())?,
         ));
     }
     Ok(WorkspaceClosure {
+        workspace,
+        canonical_nodes,
+        root_node,
         providers,
-        destination_by_name,
-        catalogs: workspace.root_package.catalogs.clone(),
+        destination_by_node,
     })
 }
 
@@ -513,14 +821,14 @@ pub(in crate::commands::deploy) fn plan_workspace_dependency_closure(
 pub(in crate::commands::deploy) fn copy_workspace_dependency_closure(
     output_dir: &Path,
     source_cwd: &Path,
-    root_member_name: &str,
+    root_member_dir: &Path,
     mode: DependencyMode,
     no_optional: bool,
 ) -> Result<(usize, usize, CopyStats, ManifestSelectionStats), LpmError> {
     let closure = plan_workspace_dependency_closure(
         output_dir,
         source_cwd,
-        root_member_name,
+        root_member_dir,
         mode,
         no_optional,
         None,
@@ -536,33 +844,47 @@ pub(in crate::commands::deploy) fn write_workspace_dependency_closure(
     output_dir: &Path,
     no_optional: bool,
 ) -> Result<(usize, usize, CopyStats, ManifestSelectionStats), LpmError> {
+    let target_index = lpm_workspace::WorkspaceTargetIndex::new(&closure.workspace);
     let mut copy_stats = CopyStats::default();
     let mut selection_stats = ManifestSelectionStats::default();
     let mut workspace_spec_rewrites = 0;
-    for (destination, selection) in &closure.providers {
+    for (provider_node, destination, selection) in &closure.providers {
         let stats = write_member_source(selection, destination)?;
         copy_stats.files_copied += stats.files_copied;
         copy_stats.files_skipped += stats.files_skipped;
         copy_stats.bytes_copied += stats.bytes_copied;
 
         let manifest_path = destination.join("package.json");
-        let member_selection = apply_dependency_selection_to_manifest_path(
+        let member_selection = apply_dependency_selection_to_manifest_path_in_workspace(
             &manifest_path,
             DependencyMode::Production,
             no_optional,
+            Some((
+                &closure.canonical_nodes,
+                &target_index,
+                selection.src_dir(),
+                *provider_node,
+            )),
         )?;
         selection_stats.add(&member_selection);
         workspace_spec_rewrites += rewrite_workspace_specs_to_file_paths(
             &manifest_path,
-            &closure.destination_by_name,
-            &closure.catalogs,
+            selection.src_dir(),
+            &closure.workspace,
+            &closure.canonical_nodes,
+            &target_index,
+            &closure.destination_by_node,
         )?;
     }
 
+    let (_, root_source_dir, _) = workspace_node_info(&closure.workspace, closure.root_node);
     workspace_spec_rewrites += rewrite_workspace_specs_to_file_paths(
         &output_dir.join("package.json"),
-        &closure.destination_by_name,
-        &closure.catalogs,
+        root_source_dir,
+        &closure.workspace,
+        &closure.canonical_nodes,
+        &target_index,
+        &closure.destination_by_node,
     )?;
 
     Ok((
@@ -575,8 +897,11 @@ pub(in crate::commands::deploy) fn write_workspace_dependency_closure(
 
 fn rewrite_workspace_specs_to_file_paths(
     manifest_path: &Path,
-    destination_by_name: &HashMap<String, PathBuf>,
-    catalogs: &HashMap<String, HashMap<String, String>>,
+    source_manifest_dir: &Path,
+    workspace: &lpm_workspace::Workspace,
+    canonical_nodes: &HashMap<PathBuf, WorkspaceNode>,
+    target_index: &lpm_workspace::WorkspaceTargetIndex<'_>,
+    destination_by_node: &HashMap<WorkspaceNode, PathBuf>,
 ) -> Result<usize, LpmError> {
     let mut doc = read_manifest_value(manifest_path)?;
     let manifest_dir = manifest_path.parent().ok_or_else(|| {
@@ -584,6 +909,10 @@ fn rewrite_workspace_specs_to_file_paths(
             "deploy: manifest path {manifest_path:?} has no parent directory"
         ))
     })?;
+    let owner_label = doc
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| source_manifest_dir.display().to_string(), str::to_owned);
     let mut rewritten = 0;
     let mut catalogs_resolved = false;
 
@@ -603,8 +932,11 @@ fn rewrite_workspace_specs_to_file_paths(
                     .map(|spec| (name.clone(), spec.to_string()))
             })
             .collect();
-        lpm_workspace::resolve_catalog_protocol(&mut catalog_deps, catalogs)
-            .map_err(|error| LpmError::Workspace(error.to_string()))?;
+        lpm_workspace::resolve_catalog_protocol(
+            &mut catalog_deps,
+            &workspace.root_package.catalogs,
+        )
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
         catalogs_resolved |= !catalog_deps.is_empty();
         for (name, spec) in catalog_deps {
             section_obj.insert(name, serde_json::Value::String(spec));
@@ -614,11 +946,34 @@ fn rewrite_workspace_specs_to_file_paths(
             let Some(raw_spec) = section_obj.get(&name).and_then(|value| value.as_str()) else {
                 continue;
             };
-            let Some((target_name, _)) = lpm_workspace::parse_workspace_protocol(&name, raw_spec)
-            else {
+            if !raw_spec.trim().starts_with("workspace:") {
                 continue;
+            }
+            let target_node = match resolve_deploy_workspace_target(
+                canonical_nodes,
+                target_index,
+                source_manifest_dir,
+                &name,
+                raw_spec,
+            ) {
+                lpm_workspace::WorkspaceDependencyTarget::Member(idx) => WorkspaceNode::Member(idx),
+                lpm_workspace::WorkspaceDependencyTarget::Root => WorkspaceNode::Root,
+                lpm_workspace::WorkspaceDependencyTarget::Ambiguous {
+                    name: target_name,
+                    paths,
+                } => {
+                    return Err(format_ambiguous_workspace_target_error(
+                        &owner_label,
+                        &name,
+                        raw_spec,
+                        &target_name,
+                        &paths,
+                    ));
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Missing
+                | lpm_workspace::WorkspaceDependencyTarget::NotLocal => continue,
             };
-            let Some(destination) = destination_by_name.get(target_name) else {
+            let Some(destination) = destination_by_node.get(&target_node) else {
                 continue;
             };
             let relative = pathdiff::diff_paths(destination, manifest_dir).ok_or_else(|| {
@@ -647,6 +1002,31 @@ mod tests {
     #[test]
     fn rewrite_workspace_specs_rewrites_aliased_workspace_protocol_to_file_path() {
         let temp = tempfile::tempdir().unwrap();
+        let ws_root = temp.path().join("ws");
+        let src_app_dir = ws_root.join("packages/app");
+        let src_ui_dir = ws_root.join("packages/ui");
+        std::fs::create_dir_all(&src_app_dir).unwrap();
+        std::fs::create_dir_all(&src_ui_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_app_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"ui-alias":"workspace:@acme/ui@^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_ui_dir.join("package.json"),
+            r#"{"name":"@acme/ui","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        let workspace = lpm_workspace::discover_workspace(&ws_root)
+            .unwrap()
+            .unwrap();
+        let target_index = lpm_workspace::WorkspaceTargetIndex::new(&workspace);
+
         let app_dir = temp.path().join("deploy/app");
         let ui_dir = temp.path().join("deploy/providers/ui");
         std::fs::create_dir_all(&app_dir).unwrap();
@@ -658,10 +1038,22 @@ mod tests {
         )
         .unwrap();
 
-        let destinations = HashMap::from([("@acme/ui".to_string(), ui_dir)]);
-        let rewritten =
-            rewrite_workspace_specs_to_file_paths(&manifest_path, &destinations, &HashMap::new())
-                .expect("aliased workspace spec rewrites");
+        let ui_idx = workspace
+            .members
+            .iter()
+            .position(|m| canonical_member_key(&m.path) == canonical_member_key(&src_ui_dir))
+            .unwrap();
+        let destinations = HashMap::from([(WorkspaceNode::Member(ui_idx), ui_dir)]);
+        let canonical_nodes = build_canonical_workspace_nodes(&workspace);
+        let rewritten = rewrite_workspace_specs_to_file_paths(
+            &manifest_path,
+            &src_app_dir,
+            &workspace,
+            &canonical_nodes,
+            &target_index,
+            &destinations,
+        )
+        .expect("aliased workspace spec rewrites");
         assert_eq!(rewritten, 1);
 
         let updated: serde_json::Value =

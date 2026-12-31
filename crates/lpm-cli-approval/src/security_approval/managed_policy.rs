@@ -19,7 +19,7 @@ fn managed_policy_path_override() -> Option<PathBuf> {
     None
 }
 
-fn managed_policy_path() -> PathBuf {
+pub fn managed_policy_path() -> PathBuf {
     if let Some(path) = managed_policy_path_override() {
         return path;
     }
@@ -58,8 +58,10 @@ pub fn load_managed_protection_status() -> Result<ManagedProtectionStatus, LpmEr
 
 #[cfg(all(unix, any(test, not(debug_assertions))))]
 fn canonical_policy_path(path: &Path, default_path: &Path) -> Result<PathBuf, LpmError> {
-    let canonical = std::fs::canonicalize(path)?;
-    let canonical_default = std::fs::canonicalize(default_path)?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| privileged_policy_io_error(path, "resolve", err))?;
+    let canonical_default = std::fs::canonicalize(default_path)
+        .map_err(|err| privileged_policy_io_error(default_path, "resolve", err))?;
     if canonical != canonical_default {
         return Err(managed_policy_error(
             path,
@@ -93,8 +95,10 @@ fn canonical_policy_parent(path: &Path, default_path: &Path) -> Result<PathBuf, 
         ));
     };
 
-    let canonical_parent = std::fs::canonicalize(parent)?;
-    let canonical_default_parent = std::fs::canonicalize(default_parent)?;
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|err| privileged_policy_io_error(path, "resolve parent of", err))?;
+    let canonical_default_parent = std::fs::canonicalize(default_parent)
+        .map_err(|err| privileged_policy_io_error(default_path, "resolve parent of", err))?;
     let canonical_path = canonical_parent.join(file_name);
     let canonical_default_path = canonical_default_parent.join(default_file_name);
     if canonical_path != canonical_default_path {
@@ -544,11 +548,22 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
         || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
         || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         || table.contains_key(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        || table.contains_key(lpm_common::PACKAGE_IMPORT_METHOD_KEY)
         || table.contains_key(MIN_LPM_VERSION_POLICY_KEY)
+        || table.contains_key(lpm_common::key_storage::ALLOW_FILE_KEY_STORAGE_POLICY_KEY)
+        || table.contains_key(lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY)
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
+        || table.contains_key(lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY)
+        || table.contains_key(
+            lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
+        )
         || table.contains_key(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
         || table.contains_key(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
+        || table
+            .get("typosquat")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|typosquat| typosquat.contains_key("allow"))
         || table
             .get("sandbox")
             .and_then(toml::Value::as_table)
@@ -559,6 +574,10 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
             .get("sigstore")
             .and_then(toml::Value::as_table)
             .is_some_and(|sigstore| sigstore.contains_key("verify"))
+        || table
+            .get("socket")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|socket| socket.contains_key("firewall"))
         || table
             .get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION)
             .and_then(toml::Value::as_table)
@@ -860,7 +879,8 @@ pub fn apply_managed_protection_with_privilege(
 fn validate_root_owned_path(path: &Path, expect_dir: bool) -> Result<(), LpmError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|err| privileged_policy_io_error(path, "inspect", err))?;
     if metadata.file_type().is_symlink() {
         return Err(managed_policy_error(
             path,
@@ -964,7 +984,8 @@ fn validate_windows_admin_owned_path(path: &Path, expect_dir: bool) -> Result<()
             .any(|trusted_sid| unsafe { EqualSid(sid, trusted_sid.0.cast()) != 0 })
     }
 
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|err| privileged_policy_io_error(path, "inspect", err))?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(managed_policy_error(
             path,
@@ -1109,9 +1130,11 @@ fn validate_managed_policy_authority(path: &Path) -> Result<(), LpmError> {
     if crate::test_overrides_enabled() {
         return Ok(());
     }
-    let canonical = std::fs::canonicalize(path)?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| privileged_policy_io_error(path, "resolve", err))?;
     let default_path = PathBuf::from(DEFAULT_SECURITY_POLICY_PATH);
-    let canonical_default = std::fs::canonicalize(&default_path)?;
+    let canonical_default = std::fs::canonicalize(&default_path)
+        .map_err(|err| privileged_policy_io_error(&default_path, "resolve", err))?;
     if !canonical
         .as_os_str()
         .to_string_lossy()
@@ -1425,6 +1448,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .map(|value| parse_policy_u64(&path, "minimum-release-age-secs", value))
         .transpose()?
         .flatten();
+    let minimum_release_age_exclude = parse_managed_release_age_exclude(&path, table)?;
+    let minimum_release_age_allow_unverifiable_registries =
+        parse_managed_release_age_allow_unverifiable_registries(&path, table)?;
 
     let release_age_policy = table
         .get(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
@@ -1507,6 +1533,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let typosquat_allow = parse_managed_typosquat_allow(&path, table)?;
 
     let firewall = table
         .get(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_SECTION)
@@ -1635,6 +1662,31 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let package_import_method = table
+        .get(lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+        .map(|value| {
+            let raw = value.as_str().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to one of: {}",
+                        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                        lpm_common::PACKAGE_IMPORT_METHOD_VALUES.join(" | ")
+                    ),
+                )
+            })?;
+            lpm_common::PackageImportMethod::parse(raw).ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "has invalid `{}` value `{raw}`; expected one of: {}",
+                        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                        lpm_common::PACKAGE_IMPORT_METHOD_VALUES.join(" | ")
+                    ),
+                )
+            })
+        })
+        .transpose()?;
     let min_lpm_version = table
         .get(MIN_LPM_VERSION_POLICY_KEY)
         .map(|value| {
@@ -1699,6 +1751,15 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     if minimum_release_age_secs.is_some() {
         enforced_controls.push("minimum-release-age-secs".to_string());
     }
+    if !minimum_release_age_exclude.is_empty() {
+        enforced_controls.push(lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY.to_string());
+    }
+    if !minimum_release_age_allow_unverifiable_registries.is_empty() {
+        enforced_controls.push(
+            lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY
+                .to_string(),
+        );
+    }
     if release_age_policy.is_some() {
         enforced_controls.push(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY.to_string());
     }
@@ -1713,6 +1774,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     }
     if typosquat_guard.is_some() {
         enforced_controls.push(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY.to_string());
+    }
+    if !typosquat_allow.is_empty() {
+        enforced_controls.push("typosquat.allow".to_string());
     }
     if firewall_mode.is_some() {
         enforced_controls.push("firewall.mode".to_string());
@@ -1742,6 +1806,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls
             .push(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
     }
+    if package_import_method.is_some() {
+        enforced_controls.push(lpm_common::PACKAGE_IMPORT_METHOD_KEY.to_string());
+    }
     if min_lpm_version.is_some() {
         enforced_controls.push(MIN_LPM_VERSION_POLICY_KEY.to_string());
     }
@@ -1754,20 +1821,26 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             .push(lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY.to_string());
     }
 
+    let warnings = collect_unknown_managed_policy_warnings(&path, table);
+
     Ok(Some(ManagedPolicy {
         status: ManagedPolicyStatus {
             path: path.display().to_string(),
             name,
             source,
             enforced_controls,
+            warnings,
         },
         script_policy,
         minimum_release_age_secs,
+        minimum_release_age_exclude,
+        minimum_release_age_allow_unverifiable_registries,
         release_age_policy,
         sandbox_mode,
         sandbox_allow_degraded,
         sigstore_verify,
         typosquat_guard,
+        typosquat_allow,
         firewall_mode,
         firewall_policies,
         firewall_bypass,
@@ -1776,10 +1849,433 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         trust_policy,
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
+        package_import_method,
         min_lpm_version,
         allow_file_key_storage,
         trust_committed_approvals,
     }))
+}
+
+fn parse_managed_release_age_exclude(
+    path: &Path,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<String>, LpmError> {
+    let key = lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY;
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        managed_policy_error(path, format!("must set `{key}` to an array of strings"))
+    })?;
+    let mut raw_excludes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let selector = entry
+            .as_str()
+            .ok_or_else(|| managed_policy_error(path, format!("must list strings in `{key}`")))?;
+        raw_excludes.push(selector.to_string());
+    }
+    lpm_cli_config::release_age_config::validate_release_age_excludes(key, &raw_excludes)
+        .map_err(|err| managed_policy_error(path, err.to_string()))
+}
+
+fn parse_managed_release_age_allow_unverifiable_registries(
+    path: &Path,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<String>, LpmError> {
+    let key = lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        managed_policy_error(path, format!("must set `{key}` to an array of strings"))
+    })?;
+    let mut raw_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let registry = entry
+            .as_str()
+            .ok_or_else(|| managed_policy_error(path, format!("must list strings in `{key}`")))?;
+        raw_entries.push(registry.to_string());
+    }
+    lpm_cli_config::release_age_config::validate_allow_unverifiable_registries(key, &raw_entries)
+        .map_err(|err| managed_policy_error(path, err.to_string()))
+}
+
+fn is_valid_npm_package_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.starts_with('.')
+        && !component.starts_with('_')
+        && !component.starts_with('-')
+        && component
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'))
+}
+
+fn is_valid_exact_npm_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 214 || name == "node_modules" || name == "favicon.ico" {
+        return false;
+    }
+    if !matches!(
+        lpm_semver::parse_policy_exclusion_selector(name),
+        Ok(lpm_semver::PolicyExclusionSelector::Package(_))
+    ) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !pkg.contains('/')
+            && is_valid_npm_package_component(scope)
+            && is_valid_npm_package_component(pkg)
+    } else {
+        !name.contains('/') && is_valid_npm_package_component(name)
+    }
+}
+
+fn parse_managed_typosquat_allow(
+    path: &Path,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<ManagedTyposquatAllow>, LpmError> {
+    let Some(typosquat_val) = table.get("typosquat") else {
+        return Ok(Vec::new());
+    };
+    let typosquat = typosquat_val
+        .as_table()
+        .ok_or_else(|| managed_policy_error(path, "must set `[typosquat]` to a TOML table"))?;
+    let Some(allow_val) = typosquat.get("allow") else {
+        return Ok(Vec::new());
+    };
+    let entries = allow_val.as_array().ok_or_else(|| {
+        managed_policy_error(path, "must set `[[typosquat.allow]]` to an array of tables")
+    })?;
+    let mut allow = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry_table = entry.as_table().ok_or_else(|| {
+            managed_policy_error(
+                path,
+                "each `[[typosquat.allow]]` entry must be a TOML table",
+            )
+        })?;
+        let package = entry_table
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| {
+                managed_policy_error(path, "each `[[typosquat.allow]]` entry needs `package`")
+            })?;
+        if !is_valid_exact_npm_package_name(package) {
+            return Err(managed_policy_error(
+                path,
+                format!(
+                    "`[[typosquat.allow]].package` entry `{package}` must be a valid exact npm package name"
+                ),
+            ));
+        }
+        let reason = entry_table
+            .get("reason")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if reason.is_empty() {
+            return Err(managed_policy_error(
+                path,
+                format!("`[[typosquat.allow]]` entry for `{package}` needs a non-empty `reason`"),
+            ));
+        }
+        if entry_table.get("similar-to").is_some() && entry_table.get("similar_to").is_some() {
+            return Err(managed_policy_error(
+                path,
+                "use only one of `similar-to` or `similar_to` in `[[typosquat.allow]]`",
+            ));
+        }
+        let similar_to = entry_table
+            .get("similar-to")
+            .or_else(|| entry_table.get("similar_to"))
+            .map(|value| {
+                value.as_str().map(str::to_string).ok_or_else(|| {
+                    managed_policy_error(
+                        path,
+                        "`[[typosquat.allow]].similar-to` must be a string when present",
+                    )
+                })
+            })
+            .transpose()?;
+        allow.push(ManagedTyposquatAllow {
+            package: package.to_string(),
+            similar_to,
+            reason: reason.to_string(),
+        });
+    }
+    Ok(allow)
+}
+
+const MANAGED_POLICY_UNKNOWN_KEY_CODE: &str = "managed_policy_unknown_key";
+
+const TOP_LEVEL_MANAGED_KEYS: &[&str] = &[
+    "policy",
+    "script-policy",
+    "minimum-release-age-secs",
+    "minimum-release-age-exclude",
+    "minimum-release-age-allow-unverifiable-registries",
+    "release-age-policy",
+    "sandbox",
+    "sigstore",
+    "typosquat-guard",
+    "typosquat",
+    "firewall",
+    "install-time-source-analysis",
+    "socket",
+    "trust-policy",
+    "trust-policy-ignore-after-secs",
+    "block-exotic-subdeps",
+    "package-import-method",
+    "min-lpm-version",
+    "allow-file-key-storage",
+    "trust-committed-approvals",
+];
+
+const POLICY_META_KEYS: &[&str] = &["name", "source"];
+const SANDBOX_KEYS: &[&str] = &["mode", "allow-degraded"];
+const SIGSTORE_KEYS: &[&str] = &["verify"];
+const TYPOSQUAT_SECTION_KEYS: &[&str] = &["allow"];
+const TYPOSQUAT_ALLOW_ENTRY_KEYS: &[&str] = &["package", "similar-to", "similar_to", "reason"];
+const FIREWALL_KEYS: &[&str] = &["mode", "bypass", "bypass-malware", "npm"];
+const FIREWALL_NPM_KEYS: &[&str] = &["policies"];
+const SOCKET_KEYS: &[&str] = &["firewall"];
+
+fn collect_unknown_managed_policy_warnings(
+    path: &Path,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Vec<ManagedPolicyWarning> {
+    let mut warnings = Vec::new();
+    let path_str = path.display().to_string();
+
+    for key in table.keys() {
+        if !TOP_LEVEL_MANAGED_KEYS.contains(&key.as_str()) {
+            let suggestion = suggest_managed_policy_key(key, TOP_LEVEL_MANAGED_KEYS, None);
+            warnings.push(build_unknown_key_warning(&path_str, key, suggestion));
+        }
+    }
+
+    if let Some(policy_meta) = table.get("policy").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(
+            &path_str,
+            "policy",
+            policy_meta,
+            POLICY_META_KEYS,
+            &mut warnings,
+        );
+    }
+    if let Some(sandbox) = table.get("sandbox").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(&path_str, "sandbox", sandbox, SANDBOX_KEYS, &mut warnings);
+    }
+    if let Some(sigstore) = table.get("sigstore").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(
+            &path_str,
+            "sigstore",
+            sigstore,
+            SIGSTORE_KEYS,
+            &mut warnings,
+        );
+    }
+    if let Some(typosquat) = table.get("typosquat").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(
+            &path_str,
+            "typosquat",
+            typosquat,
+            TYPOSQUAT_SECTION_KEYS,
+            &mut warnings,
+        );
+        if let Some(entries) = typosquat.get("allow").and_then(toml::Value::as_array) {
+            for entry in entries {
+                if let Some(entry_table) = entry.as_table() {
+                    collect_unknown_subtable_keys(
+                        &path_str,
+                        "typosquat.allow",
+                        entry_table,
+                        TYPOSQUAT_ALLOW_ENTRY_KEYS,
+                        &mut warnings,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(firewall) = table.get("firewall").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(
+            &path_str,
+            "firewall",
+            firewall,
+            FIREWALL_KEYS,
+            &mut warnings,
+        );
+        if let Some(npm) = firewall.get("npm").and_then(toml::Value::as_table) {
+            collect_unknown_subtable_keys(
+                &path_str,
+                "firewall.npm",
+                npm,
+                FIREWALL_NPM_KEYS,
+                &mut warnings,
+            );
+            if let Some(policies) = npm.get("policies").and_then(toml::Value::as_table) {
+                collect_unknown_subtable_keys(
+                    &path_str,
+                    "firewall.npm.policies",
+                    policies,
+                    &lpm_cli_config::npm_firewall_config::POLICY_KEYS,
+                    &mut warnings,
+                );
+            }
+        }
+    }
+    if let Some(socket) = table.get("socket").and_then(toml::Value::as_table) {
+        collect_unknown_subtable_keys(&path_str, "socket", socket, SOCKET_KEYS, &mut warnings);
+    }
+
+    warnings
+}
+
+fn collect_unknown_subtable_keys(
+    path_str: &str,
+    prefix: &str,
+    table: &toml::map::Map<String, toml::Value>,
+    valid_keys: &[&str],
+    warnings: &mut Vec<ManagedPolicyWarning>,
+) {
+    for key in table.keys() {
+        if !valid_keys.contains(&key.as_str()) {
+            let full_key = format!("{prefix}.{key}");
+            let suggestion = suggest_managed_policy_key(key, valid_keys, Some(prefix));
+            warnings.push(build_unknown_key_warning(path_str, &full_key, suggestion));
+        }
+    }
+}
+
+fn build_unknown_key_warning(
+    path_str: &str,
+    key: &str,
+    did_you_mean: Option<String>,
+) -> ManagedPolicyWarning {
+    let message = match &did_you_mean {
+        Some(suggestion) => format!(
+            "managed security policy `{path_str}` contains unknown key `{key}` (ignored); did you mean `{suggestion}`?"
+        ),
+        None => {
+            format!("managed security policy `{path_str}` contains unknown key `{key}` (ignored)")
+        }
+    };
+    ManagedPolicyWarning {
+        code: MANAGED_POLICY_UNKNOWN_KEY_CODE.to_string(),
+        key: key.to_string(),
+        did_you_mean,
+        path: path_str.to_string(),
+        message,
+    }
+}
+
+fn normalize_policy_key_to_kebab(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut prev_sep = true;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' || ch == ' ' {
+            if !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !prev_sep {
+            out.push('-');
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_sep = false;
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn suggest_managed_policy_key(
+    unknown: &str,
+    candidates: &[&str],
+    prefix: Option<&str>,
+) -> Option<String> {
+    let normalized = normalize_policy_key_to_kebab(unknown);
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let format_candidate = |candidate: &str| match prefix {
+        Some(p) => format!("{p}.{candidate}"),
+        None => candidate.to_string(),
+    };
+
+    for &candidate in candidates {
+        if normalize_policy_key_to_kebab(candidate) == normalized {
+            return Some(format_candidate(candidate));
+        }
+    }
+
+    if prefix.is_none() {
+        match normalized.as_str() {
+            "minimum-release-age" | "min-release-age" | "min-release-age-secs" | "release-age" => {
+                return Some("minimum-release-age-secs".to_string());
+            }
+            "min-release-age-exclude" | "minimum-release-age-excludes" => {
+                return Some("minimum-release-age-exclude".to_string());
+            }
+            "trust-policy-ignore-after" => {
+                return Some("trust-policy-ignore-after-secs".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let mut best: Option<(&str, usize)> = None;
+    for &candidate in candidates {
+        let norm_cand = normalize_policy_key_to_kebab(candidate);
+        if norm_cand.starts_with(&normalized) && normalized.len() >= 4 {
+            let diff = norm_cand.len() - normalized.len();
+            if best.is_none_or(|(_, best_d)| diff < best_d) {
+                best = Some((candidate, diff));
+            }
+            continue;
+        }
+        let dist = lpm_cli_config::project_config::levenshtein_distance(&normalized, &norm_cand);
+        let max_dist = (norm_cand.len() / 3).max(2);
+        if dist <= max_dist && best.is_none_or(|(_, best_d)| dist < best_d) {
+            best = Some((candidate, dist));
+        }
+    }
+    best.map(|(candidate, _)| format_candidate(candidate))
+}
+
+fn managed_policy_warning_file_stamp(path: &str) -> (u64, u128) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (meta.len(), mtime_nanos)
+}
+
+pub fn emit_managed_policy_warnings_once(status: &ManagedPolicyStatus, json_output: bool) {
+    if json_output || status.warnings.is_empty() {
+        return;
+    }
+    type EmittedWarningKey = (String, (u64, u128), String);
+    static EMITTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<EmittedWarningKey>>,
+    > = std::sync::OnceLock::new();
+    let seen = EMITTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let stamp = managed_policy_warning_file_stamp(&status.path);
+    let mut guard = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for warning in &status.warnings {
+        if guard.insert((warning.path.clone(), stamp, warning.key.clone())) {
+            lpm_cli_ui::output::warn(&warning.message);
+        }
+    }
 }
 
 /// `[firewall].bypass` names versions the managed policy lets past LPM
@@ -1873,6 +2369,21 @@ mod tests {
         assert_eq!(
             canonical_policy_parent(&default_path, &default_path).unwrap(),
             canonical_real_lpm
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_managed_policy_symlink_error_names_policy_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let link_path = temp.path().join("security-policy.toml");
+        std::os::unix::fs::symlink(temp.path().join("missing-target.toml"), &link_path).unwrap();
+
+        let err = canonical_policy_path(&link_path, &link_path).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(&link_path.display().to_string()),
+            "broken symlink error must name the managed policy path, got: {rendered}"
         );
     }
 }

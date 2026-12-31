@@ -62,6 +62,9 @@ pub struct CachedPackageInfo {
     pub modified_unix: Option<i64>,
     pub trust_metadata_complete: bool,
     pub release_metadata_complete: bool,
+    /// Whether the source `time` map contained any per-version publish
+    /// timestamp entry (even for versions not present in `versions`).
+    pub(crate) has_any_version_release_time: bool,
     /// The registry's release-time map predates this packument, so a version
     /// it doesn't date was published after the map and can't be proven old.
     pub(crate) release_times_predate_packument: bool,
@@ -74,6 +77,10 @@ pub struct CachedPackageInfo {
     /// registry versions so scoped local overrides never leak into unrelated
     /// parents or overwrite registry metadata for the same version.
     pub local_override_manifests: Option<Arc<CachedPackageInfo>>,
+    /// Exact locked version manifests recovered via per-version endpoints when
+    /// a lagging mirror packument listing omitted them; preserved across later
+    /// full-packument replacements and policy metadata upgrades.
+    pub(crate) recovered_exact_manifests: Option<Arc<CachedPackageInfo>>,
     pub(crate) has_stable_version: bool,
     pub platform_metadata_complete: bool,
     pub(crate) platform_hydrated_versions: HashSet<String>,
@@ -114,6 +121,10 @@ pub(crate) struct ManifestCore {
     peers: Box<[PeerRecord]>,
     signatures: Box<[SignatureRecord]>,
     extension_conflicts: Box<[(u32, StringId)]>,
+    /// Sorted `(version_id, message)` pairs recording additive extension entries
+    /// that were skipped because the package already declared the dependency or
+    /// peer. Empty (zero heap allocation) when no extension overlap occurred.
+    extension_warnings: Box<[(u32, StringId)]>,
     /// Sorted version IDs marked deprecated in registry metadata.
     /// Empty (zero heap allocation) for packages with no deprecated versions.
     deprecated_versions: Box<[u32]>,
@@ -232,6 +243,7 @@ impl Default for StringPoolBuilder {
 pub(super) struct ManifestCacheBuilder {
     modified: Option<String>,
     trust_metadata_complete: bool,
+    has_any_version_release_time: bool,
     versions_complete: bool,
     covered_ranges: HashSet<String>,
     workspace_versions: HashSet<NpmVersion>,
@@ -415,6 +427,7 @@ impl ManifestCore {
             peers: Box::default(),
             signatures: Box::default(),
             extension_conflicts: Box::default(),
+            extension_warnings: Box::default(),
             deprecated_versions: Box::default(),
         }
     }
@@ -557,12 +570,14 @@ impl CachedPackageInfo {
             modified_unix: None,
             trust_metadata_complete: false,
             release_metadata_complete: false,
+            has_any_version_release_time: false,
             release_times_predate_packument: false,
             versions_complete: true,
             covered_ranges: HashSet::new(),
             workspace_versions: HashSet::new(),
             preserve_workspace_versions: false,
             local_override_manifests: None,
+            recovered_exact_manifests: None,
             has_stable_version: false,
             platform_metadata_complete: false,
             platform_hydrated_versions: HashSet::new(),
@@ -1045,7 +1060,11 @@ impl CachedPackageInfo {
             .map(|(version, _, _)| *version)
             .collect::<HashSet<_>>();
         let mut dates_a_version = false;
+        let mut raw_time_has_version_entry = false;
         for (version, published_at) in &release_times.time {
+            if version != "created" && version != "modified" {
+                raw_time_has_version_entry = true;
+            }
             let Some(version) = self.core.version_id(version) else {
                 continue;
             };
@@ -1058,6 +1077,7 @@ impl CachedPackageInfo {
                 ));
             }
         }
+        self.has_any_version_release_time |= raw_time_has_version_entry;
         self.release = Arc::new(build_release_overlay(releases));
         self.trust_timeline =
             build_trust_timeline(&self.versions, &self.release.records, &self.trust);
@@ -1362,6 +1382,13 @@ impl CachedPackageInfo {
             .any(|version| self.range_satisfies(range, version))
     }
 
+    /// Whether the cached release overlay holds any per-version publish
+    /// timestamp records (independent of `release_metadata_complete`).
+    #[inline]
+    pub fn has_any_version_release_time(&self) -> bool {
+        self.has_any_version_release_time || !self.release.records.is_empty()
+    }
+
     /// Whether a version without a publish time was published after the
     /// release-time map this entry holds, and so can't be proven old.
     #[inline]
@@ -1513,12 +1540,14 @@ impl CachedPackageInfo {
             modified_unix: self.modified_unix,
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: self.release_metadata_complete,
+            has_any_version_release_time: self.has_any_version_release_time,
             release_times_predate_packument: self.release_times_predate_packument,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges.clone(),
             workspace_versions: self.workspace_versions.clone(),
             preserve_workspace_versions: self.preserve_workspace_versions,
             local_override_manifests: self.local_override_manifests.clone(),
+            recovered_exact_manifests: self.recovered_exact_manifests.clone(),
             has_stable_version: self.has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: self.platform_hydrated_versions.clone(),
@@ -1550,6 +1579,33 @@ impl CachedPackageInfo {
             .ok()?;
         let (_, msg_id) = self.core.extension_conflicts[index];
         Some(self.core.strings.get(msg_id))
+    }
+
+    /// Return any warnings recorded when `packageExtensions` rules overlapped
+    /// dependencies or peers already declared by `version` and were skipped
+    /// additively.
+    pub fn package_extension_warnings(&self, version: &NpmVersion) -> Vec<&str> {
+        if self.core.extension_warnings.is_empty() {
+            return Vec::new();
+        }
+        let Some(version_id) = self
+            .version_id_for(version)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            return Vec::new();
+        };
+        let start = self
+            .core
+            .extension_warnings
+            .partition_point(|(id, _)| *id < version_id);
+        let mut out = Vec::new();
+        for &(id, msg_id) in &self.core.extension_warnings[start..] {
+            if id != version_id {
+                break;
+            }
+            out.push(self.core.strings.get(msg_id));
+        }
+        out
     }
 
     /// Build an extended [`ManifestCore`] applying `rules` to matched non-workspace
@@ -1605,6 +1661,7 @@ impl CachedPackageInfo {
             alias: Option<&'a str>,
             alias_id: Option<StringId>,
             optional: bool,
+            keep_existing_on_conflict: bool,
         }
         struct PreInternedPeer<'a> {
             name: &'a str,
@@ -1613,13 +1670,13 @@ impl CachedPackageInfo {
             range_id: StringId,
             alias: Option<&'a str>,
             alias_id: Option<StringId>,
+            keep_existing_on_conflict: bool,
         }
         struct PreInternedRule<'a> {
             selector: &'a str,
             deps: Vec<PreInternedDep<'a>>,
             peers: Vec<PreInternedPeer<'a>>,
             meta: Vec<(&'a str, bool)>,
-            keep_existing_on_conflict: bool,
         }
 
         let pre_rules: Vec<PreInternedRule<'_>> = rules
@@ -1648,6 +1705,7 @@ impl CachedPackageInfo {
                             intern_append_str(&mut data, &mut spans, &mut added_strings, a)
                         }),
                         optional: dep.optional,
+                        keep_existing_on_conflict: dep.keep_existing_on_conflict,
                     })
                     .collect();
                 let peers = rule
@@ -1672,6 +1730,7 @@ impl CachedPackageInfo {
                         alias_id: peer.alias.as_deref().map(|a| {
                             intern_append_str(&mut data, &mut spans, &mut added_strings, a)
                         }),
+                        keep_existing_on_conflict: peer.keep_existing_on_conflict,
                     })
                     .collect();
                 let meta = rule
@@ -1684,7 +1743,6 @@ impl CachedPackageInfo {
                     deps,
                     peers,
                     meta,
-                    keep_existing_on_conflict: rule.keep_existing_on_conflict,
                 }
             })
             .collect();
@@ -1693,6 +1751,7 @@ impl CachedPackageInfo {
         let mut dependencies = Vec::with_capacity(self.core.dependencies.len());
         let mut peers = Vec::with_capacity(self.core.peers.len());
         let mut extension_conflicts = Vec::new();
+        let mut extension_warnings = Vec::new();
         let mut any_modified = false;
 
         let mut matched_indices: Vec<usize> = Vec::with_capacity(rules.len());
@@ -1761,6 +1820,7 @@ impl CachedPackageInfo {
             }
 
             let mut conflict: Option<String> = None;
+            let mut version_warnings: Vec<String> = Vec::new();
             let mut deps_changed = false;
             let mut peers_changed = false;
 
@@ -1796,7 +1856,7 @@ impl CachedPackageInfo {
                                     ext_dep.optional,
                                 ),
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_dep.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1807,8 +1867,8 @@ impl CachedPackageInfo {
                                 "skipping pnpm packageExtensions entry for already-declared dependency",
                             );
                         } else {
-                            conflict = Some(format!(
-                                "packageExtensions rule `{}` cannot change existing dependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` to replace an existing dependency range",
+                            version_warnings.push(format!(
+                                "packageExtensions rule `{}` skipped dependency `{}` of `{package}@{version}` because it already declares `{}` (extension requested `{}`); use `lpm.overrides` to replace an existing dependency range",
                                 rule.selector,
                                 ext_dep.name,
                                 format_extension_dep_spec(
@@ -1835,7 +1895,7 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a peerDependency and a dependency",
                                 rule.selector, ext_dep.name,
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_dep.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1844,16 +1904,17 @@ impl CachedPackageInfo {
                                 "skipping pnpm packageExtensions dependency for already-declared peerDependency",
                             );
                         } else {
-                            conflict = Some(format!(
-                                "packageExtensions rule `{}` cannot replace existing peerDependency `{}` (`{}`) of `{package}@{version}` with a dependency (`{}`); use `lpm.overrides` instead",
+                            version_warnings.push(format!(
+                                "packageExtensions rule `{}` skipped dependency `{}` (`{}`) for `{package}@{version}` because it already declares peerDependency `{}` (`{}`); use `lpm.overrides` instead",
                                 rule.selector,
                                 ext_dep.name,
-                                format_extension_dep_spec(existing_range, existing_alias, false),
                                 format_extension_dep_spec(
                                     ext_dep.range,
                                     ext_dep.alias,
                                     ext_dep.optional,
                                 ),
+                                ext_dep.name,
+                                format_extension_dep_spec(existing_range, existing_alias, false),
                             ));
                         }
                         continue;
@@ -1885,7 +1946,7 @@ impl CachedPackageInfo {
                                 "conflicting `packageExtensions` rules `{prev_rule}` and `{}` for `{package}@{version}`: `{}` cannot be declared as both a dependency and a peerDependency",
                                 rule.selector, ext_peer.name,
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_peer.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1894,8 +1955,8 @@ impl CachedPackageInfo {
                                 "skipping pnpm packageExtensions peerDependency for already-declared dependency",
                             );
                         } else {
-                            conflict = Some(format!(
-                                "packageExtensions rule `{}` cannot add peerDependency `{}` (`{}`) to `{package}@{version}` because it already declares dependency `{}` (`{}`); use `lpm.overrides` instead",
+                            version_warnings.push(format!(
+                                "packageExtensions rule `{}` skipped peerDependency `{}` (`{}`) for `{package}@{version}` because it already declares dependency `{}` (`{}`); use `lpm.overrides` instead",
                                 rule.selector,
                                 ext_peer.name,
                                 format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
@@ -1925,7 +1986,7 @@ impl CachedPackageInfo {
                                 format_extension_dep_spec(existing_range, existing_alias, false),
                                 format_extension_dep_spec(ext_peer.range, ext_peer.alias, false),
                             ));
-                        } else if rule.keep_existing_on_conflict {
+                        } else if ext_peer.keep_existing_on_conflict {
                             tracing::debug!(
                                 selector = rule.selector,
                                 package = %package,
@@ -1936,8 +1997,8 @@ impl CachedPackageInfo {
                                 "skipping pnpm packageExtensions entry for already-declared peerDependency",
                             );
                         } else {
-                            conflict = Some(format!(
-                                "packageExtensions rule `{}` cannot change existing peerDependency `{}` of `{package}@{version}` from `{}` to `{}`; use `lpm.overrides` or `lpm.peerDependencyRules.allowedVersions` instead",
+                            version_warnings.push(format!(
+                                "packageExtensions rule `{}` skipped peerDependency `{}` of `{package}@{version}` because it already declares `{}` (extension requested `{}`); use `lpm.overrides` or `lpm.peerDependencyRules.allowedVersions` instead",
                                 rule.selector,
                                 ext_peer.name,
                                 format_extension_dep_spec(existing_range, existing_alias, false),
@@ -1997,6 +2058,10 @@ impl CachedPackageInfo {
                 let msg_id = intern_append_str(&mut data, &mut spans, &mut added_strings, &msg);
                 extension_conflicts.push((version_id as u32, msg_id));
             }
+            for warning in version_warnings {
+                let msg_id = intern_append_str(&mut data, &mut spans, &mut added_strings, &warning);
+                extension_warnings.push((version_id as u32, msg_id));
+            }
 
             if deps_changed {
                 scratch_deps.sort_unstable_by(|left, right| {
@@ -2031,7 +2096,7 @@ impl CachedPackageInfo {
             }
         }
 
-        if !any_modified && extension_conflicts.is_empty() {
+        if !any_modified && extension_conflicts.is_empty() && extension_warnings.is_empty() {
             return None;
         }
 
@@ -2046,6 +2111,7 @@ impl CachedPackageInfo {
             peers: peers.into_boxed_slice(),
             signatures: self.core.signatures.clone(),
             extension_conflicts: extension_conflicts.into_boxed_slice(),
+            extension_warnings: extension_warnings.into_boxed_slice(),
             deprecated_versions: self.core.deprecated_versions.clone(),
         }))
     }
@@ -2116,6 +2182,7 @@ impl ManifestCacheBuilder {
         Self {
             modified,
             trust_metadata_complete,
+            has_any_version_release_time: false,
             versions_complete,
             covered_ranges,
             workspace_versions,
@@ -2135,6 +2202,10 @@ impl ManifestCacheBuilder {
 
     pub(super) fn set_dist_tags(&mut self, dist_tags: HashMap<String, NpmVersion>) {
         self.dist_tags = dist_tags;
+    }
+
+    pub(super) fn set_has_any_version_release_time(&mut self, value: bool) {
+        self.has_any_version_release_time = value;
     }
 
     pub(super) fn push(&mut self, mut manifest: ManifestVersion) {
@@ -2708,12 +2779,15 @@ impl ManifestCacheBuilder {
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: !version_records.is_empty()
                 && release.records.len() >= version_records.len(),
+            has_any_version_release_time: self.has_any_version_release_time
+                || !release.records.is_empty(),
             release_times_predate_packument: false,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges,
             workspace_versions: self.workspace_versions,
             preserve_workspace_versions: false,
             local_override_manifests: None,
+            recovered_exact_manifests: None,
             has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: HashSet::new(),
@@ -2730,6 +2804,7 @@ impl ManifestCacheBuilder {
                 peers: self.peers.into_boxed_slice(),
                 signatures: self.signatures.into_boxed_slice(),
                 extension_conflicts: Box::default(),
+                extension_warnings: Box::default(),
                 deprecated_versions: deprecated_versions.into_boxed_slice(),
             }),
             release,
@@ -3491,6 +3566,22 @@ mod tests {
                 &policy,
             ),
             crate::ReleaseTimeStatus::Allowed
+        );
+
+        let cleared_policy = ResolverPolicy::with_cutoff_unix(
+            86_400,
+            1_751_241_600 + 86_400,
+            crate::TrustPolicyMode::Off,
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &cleared_policy,
+            ),
+            crate::ReleaseTimeStatus::Allowed,
+            "once packument modification has cleared the cutoff, undated version must not stay TooNew with remaining_secs=0"
         );
     }
 

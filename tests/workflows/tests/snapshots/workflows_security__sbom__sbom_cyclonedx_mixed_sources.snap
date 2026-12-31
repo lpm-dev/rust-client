@@ -1,0 +1,177 @@
+---
+source: tests/workflows/tests/harnesses/../sbom.rs
+expression: cdx
+---
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:69a2267c-5c8a-5e62-91aa-612cdad0de6e",
+  "version": 1,
+  "metadata": {
+    "timestamp": "[TIMESTAMP]",
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lpm-rs",
+          "version": "[VERSION]"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "lpm:root",
+      "name": "sbom-mixed-app",
+      "version": "1.0.0",
+      "purl": "pkg:npm/sbom-mixed-app@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "lpm:sbom:schemaVersion",
+        "value": "1"
+      },
+      {
+        "name": "lpm:sbom:source",
+        "value": "lpm.lock"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "lpm:component:ext-tarball@2.0.0:a343a023a817be90",
+      "name": "ext-tarball",
+      "version": "2.0.0",
+      "purl": "pkg:generic/ext-tarball@2.0.0?download_url=https%3A%2F%2Fdownloads.example.test%2Freleases%2Fext-tarball-2.0.0.tgz",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT/Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "lpm:source",
+          "value": "tarball+https://downloads.example.test/releases/ext-tarball-2.0.0.tgz"
+        },
+        {
+          "name": "lpm:integrity",
+          "value": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "lpm:component:gh-tool@1.2.3:cefefd41d46ea1c4",
+      "name": "gh-tool",
+      "version": "1.2.3",
+      "purl": "pkg:github/acme/gh-tool@0123456789abcdef0123456789abcdef01234567",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "(BSD-3-Clause OR GPL-2.0)"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "lpm:source",
+          "value": "git+https://github.com/acme/gh-tool.git#0123456789abcdef0123456789abcdef01234567"
+        },
+        {
+          "name": "lpm:integrity",
+          "value": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "lpm:component:local-helper@0.1.0:fccf90a049c63789",
+      "name": "local-helper",
+      "version": "0.1.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "lpm:source",
+          "value": "directory+./packages/local-helper"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "lpm:component:reg-lgpl@1.0.0:c6bc60739390e79f",
+      "name": "reg-lgpl",
+      "version": "1.0.0",
+      "purl": "pkg:npm/reg-lgpl@1.0.0",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "name": "LGPL-2.1+"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/reg-lgpl/-/reg-lgpl-1.0.0.tgz"
+        }
+      ],
+      "properties": [
+        {
+          "name": "lpm:source",
+          "value": "registry+https://registry.npmjs.org"
+        },
+        {
+          "name": "lpm:integrity",
+          "value": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "lpm:root",
+      "dependsOn": [
+        "lpm:component:ext-tarball@2.0.0:a343a023a817be90",
+        "lpm:component:gh-tool@1.2.3:cefefd41d46ea1c4",
+        "lpm:component:local-helper@0.1.0:fccf90a049c63789",
+        "lpm:component:reg-lgpl@1.0.0:c6bc60739390e79f"
+      ]
+    },
+    {
+      "ref": "lpm:component:ext-tarball@2.0.0:a343a023a817be90",
+      "dependsOn": []
+    },
+    {
+      "ref": "lpm:component:gh-tool@1.2.3:cefefd41d46ea1c4",
+      "dependsOn": []
+    },
+    {
+      "ref": "lpm:component:local-helper@0.1.0:fccf90a049c63789",
+      "dependsOn": []
+    },
+    {
+      "ref": "lpm:component:reg-lgpl@1.0.0:c6bc60739390e79f",
+      "dependsOn": []
+    }
+  ]
+}

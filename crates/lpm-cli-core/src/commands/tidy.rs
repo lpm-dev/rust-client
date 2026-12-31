@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::commands::install::{FrozenLockfileMode, InstallOmitPolicy};
 use crate::install_ui;
-use crate::intelligence::{SourceImport, SourcePathFilter, scan_dependency_imports_checked};
+use crate::intelligence::{SourceImport, SourcePathFilter};
 use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
 
 mod evidence;
@@ -314,7 +314,7 @@ fn analyze_project(
     // Nothing is removed on the word of a source file the parser rejects.
     let unparsed = std::sync::Mutex::new(Vec::new());
     let (imports, tsconfig_content) =
-        filtered_imports(project_dir, manifest, config, (!fix).then_some(&unparsed))?;
+        filtered_imports(project_dir, manifest, config, Some(&unparsed))?;
     let unparsed: HashSet<PathBuf> = unparsed
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -371,15 +371,6 @@ fn analyze_project(
     })?;
     mark_used_by_workspace_members(project_dir, &unseen, &script_bins, &mut used_elsewhere)?;
     mark_types_of_used_packages(&unseen, &mut used_elsewhere);
-    if fix
-        && let Some(path) = unread.first()
-        && used_elsewhere.contains(&false)
-    {
-        return Err(LpmError::Tidy(format!(
-            "{} is too large to read, and may use a package that looks unused; exclude it with [tidy] ignore-paths in lpm.toml",
-            relative_display(project_dir, &project_dir.join(path))
-        )));
-    }
 
     let mut unused = Vec::new();
     for (entry, used_elsewhere) in unseen.into_iter().zip(used_elsewhere) {
@@ -406,6 +397,29 @@ fn analyze_project(
                 "peerDependencies are report-only because packages may expose peer contracts to consumers".to_string()
             },
         });
+    }
+
+    if fix && unused.iter().any(|dep| dep.fixable) {
+        if let Some(path) = unread.first() {
+            return Err(LpmError::Tidy(format!(
+                "{} is too large to read, and may use a package that looks unused; exclude it with [tidy] ignore-paths in lpm.toml",
+                relative_display(project_dir, &project_dir.join(path))
+            )));
+        }
+        if let Some(path) = unparsed.iter().min() {
+            let full_path = project_dir.join(path);
+            let display = relative_display(project_dir, &full_path);
+            if std::fs::symlink_metadata(&full_path)
+                .is_ok_and(|meta| meta.len() > lpm_ast::SOURCE_SCAN_MAX_FILE_BYTES)
+            {
+                return Err(LpmError::Tidy(format!(
+                    "{display} exceeds the source scan size limit, and may use a package that looks unused; exclude it with [tidy] ignore-paths in lpm.toml"
+                )));
+            }
+            return Err(LpmError::Tidy(format!(
+                "{display} has syntax LPM can't parse, and may use a package that looks unused; exclude it with [tidy] ignore-paths in lpm.toml"
+            )));
+        }
     }
 
     let workspace_names: HashSet<&str> = workspace_names.iter().map(String::as_str).collect();
@@ -455,13 +469,24 @@ fn analyze_project(
     unused.sort_by(|a, b| a.section.cmp(b.section).then_with(|| a.name.cmp(&b.name)));
     ignored.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
 
+    let unread_set: HashSet<&PathBuf> = unread.iter().collect();
     let mut warnings: Vec<String> = unparsed
         .iter()
+        .filter(|path| !unread_set.contains(path))
         .map(|path| {
-            format!(
-                "{} has syntax LPM can't parse, so its imports aren't checked; the packages it names count as used",
-                relative_display(project_dir, &project_dir.join(path))
-            )
+            let full_path = project_dir.join(path);
+            let display = relative_display(project_dir, &full_path);
+            if std::fs::symlink_metadata(&full_path)
+                .is_ok_and(|meta| meta.len() > lpm_ast::SOURCE_SCAN_MAX_FILE_BYTES)
+            {
+                format!(
+                    "{display} exceeds the source scan size limit, so its imports aren't checked; the packages it names count as used"
+                )
+            } else {
+                format!(
+                    "{display} has syntax LPM can't parse, so its imports aren't checked; the packages it names count as used"
+                )
+            }
         })
         .chain(unread.iter().map(|path| {
             format!(
@@ -881,12 +906,25 @@ fn filtered_imports(
             collect_entrypoints(value, &mut entrypoints);
         }
     }
+    let script_files = manifest
+        .get("scripts")
+        .and_then(Value::as_object)
+        .map(|scripts| {
+            lpm_ast::extract_script_entrypoints(scripts.values().filter_map(Value::as_str))
+        })
+        .unwrap_or_default();
     let skip_closure = |path: &Path, is_directory: bool| config.matches_path(path, is_directory);
     let skip_filter: Option<SourcePathFilter<'_>> =
         (!config.ignore_paths.is_empty()).then_some(&skip_closure as SourcePathFilter<'_>);
 
-    scan_dependency_imports_checked(project_dir, skip_filter, &entrypoints, unparsed)
-        .map_err(LpmError::Io)
+    lpm_ast::scan_dependency_imports_checked_with_script_files(
+        project_dir,
+        skip_filter,
+        &entrypoints,
+        &script_files,
+        unparsed,
+    )
+    .map_err(LpmError::Io)
 }
 
 fn collect_entrypoints(value: &Value, paths: &mut Vec<String>) {
@@ -2508,6 +2546,174 @@ mod tests {
         assert!(
             !usage.uses_node_builtin,
             "plugin hint matching a Node builtin name must not trigger @types/node usage"
+        );
+    }
+
+    #[test]
+    fn filtered_imports_discovers_undeclared_imports_in_script_referenced_build_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("build")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        std::fs::write(
+            dir.path().join("build/b.mjs"),
+            "import etag from 'etag';\nconsole.log(etag);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("build/other-generated.mjs"),
+            "import sibling from 'sibling-generated';\nconsole.log(sibling);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dist/bundle.js"),
+            "import hidden from 'generated-only';\nconsole.log(hidden);\n",
+        )
+        .unwrap();
+        let mut huge_bundle = String::from("import 'huge-bundle-dep';\n");
+        huge_bundle.push_str(&"//".repeat(1_200_000));
+        std::fs::write(dir.path().join("dist/server.js"), huge_bundle).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dist/\n").unwrap();
+        let manifest = serde_json::json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "dependencies": {
+                "huge-bundle-dep": "^1.0.0"
+            },
+            "scripts": {
+                "build": "node build/b.mjs",
+                "start": "node dist/server.js"
+            }
+        });
+        let manifest_text = manifest.to_string();
+        let analysis = analyze_project(
+            dir.path(),
+            &manifest,
+            &manifest_text,
+            &TidyConfig::default(),
+            false,
+        )
+        .unwrap();
+        let phantom_pkgs: BTreeSet<&str> =
+            analysis.phantoms.iter().map(|p| p.name.as_str()).collect();
+        assert!(
+            phantom_pkgs.contains("etag"),
+            "tidy must scan build/b.mjs: {phantom_pkgs:?}"
+        );
+        assert!(
+            !phantom_pkgs.contains("sibling-generated"),
+            "tidy must not scan unreferenced sibling files in build/: {phantom_pkgs:?}"
+        );
+        assert!(
+            !phantom_pkgs.contains("generated-only"),
+            "tidy must still skip unreferenced dist/ outputs: {phantom_pkgs:?}"
+        );
+        assert!(
+            analysis.unused.is_empty(),
+            "dependency exclusively imported by gitignored >2 MiB dist/server.js must count as used in tidy check: {:?}",
+            analysis.unused
+        );
+        assert!(
+            analysis
+                .warnings
+                .iter()
+                .any(|w| w.contains("dist/server.js") && w.contains("size limit")),
+            "expected oversized bundle warning in tidy check: {:?}",
+            analysis.warnings
+        );
+
+        // When nothing is unused, `tidy --fix` must succeed cleanly instead of crashing with an IO error.
+        let fix_ok = analyze_project(
+            dir.path(),
+            &manifest,
+            &manifest_text,
+            &TidyConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert!(fix_ok.unused.is_empty());
+
+        // When the only unused entries are report-only `peerDependencies` or entries
+        // matched by `[tidy] ignore-unused`, `tidy --fix` has nothing to delete and
+        // must succeed cleanly even alongside an oversized script bundle.
+        let manifest_non_fixable = serde_json::json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "dependencies": {
+                "huge-bundle-dep": "^1.0.0",
+                "ignored-unused": "^1.0.0"
+            },
+            "peerDependencies": {
+                "react": "^19.0.0"
+            },
+            "scripts": {
+                "build": "node build/b.mjs",
+                "start": "node dist/server.js"
+            }
+        });
+        let manifest_non_fixable_text = manifest_non_fixable.to_string();
+        let config_with_ignore = TidyConfig {
+            ignore_unused: vec![
+                CompiledPattern::new(
+                    "ignored-unused".to_string(),
+                    &dir.path().join("lpm.toml"),
+                    "ignore-unused",
+                )
+                .unwrap(),
+            ],
+            ..TidyConfig::default()
+        };
+        let fix_non_fixable = analyze_project(
+            dir.path(),
+            &manifest_non_fixable,
+            &manifest_non_fixable_text,
+            &config_with_ignore,
+            true,
+        )
+        .unwrap();
+        assert!(
+            fix_non_fixable.unused.iter().all(|dep| !dep.fixable),
+            "only report-only peerDependencies should remain: {:?}",
+            fix_non_fixable.unused
+        );
+        assert!(
+            fix_non_fixable
+                .ignored
+                .iter()
+                .any(|item| item.name == "ignored-unused"),
+            "ignored-unused should be recorded as ignored"
+        );
+
+        // When a dependency looks unused alongside an oversized script bundle, `tidy --fix`
+        // must refuse safely with a Tidy error and ignore-paths guidance.
+        let manifest_with_unused = serde_json::json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "dependencies": {
+                "huge-bundle-dep": "^1.0.0",
+                "maybe-unused": "^1.0.0"
+            },
+            "scripts": {
+                "build": "node build/b.mjs",
+                "start": "node dist/server.js"
+            }
+        });
+        let manifest_with_unused_text = manifest_with_unused.to_string();
+        let fix_err = match analyze_project(
+            dir.path(),
+            &manifest_with_unused,
+            &manifest_with_unused_text,
+            &TidyConfig::default(),
+            true,
+        ) {
+            Ok(_) => panic!(
+                "tidy --fix must refuse to delete seemingly unused deps when a script bundle exceeds the scan limit"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            fix_err.to_string().contains("ignore-paths")
+                && fix_err.to_string().contains("dist/server.js"),
+            "tidy --fix refusal must guide ignore-paths for dist/server.js: {fix_err}"
         );
     }
 }

@@ -4,6 +4,122 @@ pub enum NpmMetadataSource {
     ConfiguredRegistry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrivateSourceSkipKind {
+    MissingSourceEvidence,
+    RecordedCustomRegistry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockfileNpmMetadataDisposition {
+    Metadata(NpmMetadataSource),
+    Skipped(PrivateSourceSkipKind),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SkippedPrivatePackages {
+    pub missing_source: std::collections::BTreeSet<String>,
+    pub custom_registry: std::collections::BTreeSet<String>,
+}
+
+impl SkippedPrivatePackages {
+    pub fn record(&mut self, name: String, kind: PrivateSourceSkipKind) {
+        match kind {
+            PrivateSourceSkipKind::MissingSourceEvidence => {
+                self.missing_source.insert(name);
+            }
+            PrivateSourceSkipKind::RecordedCustomRegistry => {
+                self.custom_registry.insert(name);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.missing_source.is_empty() && self.custom_registry.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.missing_source.len() + self.custom_registry.len()
+    }
+
+    pub fn all_names(&self) -> std::collections::BTreeSet<String> {
+        self.missing_source
+            .iter()
+            .chain(self.custom_registry.iter())
+            .cloned()
+            .collect()
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match (
+            !self.missing_source.is_empty(),
+            !self.custom_registry.is_empty(),
+        ) {
+            (false, true) => {
+                "Packages recorded from a custom or private registry were skipped to avoid sending private names to registry.npmjs.org. Manage custom-registry versions directly in package.json or via your private registry."
+            }
+            (true, true) => {
+                "Packages recorded from a custom or private registry or without a recorded public npm or LPM-registry source were skipped to avoid leaking private names to registry.npmjs.org. Run `lpm install` to record missing sources, or manage custom-registry packages directly in package.json."
+            }
+            _ => {
+                "Packages without a recorded public npm or LPM-registry source were skipped to avoid leaking private names to registry.npmjs.org. Run `lpm install` to resolve sources, then re-run."
+            }
+        }
+    }
+
+    pub fn warn(&self) {
+        if !self.custom_registry.is_empty() {
+            let count = self.custom_registry.len();
+            crate::install_ui::warn_untrusted(&format!(
+                "skipped {count} {} recorded from a custom or private registry",
+                crate::install_ui::packages_word(count),
+            ));
+            crate::install_ui::detail_line(
+                crate::install_ui::TerminalLine::new("  ")
+                    .dim("their names were kept from registry.npmjs.org so private packages are never leaked"),
+            );
+            crate::install_ui::detail_names(&self.custom_registry);
+            crate::install_ui::phase(
+                "manage custom-registry versions directly in package.json or via your private registry",
+            );
+        }
+        if !self.missing_source.is_empty() {
+            warn_skipped_private(&self.missing_source);
+        }
+    }
+
+    pub fn requested_upgrade_error(&self) -> String {
+        match (
+            !self.missing_source.is_empty(),
+            !self.custom_registry.is_empty(),
+        ) {
+            (false, true) => {
+                let names: Vec<&str> = self.custom_registry.iter().map(String::as_str).collect();
+                format!(
+                    "cannot upgrade requested package(s) recorded from a custom or private registry: {}. Their names were kept from registry.npmjs.org; update these dependencies directly in package.json or via your private registry.",
+                    names.join(", ")
+                )
+            }
+            (true, true) => {
+                let custom: Vec<&str> = self.custom_registry.iter().map(String::as_str).collect();
+                let missing: Vec<&str> = self.missing_source.iter().map(String::as_str).collect();
+                format!(
+                    "cannot upgrade requested package(s): custom/private registry ({}) cannot be queried on public npm, and ({}) have no recorded public npm or LPM-registry source in lpm.lock. Run `lpm install` to record missing sources, or update custom-registry dependencies directly in package.json.",
+                    custom.join(", "),
+                    missing.join(", ")
+                )
+            }
+            _ => {
+                let names: Vec<&str> = self.missing_source.iter().map(String::as_str).collect();
+                format!(
+                    "cannot upgrade requested package(s) without a recorded public npm or LPM-registry source: {}. Run `lpm install` to record sources in lpm.lock, then re-run.",
+                    names.join(", ")
+                )
+            }
+        }
+    }
+}
+
 pub struct LockfileRootIndex<'a> {
     lockfile: Option<&'a lpm_lockfile::Lockfile>,
     by_instance: std::collections::HashMap<
@@ -216,8 +332,37 @@ pub fn lockfile_npm_metadata_source(
     lookup_name: &str,
     client: &lpm_registry::RegistryClient,
 ) -> Option<NpmMetadataSource> {
-    let pkg = roots.root_package(local_name, lookup_name)?;
-    locked_package_npm_metadata_source(pkg, client)
+    match classify_lockfile_npm_metadata_source(roots, local_name, lookup_name, client) {
+        LockfileNpmMetadataDisposition::Metadata(source) => Some(source),
+        LockfileNpmMetadataDisposition::Skipped(_) => None,
+    }
+}
+
+pub fn classify_lockfile_npm_metadata_source(
+    roots: &LockfileRootIndex<'_>,
+    local_name: &str,
+    lookup_name: &str,
+    client: &lpm_registry::RegistryClient,
+) -> LockfileNpmMetadataDisposition {
+    let Some(pkg) = roots.root_package(local_name, lookup_name) else {
+        return LockfileNpmMetadataDisposition::Skipped(
+            PrivateSourceSkipKind::MissingSourceEvidence,
+        );
+    };
+    if let Some(source) = locked_package_npm_metadata_source(pkg, client) {
+        return LockfileNpmMetadataDisposition::Metadata(source);
+    }
+    if let Some(url) = lockfile_package_registry_source_url(pkg) {
+        if is_lpm_registry_origin(&url, client) {
+            return LockfileNpmMetadataDisposition::Skipped(
+                PrivateSourceSkipKind::MissingSourceEvidence,
+            );
+        }
+        return LockfileNpmMetadataDisposition::Skipped(
+            PrivateSourceSkipKind::RecordedCustomRegistry,
+        );
+    }
+    LockfileNpmMetadataDisposition::Skipped(PrivateSourceSkipKind::MissingSourceEvidence)
 }
 
 pub fn locked_package_npm_metadata_source(
@@ -252,12 +397,7 @@ fn public_npm_url(url: &str) -> Option<reqwest::Url> {
     }
     parsed
         .host_str()
-        .is_some_and(|host| {
-            matches!(
-                host.to_ascii_lowercase().as_str(),
-                "registry.npmjs.org" | "registry.npmjs.com"
-            )
-        })
+        .is_some_and(lpm_common::is_public_npm_host)
         .then_some(parsed)
 }
 
@@ -269,12 +409,10 @@ fn npm_registry_tarball_url(url: &str) -> Option<reqwest::Url> {
     if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    matches!(
-        host.strip_suffix('.').unwrap_or(&host),
-        "registry.npmjs.org" | "registry.npmjs.com" | "registry.yarnpkg.com"
-    )
-    .then_some(parsed)
+    parsed
+        .host_str()
+        .is_some_and(lpm_common::is_public_npm_host)
+        .then_some(parsed)
 }
 
 /// What a tarball URL downloads, as far as the public npm registry goes.
@@ -402,6 +540,7 @@ mod tests {
                 lockfile_version: 2,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),
@@ -520,9 +659,17 @@ mod tests {
         assert!(is_public_npm_origin("https://registry.npmjs.org"));
         assert!(is_public_npm_origin("https://registry.npmjs.org/"));
         assert!(is_public_npm_origin("https://registry.npmjs.org:443/"));
+        assert!(is_public_npm_origin("https://registry.npmjs.org./"));
+        assert!(is_public_npm_origin("https://registry.npmjs.org.:443/"));
         assert!(is_public_npm_origin("https://registry.npmjs.com"));
         assert!(is_public_npm_origin("https://registry.npmjs.com:443/"));
+        assert!(is_public_npm_origin("https://registry.npmjs.com./"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com/"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com:443/"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com./"));
         assert!(is_public_npm_origin("https://REGISTRY.NPMJS.ORG"));
+        assert!(is_public_npm_origin("https://REGISTRY.YARNPKG.COM./"));
     }
 
     #[test]
@@ -532,6 +679,11 @@ mod tests {
         assert!(!is_public_npm_origin("https://verdaccio.local"));
         assert!(!is_public_npm_origin("http://localhost:4873"));
         assert!(!is_public_npm_origin("https://registry.npmjs.org:444"));
+        assert!(!is_public_npm_origin("https://registry.npmjs.org../"));
+        assert!(!is_public_npm_origin(
+            "https://registry.yarnpkg.com.example.com/"
+        ));
+        assert!(!is_public_npm_origin("http://registry.yarnpkg.com/"));
         assert!(!is_public_npm_origin(""));
     }
 
@@ -840,5 +992,69 @@ mod tests {
                 .root_package("transitive-pkg", "transitive-pkg")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn classify_distinguishes_recorded_custom_registry_from_missing_source_evidence() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let custom_id = lpm_common::PackageInstanceId::derive(
+            "@corp/internal",
+            "1.0.0",
+            "registry+https://npm.corp.internal",
+            "root/@corp/internal",
+        );
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            name: "@corp/internal".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://npm.corp.internal".into()),
+            instance_id: Some(custom_id),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "@corp/internal".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(custom_id),
+                package: "@corp/internal".into(),
+                version: "1.0.0".into(),
+                source: Some("registry+https://npm.corp.internal".into()),
+            },
+        );
+
+        let roots = LockfileRootIndex::new(Some(&lockfile));
+        let client = lpm_registry::RegistryClient::new();
+
+        assert_eq!(
+            classify_lockfile_npm_metadata_source(
+                &roots,
+                "@corp/internal",
+                "@corp/internal",
+                &client
+            ),
+            LockfileNpmMetadataDisposition::Skipped(PrivateSourceSkipKind::RecordedCustomRegistry)
+        );
+        assert_eq!(
+            classify_lockfile_npm_metadata_source(&roots, "unrecorded", "unrecorded", &client),
+            LockfileNpmMetadataDisposition::Skipped(PrivateSourceSkipKind::MissingSourceEvidence)
+        );
+
+        let mut custom_only = SkippedPrivatePackages::default();
+        custom_only.record(
+            "@corp/internal".into(),
+            PrivateSourceSkipKind::RecordedCustomRegistry,
+        );
+        assert!(custom_only.reason().contains("custom or private registry"));
+        assert!(!custom_only.reason().contains("Run `lpm install`"));
+        assert!(
+            custom_only
+                .requested_upgrade_error()
+                .contains("custom or private registry")
+        );
+
+        let mut missing_only = SkippedPrivatePackages::default();
+        missing_only.record(
+            "unrecorded".into(),
+            PrivateSourceSkipKind::MissingSourceEvidence,
+        );
+        assert!(missing_only.reason().contains("Run `lpm install`"));
     }
 }

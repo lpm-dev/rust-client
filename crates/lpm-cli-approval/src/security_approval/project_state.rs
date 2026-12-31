@@ -133,6 +133,46 @@ pub(super) fn persist_project_policy_state(
     write_signed_json(&project_policy_state_path(&root)?, &normalized)
 }
 
+/// Raw snapshot of a project's persisted policy approval file so multi-member
+/// workspace commits can restore prior approval state on failure.
+pub struct ProjectPolicyStateSnapshot {
+    path: PathBuf,
+    raw_bytes: Option<Vec<u8>>,
+}
+
+impl ProjectPolicyStateSnapshot {
+    pub fn capture(project_dir: &Path) -> Result<Self, LpmError> {
+        let root = ProjectRoot::of(project_dir);
+        let path = project_policy_state_path(&root)?;
+        let raw_bytes =
+            match lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
+                Err(lpm_common::BoundedReadError::Io { source, .. }) => {
+                    return Err(LpmError::Io(source));
+                }
+                Err(err) => return Err(LpmError::Config(err.to_string())),
+            };
+        Ok(Self { path, raw_bytes })
+    }
+
+    pub fn restore(self) -> Result<(), LpmError> {
+        match self.raw_bytes {
+            Some(bytes) => lpm_common::write_file_atomic_with_options(
+                &self.path,
+                bytes,
+                lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+            )
+            .map_err(LpmError::Io),
+            None => match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(LpmError::Io(err)),
+            },
+        }
+    }
+}
+
 pub(super) fn current_global_trust_state(
     root: &lpm_common::LpmRoot,
 ) -> Result<ApprovedGlobalTrustState, LpmError> {
@@ -251,4 +291,41 @@ pub(super) fn same_global_trust_shape(
     approved: &ApprovedGlobalTrustState,
 ) -> bool {
     current.trusted_dependencies == approved.trusted_dependencies
+}
+
+#[cfg(all(test, unix))]
+mod snapshot_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn project_policy_state_snapshot_restore_preserves_0600_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy-state.json");
+        lpm_common::write_file_atomic_with_options(
+            &path,
+            b"{\"before\":true}",
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+        )
+        .unwrap();
+        let snapshot = ProjectPolicyStateSnapshot {
+            path: path.clone(),
+            raw_bytes: Some(std::fs::read(&path).unwrap()),
+        };
+        std::fs::write(&path, b"{\"after\":true}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        snapshot.restore().unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"before\":true}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "restored signed policy state file must keep 0600 permissions"
+        );
+    }
 }

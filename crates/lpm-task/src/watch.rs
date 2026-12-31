@@ -24,34 +24,260 @@ pub(crate) struct OutputGlobs {
     only_root_trees: Option<Vec<std::ffi::OsString>>,
 }
 
+fn escape_globset_brackets(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len() + 8);
+    for ch in literal.chars() {
+        match ch {
+            '[' => out.push_str("[[]"),
+            ']' => out.push_str("[]]"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BracketMode {
+    RouteLiteralOnly,
+    Additive,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PatternBuildOptions<'a> {
+    expand_bare_dirs: bool,
+    project_root: Option<&'a Path>,
+    bracket_mode: BracketMode,
+    case_insensitive: bool,
+    allow_invalid_glob_literal_fallback: bool,
+}
+
+fn add_directory_tree_pattern(
+    files: &mut GlobSetBuilder,
+    trees: &mut GlobSetBuilder,
+    root_trees: &mut Option<Vec<std::ffi::OsString>>,
+    raw_pattern: &str,
+    options: PatternBuildOptions<'_>,
+) -> Result<(), String> {
+    let PatternBuildOptions {
+        expand_bare_dirs,
+        project_root,
+        bracket_mode,
+        case_insensitive,
+        allow_invalid_glob_literal_fallback,
+    } = options;
+    if case_insensitive {
+        *root_trees = None;
+    }
+    let mut added_literal_route = false;
+    if let Some((root_prefix, dir_only)) = crate::cache::literal_glob_root_prefix(raw_pattern)
+        && root_prefix.contains(['[', ']'])
+    {
+        let normalized_prefix = normalize_watch_glob(root_prefix);
+        let route_style = crate::cache::is_route_style_literal_brackets(&normalized_prefix);
+        let existing_meta = project_root
+            .and_then(|root| std::fs::symlink_metadata(root.join(&normalized_prefix)).ok());
+        if route_style || existing_meta.is_some() {
+            let escaped = escape_globset_brackets(&normalized_prefix);
+            let is_dir_target = dir_only
+                || (expand_bare_dirs
+                    && existing_meta
+                        .as_ref()
+                        .is_some_and(std::fs::Metadata::is_dir))
+                || (expand_bare_dirs
+                    && existing_meta.is_none()
+                    && crate::cache::pattern_targets_directory_tree(raw_pattern));
+            if is_dir_target {
+                trees.add(compile_watch_glob_with_case(&escaped, case_insensitive)?);
+                files.add(compile_watch_glob_with_case(&escaped, case_insensitive)?);
+                files.add(compile_watch_glob_with_case(
+                    &format!("{escaped}/**"),
+                    case_insensitive,
+                )?);
+            } else {
+                files.add(compile_watch_glob_with_case(&escaped, case_insensitive)?);
+            }
+            *root_trees = None;
+            if existing_meta.is_some() || bracket_mode == BracketMode::RouteLiteralOnly {
+                return Ok(());
+            }
+            added_literal_route = true;
+        }
+    }
+
+    let mut pattern = normalize_watch_glob(raw_pattern);
+    let trimmed_no_slash = pattern.trim_end_matches('/');
+    let recursive_prefix = trimmed_no_slash
+        .strip_suffix("/**/*")
+        .or_else(|| trimmed_no_slash.strip_suffix("/**"));
+
+    if let Some(prefix) = recursive_prefix {
+        pattern = if prefix.is_empty() {
+            "**".to_string()
+        } else {
+            format!("{prefix}/**")
+        };
+    } else if expand_bare_dirs
+        && crate::cache::pattern_targets_directory_tree(raw_pattern)
+        && !trimmed_no_slash.is_empty()
+        && trimmed_no_slash != "."
+    {
+        pattern = format!("{trimmed_no_slash}/**");
+    }
+
+    let compiled_pattern = match compile_watch_glob_with_case(&pattern, case_insensitive) {
+        Ok(glob) => glob,
+        Err(_) if added_literal_route && allow_invalid_glob_literal_fallback => return Ok(()),
+        Err(_)
+            if allow_invalid_glob_literal_fallback
+                && glob::Pattern::new(&pattern).is_ok()
+                && pattern.contains('[')
+                && pattern.contains(']') =>
+        {
+            compile_watch_glob_with_case(&escape_globset_brackets(&pattern), case_insensitive)?
+        }
+        Err(error) => return Err(error),
+    };
+    files.add(compiled_pattern);
+    if !pattern.contains(['*', '?']) && pattern.contains(['[', ']', '{', '}']) {
+        files.add(compile_watch_glob_with_case(
+            &escape_globset_brackets(&pattern),
+            case_insensitive,
+        )?);
+    }
+
+    if pattern == "**" {
+        trees.add(compile_watch_glob_with_case("", case_insensitive)?);
+        *root_trees = None;
+    } else if let Some(mut prefix) = pattern.strip_suffix("/**") {
+        loop {
+            let compiled_prefix = match compile_watch_glob_with_case(prefix, case_insensitive) {
+                Ok(glob) => glob,
+                Err(_)
+                    if allow_invalid_glob_literal_fallback
+                        && glob::Pattern::new(prefix).is_ok()
+                        && prefix.contains('[')
+                        && prefix.contains(']') =>
+                {
+                    compile_watch_glob_with_case(
+                        &escape_globset_brackets(prefix),
+                        case_insensitive,
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
+            trees.add(compiled_prefix.clone());
+            files.add(compiled_prefix);
+            if !prefix.contains(['*', '?']) && prefix.contains(['[', ']', '{', '}']) {
+                let escaped = escape_globset_brackets(prefix);
+                trees.add(compile_watch_glob_with_case(&escaped, case_insensitive)?);
+                files.add(compile_watch_glob_with_case(&escaped, case_insensitive)?);
+                files.add(compile_watch_glob_with_case(
+                    &format!("{escaped}/**"),
+                    case_insensitive,
+                )?);
+            }
+            if let Some(trimmed) = prefix.strip_suffix("/**") {
+                prefix = trimmed;
+            } else {
+                break;
+            }
+        }
+        if let Some(names) = root_trees {
+            if !prefix.is_empty() && !prefix.contains(['/', '*', '?', '[', ']', '{', '}']) {
+                names.push(std::ffi::OsString::from(prefix));
+            } else {
+                *root_trees = None;
+            }
+        }
+    } else {
+        *root_trees = None;
+    }
+    Ok(())
+}
+
 impl OutputGlobs {
     pub(crate) fn new(patterns: &[String]) -> Result<Self, String> {
+        Self::new_with_options(
+            patterns,
+            false,
+            None,
+            BracketMode::RouteLiteralOnly,
+            false,
+            true,
+        )
+    }
+
+    pub(crate) fn new_expanding_bare_dirs_in(
+        project_root: &Path,
+        patterns: &[String],
+    ) -> Result<Self, String> {
+        Self::new_with_options(
+            patterns,
+            true,
+            Some(project_root),
+            BracketMode::RouteLiteralOnly,
+            false,
+            true,
+        )
+    }
+
+    pub(crate) fn new_expanding_bare_dirs_additive_in(
+        project_root: &Path,
+        patterns: &[String],
+    ) -> Result<Self, String> {
+        Self::new_with_options(
+            patterns,
+            true,
+            Some(project_root),
+            BracketMode::Additive,
+            false,
+            true,
+        )
+    }
+
+    pub(crate) fn new_for_sibling_overlap(
+        project_root: &Path,
+        patterns: &[String],
+    ) -> Result<Self, String> {
+        Self::new_with_options(
+            patterns,
+            true,
+            Some(project_root),
+            BracketMode::Additive,
+            cfg!(any(target_os = "macos", windows)),
+            false,
+        )
+    }
+
+    fn new_with_options(
+        patterns: &[String],
+        expand_bare_dirs: bool,
+        project_root: Option<&Path>,
+        bracket_mode: BracketMode,
+        case_insensitive: bool,
+        allow_invalid_glob_literal_fallback: bool,
+    ) -> Result<Self, String> {
         let mut files = GlobSetBuilder::new();
         let mut trees = GlobSetBuilder::new();
-        let mut root_trees = Some(Vec::with_capacity(patterns.len()));
-        for pattern in patterns {
-            let pattern = normalize_watch_glob(pattern);
-            files.add(compile_watch_glob(&pattern)?);
-            if pattern == "**" {
-                trees.add(compile_watch_glob("")?);
-                root_trees = None;
-            } else if pattern.ends_with("/**") {
-                let mut prefix = pattern.as_str();
-                while let Some(trimmed) = prefix.strip_suffix("/**") {
-                    prefix = trimmed;
-                    trees.add(compile_watch_glob(prefix)?);
-                    files.add(compile_watch_glob(prefix)?);
-                }
-                if let Some(names) = &mut root_trees {
-                    if !prefix.is_empty() && !prefix.contains(['/', '*', '?', '[']) {
-                        names.push(std::ffi::OsString::from(prefix));
-                    } else {
-                        root_trees = None;
-                    }
-                }
-            } else {
-                root_trees = None;
-            }
+        let mut root_trees = if case_insensitive {
+            None
+        } else {
+            Some(Vec::with_capacity(patterns.len()))
+        };
+        for raw_pattern in patterns {
+            add_directory_tree_pattern(
+                &mut files,
+                &mut trees,
+                &mut root_trees,
+                raw_pattern,
+                PatternBuildOptions {
+                    expand_bare_dirs,
+                    project_root,
+                    bracket_mode,
+                    case_insensitive,
+                    allow_invalid_glob_literal_fallback,
+                },
+            )?;
         }
         Ok(Self {
             files: files.build().map_err(|error| error.to_string())?,
@@ -137,21 +363,36 @@ impl WatchFilter {
     /// Compile globs once, including output directory roots.
     pub fn new(root: &Path, inputs: &[String], outputs: &[String]) -> Result<Self, String> {
         let mut input_builder = GlobSetBuilder::new();
+        let mut input_trees_unused = GlobSetBuilder::new();
+        let mut root_trees_unused = None;
         let mut input_prefixes = Vec::with_capacity(inputs.len());
-        for pattern in inputs {
-            let pattern = normalize_watch_glob(pattern);
-            input_builder.add(compile_watch_glob(&pattern)?);
+        for raw_pattern in inputs {
+            let normalized = normalize_watch_glob(raw_pattern);
+            add_directory_tree_pattern(
+                &mut input_builder,
+                &mut input_trees_unused,
+                &mut root_trees_unused,
+                raw_pattern,
+                PatternBuildOptions {
+                    expand_bare_dirs: true,
+                    project_root: Some(root),
+                    bracket_mode: BracketMode::Additive,
+                    case_insensitive: false,
+                    allow_invalid_glob_literal_fallback: true,
+                },
+            )?;
             input_prefixes.push(
-                pattern
+                normalized
                     .split('/')
                     .take_while(|part| !part.contains(['*', '?', '[']))
                     .collect(),
             );
         }
+        let outputs = OutputGlobs::new_expanding_bare_dirs_in(root, outputs)?;
         Ok(Self {
             root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
             inputs: input_builder.build().map_err(|error| error.to_string())?,
-            outputs: OutputGlobs::new(outputs)?,
+            outputs,
             input_prefixes,
             all_inputs: inputs.is_empty(),
             package_files: None,
@@ -325,7 +566,7 @@ fn normalize_watch_glob(pattern: &str) -> String {
         .join("/")
 }
 
-fn compile_watch_glob(pattern: &str) -> Result<Glob, String> {
+fn compile_watch_glob_with_case(pattern: &str, case_insensitive: bool) -> Result<Glob, String> {
     glob::Pattern::new(pattern).map_err(|error| error.to_string())?;
     // Task-cache globs treat braces and Unix backslashes as literal characters.
     let mut compatible = String::with_capacity(pattern.len());
@@ -377,6 +618,7 @@ fn compile_watch_glob(pattern: &str) -> Result<Glob, String> {
     GlobBuilder::new(&compatible)
         .literal_separator(true)
         .backslash_escape(false)
+        .case_insensitive(case_insensitive)
         .build()
         .map_err(|error| error.to_string())
 }
@@ -1411,11 +1653,59 @@ mod tests {
             ("generated/{a,b}/**", "generated/a/file.txt", false),
             ("generated/{a,b}/**", "generated/{a,b}/file.txt", true),
             ("src/[[]name].ts", "src/[name].ts", true),
+            ("app/./[id]/**", "app/[id]/page.tsx", true),
+            ("app/[post-id]/**", "app/[post-id]/page.tsx", true),
+            ("app/[blog-id]/**", "app/[blog-id]/page.tsx", true),
+            ("app/[blog-slug]/**", "app/[blog-slug]/page.tsx", true),
+            ("app/[blog-post-id]/**", "app/[blog-post-id]/page.tsx", true),
+            ("app/[user-view]/**", "app/[user-view]/page.tsx", true),
+            ("app/[doc-id]/**", "app/[doc-id]/page.tsx", true),
+            ("app/[id=int]/**", "app/[id=int]/page.tsx", true),
+            ("app/[blog-id=int]/**", "app/[blog-id=int]/page.tsx", true),
+            ("app/[[opt]]/**", "app/[[opt]]/page.tsx", true),
+            ("app/[z-a]/**", "app/[z-a]/page.tsx", true),
+            ("src/[ab].js", "src/a.js", true),
+            ("src/[ab]/**", "src/a/foo.ts", true),
+            ("src/[a-z0-9]/**", "src/a/foo.ts", true),
+            ("src/[a-z0-9]/**", "src/7/foo.ts", true),
+            ("src/[0-9a-f]/**", "src/f/foo.ts", true),
+            ("src/[a-zA-Z]/**", "src/Z/foo.ts", true),
         ] {
             let filter = WatchFilter::new(Path::new("/project"), &[pattern.into()], &[]).unwrap();
             let event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
                 .add_path(Path::new("/project").join(path));
             assert_eq!(filter.matches(&event), expected, "{pattern}: {path}");
+        }
+
+        let absent_out_filter =
+            WatchFilter::new(Path::new("/project"), &[], &["app/[id]/**".into()]).unwrap();
+        let source_event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(Path::new("/project").join("app/i/source.ts"));
+        assert!(
+            absent_out_filter.matches(&source_event),
+            "absent route-style output app/[id]/** must not suppress watch reruns on app/i/source.ts"
+        );
+        let route_output_event =
+            notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(Path::new("/project").join("app/[id]/page.js"));
+        assert!(
+            !absent_out_filter.matches(&route_output_event),
+            "route-style output app/[id]/** must still exclude literal app/[id]/page.js"
+        );
+
+        let char_class_out_filter = WatchFilter::new(
+            Path::new("/project"),
+            &[],
+            &["src/gen/[ab].ts".into(), "dist/[ab].js".into()],
+        )
+        .unwrap();
+        for excluded in ["src/gen/a.ts", "dist/a.js"] {
+            let ev = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(Path::new("/project").join(excluded));
+            assert!(
+                !char_class_out_filter.matches(&ev),
+                "WatchFilter must exclude character-class output {excluded}"
+            );
         }
     }
 

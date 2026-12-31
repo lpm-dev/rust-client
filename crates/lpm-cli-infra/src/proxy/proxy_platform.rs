@@ -23,27 +23,133 @@ fn trusted_sudo() -> Result<&'static Path, LpmError> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_launch_agent_loaded(target: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn install_proxy_service_platform(spec: &ProxyServiceSpec) -> Result<(), LpmError> {
     let plist_path = macos_launch_agent_path(spec.label)?;
-    if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
-    }
     if let Some(parent) = spec.stdout_log.parent() {
         std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
     }
-    std::fs::write(&plist_path, render_macos_launch_agent_plist(spec)).map_err(LpmError::Io)?;
-
+    let plist_contents = render_macos_launch_agent_plist(spec);
     let target = macos_launchctl_target(spec.label);
-    run_macos_bootout(Command::new("launchctl").args(["bootout", &target]))?;
-    run_checked(
-        Command::new("launchctl")
-            .arg("bootstrap")
-            .arg(macos_gui_domain())
-            .arg(&plist_path),
-    )?;
-    run_checked(Command::new("launchctl").args(["enable", &target]))?;
-    run_checked(Command::new("launchctl").args(macos_launchctl_kickstart_args(&target)))?;
-    Ok(())
+    let gui_domain = macos_gui_domain();
+    let ops = MacosLaunchAgentOps {
+        is_loaded: || macos_launch_agent_loaded(&target),
+        bootout: || run_macos_bootout(Command::new("launchctl").args(["bootout", &target])),
+        bootstrap: |path: &Path| {
+            run_checked(
+                Command::new("launchctl")
+                    .arg("bootstrap")
+                    .arg(&gui_domain)
+                    .arg(path),
+            )
+        },
+        enable: || run_checked(Command::new("launchctl").args(["enable", &target])),
+        kickstart: || {
+            run_checked(Command::new("launchctl").args(macos_launchctl_kickstart_args(&target)))
+        },
+    };
+    install_macos_launch_agent_with_rollback(&plist_path, &plist_contents, ops)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+struct MacosLaunchAgentOps<L, Bo, Bs, En, Ks> {
+    is_loaded: L,
+    bootout: Bo,
+    bootstrap: Bs,
+    enable: En,
+    kickstart: Ks,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn install_macos_launch_agent_with_rollback<L, Bo, Bs, En, Ks>(
+    plist_path: &Path,
+    plist_contents: &str,
+    mut ops: MacosLaunchAgentOps<L, Bo, Bs, En, Ks>,
+) -> Result<(), LpmError>
+where
+    L: FnMut() -> bool,
+    Bo: FnMut() -> Result<(), LpmError>,
+    Bs: FnMut(&Path) -> Result<(), LpmError>,
+    En: FnMut() -> Result<(), LpmError>,
+    Ks: FnMut() -> Result<(), LpmError>,
+{
+    if let Some(parent) = plist_path.parent() {
+        std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
+    }
+    let previous = match std::fs::read(plist_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(LpmError::Proxy(format!(
+                "read existing LaunchAgent plist {}: {err}",
+                plist_path.display()
+            )));
+        }
+    };
+    let was_loaded = previous.is_some() && (ops.is_loaded)();
+
+    lpm_common::write_file_atomic(plist_path, plist_contents.as_bytes()).map_err(LpmError::Io)?;
+
+    let mut bootout_succeeded = false;
+    let mut bootstrapped = false;
+    let install_result = (ops.bootout)()
+        .and_then(|()| {
+            bootout_succeeded = true;
+            (ops.bootstrap)(plist_path)?;
+            bootstrapped = true;
+            Ok(())
+        })
+        .and_then(|()| (ops.enable)())
+        .and_then(|()| (ops.kickstart)());
+
+    let Err(primary_err) = install_result else {
+        return Ok(());
+    };
+
+    let mut rollback_errors: Vec<String> = Vec::new();
+    if bootstrapped && let Err(err) = (ops.bootout)() {
+        rollback_errors.push(format!("bootout replacement: {err}"));
+    }
+    match previous {
+        Some(bytes) => {
+            if let Err(err) = lpm_common::write_file_atomic(plist_path, &bytes) {
+                rollback_errors.push(format!("restore previous plist: {err}"));
+            } else if was_loaded && bootout_succeeded {
+                let reload = (ops.bootstrap)(plist_path)
+                    .and_then(|()| (ops.enable)())
+                    .and_then(|()| (ops.kickstart)());
+                if let Err(err) = reload {
+                    rollback_errors.push(format!("reload previous service: {err}"));
+                }
+            }
+        }
+        None => {
+            if let Err(err) = std::fs::remove_file(plist_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                rollback_errors.push(format!("remove newly written plist: {err}"));
+            }
+        }
+    }
+
+    if rollback_errors.is_empty() {
+        Err(primary_err)
+    } else {
+        Err(LpmError::Proxy(format!(
+            "{primary_err}; rollback also failed: {}",
+            rollback_errors.join("; ")
+        )))
+    }
 }
 
 /// Starts a bootstrapped launchd service without killing a freshly `RunAtLoad`-started
@@ -1360,6 +1466,173 @@ exit 0
             "subprocess filter must execute the target test, got stdout:\n{stdout}"
         );
         assert!(!stdout.contains(MARKER));
+    }
+
+    #[test]
+    fn failed_macos_launch_agent_fresh_install_rolls_back_at_bootstrap_enable_and_kickstart() {
+        for fail_step in ["bootstrap", "enable", "kickstart"] {
+            let dir = tempfile::tempdir().unwrap();
+            let plist = dir.path().join("LaunchAgents/dev.lpm.proxy.plist");
+            let mut bootout_calls = 0usize;
+
+            let err = install_macos_launch_agent_with_rollback(
+                &plist,
+                "<plist>new</plist>",
+                MacosLaunchAgentOps {
+                    is_loaded: || false,
+                    bootout: || {
+                        bootout_calls += 1;
+                        Ok(())
+                    },
+                    bootstrap: |_: &Path| {
+                        if fail_step == "bootstrap" {
+                            Err(LpmError::Proxy("bootstrap failed: 125".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    enable: || {
+                        if fail_step == "enable" {
+                            Err(LpmError::Proxy("enable failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    kickstart: || {
+                        if fail_step == "kickstart" {
+                            Err(LpmError::Proxy("kickstart failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(fail_step), "{err}");
+            assert!(
+                !plist.exists(),
+                "fresh install failure at {fail_step} must remove newly written plist"
+            );
+            let expected_bootouts = if fail_step == "bootstrap" { 1 } else { 2 };
+            assert_eq!(
+                bootout_calls, expected_bootouts,
+                "failure at {fail_step} should bootout replacement iff bootstrap succeeded"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_macos_launch_agent_replacement_restores_previous_plist_and_reloads_service() {
+        for fail_step in ["bootstrap", "enable", "kickstart"] {
+            let dir = tempfile::tempdir().unwrap();
+            let plist = dir.path().join("LaunchAgents/dev.lpm.proxy.plist");
+            std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+            std::fs::write(&plist, "<plist>old</plist>").unwrap();
+
+            let mut bootstrap_calls = 0usize;
+            let mut enable_calls = 0usize;
+            let mut kickstart_calls = 0usize;
+            let mut bootout_calls = 0usize;
+
+            let err = install_macos_launch_agent_with_rollback(
+                &plist,
+                "<plist>new</plist>",
+                MacosLaunchAgentOps {
+                    is_loaded: || true,
+                    bootout: || {
+                        bootout_calls += 1;
+                        Ok(())
+                    },
+                    bootstrap: |_: &Path| {
+                        bootstrap_calls += 1;
+                        if fail_step == "bootstrap" && bootstrap_calls == 1 {
+                            Err(LpmError::Proxy("bootstrap failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    enable: || {
+                        enable_calls += 1;
+                        if fail_step == "enable" && enable_calls == 1 {
+                            Err(LpmError::Proxy("enable failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    kickstart: || {
+                        kickstart_calls += 1;
+                        if fail_step == "kickstart" && kickstart_calls == 1 {
+                            Err(LpmError::Proxy("kickstart failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(fail_step), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&plist).unwrap(),
+                "<plist>old</plist>",
+                "replacement failure at {fail_step} must restore original plist"
+            );
+            assert!(
+                bootstrap_calls == 2,
+                "replacement failure at {fail_step} must reload previous service (bootstrap_calls={bootstrap_calls})"
+            );
+            let expected_bootouts = if fail_step == "bootstrap" { 1 } else { 2 };
+            assert_eq!(bootout_calls, expected_bootouts, "{fail_step}");
+            assert_eq!(
+                kickstart_calls,
+                if fail_step == "kickstart" { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn failed_initial_macos_bootout_restores_previous_plist_without_reloading_still_loaded_service()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("LaunchAgents/dev.lpm.proxy.plist");
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        std::fs::write(&plist, "<plist>old</plist>").unwrap();
+
+        let mut bootstrap_calls = 0usize;
+        let mut enable_calls = 0usize;
+        let mut kickstart_calls = 0usize;
+
+        let err = install_macos_launch_agent_with_rollback(
+            &plist,
+            "<plist>new</plist>",
+            MacosLaunchAgentOps {
+                is_loaded: || true,
+                bootout: || Err(LpmError::Proxy("bootout failed".into())),
+                bootstrap: |_: &Path| {
+                    bootstrap_calls += 1;
+                    Ok(())
+                },
+                enable: || {
+                    enable_calls += 1;
+                    Ok(())
+                },
+                kickstart: || {
+                    kickstart_calls += 1;
+                    Ok(())
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bootout failed"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&plist).unwrap(),
+            "<plist>old</plist>",
+            "failed initial bootout must restore previous plist"
+        );
+        assert_eq!(
+            (bootstrap_calls, enable_calls, kickstart_calls),
+            (0, 0, 0),
+            "must not reload a previous service that was never booted out"
+        );
     }
 }
 

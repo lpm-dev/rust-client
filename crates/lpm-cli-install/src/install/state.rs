@@ -16,6 +16,25 @@ fn workspace_has_member_node_engines(project_dir: &Path) -> bool {
     })
 }
 
+pub(super) fn fold_member_runtime_abi_into_engine_key(
+    project_dir: &Path,
+    base_key: String,
+) -> String {
+    if let Some(abi) = super::linking::workspace_member_runtime_abi_scope(project_dir) {
+        format!("{base_key}|abi:{abi}")
+    } else {
+        base_key
+    }
+}
+
+pub(super) fn split_member_runtime_abi_from_engine_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once("|abi:") {
+        Some((base, abi)) => (base, Some(abi)),
+        None => (key, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_post_install_hash_with_proof(
     project_dir: &Path,
     linker_mode: lpm_linker::LinkerMode,
@@ -23,6 +42,7 @@ pub(super) fn write_post_install_hash_with_proof(
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
 ) {
     if super::workspace::withhold_install_record(project_dir) {
@@ -30,16 +50,18 @@ pub(super) fn write_post_install_hash_with_proof(
         return;
     }
     if let Some(projection) = workspace_lockfile::active_workspace_projection_for_hash() {
-        let dependency_engine_key = dependency_engine_policy.freshness_key_from_flags(
+        let base_dependency_engine_key = dependency_engine_policy.freshness_key_from_flags(
             projection.version_ok,
             projection.version_ok
                 && (projection.has_dep_node_engines
                     || workspace_has_member_node_engines(project_dir)),
         );
-        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+        let node_runtime_fingerprint = match base_dependency_engine_key.as_str() {
             "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
+        let dependency_engine_key =
+            fold_member_runtime_abi_into_engine_key(project_dir, base_dependency_engine_key);
         if let Err(e) = write_post_install_hash_for_workspace_projection(
             project_dir,
             linker_mode,
@@ -48,6 +70,7 @@ pub(super) fn write_post_install_hash_with_proof(
             &dependency_engine_key,
             node_runtime_fingerprint,
             release_age_policy_key,
+            security_verification_key,
             projection,
         ) {
             tracing::warn!(
@@ -59,14 +82,16 @@ pub(super) fn write_post_install_hash_with_proof(
         return;
     }
     let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
-    let dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
+    let base_dependency_engine_key = dependency_engine_policy.freshness_key_with_extra_constraints(
         &lock.content,
         workspace_has_member_node_engines(project_dir),
     );
-    let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+    let node_runtime_fingerprint = match base_dependency_engine_key.as_str() {
         "none" | "legacy" | "0:disabled" => None,
         _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
     };
+    let dependency_engine_key =
+        fold_member_runtime_abi_into_engine_key(project_dir, base_dependency_engine_key);
     if let Err(e) = write_post_install_hash_with_context_and_proof(
         project_dir,
         linker_mode,
@@ -75,6 +100,7 @@ pub(super) fn write_post_install_hash_with_proof(
         &dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         &lock,
         proof_context,
     ) {
@@ -96,6 +122,7 @@ fn write_post_install_hash_for_workspace_projection(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     projection: workspace_lockfile::ActiveWorkspaceProjectionHash,
 ) -> std::io::Result<()> {
     let pkg = crate::install_state::read_text_regular_file_capped_with_stamp(
@@ -104,21 +131,22 @@ fn write_post_install_hash_for_workspace_projection(
     )
     .map(|(pkg, _)| pkg)
     .unwrap_or_default();
-    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+    let file_link_input = crate::install_state::collect_installed_file_link_manifest_input(
         project_dir,
         &pkg,
         lpm_store::StoreVersion::from_env(),
+        crate::install_state::LockRootPeerHint::Known(projection.uses_root_peer_providers),
     );
     let platform = lpm_store::v2::PlatformTuple::current();
     let mut stream_err: Option<lpm_lockfile::LockfileError> = None;
-    let hash = crate::install_state::compute_install_hash_v10_streamed(
+    let hash = crate::install_state::compute_install_hash_v10_streamed_with_manifests(
         &pkg,
         |hasher| {
             if let Err(err) = (projection.stream_projection)(hasher) {
                 stream_err = Some(err);
             }
         },
-        file_link_bytes.as_ref(),
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,
@@ -146,6 +174,7 @@ fn write_post_install_hash_for_workspace_projection(
             security_analysis_policy,
             sync_noop_proof: None,
             release_age_policy_key,
+            security_verification_key,
             libc_answers_key: libc_answers_key.as_deref(),
         },
         crate::install_state::InstallHashMtimePolicy::Disable,
@@ -170,6 +199,7 @@ pub(super) fn write_post_install_hash_with_context(
         dependency_engine_key,
         node_runtime_fingerprint,
         None,
+        None,
         lock,
         None,
     )
@@ -183,6 +213,7 @@ pub struct RecordedInstall {
     pub object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     release_age_policy_key: Option<String>,
+    security_verification_key: Option<String>,
     /// The store generation the install used; `None` in a record written
     /// before records held it.
     pub store_version: Option<lpm_store::StoreVersion>,
@@ -228,6 +259,10 @@ impl RecordedInstall {
                 security_analysis_policy,
                 release_age_policy_key: crate::install_state::parse_release_age_policy_line(record)
                     .map(str::to_string),
+                security_verification_key: crate::install_state::parse_security_verification_line(
+                    record,
+                )
+                .map(str::to_string),
                 store_version: line("v:").map(|value| lpm_store::StoreVersion::parse(Some(value))),
                 options: super::replay::ReplayedInstallOptions::default(),
             })
@@ -254,11 +289,13 @@ impl RecordedInstall {
             return Ok(());
         }
         let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
-        let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
-        let node_runtime_fingerprint = match dependency_engine_key.as_str() {
+        let base_engine_key = dependency_engine_policy.freshness_key(&lock.content);
+        let node_runtime_fingerprint = match base_engine_key.as_str() {
             "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
+        let dependency_engine_key =
+            fold_member_runtime_abi_into_engine_key(project_dir, base_engine_key);
         write_post_install_hash_with_context_and_proof(
             project_dir,
             self.linker_mode,
@@ -267,6 +304,7 @@ impl RecordedInstall {
             &dependency_engine_key,
             node_runtime_fingerprint,
             self.release_age_policy_key.as_deref(),
+            self.security_verification_key.as_deref(),
             &lock,
             None,
         )
@@ -282,6 +320,7 @@ fn write_post_install_hash_with_context_and_proof(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     lock: &workspace_lockfile::ActiveLockfileSnapshot,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
 ) -> std::io::Result<()> {
@@ -293,6 +332,7 @@ fn write_post_install_hash_with_context_and_proof(
         dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         lock,
         proof_context,
         || {},
@@ -308,6 +348,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     lock: &workspace_lockfile::ActiveLockfileSnapshot,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
     after_snapshot_read: impl FnOnce(),
@@ -388,16 +429,20 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             lock_stamp,
         ))
     });
-    let file_link_bytes = crate::install_state::collect_installed_file_link_manifest_bytes(
+    let file_link_input = crate::install_state::collect_installed_file_link_manifest_input(
         project_dir,
         &pkg,
         lpm_store::StoreVersion::from_env(),
+        crate::install_state::LockRootPeerHint::FromContent(&lock.content),
     );
     let platform = lpm_store::v2::PlatformTuple::current();
-    let hash = crate::install_state::compute_install_hash_v10(
+    let hash = crate::install_state::compute_install_hash_v10_streamed_with_manifests(
         &pkg,
-        &lock.content,
-        file_link_bytes.as_ref(),
+        |hasher| {
+            use sha2::Digest as _;
+            hasher.update(lock.content.as_bytes());
+        },
+        |hasher| file_link_input.feed_to_hasher(hasher),
         linker_mode,
         object_integrity_policy,
         &platform,
@@ -447,6 +492,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             security_analysis_policy,
             sync_noop_proof: sync_noop_proof.as_ref(),
             release_age_policy_key,
+            security_verification_key,
             libc_answers_key: libc_answers_key.as_deref(),
         },
         mtime_policy,
@@ -536,6 +582,8 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         .and_then(|line| line.strip_prefix("n:"))
         .filter(|value| *value != "none");
     let release_age_policy_key = crate::install_state::parse_release_age_policy_line(&content);
+    let security_verification_key =
+        crate::install_state::parse_security_verification_line(&content);
 
     write_post_install_hash_with_context_and_proof(
         project_dir,
@@ -545,6 +593,7 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         &workspace_lockfile::active_lockfile_snapshot(project_dir),
         None,
     )
@@ -587,9 +636,15 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) security_verification_freshness:
+        &'a crate::install_state::SecurityVerificationFreshness,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) requested_add_count: Option<usize>,
+    pub(super) script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    pub(super) auto_build: bool,
+    pub(super) audit_after_install: bool,
+    pub(super) global_config: &'a lpm_cli_config::GlobalConfig,
     pub(super) json_output: bool,
     pub(super) emit_timing: bool,
     pub(super) timing_detail_mode: TimingDetailMode,
@@ -605,6 +660,9 @@ pub(super) struct InstallFreshnessResult {
     pub(super) cleanup_catalogs_in_pipeline: bool,
     /// The install the up-to-date path finished, when it did.
     pub(super) completed: Option<InstallCompletion>,
+    /// Direct dependency versions from the up-to-date fast path so staged
+    /// dist-tag / placeholder installs can still finalize without re-resolving.
+    pub(super) direct_versions: HashMap<String, lpm_semver::Version>,
 }
 
 fn validated_lockfile_deps_for_freshness<'a>(
@@ -648,6 +706,25 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
             completed: None,
+            direct_versions: HashMap::new(),
+        });
+    }
+    let script_policy_cfg = crate::script_policy_config::ScriptPolicyConfig::from_lpm_config(
+        input.package.lpm.as_ref(),
+    )?;
+    if crate::install_state::has_actionable_pending_blocked_scripts(
+        input.project_dir,
+        Some(input.package),
+        input.script_policy_override,
+        &script_policy_cfg,
+        input.auto_build,
+        input.global_config,
+    ) {
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+            direct_versions: HashMap::new(),
         });
     }
     let cached_state = lpm_common::read_text_file_capped(
@@ -666,6 +743,21 @@ pub(super) async fn run_install_freshness_phase(
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
             completed: None,
+            direct_versions: HashMap::new(),
+        });
+    }
+    let stored_security_key = cached_state
+        .as_deref()
+        .and_then(crate::install_state::parse_security_verification_line);
+    if !crate::install_state::security_verification_freshness_matches(
+        stored_security_key,
+        input.security_verification_freshness,
+    ) {
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+            direct_versions: HashMap::new(),
         });
     }
     let pkg_content_for_state = lpm_common::read_text_file_capped(
@@ -731,8 +823,10 @@ pub(super) async fn run_install_freshness_phase(
         .lpm
         .as_ref()
         .is_some_and(|lpm| !lpm.patched_dependencies.is_empty());
+    let patches_intact =
+        !has_patched_dependencies || crate::patch_state::outputs_match_disk(input.project_dir);
     let fast_path_base_eligible = install_state.up_to_date
-        && !has_patched_dependencies
+        && patches_intact
         && compatibility_bins_ready
         && libc_answers_current;
     let route_table = fast_path_base_eligible
@@ -744,7 +838,7 @@ pub(super) async fn run_install_freshness_phase(
             .ok()
         })
         .flatten();
-    let fast_path_packages = if fast_path_base_eligible {
+    let fast_path_result: Option<(Vec<InstallPackage>, Vec<String>)> = if fast_path_base_eligible {
         std::thread::scope(|scope| -> Result<_, LpmError> {
             let _runtime_probe = if !matches!(
                 dependency_engine_key.as_str(),
@@ -765,20 +859,12 @@ pub(super) async fn run_install_freshness_phase(
             let fast =
                 validated_lockfile_deps_for_freshness(input.project_dir, input.manifest_deps)
                     .and_then(|(mut lockfile_deps, workspace_deps_filtered)| {
-                        if workspace_deps_filtered
+                        let empty_workspace_target = workspace_deps_filtered
                             && lockfile_deps.is_empty()
-                            && workspace_lockfile::exists(input.lockfile_path)
-                        {
-                            return Some((Vec::new(), None));
+                            && workspace_lockfile::exists(input.lockfile_path);
+                        if empty_workspace_target && !input.json_output {
+                            return Some((Vec::new(), None, Vec::new()));
                         }
-                        let route_table = route_table.as_ref()?;
-                        // A plain install outside `--recursive` has no active
-                        // workspace, but a member or root still installs under
-                        // its workspace's lockfile, whose root's catalogs,
-                        // overrides and resolutions the cold install applies.
-                        // Read only the root `package.json` first; only walk the
-                        // whole workspace when an override/resolution target needs
-                        // workspace-member expansion (`workspace:` / `npm:...workspace:`).
                         let active_ws_root = workspace
                             .is_none()
                             .then(workspace_lockfile::active_workspace_root)
@@ -823,6 +909,41 @@ pub(super) async fn run_install_freshness_phase(
                         let workspace_root = effective_workspace
                             .map(|workspace| &workspace.root_package)
                             .or(found_root.as_ref());
+                        let has_any_overrides = [Some(input.package), workspace_root]
+                            .into_iter()
+                            .flatten()
+                            .any(|pkg| {
+                                !pkg.overrides.is_empty()
+                                    || !pkg.resolutions.is_empty()
+                                    || !pkg.pnpm_overrides_map().is_empty()
+                                    || pkg
+                                        .lpm
+                                        .as_ref()
+                                        .is_some_and(|lpm| !lpm.overrides.is_empty())
+                            });
+                        let (freshness_overrides, freshness_override_warnings) =
+                            if has_any_overrides {
+                                let mut catalog_buf = Vec::new();
+                                match super::lockfile::prepare_override_resolution_state_with_warnings(
+                                    super::lockfile::OverrideResolutionInput {
+                                        package: input.package,
+                                        workspace_root,
+                                        workspace: effective_workspace,
+                                        project_dir: Some(input.project_dir),
+                                        catalog_resolutions: &mut catalog_buf,
+                                    },
+                                    false,
+                                ) {
+                                    Ok(state) => (Some(state.override_set), state.unsupported_warnings),
+                                    Err(_) => (None, Vec::new()),
+                                }
+                            } else {
+                                (None, Vec::new())
+                            };
+                        if empty_workspace_target {
+                            return Some((Vec::new(), None, freshness_override_warnings));
+                        }
+                        let route_table = route_table.as_ref()?;
                         let catalog_resolutions = super::lockfile::current_catalog_resolutions(
                             input.package,
                             workspace_root,
@@ -840,6 +961,10 @@ pub(super) async fn run_install_freshness_phase(
                             client: input.client,
                             gate_stats: &gate_stats,
                             accept_unsafe_sources: false,
+                            allow_cold_unverified_empty_tarball: true,
+                            overrides: freshness_overrides.as_ref(),
+                            auto_install_peers: input.auto_install_peers,
+                            store_context: Some((input.lpm_root, input.store_version)),
                             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                         })
                         .and_then(|fast| {
@@ -870,19 +995,25 @@ pub(super) async fn run_install_freshness_phase(
                                             == catalog_resolutions.pnpm_overrides()
                                     },
                                 );
+                            let scoped_peers_current = input.frozen_lockfile
+                                || !super::lockfile::lockfile_needs_scoped_peer_refresh_with_install_packages(
+                                    &fast.lockfile,
+                                    &fast.packages,
+                                );
                             if expected.as_deref().map(AsRef::as_ref) == locked
                                 && locked_ext
                                     == catalog_resolutions.package_extensions_fingerprint()
                                 && locked_pnpm_overrides_match
                                 && keeps_only_recordable_urls
+                                && scoped_peers_current
                             {
-                                Some((fast.packages, Some(fast.lockfile)))
+                                Some((fast.packages, Some(fast.lockfile), freshness_override_warnings))
                             } else {
                                 None
                             }
                         })
                     });
-            if let Some((mut packages, fast_lockfile)) = fast {
+            if let Some((mut packages, fast_lockfile, freshness_override_warnings)) = fast {
                 let ambient_peer_installs: &[String] = fast_lockfile
                     .as_deref()
                     .map_or(&[], |lf| lf.ambient_peer_installs.as_slice());
@@ -896,7 +1027,28 @@ pub(super) async fn run_install_freshness_phase(
                     ambient_peer_installs,
                 );
                 if input.strict_integrity {
-                    enforce_registry_integrity_policy(&packages, true, input.json_output)?;
+                    for package in &packages {
+                        if package.integrity.is_none()
+                            && install_package_is_registry_source(package)
+                        {
+                            return Err(LpmError::InstallPolicy(format!(
+                                "--strict-integrity: {} has no integrity hash for {}@{}. \
+                                 Run `lpm install` without --strict-integrity to repair {}.",
+                                lpm_lockfile::LOCKFILE_NAME,
+                                package.name,
+                                package.version,
+                                lpm_lockfile::LOCKFILE_NAME,
+                            )));
+                        }
+                    }
+                } else if !input.frozen_lockfile
+                    && packages.iter().any(|package| {
+                        package.integrity.is_none() && install_package_is_registry_source(package)
+                    })
+                {
+                    // A mutable install must hydrate and repair missing lockfile
+                    // integrity hashes rather than short-circuiting as up to date.
+                    return Ok(None);
                 }
                 if input.block_exotic_subdeps
                     && super::lockfile::packages_have_non_direct_exotic_candidate(&packages)?
@@ -928,7 +1080,7 @@ pub(super) async fn run_install_freshness_phase(
                                 version,
                             )
                         });
-                Ok(skills_ready.then_some(packages))
+                Ok(skills_ready.then_some((packages, freshness_override_warnings)))
             } else {
                 Ok(None)
             }
@@ -938,9 +1090,10 @@ pub(super) async fn run_install_freshness_phase(
     };
     // A frozen install refuses a lockfile that no longer matches the project,
     // and an unchanged install hash doesn't excuse it from saying so.
-    let fast_path_packages = fast_path_packages
+    let fast_path_result = fast_path_result
         .filter(|_| !input.frozen_lockfile || frozen_install_still_accepts_lockfile(&input));
-    let source_analysis_caches_ready = fast_path_packages.as_deref().is_none_or(|packages| {
+    let fast_path_packages = fast_path_result.as_ref().map(|(packages, _)| packages);
+    let source_analysis_caches_ready = fast_path_packages.is_none_or(|packages| {
         source_analysis_caches_are_current(
             input.lpm_root,
             input.project_dir,
@@ -950,7 +1103,7 @@ pub(super) async fn run_install_freshness_phase(
         )
     });
     let fast_path_policy_extension_stats = match (
-        fast_path_packages.as_deref(),
+        fast_path_packages,
         input.policy_extension_configs.is_empty(),
         source_analysis_caches_ready,
     ) {
@@ -967,14 +1120,29 @@ pub(super) async fn run_install_freshness_phase(
         _ => None,
     };
     if fast_path_base_eligible
-        && let Some(fast_path_packages) = fast_path_packages.as_deref()
+        && let Some((fast_path_packages, freshness_override_warnings)) = fast_path_result
         && source_analysis_caches_ready
         && (input.policy_extension_configs.is_empty() || fast_path_policy_extension_stats.is_some())
     {
+        let fast_path_packages = fast_path_packages.as_slice();
+        if workspace_lockfile::active() {
+            record_matched_workspace_root_patches_for_packages(
+                input.project_dir,
+                input.package,
+                fast_path_packages,
+            );
+        }
         let request_client = UpToDateRequestClient::new(input.client, route_table.as_ref());
+        crate::install_state::cleanup_stale_self_link_on_up_to_date(
+            input.project_dir,
+            input.package,
+        );
         let mut warnings =
             verify_lpm_install_access(&request_client, fast_path_packages, input.json_output)
                 .await?;
+        if input.json_output {
+            warnings.extend(freshness_override_warnings);
+        }
         let direct = selected_package_skills(fast_path_packages)?
             .into_iter()
             .map(|(name, _)| name)
@@ -1015,9 +1183,35 @@ pub(super) async fn run_install_freshness_phase(
                 input.security_analysis_policy,
                 input.dependency_engine_policy,
                 input.release_age_policy_key,
+                Some(&input.security_verification_freshness.key),
                 None,
             );
         }
+        let audit_summary_for_envelope: Option<host::InstallAuditSummary> = if input
+            .audit_after_install
+            && input.emit_install_report
+        {
+            if maybe_test_audit_after_install_should_fail() {
+                tracing::warn!(
+                    "audit-after-install failed: test-injected failure \
+                         (LPM_TEST_AUDIT_AFTER_INSTALL_FAIL=1)"
+                );
+                None
+            } else {
+                match host::install_host()
+                    .run_audit_install_summary(input.client, input.project_dir, input.store_version)
+                    .await
+                {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        tracing::warn!("audit-after-install failed: {e}");
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let attribution = report_pool_install_attribution(
             &request_client,
             fast_path_packages,
@@ -1097,6 +1291,9 @@ pub(super) async fn run_install_freshness_phase(
                         targets.iter().map(|s| serde_json::json!(s)).collect(),
                     );
                 }
+                if let Some(summary) = &audit_summary_for_envelope {
+                    json["audit_summary"] = summary.to_json();
+                }
                 crate::security_floor::attach_security_posture(
                     &mut json,
                     input.force_security_floor,
@@ -1104,12 +1301,16 @@ pub(super) async fn run_install_freshness_phase(
                 report_capture::emit_install_json(&json);
             } else {
                 install_ui::done_untrusted(&format!("Up to date · {total_ms}ms"));
+                if let Some(summary) = &audit_summary_for_envelope {
+                    summary.print(true);
+                }
             }
         }
         return Ok(InstallFreshnessResult {
             setup_install_state_ms,
             cleanup_catalogs_in_pipeline,
             completed: Some(attribution.completion),
+            direct_versions: collect_direct_versions(fast_path_packages),
         });
     }
 
@@ -1117,7 +1318,86 @@ pub(super) async fn run_install_freshness_phase(
         setup_install_state_ms,
         cleanup_catalogs_in_pipeline,
         completed: None,
+        direct_versions: HashMap::new(),
     })
+}
+
+fn matched_root_patch_selectors<'a>(
+    effective_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    inherited_root_keys: &HashSet<String>,
+    is_root: bool,
+    packages: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    if effective_patches.is_empty() || (!is_root && inherited_root_keys.is_empty()) {
+        return Vec::new();
+    }
+    let parsed: Vec<(String, patch_engine::ParsedPatchKey, bool)> = effective_patches
+        .keys()
+        .filter_map(|key| {
+            let from_root = is_root || inherited_root_keys.contains(key);
+            patch_engine::parse_persisted_patch_key(key)
+                .ok()
+                .map(|parsed_key| (key.clone(), parsed_key, from_root))
+        })
+        .collect();
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    let patch_index = patch_engine::PatchIndex::build(&parsed);
+    let mut matched = Vec::new();
+    for (name, version) in packages {
+        if !patch_index.contains_name(name) {
+            continue;
+        }
+        if let Ok(Some((selector, _, &from_root))) = patch_index.resolve(name, version)
+            && from_root
+        {
+            matched.push(selector.to_string());
+        }
+    }
+    matched
+}
+
+fn record_matched_workspace_root_patches_for_packages(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+    packages: &[InstallPackage],
+) {
+    let active_ws = crate::workspace_discovery_cache::active_workspace(project_dir);
+    let fallback_root_dir = active_ws
+        .is_none()
+        .then(workspace_lockfile::active_workspace_root)
+        .flatten();
+    let fallback_root_pkg = fallback_root_dir
+        .as_deref()
+        .and_then(|root| crate::workspace_discovery_cache::read_workspace_root_package(root).ok());
+    let ws_root_pkg = active_ws
+        .as_deref()
+        .map(|ws| &ws.root_package)
+        .or(fallback_root_pkg.as_ref());
+    let ws_root_dir = active_ws
+        .as_deref()
+        .map(|ws| ws.root.as_path())
+        .or(fallback_root_dir.as_deref());
+    let Some(root_lpm) = ws_root_pkg.and_then(|pkg| pkg.lpm.as_ref()) else {
+        return;
+    };
+    if root_lpm.patched_dependencies.is_empty() {
+        return;
+    }
+    let is_root = workspace_lockfile::active_importer_key().as_deref() == Some(".");
+    let (effective_patches, inherited_root_keys) =
+        validation::effective_patches_for_package(project_dir, package, ws_root_pkg, ws_root_dir);
+    for selector in matched_root_patch_selectors(
+        &effective_patches,
+        &inherited_root_keys,
+        is_root,
+        packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str())),
+    ) {
+        workspace_lockfile::record_matched_root_patch(&selector);
+    }
 }
 
 /// The client the up-to-date path sends its requests with, built when the
@@ -1311,47 +1591,96 @@ fn dependency_engine_freshness_key_for_state(
         key,
         runtime_fingerprint_update: RuntimeFingerprintUpdate::Keep,
     };
+    let current_abi = super::linking::workspace_member_runtime_abi_scope(project_dir);
     let state_path = project_dir.join(".lpm").join("install-hash");
     if let Ok(state) =
         lpm_common::read_text_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
         && let Some(cached) = parse_cached_dependency_engine_state(&state)
     {
-        if matches!(cached.key, "none" | "legacy") {
-            return unchanged(cached.key.to_string());
+        let (base_cached_key, cached_abi) = split_member_runtime_abi_from_engine_key(cached.key);
+        let mut decision = if matches!(base_cached_key, "none" | "legacy") {
+            unchanged(base_cached_key.to_string())
+        } else {
+            let mut stripped = cached;
+            stripped.key = base_cached_key;
+            revalidate_dependency_engine_key(stripped, policy)
+        };
+        if cached_abi != current_abi.as_deref() {
+            decision.key = match current_abi.as_deref() {
+                Some(abi) => format!("{}|abi:{abi}", decision.key),
+                None => decision.key,
+            };
+        } else if let Some(abi) = cached_abi {
+            decision.key = format!("{}|abi:{abi}", decision.key);
         }
-
-        return revalidate_dependency_engine_key(cached, policy);
+        return decision;
     }
 
-    if workspace_lockfile::active() {
+    let base = if workspace_lockfile::active() {
         let lockfile = workspace_lockfile::active_lockfile_content(project_dir);
-        unchanged(policy.freshness_key_with_extra_constraints(
+        policy.freshness_key_with_extra_constraints(
             &lockfile,
             workspace_has_member_node_engines(project_dir),
-        ))
+        )
     } else {
         let lockfile = lpm_common::read_text_file_capped(
             lockfile_path,
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
         )
         .unwrap_or_default();
-        unchanged(policy.freshness_key_with_extra_constraints(
+        policy.freshness_key_with_extra_constraints(
             &lockfile,
             workspace_has_member_node_engines(project_dir),
-        ))
-    }
+        )
+    };
+    unchanged(match current_abi.as_deref() {
+        Some(abi) => format!("{base}|abi:{abi}"),
+        None => base,
+    })
 }
 
 pub fn dev_dependency_engine_key(
     project_dir: &Path,
     state: Option<&str>,
 ) -> Result<Cow<'static, str>, LpmError> {
+    dev_dependency_engine_key_with_workspace_hint(project_dir, state, true)
+}
+
+pub fn dev_dependency_engine_key_with_workspace_hint(
+    project_dir: &Path,
+    state: Option<&str>,
+    workspace_detected: bool,
+) -> Result<Cow<'static, str>, LpmError> {
     let Some(cached) = state.and_then(parse_cached_dependency_engine_state) else {
         return Ok(Cow::Borrowed("none"));
     };
-    match cached.key {
-        "none" => return Ok(Cow::Borrowed("none")),
-        "legacy" => return Ok(Cow::Borrowed("legacy")),
+    let (base_key, cached_abi) = split_member_runtime_abi_from_engine_key(cached.key);
+    let current_abi = if !workspace_detected && cached_abi.is_none() {
+        None
+    } else {
+        super::linking::workspace_member_runtime_abi_scope(project_dir)
+    };
+    let fold = |base: String| -> Cow<'static, str> {
+        match current_abi.as_deref() {
+            Some(abi) => Cow::Owned(format!("{base}|abi:{abi}")),
+            None => Cow::Owned(base),
+        }
+    };
+    match base_key {
+        "none" => {
+            return Ok(if current_abi.is_none() {
+                Cow::Borrowed("none")
+            } else {
+                fold("none".to_string())
+            });
+        }
+        "legacy" => {
+            return Ok(if current_abi.is_none() {
+                Cow::Borrowed("legacy")
+            } else {
+                fold("legacy".to_string())
+            });
+        }
         _ => {}
     }
     let policy = crate::engine_check::prepare_dependency_policy_reusing(
@@ -1360,12 +1689,12 @@ pub fn dev_dependency_engine_key(
         true,
         crate::engine_check::NodeVersionReuse::recorded(cached.observed_node()),
     )?;
-    if !cached.key.starts_with(policy.freshness_prefix()) {
-        return Ok(Cow::Owned(format!("{}stale", policy.freshness_prefix())));
+    if !base_key.starts_with(policy.freshness_prefix()) || cached_abi != current_abi.as_deref() {
+        return Ok(fold(format!("{}stale", policy.freshness_prefix())));
     }
     // Dev has already resolved Node for the script. Reuse the command's
     // version cache and leave the install record untouched.
-    Ok(Cow::Owned(policy.constrained_freshness_key()))
+    Ok(fold(policy.constrained_freshness_key()))
 }
 
 fn revalidate_dependency_engine_key(
@@ -1422,7 +1751,8 @@ impl CachedDependencyEngineState<'_> {
     /// The Node version recorded in a constrained key, paired with the
     /// fingerprint it was observed under.
     pub(super) fn observed_node(&self) -> Option<lpm_runtime::effective::ObservedNodeVersion> {
-        let version = crate::engine_check::constrained_freshness_key_version(self.key)?;
+        let (base_key, _) = split_member_runtime_abi_from_engine_key(self.key);
+        let version = crate::engine_check::constrained_freshness_key_version(base_key)?;
         Some(lpm_runtime::effective::ObservedNodeVersion::new(
             self.runtime_fingerprint?,
             version,
@@ -1541,6 +1871,7 @@ pub(super) fn materialize_empty_install_artifacts(
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
     lockfile.patches = current_lockfile_patches.clone();
+    lockfile.metadata.scoped_peers = lockfile.has_peer_or_local_directory_state();
     let wrote_lockfile = if workspace_lockfile::stage(&lockfile) {
         false
     } else if lpm_lockfile::Lockfile::read_shared(&lockfile_path)
@@ -1639,7 +1970,12 @@ mod dependency_engine_freshness_tests {
 
     #[test]
     fn constrained_key_and_fingerprint_record_the_observed_node_version() {
-        for (key, version) in [("1:22.11.0", "22.11.0"), ("0:20.1.0", "20.1.0")] {
+        for (key, version) in [
+            ("1:22.11.0", "22.11.0"),
+            ("0:20.1.0", "20.1.0"),
+            ("1:22.11.0|abi:node-22-arm64", "22.11.0"),
+            ("0:20.1.0|abi:node-20-x64", "20.1.0"),
+        ] {
             let state = format!("hash\ne:{key}\nn:{FINGERPRINT_A}\n");
             let cached = parse_cached_dependency_engine_state(&state).unwrap();
             assert_eq!(
@@ -1652,6 +1988,7 @@ mod dependency_engine_freshness_tests {
         }
         for state in [
             "hash\ne:none\nn:none\n".to_string(),
+            "hash\ne:none|abi:node-22-arm64\nn:none\n".to_string(),
             "hash\ne:legacy\nn:none\n".to_string(),
             format!("hash\ne:1:unknown\nn:{FINGERPRINT_A}\n"),
             "hash\ne:1:22.11.0\nn:none\n".to_string(),
@@ -1659,6 +1996,28 @@ mod dependency_engine_freshness_tests {
             let cached = parse_cached_dependency_engine_state(&state).unwrap();
             assert_eq!(cached.observed_node(), None, "{state}");
         }
+    }
+
+    #[test]
+    fn dev_dependency_engine_key_preserves_abi_suffix_in_heterogeneous_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".nvmrc"), "22\n").unwrap();
+        let member = dir.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(member.join(".nvmrc"), "24\n").unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "lockfile_version = 4\n").unwrap();
+
+        let expected_abi = super::super::linking::workspace_member_runtime_abi_scope(&member)
+            .expect("heterogeneous member must have runtime ABI scope");
+        let cached_state = format!("hash\ne:none|abi:{expected_abi}\nn:none\n");
+        let computed = dev_dependency_engine_key(&member, Some(&cached_state)).unwrap();
+        assert_eq!(computed, format!("none|abi:{expected_abi}"));
     }
 
     #[test]
@@ -1895,6 +2254,7 @@ mod workspace_freshness_tests {
             "none",
             None,
             None,
+            None,
             &lock_snapshot,
             Some(PostInstallSyncNoopProofContext {
                 routes: &routes,
@@ -1975,6 +2335,7 @@ mod workspace_freshness_tests {
             lpm_store::v2::ObjectIntegrityPolicy::Source,
             lpm_store::SecurityAnalysisPolicy::Disabled,
             "none",
+            None,
             None,
             None,
             &lock_snapshot,
@@ -2063,6 +2424,7 @@ mod workspace_freshness_tests {
             "none",
             None,
             None,
+            None,
             &lock_snapshot,
             None,
             move || {
@@ -2120,6 +2482,7 @@ mod workspace_freshness_tests {
             "none",
             None,
             None,
+            None,
             &lock_snapshot,
             None,
             || {},
@@ -2148,6 +2511,41 @@ mod workspace_freshness_tests {
         assert!(
             freshness.up_to_date,
             "unchanged regular manifests must hit the fast freshness path:\n{state}"
+        );
+    }
+
+    #[test]
+    fn warm_root_patch_matching_respects_member_exact_override() {
+        let mut effective = HashMap::new();
+        effective.insert(
+            "foo@^1".to_string(),
+            lpm_workspace::PatchedDependencyEntry {
+                path: "patches/foo-range.patch".to_string(),
+                original_integrity: None,
+            },
+        );
+        effective.insert(
+            "foo@1.2.3".to_string(),
+            lpm_workspace::PatchedDependencyEntry {
+                path: "patches/foo-exact.patch".to_string(),
+                original_integrity: Some("sha512-local".to_string()),
+            },
+        );
+        let inherited = HashSet::from(["foo@^1".to_string()]);
+
+        let shadowed =
+            matched_root_patch_selectors(&effective, &inherited, false, [("foo", "1.2.3")]);
+        assert!(
+            shadowed.is_empty(),
+            "member exact override must prevent root range selector from being marked matched: {shadowed:?}"
+        );
+
+        let fallback =
+            matched_root_patch_selectors(&effective, &inherited, false, [("foo", "1.5.0")]);
+        assert_eq!(
+            fallback,
+            vec!["foo@^1".to_string()],
+            "non-overridden version must still record root range selector as matched"
         );
     }
 }

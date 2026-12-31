@@ -5801,3 +5801,520 @@ fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
         String::from_utf8_lossy(&empty_check.stderr)
     );
 }
+
+#[test]
+fn env_diff_compares_dotenv_files_and_rejects_unknown_environment_names() {
+    let project = TempProject::empty(r#"{"name":"env-diff-dotenv","version":"1.0.0"}"#);
+    project.write_file(".env", "API_URL=https://dev.example\nSHARED=same\n");
+    project.write_file(
+        ".env.staging",
+        "API_URL=https://staging.example\nSHARED=same\nEXTRA=1\n",
+    );
+
+    let diff = lpm(&project)
+        .args(["env", "diff", "default", "staging", "--json"])
+        .output()
+        .expect("run lpm env diff default staging --json");
+    assert!(
+        diff.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let json = parse_json_stdout(&diff, "env diff dotenv");
+    assert_eq!(json["success"], true);
+    assert_eq!(json["changed"], serde_json::json!(["API_URL"]));
+    assert_eq!(json["removed"], serde_json::json!(["EXTRA"]));
+    assert_eq!(json["unchanged"], 1);
+
+    let typo = lpm(&project)
+        .args(["env", "diff", "default", "stagng", "--json"])
+        .output()
+        .expect("run lpm env diff with typo");
+    assert!(!typo.status.success());
+    let err = parse_json_stdout(&typo, "env diff typo");
+    assert_eq!(err["error_code"], "env_not_found");
+    assert_eq!(err["did_you_mean"], "staging");
+
+    // Typed diff argument is preserved as `requested` even when resolved through an alias mapping.
+    let alias_missing =
+        TempProject::empty(r#"{"name":"env-diff-alias-requested","version":"1.0.0"}"#);
+    alias_missing.write_file("lpm.json", r#"{"env":{"migrate":".env.staging"}}"#);
+    alias_missing.write_file(".env.production", "API_URL=https://prod.example\n");
+    let alias_out = lpm(&alias_missing)
+        .args(["env", "diff", "staging", "production", "--json"])
+        .output()
+        .expect("run lpm env diff staging production with missing env.migrate target");
+    assert!(!alias_out.status.success());
+    let alias_err = parse_json_stdout(&alias_out, "env diff typed requested");
+    assert_eq!(alias_err["error_code"], "env_not_found");
+    assert_eq!(alias_err["requested"], "staging");
+    assert_eq!(alias_err["config_key"], "env.migrate");
+    assert_eq!(alias_err["missing_file"], ".env.staging");
+}
+
+#[test]
+fn env_import_warns_with_line_numbers_for_unreadable_lines_and_redacts_colon_values() {
+    let project = TempProject::empty(r#"{"name":"env-import-diagnostics","version":"1.0.0"}"#);
+    project.write_file(
+        "mixed.env",
+        "A=1\nDB_HOST: localhost\n# comment\nSMTP_PASS: hunter\n",
+    );
+
+    let imported = lpm(&project)
+        .args(["env", "import", "mixed.env", "--json"])
+        .output()
+        .expect("import mixed.env");
+    assert!(
+        imported.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let json = parse_json_stdout(&imported, "env import diagnostics");
+    assert_eq!(json["imported"], 1);
+    let warnings = json["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("line 2"))),
+        "warnings should mention line 2: {json}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("line 4"))),
+        "warnings should mention line 4: {json}"
+    );
+
+    project.write_file(
+        "colon_secret.env",
+        "DATABASE_URL: postgres://admin:SECRET_MARKER_77@db.example/app?sslmode=require\n",
+    );
+    let colon_import = lpm(&project)
+        .args(["env", "import", "colon_secret.env", "--json"])
+        .output()
+        .expect("import colon_secret.env");
+    assert!(!colon_import.status.success());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&colon_import.stdout),
+        String::from_utf8_lossy(&colon_import.stderr)
+    );
+    assert!(
+        !combined.contains("SECRET_MARKER_77"),
+        "password must never appear in error output:\n{combined}"
+    );
+    assert!(
+        !combined.contains("db.example"),
+        "URL host must never appear in error output:\n{combined}"
+    );
+}
+
+#[test]
+fn env_print_preserves_double_quoted_backslashes_and_backslash_t() {
+    let project = TempProject::empty(r#"{"name":"env-dotenv-backslashes","version":"1.0.0"}"#);
+    project.write_file(
+        ".env",
+        "DIR=\"C:\\tools\\app\"\nPW=\"ab\\tcd9\"\nRX=\"^\\\\d+$\"\n",
+    );
+
+    let printed = lpm(&project)
+        .args(["env", "print", "--format=json"])
+        .output()
+        .expect("lpm env print --format=json");
+    assert!(
+        printed.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let json = parse_json_stdout(&printed, "dotenv backslash parity");
+    assert_eq!(json["DIR"], r"C:\tools\app");
+    assert_eq!(json["PW"], r"ab\tcd9");
+    assert_eq!(json["RX"], r"^\\d+$");
+}
+
+#[test]
+fn env_diff_ignores_shell_exports_and_redacts_invalid_variable_names() {
+    let project = TempProject::empty(r#"{"name":"env-diff-shell-and-redact","version":"1.0.0"}"#);
+    project.write_file(".env", "API_URL=https://dev.example\n");
+    project.write_file(".env.staging", "API_URL=https://staging.example\n");
+
+    let diff = lpm(&project)
+        .env("API_URL", "https://exported-in-shell.example")
+        .args(["env", "diff", "default", "staging", "--json"])
+        .output()
+        .expect("run env diff with exported API_URL in shell");
+    assert!(
+        diff.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let json = parse_json_stdout(&diff, "shell-independent env diff");
+    assert_eq!(
+        json["changed"],
+        serde_json::json!(["API_URL"]),
+        "shell-exported API_URL must not hide dotenv differences: {json}"
+    );
+
+    let malformed = TempProject::empty(r#"{"name":"env-diff-redacted-error","version":"1.0.0"}"#);
+    malformed.write_file(
+        ".env",
+        "DATABASE_URL: postgres://admin:DIFF_SECRET_88@db.example/app?sslmode=require\n",
+    );
+    malformed.write_file(".env.staging", "API_URL=https://staging.example\n");
+    for extra in [vec![], vec!["--json"]] {
+        let out = lpm(&malformed)
+            .args(["env", "diff", "default", "staging"])
+            .args(&extra)
+            .output()
+            .expect("run env diff on malformed colon URL");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("DIFF_SECRET_88"),
+            "password must never appear in env diff output:\n{combined}"
+        );
+        assert!(
+            !combined.contains("db.example"),
+            "URL host must never appear in env diff output:\n{combined}"
+        );
+    }
+
+    // Malformed key matching a denied prefix (e.g. GIT_CONFIG_VALUE_0) must be rejected
+    // before dangerous-var warnings or process-value checks can emit credentials.
+    let denied_malformed =
+        TempProject::empty(r#"{"name":"env-diff-denied-prefix-redact","version":"1.0.0"}"#);
+    denied_malformed.write_file(
+        ".env",
+        "GIT_CONFIG_VALUE_0: https://user:TOP_SECRET_GIT_PASS@git.internal/org/repo?ref=main\n",
+    );
+    denied_malformed.write_file(".env.staging", "API_URL=https://staging.example\n");
+    for extra in [vec![], vec!["--json"]] {
+        let out = lpm(&denied_malformed)
+            .args(["env", "diff", "default", "staging"])
+            .args(&extra)
+            .output()
+            .expect("run env diff on malformed denied-prefix URL");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("TOP_SECRET_GIT_PASS"),
+            "password must never appear in warnings or error output:\n{combined}"
+        );
+        assert!(
+            !combined.contains("git.internal"),
+            "host must never appear in warnings or error output:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn env_init_and_copy_refuse_schema_invalid_values_without_writing() {
+    // Part 1: `env init --force` refuses schema-invalid port value and preserves existing valid store.
+    let init_project = TempProject::empty(r#"{"name":"env-init-validate","version":"1.0.0"}"#);
+    init_project.write_file(
+        "lpm.json",
+        r#"{
+  "envSchema": {
+    "vars": {
+      "APP_PORT": { "format": "port" }
+    }
+  }
+}"#,
+    );
+    let set_ok = lpm(&init_project)
+        .args(["env", "set", "APP_PORT=5000", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        set_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    init_project.write_file(".env", "APP_PORT=wrong\n");
+
+    let init_fail = lpm(&init_project)
+        .args(["env", "init", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !init_fail.status.success(),
+        "env init --force must reject schema-invalid port\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_fail.stdout),
+        String::from_utf8_lossy(&init_fail.stderr),
+    );
+    let init_json = parse_json_stdout(&init_fail, "env init --force --json");
+    assert_eq!(
+        init_json["error_code"], "env.write_validation_failed",
+        "{init_json:#}"
+    );
+    let get_after = lpm(&init_project)
+        .args(["env", "get", "APP_PORT", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    assert!(get_after.status.success());
+    let get_json = parse_json_stdout(&get_after, "env get APP_PORT");
+    assert_eq!(get_json["value"], "5000", "{get_json:#}");
+
+    // Part 2: `env copy` refuses merges that violate an `exactlyOne` group without mutating target.
+    let copy_project = TempProject::empty(r#"{"name":"env-copy-validate","version":"1.0.0"}"#);
+    copy_project.write_file(
+        "lpm.json",
+        r#"{
+  "environments": {
+    "red": {},
+    "green": {}
+  },
+  "envSchema": {
+    "vars": {
+      "RED": {},
+      "GREEN": {}
+    },
+    "groups": {
+      "color": { "mode": "exactlyOne", "vars": ["RED", "GREEN"] }
+    }
+  }
+}"#,
+    );
+    assert!(
+        lpm(&copy_project)
+            .args(["env", "set", "RED=on", "--env", "red"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        lpm(&copy_project)
+            .args(["env", "set", "GREEN=on", "--env", "green"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let copy_fail = lpm(&copy_project)
+        .args(["env", "copy", "red", "green", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !copy_fail.status.success(),
+        "env copy must reject schema-invalid merge\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&copy_fail.stdout),
+        String::from_utf8_lossy(&copy_fail.stderr),
+    );
+    let copy_json = parse_json_stdout(&copy_fail, "env copy red green --json");
+    assert_eq!(
+        copy_json["error_code"], "env.write_validation_failed",
+        "{copy_json:#}"
+    );
+
+    let check_green = lpm(&copy_project)
+        .args(["env", "check", "--env", "green", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        check_green.status.success(),
+        "destination environment must remain valid after refused copy\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_green.stdout),
+        String::from_utf8_lossy(&check_green.stderr),
+    );
+}
+
+#[test]
+fn every_env_subcommand_prints_help_outside_a_project() {
+    let project = TempProject::empty(r#"{"name":"env-help-holder","version":"1.0.0"}"#);
+    let outside = tempfile::tempdir().unwrap();
+
+    // Top-level `lpm env --help` must advertise `oidc disable` / `pull --oidc`, not `oidc pull`.
+    let top_help = lpm(&project)
+        .current_dir(outside.path())
+        .args(["env", "--help"])
+        .output()
+        .unwrap();
+    assert!(top_help.status.success());
+    let top_stdout = String::from_utf8_lossy(&top_help.stdout);
+    assert!(
+        !top_stdout.contains("oidc pull"),
+        "lpm env --help must not advertise nonexistent `oidc pull`:\n{top_stdout}"
+    );
+    assert!(
+        top_stdout.contains("oidc disable"),
+        "lpm env --help must advertise `oidc disable`:\n{top_stdout}"
+    );
+
+    let subcommands: &[&[&str]] = &[
+        &["push"],
+        &["pull"],
+        &["share"],
+        &["pair"],
+        &["list-remote"],
+        &["rotate-key"],
+        &["rotate-sharing-key"],
+        &["connect"],
+        &["status"],
+        &["oidc"],
+        &["oidc", "allow"],
+        &["oidc", "list"],
+        &["oidc", "disable"],
+        &["set"],
+        &["export"],
+        &["diff"],
+        &["log"],
+    ];
+
+    for sub in subcommands {
+        for flag in ["--help", "-h"] {
+            let out = lpm(&project)
+                .current_dir(outside.path())
+                .arg("env")
+                .args(*sub)
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "`lpm env {} {flag}` failed outside a project\nstdout: {}\nstderr: {}",
+                sub.join(" "),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("Usage:") || stdout.contains("usage:"),
+                "`lpm env {} {flag}` must print usage:\n{stdout}",
+                sub.join(" ")
+            );
+        }
+
+        let help_cmd = lpm(&project)
+            .current_dir(outside.path())
+            .args(["env", "help"])
+            .args(*sub)
+            .output()
+            .unwrap();
+        assert!(
+            help_cmd.status.success(),
+            "`lpm env help {}` failed outside a project\nstdout: {}\nstderr: {}",
+            sub.join(" "),
+            String::from_utf8_lossy(&help_cmd.stdout),
+            String::from_utf8_lossy(&help_cmd.stderr),
+        );
+    }
+}
+
+#[test]
+fn empty_export_says_no_file_was_written() {
+    let project = TempProject::empty(r#"{"name":"env-empty-export","version":"1.0.0"}"#);
+
+    let human = lpm(&project)
+        .args(["env", "export", "out.env"])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert!(
+        !project.path().join("out.env").exists(),
+        "empty export must not create out.env"
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("was not written"),
+        "human empty export must state no file was written, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("exported 0"),
+        "human empty export must not claim it exported to the file, got:\n{stderr}"
+    );
+
+    let json_out = lpm(&project)
+        .args(["env", "export", "out.env", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let envelope = parse_json_stdout(&json_out, "env export out.env --json");
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["exported"], 0);
+    assert_eq!(envelope["written"], false);
+    assert!(!project.path().join("out.env").exists());
+}
+
+#[test]
+fn env_help_unknown_subcommand_reports_unknown_name_outside_project() {
+    let project = TempProject::empty(r#"{"name":"env-help-unknown","version":"1.0.0"}"#);
+    let outside = tempfile::tempdir().unwrap();
+
+    let out = lpm(&project)
+        .current_dir(outside.path())
+        .args(["env", "help", "nonexistent", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unknown env help subcommand must fail with exit 2\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope = parse_json_stdout(&out, "env help nonexistent --json");
+    assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+    let error = envelope["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("nonexistent"),
+        "error must name the unknown subcommand, got: {error}"
+    );
+    assert!(
+        !error.contains("'help'"),
+        "error must not claim 'help' itself is unknown, got: {error}"
+    );
+}
+
+#[test]
+fn env_init_validates_against_inherited_workspace_dependency_schema() {
+    let workspace =
+        TempProject::empty(r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#);
+    let dep_dir = workspace.path().join("packages/shared");
+    let app_dir = workspace.path().join("packages/app");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        dep_dir.join("package.json"),
+        r#"{"name":"@ws/shared","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("lpm.json"),
+        r#"{"envSchema":{"vars":{"PORT":{"format":"port"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("package.json"),
+        r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"@ws/shared":"workspace:*"}}"#,
+    )
+    .unwrap();
+    // Deliberately no local `lpm.json` / `envSchema` in `packages/app`.
+    std::fs::write(app_dir.join(".env"), "PORT=not-a-port\n").unwrap();
+
+    let init = lpm(&workspace)
+        .current_dir(&app_dir)
+        .args(["env", "init", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !init.status.success(),
+        "env init in workspace consumer must enforce inherited dependency envSchema\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr),
+    );
+    let envelope = parse_json_stdout(&init, "env init --json");
+    assert_eq!(
+        envelope["error_code"], "env.write_validation_failed",
+        "{envelope:#}"
+    );
+}

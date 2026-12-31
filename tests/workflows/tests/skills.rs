@@ -4111,3 +4111,188 @@ fn local_skills_add_does_not_load_registry_tls_settings() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn adding_a_second_agent_accepts_the_shared_folder_link() {
+    let project = TempProject::empty(r#"{"name":"skills-shared-add","version":"1.0.0"}"#);
+    seed_standard_skill(
+        &project,
+        "shared-source",
+        "shared",
+        "Skill shared between claude-code and codex folders.",
+    );
+    let agents_skills = project.home().join(".agents/skills");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+    let claude_dir = project.home().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::os::unix::fs::symlink(&agents_skills, claude_dir.join("skills")).unwrap();
+
+    let first = lpm(&project)
+        .args([
+            "skills",
+            "add",
+            "./shared-source",
+            "--skill",
+            "shared",
+            "--agent",
+            "claude-code",
+            "--global",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "first add for claude-code failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+
+    let second = lpm(&project)
+        .args([
+            "skills",
+            "add",
+            "./shared-source",
+            "--skill",
+            "shared",
+            "--agent",
+            "codex",
+            "--agent",
+            "claude-code",
+            "--global",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "adding a second agent sharing a symlinked folder must recognize LPM ownership\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_list_shows_a_shared_folder_skill_for_both_agents() {
+    let project = TempProject::empty(r#"{"name":"skills-shared-list","version":"1.0.0"}"#);
+    seed_standard_skill(
+        &project,
+        "shared-source",
+        "shared-list",
+        "Skill installed into a shared symlinked folder.",
+    );
+    let agents_skills = project.home().join(".agents/skills");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+    let claude_dir = project.home().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::os::unix::fs::symlink(&agents_skills, claude_dir.join("skills")).unwrap();
+
+    let add = lpm(&project)
+        .args([
+            "skills",
+            "add",
+            "./shared-source",
+            "--skill",
+            "shared-list",
+            "--agent",
+            "codex",
+            "--agent",
+            "claude-code",
+            "--global",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "add failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr),
+    );
+
+    let filtered = json_command(
+        &project,
+        &["skills", "list", "--global", "--agent", "claude-code"],
+    );
+    let managed = filtered["skills"]["managed"]
+        .as_array()
+        .expect("managed array");
+    assert_eq!(managed.len(), 1, "{filtered:#}");
+    assert_eq!(managed[0]["name"], "shared-list");
+    let agents = managed[0]["agents"].as_array().expect("agents array");
+    assert!(
+        agents.iter().any(|a| a == "codex") && agents.iter().any(|a| a == "claude-code"),
+        "shared folder skill must list both agents: {filtered:#}"
+    );
+}
+
+#[test]
+fn skills_update_missing_local_source_names_skill_path_and_recovery() {
+    let project = TempProject::empty(r#"{"name":"skills-missing-src","version":"1.0.0"}"#);
+    seed_standard_skill(
+        &project,
+        "local-src",
+        "gone-skill",
+        "Skill whose local source directory will be removed.",
+    );
+
+    let add = lpm(&project)
+        .args([
+            "skills",
+            "add",
+            "./local-src",
+            "--skill",
+            "gone-skill",
+            "--agent",
+            "codex",
+            "--project",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+
+    std::fs::remove_dir_all(project.path().join("local-src")).unwrap();
+
+    let update = lpm(&project)
+        .args(["skills", "update", "--all", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(!update.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&update.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "skills", "{envelope:#}");
+    let error = envelope["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("gone-skill")
+            && error.contains("local-src")
+            && error.contains("lpm skills remove gone-skill"),
+        "missing local source error must name skill, path, and recovery command: {error}"
+    );
+}
+
+#[test]
+fn skills_validate_reports_five_quality_points() {
+    let project = TempProject::empty(r#"{"name":"skills-points","version":"1.0.0"}"#);
+    for name in ["one", "two", "three"] {
+        seed_publisher_skill(
+            &project,
+            name,
+            &format!(
+                "---\nname: {name}\ndescription: Valid skill {name} for quality point check\n---\n\n{}",
+                "well-formed body content. ".repeat(8),
+            ),
+        );
+    }
+
+    let envelope = json_command(&project, &["skills", "validate"]);
+    assert_eq!(envelope["success"], true, "{envelope:#}");
+    assert_eq!(envelope["valid"], 3, "{envelope:#}");
+    assert_eq!(
+        envelope["quality_impact"], 5,
+        "valid skill files must report 5 quality points: {envelope:#}"
+    );
+}

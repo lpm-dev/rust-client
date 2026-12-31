@@ -39,6 +39,8 @@ mod sandbox_udp_denial;
 mod sbom;
 #[path = "../security.rs"]
 mod security;
+#[path = "../security_enforcement.rs"]
+mod security_enforcement;
 #[path = "../socket_firewall.rs"]
 mod socket_firewall;
 #[path = "../sudo_policy.rs"]

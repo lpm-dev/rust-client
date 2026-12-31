@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub(super) struct SwiftTraversal {
     resolved: HashMap<String, String>,
     warnings: Vec<String>,
+    warning_details: Vec<serde_json::Value>,
     pub(super) preview: super::preview::PreviewState,
     firewall_bypass_report: Arc<FirewallBypassReport>,
 }
@@ -20,6 +21,7 @@ impl SwiftTraversal {
     /// the cross-target version-resolution map and dry-run preview state.
     pub(super) fn begin_root_target(&mut self) {
         self.warnings.clear();
+        self.warning_details.clear();
         self.firewall_bypass_report = Arc::new(FirewallBypassReport::default());
     }
 
@@ -108,9 +110,17 @@ impl SwiftTraversal {
         self.warnings.push(warning);
     }
 
+    pub(super) fn push_warning_details(&mut self, details: Vec<serde_json::Value>) {
+        self.warning_details.extend(details);
+    }
+
     /// The warnings given so far, leaving none.
     pub(super) fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
+    }
+
+    pub(super) fn take_warning_details(&mut self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut self.warning_details)
     }
 }
 

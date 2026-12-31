@@ -717,6 +717,8 @@ fn finalize_rebuild_runtime_statuses(
                 )));
             }
             lpm_runtime::RuntimeStatus::NotInstalled { .. }
+            | lpm_runtime::RuntimeStatus::UnsupportedPlatform { .. }
+            | lpm_runtime::RuntimeStatus::InvalidSpec { .. }
             | lpm_runtime::RuntimeStatus::Failed {
                 is_security_error: false,
                 ..
@@ -736,7 +738,27 @@ pub fn prepare_runtime<'fut>(
     project_dir: &'fut Path,
     json_output: bool,
 ) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
-    Box::pin(async move { prepare_runtime_with_override(project_dir, json_output, false).await })
+    Box::pin(async move {
+        prepare_runtime_with_override_and_context(
+            project_dir,
+            json_output,
+            false,
+            crate::engine_check::PreloadedProjectContext::default(),
+        )
+        .await
+    })
+}
+
+/// [`prepare_runtime`] reusing a caller's already-loaded manifest and workspace
+/// discovery snapshot.
+pub fn prepare_runtime_with_context<'fut>(
+    project_dir: &'fut Path,
+    json_output: bool,
+    context: crate::engine_check::PreloadedProjectContext<'fut>,
+) -> lpm_common::BoxFuture<'fut, Result<ManagedRuntimeHint, LpmError>> {
+    Box::pin(async move {
+        prepare_runtime_with_override_and_context(project_dir, json_output, false, context).await
+    })
 }
 
 async fn prepare_runtime_with_override(
@@ -744,10 +766,29 @@ async fn prepare_runtime_with_override(
     json_output: bool,
     no_engine_strict: bool,
 ) -> Result<ManagedRuntimeHint, LpmError> {
-    let ws_root = find_parent_workspace_root(project_dir);
-    let constraints =
-        detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
-    let detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+    prepare_runtime_with_override_and_context(
+        project_dir,
+        json_output,
+        no_engine_strict,
+        crate::engine_check::PreloadedProjectContext::default(),
+    )
+    .await
+}
+
+async fn prepare_runtime_with_override_and_context(
+    project_dir: &Path,
+    json_output: bool,
+    no_engine_strict: bool,
+    context: crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let ws_root = parent_workspace_root_from_context(project_dir, &context);
+    let constraints = detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root.as_deref(),
+        &context,
+    )?;
+    let detected =
+        detect_runtime_selectors_with_root_and_context(project_dir, ws_root.as_deref(), &context)?;
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = PathBunVersionCache::default();
     let hint = if detected.iter().any(|entry| entry.is_runtime_selector()) {
@@ -764,7 +805,7 @@ async fn prepare_runtime_with_override(
     } else {
         ManagedRuntimeHint::Absent
     };
-    validate_runtime_with_constraints_and_caches_with_override(
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
         project_dir,
         &hint,
         json_output,
@@ -772,6 +813,7 @@ async fn prepare_runtime_with_override(
         &mut bun_versions,
         &constraints,
         no_engine_strict,
+        &context,
     )?;
     Ok(hint)
 }
@@ -783,10 +825,28 @@ pub fn try_prepare_runtime_sync(
     project_dir: &Path,
     json_output: bool,
 ) -> Result<Option<ManagedRuntimeHint>, LpmError> {
-    let ws_root = find_parent_workspace_root(project_dir);
-    let constraints =
-        detect_dev_engine_runtime_constraints_with_root(project_dir, ws_root.as_deref())?;
-    let raw_detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+    try_prepare_runtime_sync_with_context(
+        project_dir,
+        json_output,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+/// [`try_prepare_runtime_sync`] reusing a caller's already-loaded manifest and
+/// workspace discovery snapshot.
+pub fn try_prepare_runtime_sync_with_context(
+    project_dir: &Path,
+    json_output: bool,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Option<ManagedRuntimeHint>, LpmError> {
+    let ws_root = parent_workspace_root_from_context(project_dir, context);
+    let constraints = detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root.as_deref(),
+        context,
+    )?;
+    let raw_detected =
+        detect_runtime_selectors_with_root_and_context(project_dir, ws_root.as_deref(), context)?;
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = PathBunVersionCache::default();
     let statuses = if raw_detected.iter().any(|entry| entry.is_runtime_selector()) {
@@ -837,14 +897,17 @@ pub fn try_prepare_runtime_sync(
     {
         return Ok(None);
     }
-    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
-    validate_runtime_with_constraints_and_caches(
+    let (hint, _) =
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?;
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
         project_dir,
         &hint,
         json_output,
         &mut node_versions,
         &mut bun_versions,
         &constraints,
+        false,
+        context,
     )?;
     Ok(Some(hint))
 }
@@ -915,7 +978,8 @@ pub fn try_prepare_root_lifecycle_runtime_sync(
     {
         return Ok(None);
     }
-    let (hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?;
+    let (hint, _) =
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?;
     if dev_engine_constraints_require_probe(&constraints) {
         validate_runtime_with_constraints_and_caches_with_override(
             project_dir,
@@ -989,6 +1053,7 @@ pub fn prepare_root_lifecycle_runtime_sync(
             Vec::new()
         };
         let (mut hint, skipped) = finalize_runtime_statuses_with_warn_fallback_inner(
+            project_dir,
             statuses,
             dev_engine_constraints_warn_only(&constraints),
         )?;
@@ -1020,8 +1085,11 @@ pub fn prepare_root_lifecycle_runtime_sync(
                                 .into(),
                         )
                     })?;
-                let (inherited_hint, _) =
-                    finalize_runtime_statuses_with_warn_fallback_inner(inherited_statuses, false)?;
+                let (inherited_hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(
+                    project_dir,
+                    inherited_statuses,
+                    false,
+                )?;
                 hint = hint.inherit_unselected_from(&inherited_hint, &surviving_runtimes);
             }
         }
@@ -1040,6 +1108,19 @@ pub fn prepare_root_lifecycle_runtime_sync(
     }
 }
 
+fn parent_workspace_root_from_context(
+    project_dir: &Path,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Option<std::path::PathBuf> {
+    match context.workspace_root {
+        Some(Some((root, _))) => {
+            (!lpm_workspace::is_same_directory(root, project_dir)).then(|| root.to_path_buf())
+        }
+        Some(None) => None,
+        None => find_parent_workspace_root(project_dir),
+    }
+}
+
 /// The project's runtime selectors, with the workspace root's selector for
 /// each runtime the project doesn't select itself: workspace members inherit
 /// root pins. Both are read before anything installs, so a root runtime the
@@ -1048,7 +1129,39 @@ fn detect_runtime_selectors_with_root(
     project_dir: &Path,
     ws_root: Option<&Path>,
 ) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
-    let mut detected = lpm_runtime::detect::detect_runtime_versions(project_dir)?;
+    detect_runtime_selectors_with_root_and_context(
+        project_dir,
+        ws_root,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+fn detect_runtime_selectors_with_root_and_context(
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let preloaded_pkg_json = match context.package_content {
+        Some(Some(raw)) => Some(raw),
+        Some(None) => Some("{}"),
+        None => None,
+    };
+    let mut detected = match context.lpm_json_runtime_specs {
+        Some((node_spec, bun_spec)) => {
+            lpm_runtime::detect::detect_runtime_versions_with_lpm_json_specs_and_package_json(
+                project_dir,
+                node_spec,
+                bun_spec,
+                preloaded_pkg_json,
+            )?
+        }
+        None => match preloaded_pkg_json {
+            Some(raw) => {
+                lpm_runtime::detect::detect_runtime_versions_with_preloaded(project_dir, Some(raw))?
+            }
+            None => lpm_runtime::detect::detect_runtime_versions(project_dir)?,
+        },
+    };
     let Some(root) = ws_root else {
         return Ok(detected);
     };
@@ -1073,7 +1186,25 @@ fn detect_dev_engine_runtime_constraints_with_root(
     project_dir: &Path,
     ws_root: Option<&Path>,
 ) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
-    let own = lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?;
+    detect_dev_engine_runtime_constraints_with_root_and_context(
+        project_dir,
+        ws_root,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+fn detect_dev_engine_runtime_constraints_with_root_and_context(
+    project_dir: &Path,
+    ws_root: Option<&Path>,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let own = match context.package_content {
+        Some(None) => Vec::new(),
+        Some(Some(raw)) => {
+            lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, Some(raw))?
+        }
+        None => lpm_runtime::detect::detect_dev_engine_runtime_constraints(project_dir, None)?,
+    };
     if !own.is_empty() {
         return Ok(own);
     }
@@ -1295,10 +1426,34 @@ fn validate_runtime_with_constraints_and_caches_with_override(
     constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
     no_engine_strict: bool,
 ) -> Result<(), LpmError> {
+    validate_runtime_with_constraints_and_caches_with_override_and_context(
+        project_dir,
+        hint,
+        json_output,
+        node_versions,
+        bun_versions,
+        constraints,
+        no_engine_strict,
+        &crate::engine_check::PreloadedProjectContext::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_runtime_with_constraints_and_caches_with_override_and_context(
+    project_dir: &Path,
+    hint: &ManagedRuntimeHint,
+    json_output: bool,
+    node_versions: &mut PathNodeVersionCache,
+    bun_versions: &mut PathBunVersionCache,
+    constraints: &[lpm_runtime::detect::DetectedRuntimeVersion],
+    no_engine_strict: bool,
+    context: &crate::engine_check::PreloadedProjectContext<'_>,
+) -> Result<(), LpmError> {
     let requirements =
-        crate::engine_check::resolve_execution_node_engine_requirements_with_override(
+        crate::engine_check::resolve_execution_node_engine_requirements_with_context(
             project_dir,
             no_engine_strict,
+            context,
         )?;
     let active_constraints: &[lpm_runtime::detect::DetectedRuntimeVersion] =
         if dev_engine_constraints_require_probe(constraints) {
@@ -1387,6 +1542,24 @@ pub fn validate_runtime_requirements_with_cache_and_root_constraints(
         active_constraints,
         json_output,
     )
+}
+
+/// Merge workspace-root runtime pins for any runtime not explicitly selected
+/// in `project_dir`, matching `lpm run` and `lpm test`.
+pub fn inherit_workspace_root_runtimes(
+    project_dir: &Path,
+    mut detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let Some(root) = find_parent_workspace_root(project_dir) else {
+        return Ok(detected);
+    };
+    for inherited in lpm_runtime::detect::detect_runtime_versions(&root)? {
+        let selected_here = detected.iter().any(|own| own.runtime == inherited.runtime);
+        if !selected_here {
+            detected.push(inherited);
+        }
+    }
+    Ok(detected)
 }
 
 /// Ensure already-detected managed runtimes for `project_dir`, lazily loading
@@ -1606,14 +1779,14 @@ async fn ensure_detected_runtimes_inner(
     let (mut hint, skipped) = if let Some(statuses) =
         lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&detected, &warm_options)
     {
-        finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?
     } else {
         let options = lpm_runtime::RuntimeEnsureOptions {
             allow_auto_download: load_allow_auto_download()?,
             locked_runtimes: warm_options.locked_runtimes.clone(),
         };
         let statuses = lpm_runtime::ensure_detected_runtimes_with_options(detected, &options).await;
-        finalize_runtime_statuses_with_warn_fallback_inner(statuses, warn_only)?
+        finalize_runtime_statuses_with_warn_fallback_inner(project_dir, statuses, warn_only)?
     };
     surviving_runtimes.retain(|rt| !skipped.contains(rt));
     // On direct member runs where a warn-only `devEngines.runtime` download
@@ -1650,15 +1823,67 @@ async fn ensure_detected_runtimes_inner(
                 lpm_runtime::ensure_detected_runtimes_with_options(fallback_selectors, &options)
                     .await
             };
-            let (inherited_hint, _) =
-                finalize_runtime_statuses_with_warn_fallback_inner(inherited_statuses, false)?;
+            let (inherited_hint, _) = finalize_runtime_statuses_with_warn_fallback_inner(
+                project_dir,
+                inherited_statuses,
+                false,
+            )?;
             hint = hint.inherit_unselected_from(&inherited_hint, &surviving_runtimes);
         }
     }
     Ok((hint, surviving_runtimes))
 }
 
+fn install_hash_platform_matches_host(
+    recorded_platform: &str,
+    host_os: &str,
+    host_cpu: &str,
+) -> bool {
+    let slash_prefix = format!("{host_os}/{host_cpu}");
+    if recorded_platform == slash_prefix
+        || recorded_platform
+            .strip_prefix(&slash_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    let dash_prefix = format!("{host_os}-{host_cpu}");
+    recorded_platform == dash_prefix
+        || recorded_platform
+            .strip_prefix(&dash_prefix)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn warn_if_installed_node_platform_differs_from_install_hash(project_dir: &Path, version: &str) {
+    let Ok(cached_state) = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    let Some(recorded_platform) = cached_state
+        .lines()
+        .find_map(|line| line.strip_prefix("p:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let host_os = lpm_common::platform::host_npm_os();
+    let host_cpu = lpm_common::platform::host_npm_cpu();
+    if !install_hash_platform_matches_host(recorded_platform, host_os, host_cpu) {
+        install_ui::warn_line(crate::install_ui::terminal_line!(
+            "Auto-installed Node {} targets {}/{}, but node_modules was installed for {}. Run `lpm install` to reinstall platform-specific dependencies.",
+            version,
+            host_os,
+            host_cpu,
+            recorded_platform,
+        ));
+    }
+}
+
 fn finalize_runtime_statuses_with_warn_fallback_inner(
+    project_dir: &Path,
     statuses: Vec<lpm_runtime::RuntimeStatus>,
     dev_engines_warn_only: bool,
 ) -> Result<(ManagedRuntimeHint, Vec<lpm_runtime::detect::RuntimeKind>), LpmError> {
@@ -1696,6 +1921,10 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
             } => {
                 if runtime == lpm_runtime::detect::RuntimeKind::Node {
                     lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                    warn_if_installed_node_platform_differs_from_install_hash(
+                        project_dir,
+                        &version,
+                    );
                 }
                 install_ui::done_line(crate::install_ui::terminal_line!(
                     "Auto-installed {} {} (from {})",
@@ -1725,6 +1954,36 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
                     "    {} {}",
                     install_ui::dim("Run:"),
                     install_ui::yellow(&format!("lpm use {}@{spec}", runtime.as_str())),
+                ));
+            }
+            lpm_runtime::RuntimeStatus::UnsupportedPlatform {
+                runtime,
+                spec,
+                source,
+                reason,
+            } => {
+                install_ui::warn_line(crate::install_ui::terminal_line!(
+                    "{} requires {} {}, but managed downloads are unavailable on this platform ({}). Using the first {} on script PATH.",
+                    source,
+                    runtime_display_name(runtime.as_str()),
+                    install_ui::yellow(&spec),
+                    reason,
+                    runtime_display_name(runtime.as_str()),
+                ));
+            }
+            lpm_runtime::RuntimeStatus::InvalidSpec {
+                runtime,
+                spec,
+                source,
+                reason,
+            } => {
+                install_ui::warn_line(crate::install_ui::terminal_line!(
+                    "{} specifies {} {} ({}). Using the first {} on script PATH.",
+                    source,
+                    runtime_display_name(runtime.as_str()),
+                    install_ui::yellow(&spec),
+                    reason,
+                    runtime_display_name(runtime.as_str()),
                 ));
             }
             lpm_runtime::RuntimeStatus::Failed {
@@ -2011,5 +2270,96 @@ mod tests {
             resolve_managed_runtimes_for_rebuild(bad_selector.path()).is_err(),
             "invalid lpm.json runtime config must propagate instead of silently falling back"
         );
+    }
+
+    #[test]
+    fn inherit_workspace_root_runtimes_inherits_root_node_pin_unless_member_overrides() {
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("apps/web");
+        let override_member = ws.path().join("apps/api");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::create_dir_all(&override_member).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.path().join("lpm.json"), r#"{"runtime":{"node":"22"}}"#).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            override_member.join("package.json"),
+            r#"{"name":"api","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            override_member.join("lpm.json"),
+            r#"{"runtime":{"node":"20"}}"#,
+        )
+        .unwrap();
+
+        let web_own = lpm_runtime::detect::detect_runtime_versions(&member).unwrap();
+        let web_merged = inherit_workspace_root_runtimes(&member, web_own).unwrap();
+        let web_node = web_merged
+            .iter()
+            .find(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node)
+            .expect("workspace member without local pin must inherit root Node pin");
+        assert_eq!(web_node.spec, "22");
+
+        let api_own = lpm_runtime::detect::detect_runtime_versions(&override_member).unwrap();
+        let api_merged = inherit_workspace_root_runtimes(&override_member, api_own).unwrap();
+        let api_node = api_merged
+            .iter()
+            .find(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node)
+            .expect("workspace member with local pin must keep its own Node pin");
+        assert_eq!(api_node.spec, "20");
+
+        // An unlisted subproject with its own authoritative lockfile that omits
+        // `[runtimes]` must not silently inherit the parent workspace's lockfile pin.
+        let standalone = ws.path().join("tools/standalone");
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(
+            ws.path().join("lpm.lock"),
+            "version = 1\n\n[runtimes.node]\nversion = \"22.12.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            standalone.join("package.json"),
+            r#"{"name":"standalone","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(standalone.join("lpm.lock"), "version = 1\n").unwrap();
+        let locked = load_locked_runtimes(&standalone).unwrap();
+        assert!(
+            locked.is_empty(),
+            "authoritative empty member lockfile must not fall back to parent workspace lockfile: {locked:?}"
+        );
+    }
+
+    #[test]
+    fn install_hash_platform_matches_host_distinguishes_rosetta_x64_from_arm64() {
+        assert!(install_hash_platform_matches_host(
+            "darwin/arm64/none",
+            "darwin",
+            "arm64"
+        ));
+        assert!(install_hash_platform_matches_host(
+            "linux/x64/glibc",
+            "linux",
+            "x64"
+        ));
+        assert!(!install_hash_platform_matches_host(
+            "darwin/x64/none",
+            "darwin",
+            "arm64"
+        ));
+        assert!(!install_hash_platform_matches_host(
+            "linux/arm64/musl",
+            "linux",
+            "x64"
+        ));
     }
 }

@@ -250,16 +250,12 @@ pub(crate) struct InstallArgs {
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
-    /// Linking mode: `hoisted` (default virtual-store layout)
-    /// or `isolated` (pnpm-style strict isolation).
-    /// Both materialize as project `node_modules/<dep>` symlinks
-    /// into the active global virtual store (v2 by default),
-    /// so warm-install latency is identical between modes; the
-    /// distinction is whether transitive deps are hoisted within shared
-    /// link entries (hoisted) or only through each consumer's own siblings
-    /// (isolated). Hoisted mode does not flatten every transitive to
-    /// the project root. Overrides `package.json > lpm > linker`,
-    /// `~/.lpm/config.toml > linker`, and `LPM_LINKER`.
+    /// Linking mode: `linked` (default project-local virtual store with hidden
+    /// fallback), `isolated` (strict pnpm-style virtual store, zero phantom deps),
+    /// or `hoisted` (alias `flat`: real npm-v3 flat `node_modules` with physical
+    /// directories and zero `.lpm/` symlinks). Overrides
+    /// `package.json > lpm > linker`, `~/.lpm/config.toml > linker`, and
+    /// `LPM_LINKER`.
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
 
@@ -330,20 +326,21 @@ pub(crate) struct InstallArgs {
     #[arg(long, conflicts_with = "audit_after_install")]
     pub(crate) no_audit_after_install: bool,
 
-    /// Lifecycle-script policy override for this invocation.
+    /// Lifecycle-script policy override for dependency install scripts.
     ///
-    /// `deny` (default): scripts blocked; `lpm approve-scripts`
-    /// required to run per package. `lpm install` does NOT run
-    /// scripts; the install-time build hint lists candidates so
-    /// you can review and approve before any code executes.
+    /// `deny` (default): LPM blocks dependency install scripts by default
+    /// until you approve them with `lpm approve-scripts`. Your project's
+    /// own lifecycle scripts can still run, including with `--policy=deny`.
+    /// The install-time build hint lists blocked dependency candidates so
+    /// you can review and approve them before dependency scripts execute.
     ///
-    /// `allow`: runs every lifecycle script during
+    /// `allow`: runs every dependency lifecycle script during
     /// `lpm install`, without the tier gate. Matches `npm install`
     /// / `pnpm install` / `bun install` default semantics. The
     /// trust check is bypassed because you opted in explicitly.
     ///
     /// `triage`: four-layer tiered gate. Auto-runs when every
-    /// unbuilt scripted package is trusted/green; if any amber or
+    /// unbuilt scripted dependency is trusted/green; if any amber or
     /// red remains, scripts defer to `lpm approve-scripts` review
     /// unless an explicit auto-build signal is set. On project
     /// installs that signal is `--auto-build` or
@@ -361,10 +358,9 @@ pub(crate) struct InstallArgs {
     /// On `-g` the `package.json` tier is N/A; the chain collapses to
     /// CLI flag > `~/.lpm/config.toml` > default.
     ///
-    /// On `lpm install -g`, blocked scripts can only be re-executed
-    /// by reinstalling the affected global(s) (`lpm uninstall -g
-    /// <pkg> && lpm install -g <pkg>`) after `lpm approve-scripts
-    /// --global`. `lpm rebuild --global` is a planned follow-up.
+    /// On `lpm install -g`, approve blocked dependency scripts with
+    /// `lpm approve-scripts --global` and then run `lpm global rebuild <pkg>`
+    /// to execute the approved scripts without removing your approvals.
     ///
     /// Mutually exclusive with `--yolo` and `--triage`.
     #[arg(
@@ -375,12 +371,12 @@ pub(crate) struct InstallArgs {
     )]
     pub(crate) policy: Option<String>,
 
-    /// Alias for `--policy=allow`. Runs every lifecycle script
+    /// Alias for `--policy=allow`. Runs every dependency lifecycle script
     /// during `lpm install` without the tier gate — auto-build
     /// fires automatically; no separate `--auto-build` flag needed.
     ///
-    /// See `--policy` for the global rerun caveat (`-g` blocked
-    /// scripts require uninstall+reinstall after approval).
+    /// See `--policy` for running approved scripts on global tools
+    /// (`lpm global rebuild <pkg>`).
     ///
     /// Mutually exclusive with `--policy` and `--triage`.
     #[arg(long, conflicts_with_all = ["policy", "triage_alias"])]
@@ -390,8 +386,8 @@ pub(crate) struct InstallArgs {
     /// auto-approve and run in the sandbox; ambers and reds route
     /// to `lpm approve-scripts` for manual review.
     ///
-    /// See `--policy` for the global rerun caveat (`-g` blocked
-    /// scripts require uninstall+reinstall after approval).
+    /// See `--policy` for running approved scripts on global tools
+    /// (`lpm global rebuild <pkg>`).
     ///
     /// Mutually exclusive with `--policy` and `--yolo`.
     #[arg(long = "triage", id = "triage_alias", conflicts_with_all = ["policy", "yolo"])]
@@ -660,10 +656,9 @@ pub(crate) struct UninstallArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
 
-    /// (): skip the interactive
-    /// confirmation prompt when a filtered uninstall will mutate more
-    /// than one workspace member's `package.json`. See the matching
-    /// flag on `lpm install` for the full rationale.
+    /// Skip the interactive confirmation prompt when a filtered uninstall
+    /// will mutate more than one workspace member's `package.json`. See the
+    /// matching flag on `lpm install` for the full rationale.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
 
@@ -783,8 +778,28 @@ pub(crate) struct OutdatedArgs {
     pub(crate) registry_only: OutdatedRegistryScope,
 
     /// Check tracked source packages and shadcn items in `lpm-sources.json` for upstream updates.
-    #[arg(long, conflicts_with = "registry_only")]
+    #[arg(long, conflicts_with_all = ["registry_only", "offline"])]
     pub(crate) sources: bool,
+
+    /// Allow sending an environment variable to a shadcn registry host without prompting (`<host>:<ENV_VAR>`).
+    #[arg(
+        long = "allow-registry-env",
+        value_name = "HOST:ENV_VAR",
+        requires = "sources"
+    )]
+    pub(crate) allow_registry_env: Vec<String>,
+
+    /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
+    #[arg(long, conflicts_with_all = ["no_prefer_offline", "offline"])]
+    pub(crate) prefer_offline: bool,
+
+    /// Disable `--prefer-offline` for this invocation even if configured via env or config files.
+    #[arg(long, conflicts_with_all = ["prefer_offline", "offline"])]
+    pub(crate) no_prefer_offline: bool,
+
+    /// Use cached registry metadata only without making network requests (run `lpm outdated` online first to populate the cache).
+    #[arg(long, conflicts_with_all = ["prefer_offline", "no_prefer_offline", "sources"])]
+    pub(crate) offline: bool,
 }
 
 #[derive(Args)]
@@ -1122,6 +1137,24 @@ pub(crate) struct DeployArgs {
     /// recommended).
     #[arg(long)]
     pub(crate) allow_secrets: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "deploy_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "deploy_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]
@@ -1201,6 +1234,7 @@ pub(crate) struct FilterArgs {
     pub(crate) fail_if_no_match: bool,
 }
 
+/// Explain why a package is in your dependency tree.
 #[derive(Args)]
 pub(crate) struct WhyArgs {
     /// Package to trace from the project root.
@@ -1343,6 +1377,10 @@ pub(crate) struct MigrateArgs {
     /// Undo a previous migration from its backup in .lpm/migrate-backup/.
     #[arg(long, conflicts_with = "dry_run")]
     pub(crate) rollback: bool,
+
+    /// Allow upgrading locked versions to newer releases satisfying package.json ranges.
+    #[arg(long, conflicts_with_all = ["rollback", "no_install", "dry_run"])]
+    pub(crate) update: bool,
 
     /// Reserved. The migrate flow is non-interactive today, so this
     /// flag is a no-op. It exists so scripts that already set `-y`

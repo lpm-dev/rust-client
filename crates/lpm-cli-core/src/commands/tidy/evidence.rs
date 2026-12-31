@@ -263,6 +263,19 @@ impl<'a> CandidateScanner<'a> {
         }
         let mut files = lpm_task::package_files::own_files(project_dir)?;
         files.retain(|relative| !skip(relative));
+        if let Scope::Unscanned { unparsed } = scope
+            && !unparsed.is_empty()
+        {
+            let missing: Vec<PathBuf> = {
+                let present: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+                unparsed
+                    .iter()
+                    .filter(|path| !skip(path) && !present.contains(path.as_path()))
+                    .cloned()
+                    .collect()
+            };
+            files.extend(missing);
+        }
         let tsconfigs = tsconfigs_in_use(project_dir, &files);
         files.extend(tsconfigs.elsewhere);
         let files: Vec<EvidenceFile> = files

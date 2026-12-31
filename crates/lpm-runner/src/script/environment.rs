@@ -60,10 +60,13 @@ pub(super) fn print_env_context(loaded: &LoadedEnv) {
         parts.push(override_str);
     }
 
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
     if parts.is_empty() {
-        eprintln!("  {} {}", "Env:".dimmed(), env_label.bold());
+        let _ = writeln!(stderr, "  {} {}", "Env:".dimmed(), env_label.bold());
     } else {
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "  {} {} ({})",
             "Env:".dimmed(),
             env_label.bold(),
@@ -88,13 +91,243 @@ pub(crate) struct LoadedEnv {
     source: &'static str,
     /// Secret-protection classification for the loaded Vault/override values.
     pub(crate) classification: dotenv::ProtectedEnvClassification,
+    /// Schema keys explicitly declared `secret: true`, used for value-based
+    /// masking during `lpm verify` and cron execution without changing
+    /// protection classification or task-cache rules.
+    declared_secret_keys: std::collections::BTreeSet<String>,
+    /// Schema keys declared with `secret: false`, skipped by extra value-based
+    /// masking on unprotected projects and cron heuristic scans.
+    declared_non_secret_keys: std::collections::BTreeSet<String>,
+    /// Whether callers requested `PatternSet` construction (false on cache
+    /// verification rebuilds that discard masking patterns).
+    with_patterns: bool,
+    /// Keeps value-based masking patterns active when no outer
+    /// [`lpm_common::secret_mask::ActiveMaskSession`] is open.
+    extra_mask_guard: Option<lpm_common::secret_mask::ActiveMaskGuard>,
+}
+
+pub(crate) fn schema_secret_partition(
+    schema: Option<&lpm_env::EnvSchema>,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut secrets = std::collections::BTreeSet::new();
+    let mut non_secrets = std::collections::BTreeSet::new();
+    if let Some(schema) = schema {
+        for (key, rule) in &schema.vars {
+            if rule.secret {
+                secrets.insert(key.clone());
+            } else if rule.is_explicitly_non_secret() {
+                non_secrets.insert(key.clone());
+            }
+        }
+    }
+    (secrets, non_secrets)
+}
+
+fn cron_secret_masking_active_from_env(
+    cron_val: Option<&std::ffi::OsStr>,
+    log_policy_val: Option<&std::ffi::OsStr>,
+) -> bool {
+    cron_val.is_some_and(|v| v == "1")
+        && !log_policy_val.is_some_and(|v| v.eq_ignore_ascii_case("full"))
+}
+
+pub(crate) fn cron_secret_masking_active() -> bool {
+    cron_secret_masking_active_from_env(
+        std::env::var_os("LPM_CRON").as_deref(),
+        std::env::var_os("LPM_CRON_LOG_POLICY").as_deref(),
+    )
+}
+
+pub(crate) fn cron_log_policy_is_full() -> bool {
+    !super::is_verify_active()
+        && std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_LOG_POLICY").is_some_and(|v| v.eq_ignore_ascii_case("full"))
+}
+
+pub(crate) fn known_secret_masking_active() -> bool {
+    super::is_verify_active() || cron_secret_masking_active()
+}
+
+fn key_in_set(set: &std::collections::BTreeSet<String>, key: &str) -> bool {
+    if cfg!(windows) {
+        set.iter().any(|entry| entry.eq_ignore_ascii_case(key))
+    } else {
+        set.contains(key)
+    }
+}
+
+fn key_in_map(map: &HashMap<String, String>, key: &str) -> bool {
+    if cfg!(windows) {
+        map.keys().any(|entry| entry.eq_ignore_ascii_case(key))
+    } else {
+        map.contains_key(key)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn activate_known_secret_masking_if_needed(
+    vault_values: &HashMap<String, String>,
+    overrides: &HashMap<String, String>,
+    child: &dotenv::ChildEnv,
+    is_protected: bool,
+    hidden_keys: &std::collections::BTreeSet<String>,
+    declared_secret_keys: &std::collections::BTreeSet<String>,
+    declared_non_secret_keys: &std::collections::BTreeSet<String>,
+) -> Option<lpm_common::secret_mask::ActiveMaskGuard> {
+    let in_verify = super::is_verify_active();
+    let in_cron = cron_secret_masking_active();
+    if !in_verify && !in_cron {
+        return None;
+    }
+
+    use lpm_common::secret_mask::{PatternSet, SecretInput};
+    let mut inputs = Vec::new();
+    let classify_vault_or_override = |key: &str| -> Option<bool> {
+        if key_in_set(declared_secret_keys, key) {
+            return Some(true);
+        }
+        if is_protected {
+            return key_in_set(hidden_keys, key).then_some(false);
+        }
+        (!key_in_set(declared_non_secret_keys, key)).then_some(false)
+    };
+
+    for (key, value) in vault_values {
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(forced) = classify_vault_or_override(key) {
+            inputs.push(if forced {
+                SecretInput::forced_value(key, value.as_str())
+            } else {
+                SecretInput::value(key, value.as_str())
+            });
+        }
+    }
+
+    for key in child.vault_keys() {
+        if let Some(value) = dotenv::env_map_get(child.vars(), key)
+            && !value.is_empty()
+            && let Some(forced) = classify_vault_or_override(key)
+        {
+            inputs.push(if forced {
+                SecretInput::forced_value(key, value.as_str())
+            } else {
+                SecretInput::value(key, value.as_str())
+            });
+        }
+    }
+
+    for (key, value) in overrides {
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(forced) = classify_vault_or_override(key) {
+            inputs.push(if forced {
+                SecretInput::forced_value(key, value.as_str())
+            } else {
+                SecretInput::value(key, value.as_str())
+            });
+        }
+    }
+
+    if !declared_secret_keys.is_empty() {
+        // Collect process env once via `vars_os` on Windows so non-UTF-8
+        // entries never panic and repeated key lookups stay O(env).
+        let windows_process_env: Option<Vec<(String, String)>> = cfg!(windows).then(|| {
+            std::env::vars_os()
+                .filter_map(|(k, v)| {
+                    let k = k.into_string().ok()?;
+                    let v = v.into_string().ok()?;
+                    (!v.is_empty()).then_some((k, v))
+                })
+                .collect()
+        });
+        for key in declared_secret_keys {
+            if let Some(value) = dotenv::env_map_get(child.vars(), key)
+                && !value.is_empty()
+            {
+                inputs.push(SecretInput::forced_value(key, value.as_str()));
+            }
+            if let Some(process_env) = windows_process_env.as_ref() {
+                for (env_key, value) in process_env {
+                    if env_key.eq_ignore_ascii_case(key) {
+                        inputs.push(SecretInput::forced_value(key, value.as_str()));
+                    }
+                }
+            } else if let Some(value) = std::env::var_os(key)
+                .and_then(|v| v.into_string().ok())
+                .filter(|value| !value.is_empty())
+            {
+                inputs.push(SecretInput::forced_value(key, value));
+            }
+        }
+    }
+
+    if in_cron {
+        for (key, value) in child.vars() {
+            if value.is_empty() || key_in_set(declared_non_secret_keys, key) {
+                continue;
+            }
+            if is_protected
+                && !key_in_set(declared_secret_keys, key)
+                && !key_in_set(hidden_keys, key)
+                && (key_in_map(vault_values, key)
+                    || key_in_map(overrides, key)
+                    || child.vault_keys().iter().any(|vault_key| {
+                        if cfg!(windows) {
+                            vault_key.eq_ignore_ascii_case(key)
+                        } else {
+                            vault_key == key
+                        }
+                    }))
+            {
+                continue;
+            }
+            if lpm_common::secret_mask::is_secret_env_name(key)
+                || lpm_common::secret_mask::known_key_prefix(value).is_some()
+            {
+                inputs.push(SecretInput::value(key, value.as_str()));
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        return None;
+    }
+    let patterns = PatternSet::build(&inputs);
+    if patterns.is_empty() {
+        return None;
+    }
+    Some(lpm_common::secret_mask::activate_for_session(patterns))
 }
 
 impl LoadedEnv {
     /// The environment of a child without service values: layers 1, 2 and 4,
     /// moved out with what the personal overrides decide in it.
     pub(crate) fn take_child_env(&mut self) -> Result<dotenv::ChildEnv, LpmError> {
-        self.layers.take_child_env()
+        if !self.with_patterns || !known_secret_masking_active() {
+            return self.layers.take_child_env();
+        }
+        let is_protected = self.layers.protection().is_protected();
+        let vault_values = self.layers.vault_values().clone();
+        let overrides = self.layers.overrides().set.clone();
+        let child = self.layers.take_child_env()?;
+        if let Some(guard) = activate_known_secret_masking_if_needed(
+            &vault_values,
+            &overrides,
+            &child,
+            is_protected,
+            &self.classification.hidden_keys,
+            &self.declared_secret_keys,
+            &self.declared_non_secret_keys,
+        ) {
+            self.extra_mask_guard = Some(guard);
+        }
+        Ok(child)
     }
 
     /// Registers this environment's active masking patterns into the current
@@ -375,21 +608,66 @@ pub(crate) struct ResolvedScriptEnv<'a> {
     pub(crate) resolved: lpm_env::ResolvedEnv,
     pub(crate) source: &'static str,
     pub(crate) vault_env: Option<&'a [String]>,
+    pub(crate) inherited_outer: bool,
+    pub(crate) requested_label: Option<String>,
 }
 
-pub(crate) fn resolve_env_for_script<'a>(
+/// Resolved environment identity for multi-task / workspace pre-validation.
+/// Uses the exact same precedence as script execution (`--env`, `tasks.<name>.env`,
+/// `env.<script>`, inherited outer `--env`, then configured/implicit default).
+pub struct ScriptEnvPrevalidationTarget {
+    pub resolved: lpm_env::ResolvedEnv,
+    pub inherited_outer: bool,
+    pub requested_label: Option<String>,
+}
+
+/// Resolve a script's execution environment for pre-validation before spawning tasks.
+pub fn resolve_script_env_for_prevalidation(
+    project_dir: &Path,
+    script_name: &str,
+    explicit_mode: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<ScriptEnvPrevalidationTarget, LpmError> {
+    let resolved = resolve_env_for_script_in_project(
+        Some(project_dir),
+        Some(script_name),
+        explicit_mode,
+        config,
+    )?;
+    Ok(ScriptEnvPrevalidationTarget {
+        resolved: resolved.resolved,
+        inherited_outer: resolved.inherited_outer,
+        requested_label: resolved.requested_label,
+    })
+}
+
+pub(crate) fn resolve_env_for_script_in_project<'a>(
+    inherit_project_dir: Option<&Path>,
     script_name: Option<&str>,
     explicit_mode: Option<&str>,
     config: Option<&'a lpm_json::LpmJsonConfig>,
 ) -> Result<ResolvedScriptEnv<'a>, LpmError> {
-    let (resolved, source) = if let Some(m) = explicit_mode {
-        let resolved = match config {
-            Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
-                .map_err(LpmError::EnvValidation)?,
-            None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
-                .map_err(LpmError::EnvValidation)?,
-        };
-        (resolved, "--env flag")
+    let (resolved, source, inherited_outer, requested_label) = if let Some(m) = explicit_mode {
+        if let Some(project_dir) = inherit_project_dir
+            && let Some(cron_canonical) =
+                dotenv::cron_preloaded_env_matching_explicit(project_dir, m, config)
+        {
+            let resolved = dotenv::resolve_stored_project_environment(&cron_canonical, config)?;
+            (resolved, "cron --env", true, Some(m.to_owned()))
+        } else {
+            let resolved = match config {
+                Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
+                    .map_err(LpmError::EnvValidation)?,
+                None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
+                    .map_err(LpmError::EnvValidation)?,
+            };
+            (resolved, "--env flag", false, Some(m.to_owned()))
+        }
+    } else if let Some(project_dir) = inherit_project_dir
+        && let Some(cron_canonical) = dotenv::cron_preloaded_env_for_project(project_dir)
+    {
+        let resolved = dotenv::resolve_stored_project_environment(&cron_canonical, config)?;
+        (resolved, "cron --env", true, None)
     } else if let Some(script) = script_name
         && let Some(task_mode) = config
             .and_then(|config| config.tasks.get(script))
@@ -402,17 +680,24 @@ pub(crate) fn resolve_env_for_script<'a>(
             config.environments.as_ref(),
         )
         .map_err(LpmError::EnvValidation)?;
-        (resolved, "lpm.json task")
+        (resolved, "lpm.json task", false, Some(task_mode.to_owned()))
     } else if let Some(script) = script_name
         && let Some(resolved) = config.and_then(|c| {
             lpm_env::resolver::resolve_from_script(script, &c.env, c.environments.as_ref())
         })
     {
-        (resolved, "lpm.json")
+        (resolved, "lpm.json", false, Some(script.to_owned()))
+    } else if let Some(project_dir) = inherit_project_dir
+        && let Some(outer_canonical) = dotenv::outer_selected_env_for_project(project_dir)
+    {
+        let resolved = dotenv::resolve_stored_project_environment(&outer_canonical, config)?;
+        (resolved, "inherited --env", true, None)
     } else {
         (
             dotenv::resolve_project_environment(None, config)?,
             "default",
+            false,
+            None,
         )
     };
     lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
@@ -428,6 +713,8 @@ pub(crate) fn resolve_env_for_script<'a>(
         resolved,
         source,
         vault_env,
+        inherited_outer,
+        requested_label,
     })
 }
 
@@ -446,24 +733,36 @@ fn resolve_and_load_env_inner(
         resolved,
         source,
         vault_env,
-    } = resolve_env_for_script(Some(script_name), explicit_mode, config)?;
+        inherited_outer,
+        requested_label,
+    } = resolve_env_for_script_in_project(
+        Some(project_dir),
+        Some(script_name),
+        explicit_mode,
+        config,
+    )?;
     let resolved = Some(resolved);
     let env_name = resolved.as_ref().map(|env| env.canonical.as_str());
     let load_mode = resolved.as_ref().and_then(dotenv::resolved_load_mode);
     let file_path = resolved.as_ref().and_then(|env| env.file_path.as_deref());
-    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+    let mut layers = dotenv::load_project_env_layers_with_vault_env_and_metadata(
         project_dir,
         load_mode,
         file_path,
+        requested_label.as_deref(),
         config,
         policy,
         vault_env,
+        inherited_outer.then_some(true),
     )?;
-    let classification = layers.classify_hidden_values_opts(
+    let mut classification = layers.classify_hidden_values_opts(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
         config.and_then(|config| config.env_schema.as_ref()),
         with_patterns,
     );
+    if !layers.protection().is_protected() && cron_log_policy_is_full() {
+        classification.pattern_set = None;
+    }
     if with_patterns {
         layers.cache_classification(&classification);
     }
@@ -494,6 +793,9 @@ fn resolve_and_load_env_inner(
         })?;
     }
 
+    let (declared_secret_keys, declared_non_secret_keys) =
+        schema_secret_partition(config.and_then(|config| config.env_schema.as_ref()));
+
     Ok(LoadedEnv {
         layers,
         env_name: env_name.map(str::to_string),
@@ -501,6 +803,10 @@ fn resolve_and_load_env_inner(
         alias: resolved.and_then(|env| env.alias),
         source,
         classification,
+        declared_secret_keys,
+        declared_non_secret_keys,
+        with_patterns,
+        extra_mask_guard: None,
     })
 }
 
@@ -573,6 +879,12 @@ pub struct ScriptChildEnv {
     /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so task-cache
     /// fingerprinting and launchers also strip inherited parent copies.
     pub stripped_vault_keys: Vec<String>,
+    /// Unchanged outer project-injected env keys stripped for this child so
+    /// task-cache fingerprinting ignores outer `.env` leakage too.
+    pub outer_injected_keys_to_strip: Vec<String>,
+    /// Keys loaded from encrypted vault storage (`lpm env set`) that reach
+    /// this child process, regardless of project protection level.
+    pub vault_secret_keys: std::collections::BTreeSet<String>,
 }
 
 /// Load the validated final script environment for task-cache fingerprinting.
@@ -639,6 +951,8 @@ pub fn load_script_child_env_with_config_opts(
     } else {
         HashMap::new()
     };
+    let mut vault_secret_keys: std::collections::BTreeSet<String> =
+        loaded.layers.vault_values_map().into_keys().collect();
     let (public_vault_values, hidden_vault_values) = loaded
         .layers
         .partitioned_vault_values(&loaded.classification.hidden_keys);
@@ -664,6 +978,7 @@ pub fn load_script_child_env_with_config_opts(
         validate_schema,
     )?;
     let stripped_vault_keys = vars.stripped_vault_keys().to_vec();
+    let outer_injected_keys_to_strip = vars.outer_injected_keys_to_strip().to_vec();
     let final_vars = vars.into_vars();
     let hidden_keys: std::collections::BTreeSet<String> = loaded
         .classification
@@ -676,6 +991,7 @@ pub fn load_script_child_env_with_config_opts(
         .filter(|key| dotenv::env_map_get(&final_vars, key).is_some())
         .cloned()
         .collect();
+    vault_secret_keys.retain(|key| dotenv::env_map_get(&final_vars, key).is_some());
     Ok(ScriptChildEnv {
         vars: final_vars,
         personal_overrides,
@@ -694,6 +1010,8 @@ pub fn load_script_child_env_with_config_opts(
         hidden_vault_keys,
         pattern_set: loaded.classification.pattern_set,
         stripped_vault_keys,
+        outer_injected_keys_to_strip,
+        vault_secret_keys,
     })
 }
 
@@ -824,5 +1142,246 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    static VERIFY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ScopedVerifyActive<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> ScopedVerifyActive<'a> {
+        fn inactive() -> Self {
+            let lock = VERIFY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            crate::script::set_verify_active_root(None);
+            Self { _lock: lock }
+        }
+
+        fn active(root: &Path) -> Self {
+            let lock = VERIFY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            crate::script::set_verify_active_root(Some(root.display().to_string()));
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for ScopedVerifyActive<'_> {
+        fn drop(&mut self) {
+            crate::script::set_verify_active_root(None);
+        }
+    }
+
+    #[test]
+    fn plain_run_keeps_inherited_output_for_an_unprotected_project() {
+        let _verify = ScopedVerifyActive::inactive();
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "API_SECRET=plain-run-secret-value-12345\n",
+        )
+        .unwrap();
+        let config =
+            lpm_json::parse_lpm_json(r#"{"envSchema":{"vars":{"API_SECRET":{"secret":true}}}}"#)
+                .unwrap();
+
+        let mut loaded = resolve_and_load_env_with_config(
+            dir.path(),
+            "test",
+            None,
+            Some(&config),
+            dotenv::OverridePolicy::Apply,
+        )
+        .unwrap();
+        let _guard = loaded.activate_masking();
+        let child = loaded.take_child_env().unwrap();
+        assert_eq!(
+            child.vars().get("API_SECRET").map(String::as_str),
+            Some("plain-run-secret-value-12345")
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str("plain-run-secret-value-12345"),
+            "plain-run-secret-value-12345",
+            "plain run on an unprotected project must not activate output masking for its secret"
+        );
+    }
+
+    #[test]
+    fn verify_masking_respects_protected_public_keys_and_non_secret_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let _verify = ScopedVerifyActive::active(dir.path());
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+
+        let vault_values = HashMap::from([
+            (
+                "NEXT_PUBLIC_TAG".to_string(),
+                "public-frontend-token-xyz12345".to_string(),
+            ),
+            (
+                "EXPLICIT_PUBLIC".to_string(),
+                "explicit-public-value-xyz67890".to_string(),
+            ),
+            (
+                "DB_SECRET".to_string(),
+                "protected-hidden-secret-998877".to_string(),
+            ),
+        ]);
+        let overrides = HashMap::new();
+        let child = dotenv::ChildEnv::default();
+        let hidden_keys = std::collections::BTreeSet::from(["DB_SECRET".to_string()]);
+        let declared_secrets = std::collections::BTreeSet::new();
+        let declared_non_secrets = std::collections::BTreeSet::new();
+
+        let _guard = activate_known_secret_masking_if_needed(
+            &vault_values,
+            &overrides,
+            &child,
+            true,
+            &hidden_keys,
+            &declared_secrets,
+            &declared_non_secrets,
+        )
+        .expect("hidden vault key should activate masking");
+
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str("public-frontend-token-xyz12345"),
+            "public-frontend-token-xyz12345",
+            "protected project public key outside hidden_keys must not be masked"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str("explicit-public-value-xyz67890"),
+            "explicit-public-value-xyz67890",
+            "protected project explicit public key outside hidden_keys must not be masked"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str("protected-hidden-secret-998877"),
+            "[hidden:DB_SECRET]"
+        );
+
+        drop(_guard);
+
+        // On an unprotected project, a key explicitly declared `secret: false`
+        // in schema must not be masked even if present in Vault.
+        let non_secret_vault = HashMap::from([(
+            "PUBLIC_API_KEY".to_string(),
+            "non-secret-declared-value-554433".to_string(),
+        )]);
+        let declared_non_secrets = std::collections::BTreeSet::from(["PUBLIC_API_KEY".to_string()]);
+        let guard = activate_known_secret_masking_if_needed(
+            &non_secret_vault,
+            &overrides,
+            &child,
+            false,
+            &std::collections::BTreeSet::new(),
+            &declared_secrets,
+            &declared_non_secrets,
+        );
+        assert!(
+            guard.is_none(),
+            "key declared secret: false in schema must be skipped"
+        );
+    }
+
+    #[test]
+    fn take_child_env_skips_extra_masking_when_with_patterns_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let _verify = ScopedVerifyActive::active(dir.path());
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        fs::write(
+            dir.path().join(".env"),
+            "API_SECRET=discarded-rebuild-secret-12345\n",
+        )
+        .unwrap();
+        let config =
+            lpm_json::parse_lpm_json(r#"{"envSchema":{"vars":{"API_SECRET":{"secret":true}}}}"#)
+                .unwrap();
+
+        let _child = load_script_child_env_with_config_opts(
+            dir.path(),
+            "test",
+            None,
+            Some(&config),
+            "",
+            "echo ok",
+            &NpmScriptContext::new(None, None, dir.path(), dir.path()),
+            dotenv::OverridePolicy::Apply,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str("discarded-rebuild-secret-12345"),
+            "discarded-rebuild-secret-12345",
+            "with_patterns=false rebuild must not activate extra masking for its secret"
+        );
+    }
+
+    #[test]
+    fn cron_secret_masking_respects_log_policy_full() {
+        use std::ffi::OsStr;
+        assert!(!cron_secret_masking_active_from_env(None, None));
+        assert!(cron_secret_masking_active_from_env(
+            Some(OsStr::new("1")),
+            None
+        ));
+        assert!(cron_secret_masking_active_from_env(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("redacted"))
+        ));
+        assert!(!cron_secret_masking_active_from_env(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("full"))
+        ));
+        assert!(!cron_secret_masking_active_from_env(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("FULL"))
+        ));
+    }
+
+    #[test]
+    fn verify_masking_keeps_omitted_secret_vault_key_masked_and_exempts_explicit_secret_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let _verify = ScopedVerifyActive::active(dir.path());
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+
+        let config = lpm_json::parse_lpm_json(
+            r#"{"envSchema":{"vars":{"DATABASE_URL":{"required":true},"APP_TAG":{"secret":false},"EXPLICIT_SECRET":{"secret":true}}}}"#,
+        )
+        .unwrap();
+        let (declared_secrets, declared_non_secrets) =
+            schema_secret_partition(config.env_schema.as_ref());
+
+        let db_secret = "postgres://admin:omitted-secret-rule-998877@db.internal/app";
+        let public_val = "explicit-non-secret-vault-value-554433";
+        let vault_values = HashMap::from([
+            ("DATABASE_URL".to_string(), db_secret.to_string()),
+            ("APP_TAG".to_string(), public_val.to_string()),
+        ]);
+        let overrides = HashMap::new();
+        let child = dotenv::ChildEnv::default();
+
+        let _guard = activate_known_secret_masking_if_needed(
+            &vault_values,
+            &overrides,
+            &child,
+            false,
+            &std::collections::BTreeSet::new(),
+            &declared_secrets,
+            &declared_non_secrets,
+        )
+        .expect("omitted-secret vault key must activate masking");
+
+        assert!(
+            !lpm_common::secret_mask::mask_active_str(db_secret)
+                .contains("omitted-secret-rule-998877"),
+            "vault key with schema {{required:true}} (omitted secret) must stay masked"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_active_str(public_val),
+            public_val,
+            "vault key with explicit secret:false must be exempted from masking"
+        );
     }
 }

@@ -263,22 +263,34 @@ pub(super) struct MetadataEdgeMissLatest<'a> {
 pub(super) struct PendingRootConstraints {
     remaining: AHashMap<CanonicalKey, usize>,
     deferred: AHashMap<CanonicalKey, Vec<Edge>>,
+    undeclared_root_names: HashSet<String>,
 }
 
 impl PendingRootConstraints {
-    pub(super) fn from_task_queue(task_queue: &VecDeque<Edge>) -> Self {
+    pub(super) fn from_task_queue(
+        task_queue: &VecDeque<Edge>,
+        undeclared_root_names: &HashSet<String>,
+    ) -> Self {
         let mut remaining = AHashMap::with_capacity(task_queue.len());
-        for edge in task_queue.iter().filter(|edge| edge.parent == 0) {
+        for edge in task_queue
+            .iter()
+            .filter(|edge| edge.parent == 0 && !undeclared_root_names.contains(&edge.local_name))
+        {
             *remaining.entry(edge.canonical.clone()).or_insert(0) += 1;
         }
         Self {
             remaining,
             deferred: AHashMap::new(),
+            undeclared_root_names: undeclared_root_names.clone(),
         }
     }
 
+    fn is_declared_root(&self, edge: &Edge) -> bool {
+        edge.parent == 0 && !self.undeclared_root_names.contains(&edge.local_name)
+    }
+
     pub(super) fn defer_if_root_pending(&mut self, edge: Edge) -> Option<Edge> {
-        if edge.parent == 0
+        if self.is_declared_root(&edge)
             || self.remaining.is_empty()
             || !self.remaining.contains_key(&edge.canonical)
         {
@@ -292,7 +304,7 @@ impl PendingRootConstraints {
     }
 
     pub(super) fn complete_root_edge(&mut self, edge: &Edge, task_queue: &mut VecDeque<Edge>) {
-        if edge.parent != 0 {
+        if !self.is_declared_root(edge) {
             return;
         }
         let Some(count) = self.remaining.get_mut(&edge.canonical) else {
@@ -358,6 +370,7 @@ pub(super) struct ResolveState {
     /// Root deps from `package.json`. Stored so we can reconstruct
     /// each root edge's range when seeding.
     pub(super) root_deps: HashMap<String, String>,
+    pub(super) own_peers: std::collections::BTreeMap<String, Vec<String>>,
     pub(super) optional_root_names: HashSet<String>,
     pub(super) root_package: Option<(String, NpmVersion)>,
     /// Edge work queue. Drained by the main loop.
@@ -411,6 +424,23 @@ pub(super) struct ResolveState {
     /// [`process_edge_with_preferred`] applies them once with `from_version: None`.
     pub(super) rescued_exotic_overrides:
         HashMap<NodeId, Vec<(String, crate::overrides::OverrideEntry)>>,
+    /// Reverse parent adjacency indexed by child `NodeId` for upward BFS peer
+    /// scope lookup.
+    pub(super) node_parents: Vec<Vec<NodeId>>,
+    /// Ambient peer providers already selected in earlier drain passes, keyed
+    /// by `(canonical, from_local_override)`. Acts as a singleton guard so
+    /// conflicting required peer majors reuse the established provider and
+    /// emit a `PeerConflictReport` rather than silently synthesizing a second
+    /// major version.
+    pub(super) ambient_peer_providers: AHashMap<(CanonicalKey, bool), (NpmVersion, Option<NodeId>)>,
+    /// Optional peer requirements left unbound during earlier drain passes,
+    /// re-checked after the fixed-point loop against providers that entered the graph later.
+    pub(super) deferred_optional_peers: Vec<PeerRequirement>,
+    /// Post-override peer requirements observed during peer drain, retained
+    /// for post-fixed-point peer-context node splitting when multi-version peers exist.
+    pub(super) recorded_peer_requirements: Vec<PeerRequirement>,
+    /// Reusable generation-stamped BFS buffers for upward ancestor peer search.
+    pub(super) ancestor_bfs_scratch: super::peer_scope::PeerAncestorScratch,
     /// Per-consumer record of every `peerDependencies` entry observed during
     /// the walk. **Collected here, never enqueued onto [`Self::task_queue`].**
     /// Peers are intentionally distinct from regular deps: they map to
@@ -436,6 +466,11 @@ pub(super) struct ResolveState {
     /// Sorted alphabetically before drain for deterministic output.
     pub(super) ambient_peer_installs: Vec<String>,
     pub(super) synthesized_ambient_peer_roots: AHashSet<String>,
+    /// Tracks canonical packages whose public root slot was claimed only by a
+    /// consumer-scoped peer override in an earlier pass, so a later normal peer
+    /// provider (whether registry or local override) can reclaim the public root
+    /// slot while a second scoped override uses an internal secondary slot.
+    pub(super) scoped_override_root_claims: AHashSet<CanonicalKey>,
     pub(super) ambient_only_root_names: HashSet<String>,
     pub(super) non_materializable_ambient_roots: AHashSet<String>,
     pub(super) optional_edges: AHashSet<(NodeId, NodeId)>,
@@ -556,9 +591,11 @@ impl ResolveState {
             union_declarations,
             root_package,
             external_peer_providers: _,
+            own_peers,
         } = root_dependencies;
         ResolveState {
             root_deps,
+            own_peers,
             optional_root_names,
             root_package,
             task_queue: VecDeque::with_capacity(256),
@@ -577,6 +614,11 @@ impl ResolveState {
             // Most installs declare zero peers at any given level. Even
             // bench/fixture-large produces ~10s of total peer entries
             // across 250+ packages. Start small; Vec::push amortizes.
+            node_parents: Vec::with_capacity(512),
+            ambient_peer_providers: AHashMap::new(),
+            deferred_optional_peers: Vec::new(),
+            recorded_peer_requirements: Vec::new(),
+            ancestor_bfs_scratch: super::peer_scope::PeerAncestorScratch::default(),
             peer_requirements: Vec::new(),
             removed_peers: HashSet::new(),
             peer_bindings: AHashMap::new(),
@@ -585,6 +627,7 @@ impl ResolveState {
             // synthesis). Allocated lazily on first push.
             ambient_peer_installs: Vec::new(),
             synthesized_ambient_peer_roots: AHashSet::new(),
+            scoped_override_root_claims: AHashSet::new(),
             ambient_only_root_names: HashSet::new(),
             non_materializable_ambient_roots: AHashSet::new(),
             optional_edges: AHashSet::new(),
@@ -625,6 +668,29 @@ impl ResolveState {
         local_name: String,
         target: NodeId,
     ) {
+        if consumer == 0 && self.union_declarations.is_none() {
+            if let Some(root) = self.nodes.first_mut() {
+                if let Some(slot) = root.children.iter_mut().find(|(k, _)| k == &local_name) {
+                    slot.1 = target;
+                } else {
+                    root.children.push((local_name.clone(), target));
+                }
+            }
+            self.record_parent_edge(0, target);
+            if !self.root_deps.contains_key(&local_name) {
+                if !self.ambient_peer_installs.iter().any(|n| n == &local_name) {
+                    self.ambient_peer_installs.push(local_name.clone());
+                }
+                if let Some(target_node) = self.nodes.get(target as usize) {
+                    let target_canonical = target_node.canonical.as_canonical_cow().into_owned();
+                    if local_name != target_canonical {
+                        self.root_aliases
+                            .entry(local_name.clone())
+                            .or_insert(target_canonical);
+                    }
+                }
+            }
+        }
         self.peer_bindings
             .entry(consumer)
             .or_default()
@@ -645,6 +711,17 @@ impl ResolveState {
             .push((consumer, local_name));
     }
 
+    pub(super) fn record_parent_edge(&mut self, parent: NodeId, child: NodeId) {
+        let idx = child as usize;
+        if self.node_parents.len() <= idx {
+            self.node_parents.resize_with(idx + 1, Vec::new);
+        }
+        let parents = &mut self.node_parents[idx];
+        if !parents.contains(&parent) {
+            parents.push(parent);
+        }
+    }
+
     pub(super) fn resolve_pending_peer_bindings(
         &mut self,
         canonical: &CanonicalKey,
@@ -652,6 +729,13 @@ impl ResolveState {
         from_local_override: bool,
         target: NodeId,
     ) {
+        if let Some((ambient_ver, slot)) = self
+            .ambient_peer_providers
+            .get_mut(&(canonical.clone(), from_local_override))
+            && ambient_ver == version
+        {
+            *slot = Some(target);
+        }
         let Some(bindings) = self.pending_peer_bindings.remove(&(
             canonical.clone(),
             version.clone(),
@@ -764,7 +848,7 @@ impl ResolveState {
         // `self.root_aliases` so the install pipeline can build
         // `node_modules/<local>/` from the target's content.
         let mut entries: Vec<_> = self.root_deps.iter().collect();
-        entries.sort_by_key(|(name, _)| *name);
+        entries.sort_by_key(|(name, _)| (self.undeclared_root_names.contains(*name), *name));
         for (name, range_str) in entries {
             let optional = self.optional_root_names.contains(name);
             if optional && !self.include_optional_dependencies {
@@ -907,6 +991,36 @@ impl ResolveState {
                 },
             });
         }
+
+        // Seed project-owned required peerDependencies as consumer-0 peer
+        // requirements so they participate in ambient peer resolution and
+        // version intersection without becoming `is_direct = true` roots.
+        for (peer_name, specs) in &self.own_peers {
+            for raw_spec in specs {
+                let (canonical_name, effective_range) =
+                    match crate::ranges::parse_npm_alias(raw_spec) {
+                        Some(alias) => (alias.target, alias.range),
+                        None => (peer_name.clone(), raw_spec.clone()),
+                    };
+                if is_workspace_specifier(&effective_range) {
+                    continue;
+                }
+                let Ok(range) =
+                    parse_registry_spec_in(&mut self.range_parse_cache, &effective_range)
+                else {
+                    continue;
+                };
+                self.peer_requirements.push(PeerRequirement {
+                    consumer: 0,
+                    peer_name: peer_name.clone(),
+                    canonical: CanonicalKey::from_dep_name(&canonical_name),
+                    range,
+                    optional: false,
+                    range_overridden: false,
+                    from_local_override: false,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -984,10 +1098,12 @@ impl ResolveState {
         let root_dependencies = crate::resolve::RootDependencies::with_optional_names(
             self.root_deps,
             self.optional_root_names,
-        );
+        )
+        .with_own_peers(self.own_peers);
         let has_override_aliases = self.overrides.has_aliases();
         let peer_bindings = self.peer_bindings;
         let local_override_nodes = self.local_override_nodes;
+        let policy = self.policy;
         let nodes = self.nodes;
         let id_to_version: Vec<String> = nodes.iter().map(|n| n.version.to_string()).collect();
         let id_to_canonical: Vec<String> = if has_override_aliases || !peer_bindings.is_empty() {
@@ -1129,6 +1245,21 @@ impl ResolveState {
                     })
                     .collect();
 
+                let (publish_time_evidence, packument_modified) = cache
+                    .get(&n.canonical)
+                    .map(|info| {
+                        let effective_info = if is_local_override {
+                            info.local_override_info().unwrap_or(info.as_ref())
+                        } else {
+                            info.as_ref()
+                        };
+                        (
+                            policy.publish_time_evidence_for_cached(effective_info, ver_str),
+                            effective_info.modified.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+
                 ResolvedPackage::from_parts(
                     resolution_id,
                     pkg,
@@ -1145,6 +1276,8 @@ impl ResolveState {
                     node_engine,
                     n.optional,
                 )
+                .with_publish_time_evidence(publish_time_evidence)
+                .with_packument_modified(packument_modified)
             })
             .collect();
 
@@ -1161,7 +1294,20 @@ impl ResolveState {
         // insertion order, which under fusion follows manifest-arrival order
         // rather than walker-arm alphabetic-BFS order. Sorting by version on
         // tie makes the total order deterministic and arm-independent.
-        out.sort_by_cached_key(|pkg| (pkg.package.to_string(), pkg.version.clone()));
+        out.sort_by_cached_key(|pkg| {
+            let peer_key: Vec<(String, String, String)> = pkg
+                .peers
+                .iter()
+                .map(|p| {
+                    (
+                        p.local_name.clone(),
+                        p.target_name.clone(),
+                        p.target_version.clone(),
+                    )
+                })
+                .collect();
+            (pkg.package.to_string(), pkg.version.clone(), peer_key)
+        });
         out
     }
 
@@ -1319,7 +1465,7 @@ mod tests {
     fn pending_root_constraints_ignore_synthetic_root_edges() {
         let initial = root_edge("initial-root");
         let mut queue = VecDeque::from([initial.clone()]);
-        let mut pending = PendingRootConstraints::from_task_queue(&queue);
+        let mut pending = PendingRootConstraints::from_task_queue(&queue, &HashSet::new());
 
         pending.complete_root_edge(&root_edge("synthetic-peer"), &mut queue);
         assert!(

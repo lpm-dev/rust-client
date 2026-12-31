@@ -13,11 +13,11 @@ expression: envelope
     "version": "1.0.0",
     "source": "[REGISTRY]",
     "kind": "selected",
-    "lockfiles_preserved": true,
+    "lockfiles_preserved": false,
     "suggested_command": null
   },
   "remediation": {
     "actor": "agent",
-    "summary": "Update the locked package pin in a mutable development environment."
+    "summary": "Verify the requested package version exists on the configured registry and retry."
   }
 }

@@ -53,6 +53,9 @@ pub enum PackageBaselineLayout {
     V1,
     /// Package found in a v2 or v3 graph-keyed virtual-store link entry.
     V2,
+    /// Package found in a flat npm-v3 `hoisted` `node_modules` directory
+    /// tracked by `<project>/.lpm/hoisted-v2.json`.
+    HoistedV2,
 }
 
 /// Invocation-local index over the v2 and v3 link entries, keyed by
@@ -87,6 +90,12 @@ pub struct V2BaselineIndex {
     by_graph_digest: HashMap<String, Arc<InstalledPackageBaseline>>,
     graph_dependencies: HashMap<String, Vec<crate::v2::link_meta::LinkMetaDep>>,
     graph_digest_by_package_dir: HashMap<PathBuf, (String, Arc<InstalledPackageBaseline>)>,
+    /// Multi-location baselines for flat-hoisted installs keyed by instance ID.
+    by_instance: HashMap<lpm_common::PackageInstanceId, Vec<Arc<InstalledPackageBaseline>>>,
+    /// Exact directory lookup for flat-hoisted packages (without polluting
+    /// `by_graph_digest` with synthetic virtual-store digests).
+    hoisted_by_package_dir: HashMap<PathBuf, Arc<InstalledPackageBaseline>>,
+    is_flat_hoisted: bool,
 }
 
 static PROJECT_INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -221,7 +230,28 @@ impl V2BaselineIndex {
                     .entry(key)
                     .or_insert(graph_digest);
             }
+            for (inst_id, baselines) in partial.by_instance {
+                merged
+                    .by_instance
+                    .entry(inst_id)
+                    .or_default()
+                    .extend(baselines);
+            }
+            for (dir, baseline) in partial.hoisted_by_package_dir {
+                merged.hoisted_by_package_dir.entry(dir).or_insert(baseline);
+            }
+            merged.is_flat_hoisted |= partial.is_flat_hoisted;
         };
+
+        let hoisted_v2_path = project_dir.join(".lpm").join("hoisted-v2.json");
+        if hoisted_v2_path.is_file() {
+            let partial = Self::for_project_hoisted_v2(project_dir, &hoisted_v2_path, lpm_root);
+            let populated = partial.is_flat_hoisted;
+            merge_partial(partial);
+            if populated {
+                return merged;
+            }
+        }
 
         let local_links_root = project_dir.join("node_modules").join(".lpm");
         let manifest_path = local_links_root.join(".manifest.json");
@@ -257,6 +287,146 @@ impl V2BaselineIndex {
             ));
         }
         merged
+    }
+
+    fn for_project_hoisted_v2(
+        project_dir: &Path,
+        hoisted_manifest_path: &Path,
+        lpm_root: &lpm_common::LpmRoot,
+    ) -> Self {
+        #[derive(serde::Deserialize)]
+        struct HoistedV2ManifestView {
+            schema_version: u32,
+            entries: Vec<HoistedV2EntryView>,
+        }
+        #[derive(serde::Deserialize)]
+        struct HoistedV2EntryView {
+            rel_path: String,
+            name: String,
+            version: String,
+            source_sri: String,
+            kind: String,
+            #[serde(default)]
+            instance_id: Option<String>,
+        }
+
+        let Ok(raw) =
+            lpm_common::read_text_file_capped_nofollow(hoisted_manifest_path, 32 * 1024 * 1024)
+        else {
+            return Self::default();
+        };
+        let Ok(manifest) = serde_json::from_str::<HoistedV2ManifestView>(&raw) else {
+            return Self::default();
+        };
+        if manifest.schema_version != 1 {
+            return Self::default();
+        }
+        // Fail closed: reject the entire manifest if any entry has an unsafe path.
+        if manifest
+            .entries
+            .iter()
+            .any(|entry| !lpm_common::is_valid_hoisted_rel_path(&entry.rel_path))
+        {
+            return Self::default();
+        }
+
+        let active_version = crate::StoreVersion::from_env();
+        let store_versions: [crate::StoreVersion; 2] = match active_version {
+            crate::StoreVersion::V3 => [crate::StoreVersion::V3, crate::StoreVersion::V2],
+            _ => [crate::StoreVersion::V2, crate::StoreVersion::V3],
+        };
+        let stores: [crate::v2::Store; 2] = [
+            crate::v2::Store::from_lpm_root_for_version(lpm_root, store_versions[0]),
+            crate::v2::Store::from_lpm_root_for_version(lpm_root, store_versions[1]),
+        ];
+
+        let mut by_coords: HashMap<(String, String), Arc<InstalledPackageBaseline>> =
+            HashMap::new();
+        let mut by_integrity: HashMap<String, Arc<InstalledPackageBaseline>> = HashMap::new();
+        let mut ambiguous_integrities = HashSet::new();
+        let mut by_instance: HashMap<
+            lpm_common::PackageInstanceId,
+            Vec<Arc<InstalledPackageBaseline>>,
+        > = HashMap::new();
+        let mut hoisted_by_package_dir: HashMap<PathBuf, Arc<InstalledPackageBaseline>> =
+            HashMap::new();
+
+        let nm_root = project_dir.join("node_modules");
+        for entry in manifest.entries {
+            if entry.kind != "cas" || entry.source_sri.is_empty() {
+                continue;
+            }
+            let mut package_dir = nm_root.clone();
+            for seg in entry.rel_path.split('/') {
+                package_dir.push(seg);
+            }
+            if !package_dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+            {
+                continue;
+            }
+            let Some(pristine_dir) = stores.iter().find_map(|store| {
+                let dir = store
+                    .resolved_object_dir(&entry.source_sri)
+                    .ok()
+                    .or_else(|| store.paths().object_dir(&entry.source_sri).ok())?;
+                dir.is_dir().then_some(dir)
+            }) else {
+                continue;
+            };
+
+            let baseline = Arc::new(InstalledPackageBaseline {
+                package_dir: package_dir.clone(),
+                pristine_dir,
+                layout: PackageBaselineLayout::HoistedV2,
+                integrity: entry.source_sri.clone(),
+            });
+            if let Some(existing) = by_integrity.get(&entry.source_sri) {
+                if existing.package_dir != baseline.package_dir {
+                    ambiguous_integrities.insert(entry.source_sri.clone());
+                }
+            } else {
+                by_integrity.insert(entry.source_sri.clone(), Arc::clone(&baseline));
+            }
+            if let Ok(canon) = package_dir.canonicalize() {
+                if canon != package_dir {
+                    hoisted_by_package_dir.insert(package_dir.clone(), Arc::clone(&baseline));
+                }
+                hoisted_by_package_dir.insert(canon, Arc::clone(&baseline));
+            } else {
+                hoisted_by_package_dir.insert(package_dir, Arc::clone(&baseline));
+            }
+            if let Some(inst_id) = entry
+                .instance_id
+                .as_deref()
+                .and_then(|s| lpm_common::PackageInstanceId::parse(s).ok())
+            {
+                by_instance
+                    .entry(inst_id)
+                    .or_default()
+                    .push(Arc::clone(&baseline));
+            }
+            by_coords
+                .entry((entry.name, entry.version))
+                .or_insert(baseline);
+        }
+
+        for list in by_instance.values_mut() {
+            list.sort_by(|a, b| a.package_dir.cmp(&b.package_dir));
+        }
+
+        Self {
+            by_coords,
+            by_integrity,
+            ambiguous_integrities,
+            by_graph_digest: HashMap::new(),
+            graph_dependencies: HashMap::new(),
+            graph_digest_by_package_dir: HashMap::new(),
+            by_instance,
+            hoisted_by_package_dir,
+            is_flat_hoisted: true,
+        }
     }
 
     fn for_project_links_root(
@@ -460,6 +630,9 @@ impl V2BaselineIndex {
             by_graph_digest,
             graph_dependencies,
             graph_digest_by_package_dir,
+            by_instance: HashMap::new(),
+            hoisted_by_package_dir: HashMap::new(),
+            is_flat_hoisted: false,
         }
     }
 
@@ -546,6 +719,9 @@ impl V2BaselineIndex {
             by_graph_digest,
             graph_dependencies,
             graph_digest_by_package_dir,
+            by_instance: HashMap::new(),
+            hoisted_by_package_dir: HashMap::new(),
+            is_flat_hoisted: false,
         })
     }
 
@@ -630,10 +806,36 @@ impl V2BaselineIndex {
         if let Some((_, baseline)) = self.graph_digest_by_package_dir.get(package_dir) {
             return Some(baseline.as_ref());
         }
+        if let Some(baseline) = self.hoisted_by_package_dir.get(package_dir) {
+            return Some(baseline.as_ref());
+        }
         let canonical = package_dir.canonicalize().ok()?;
-        self.graph_digest_by_package_dir
-            .get(&canonical)
-            .map(|(_, baseline)| baseline.as_ref())
+        if let Some((_, baseline)) = self.graph_digest_by_package_dir.get(&canonical) {
+            return Some(baseline.as_ref());
+        }
+        self.hoisted_by_package_dir.get(&canonical).map(Arc::as_ref)
+    }
+
+    /// Whether this project index was populated from a flat npm-v3
+    /// `.lpm/hoisted-v2.json` manifest.
+    pub fn is_flat_hoisted(&self) -> bool {
+        self.is_flat_hoisted
+    }
+
+    /// Return all materialized physical copies for `instance_id` in a flat
+    /// hoisted project (root and nested locations).
+    pub fn lookup_all_by_instance(
+        &self,
+        instance_id: lpm_common::PackageInstanceId,
+    ) -> Option<&[Arc<InstalledPackageBaseline>]> {
+        self.by_instance.get(&instance_id).map(Vec::as_slice)
+    }
+
+    /// Return the full instance-to-locations map for a flat hoisted project.
+    pub fn all_flat_instance_baselines(
+        &self,
+    ) -> &HashMap<lpm_common::PackageInstanceId, Vec<Arc<InstalledPackageBaseline>>> {
+        &self.by_instance
     }
 }
 
@@ -1094,6 +1296,32 @@ fn find_installed_package_baseline_impl(
         } else if let Ok(object_entries) = std::fs::read_dir(store_v2.paths().objects_root()) {
             let mut selected_object: Option<InstalledPackageBaseline> = None;
             let mut selected_object_dir: Option<PathBuf> = None;
+            let mut seen_sris: HashSet<String> = HashSet::new();
+            let mut seen_stems: HashSet<std::ffi::OsString> = HashSet::new();
+            let mut consider_object_candidate =
+                |object_dir: PathBuf, integrity: String| -> Result<(), LpmError> {
+                    if reject_ambiguous_identity
+                        && selected_object
+                            .as_ref()
+                            .is_some_and(|current| current.integrity != integrity)
+                    {
+                        return Err(ambiguous_identity_error());
+                    }
+                    if selected_object_dir
+                        .as_ref()
+                        .is_some_and(|current| current <= &object_dir)
+                    {
+                        return Ok(());
+                    }
+                    selected_object_dir = Some(object_dir.clone());
+                    selected_object = Some(InstalledPackageBaseline {
+                        package_dir: object_dir.clone(),
+                        pristine_dir: object_dir,
+                        integrity,
+                        layout: PackageBaselineLayout::V2,
+                    });
+                    Ok(())
+                };
             for entry in object_entries.flatten() {
                 let Ok(file_type) = entry.file_type() else {
                     continue;
@@ -1101,33 +1329,73 @@ fn find_installed_package_baseline_impl(
                 if file_type.is_symlink() || !file_type.is_dir() {
                     continue;
                 }
+                seen_stems.insert(entry.file_name());
                 let object_dir = entry.path();
-                let Some(integrity) = read_stored_integrity(&object_dir) else {
-                    continue;
-                };
                 if !object_dir_matches_coords(&object_dir, name, version) {
                     continue;
                 }
-                if reject_ambiguous_identity
-                    && selected_object
-                        .as_ref()
-                        .is_some_and(|current| current.integrity != integrity)
-                {
-                    return Err(ambiguous_identity_error());
-                }
-                if selected_object_dir
-                    .as_ref()
-                    .is_some_and(|current| current <= &object_dir)
-                {
+                let Some(integrity) = read_stored_integrity(&object_dir).or_else(|| {
+                    crate::v2::object_record::read_object_record(&object_dir)
+                        .map(|record| record.source_sri)
+                }) else {
                     continue;
+                };
+                seen_sris.insert(integrity.clone());
+                consider_object_candidate(object_dir, integrity)?;
+            }
+            let meta_dir = store_v2
+                .paths()
+                .objects_root()
+                .join(crate::v2::integrity::OBJECT_METADATA_DIR);
+            if is_real_directory(&meta_dir)
+                && let Ok(meta_entries) = std::fs::read_dir(&meta_dir)
+            {
+                for entry in meta_entries.flatten() {
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    if file_type.is_symlink() || !file_type.is_file() {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let Some(stem) = file_name.to_str().and_then(|s| s.strip_suffix(".json"))
+                    else {
+                        continue;
+                    };
+                    if seen_stems.contains(std::ffi::OsStr::new(stem)) {
+                        continue;
+                    }
+                    let pseudo_object_dir = store_v2.paths().objects_root().join(stem);
+                    let Some(record) =
+                        crate::v2::object_record::read_object_record_with_parent_check(
+                            &pseudo_object_dir,
+                            false,
+                        )
+                    else {
+                        continue;
+                    };
+                    if record.adopted_link_pkg_dir.is_none()
+                        || !seen_sris.insert(record.source_sri.clone())
+                    {
+                        continue;
+                    }
+                    let has_identity = record.manifest_name.is_some()
+                        || record.manifest_version.is_some()
+                        || !record.verified_for.is_empty();
+                    if has_identity && !record.matches_requested_identity(name, version) {
+                        continue;
+                    }
+                    let Ok(resolved_dir) = store_v2.paths().resolved_object_dir(&record.source_sri)
+                    else {
+                        continue;
+                    };
+                    if !is_real_directory(&resolved_dir)
+                        || !object_dir_matches_coords(&resolved_dir, name, version)
+                    {
+                        continue;
+                    }
+                    consider_object_candidate(resolved_dir, record.source_sri)?;
                 }
-                selected_object_dir = Some(object_dir.clone());
-                selected_object = Some(InstalledPackageBaseline {
-                    package_dir: object_dir.clone(),
-                    pristine_dir: object_dir,
-                    integrity,
-                    layout: PackageBaselineLayout::V2,
-                });
             }
             if let Some(candidate) = selected_object {
                 if !reject_ambiguous_identity {
@@ -1224,6 +1492,38 @@ pub fn find_v2_baseline_for_package_dir(
     None
 }
 
+/// Look up an installed package's baseline using an explicit `project_dir`:
+/// checks virtual-store link entries first, then ONLY
+/// `<project_dir>/.lpm/hoisted-v2.json` (never walking ancestor directories
+/// inside `node_modules/`).
+pub fn find_v2_baseline_for_project_package_dir(
+    project_dir: &Path,
+    package_dir: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Option<InstalledPackageBaseline> {
+    if let Some(baseline) = find_v2_baseline_for_package_dir(package_dir, lpm_root) {
+        return Some(baseline);
+    }
+    if !package_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    {
+        return None;
+    }
+    let manifest_path = project_dir.join(".lpm").join("hoisted-v2.json");
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let index = V2BaselineIndex::for_project_hoisted_v2(project_dir, &manifest_path, lpm_root);
+    let canon_pkg = package_dir
+        .canonicalize()
+        .unwrap_or_else(|_| package_dir.to_path_buf());
+    index
+        .lookup_by_package_dir(package_dir)
+        .or_else(|| index.lookup_by_package_dir(&canon_pkg))
+        .cloned()
+}
+
 /// The build-entry locks of virtual-store link entries that lpm is writing
 /// into in place. Dropping it releases them.
 #[must_use = "the link entries are only protected while this is held"]
@@ -1249,14 +1549,10 @@ impl V2LinkWrites {
     /// unchanged patched packages.
     pub fn has_matching_layout_snapshots(&self, policy: crate::v2::ObjectIntegrityPolicy) -> bool {
         self.entries.iter().all(|entry| {
-            let Ok(object_dir) = entry.store.paths().object_dir(&entry.meta.source_sri) else {
-                return false;
-            };
-            let Ok(expected_source) = crate::v2::integrity::object_integrity_for_link(
-                &object_dir,
-                &entry.meta.source_sri,
-                policy,
-            ) else {
+            let Ok((_, expected_source)) = entry
+                .store
+                .object_integrity_for_sri_with_policy(&entry.meta.source_sri, policy)
+            else {
                 return false;
             };
             crate::v2::integrity::read_link_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
@@ -1277,12 +1573,9 @@ impl V2LinkWrites {
         policy: crate::v2::ObjectIntegrityPolicy,
     ) -> Result<(), lpm_common::LpmError> {
         for entry in &self.entries {
-            let object_dir = entry.store.paths().object_dir(&entry.meta.source_sri)?;
-            let expected_source = crate::v2::integrity::object_integrity_for_link(
-                &object_dir,
-                &entry.meta.source_sri,
-                policy,
-            )?;
+            let (_, expected_source) = entry
+                .store
+                .object_integrity_for_sri_with_policy(&entry.meta.source_sri, policy)?;
             let actual_patched =
                 crate::v2::tree_hash::compute_object_tree_integrities(&entry.package_dir)?;
             crate::v2::integrity::write_tree_snapshot_with_layout_content(
@@ -2978,5 +3271,246 @@ mod tests {
         let index = V2BaselineIndex::for_project(&project, &lpm_root);
         let reached: Vec<_> = index.materialized_package_dirs().collect();
         assert_eq!(reached, vec![dependent.join("node_modules/dependent")]);
+    }
+
+    #[test]
+    fn for_project_reads_flat_hoisted_v2_manifest_for_root_and_nested_copies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join("home"));
+        let store = crate::v2::Store::from_lpm_root(&lpm_root);
+
+        let root_sri = synthetic_sri(b"hoisted_v2_baseline/debug@4");
+        let nested_sri = synthetic_sri(b"hoisted_v2_baseline/debug@2");
+        let root_obj = store.paths().object_dir(&root_sri).unwrap();
+        let nested_obj = store.paths().object_dir(&nested_sri).unwrap();
+        std::fs::create_dir_all(&root_obj).unwrap();
+        std::fs::create_dir_all(&nested_obj).unwrap();
+        std::fs::write(
+            root_obj.join("package.json"),
+            r#"{"name":"debug","version":"4.3.7"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested_obj.join("package.json"),
+            r#"{"name":"debug","version":"2.6.9"}"#,
+        )
+        .unwrap();
+
+        let project = dir.path().join("project");
+        let root_pkg_dir = project.join("node_modules/debug");
+        let nested_pkg_dir =
+            project.join("node_modules/electron-squirrel-startup/node_modules/debug");
+        std::fs::create_dir_all(&root_pkg_dir).unwrap();
+        std::fs::create_dir_all(&nested_pkg_dir).unwrap();
+        std::fs::create_dir_all(project.join(".lpm")).unwrap();
+        let inst_root = lpm_common::PackageInstanceId::derive("debug", "4.3.7", "registry", "root");
+        let inst_nested =
+            lpm_common::PackageInstanceId::derive("debug", "2.6.9", "registry", "nested");
+        let nested_pkg_dir_b = project.join("node_modules/other-pkg/node_modules/debug");
+        std::fs::create_dir_all(&nested_pkg_dir_b).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "gen-1",
+            "entries": [
+                {
+                    "rel_path": "debug",
+                    "name": "debug",
+                    "version": "4.3.7",
+                    "source_sri": root_sri,
+                    "fingerprint": "fp-root",
+                    "kind": "cas",
+                    "instance_id": inst_root.to_string()
+                },
+                {
+                    "rel_path": "electron-squirrel-startup/node_modules/debug",
+                    "name": "debug",
+                    "version": "2.6.9",
+                    "source_sri": nested_sri,
+                    "fingerprint": "fp-nested",
+                    "kind": "cas",
+                    "instance_id": inst_nested.to_string()
+                },
+                {
+                    "rel_path": "other-pkg/node_modules/debug",
+                    "name": "debug",
+                    "version": "2.6.9",
+                    "source_sri": nested_sri,
+                    "fingerprint": "fp-nested",
+                    "kind": "cas",
+                    "instance_id": inst_nested.to_string()
+                }
+            ]
+        });
+        std::fs::write(
+            project.join(".lpm/hoisted-v2.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let index = V2BaselineIndex::for_project(&project, &lpm_root);
+        assert!(index.is_flat_hoisted());
+        let root_baseline = index.lookup("debug", "4.3.7").expect("root flat baseline");
+        assert_eq!(root_baseline.package_dir, root_pkg_dir);
+        assert_eq!(root_baseline.pristine_dir, root_obj);
+        assert_eq!(root_baseline.layout, PackageBaselineLayout::HoistedV2);
+
+        let nested_baseline = index
+            .lookup("debug", "2.6.9")
+            .expect("nested flat baseline");
+        assert_eq!(nested_baseline.pristine_dir, nested_obj);
+        assert_eq!(nested_baseline.layout, PackageBaselineLayout::HoistedV2);
+
+        let all_nested = index
+            .lookup_all_by_instance(inst_nested)
+            .expect("multi-location nested instance");
+        assert_eq!(all_nested.len(), 2);
+
+        // Flat hoisted entries must NOT produce synthetic virtual-store graph digests.
+        assert!(index.graph_digest_for_package_dir(&root_pkg_dir).is_none());
+        assert!(
+            index
+                .graph_digest_for_package_dir(&nested_pkg_dir)
+                .is_none()
+        );
+
+        // Project-scoped lookup resolves nested flat copies using explicit
+        // `project_dir`, while global virtual-store lookup ignores flat dirs.
+        assert!(
+            find_v2_baseline_for_package_dir(&nested_pkg_dir, &lpm_root).is_none(),
+            "virtual-store lookup must not walk ancestors for flat hoisted manifests"
+        );
+        let direct_nested =
+            find_v2_baseline_for_project_package_dir(&project, &nested_pkg_dir, &lpm_root)
+                .expect("project-scoped lookup for nested flat copy");
+        assert_eq!(direct_nested.pristine_dir, nested_obj);
+        assert_eq!(direct_nested.layout, PackageBaselineLayout::HoistedV2);
+
+        // A spoofed `.lpm/hoisted-v2.json` shipped inside a tarball under
+        // `node_modules/a/` must never hijack baseline resolution for nested packages.
+        let spoofed_dir = project.join("node_modules/a/.lpm");
+        std::fs::create_dir_all(&spoofed_dir).unwrap();
+        let spoofed_manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "spoof",
+            "entries": [{
+                "rel_path": "debug",
+                "name": "debug",
+                "version": "4.3.7",
+                "source_sri": root_sri,
+                "kind": "cas"
+            }]
+        });
+        std::fs::write(
+            spoofed_dir.join("hoisted-v2.json"),
+            serde_json::to_vec(&spoofed_manifest).unwrap(),
+        )
+        .unwrap();
+        let verified_nested =
+            find_v2_baseline_for_project_package_dir(&project, &nested_pkg_dir, &lpm_root).expect(
+                "explicit project_dir lookup must ignore spoofed manifest inside node_modules",
+            );
+        assert_eq!(verified_nested.pristine_dir, nested_obj);
+        assert_eq!(verified_nested.integrity, nested_sri);
+
+        // Manifest containing an unsafe traversal rel_path must be rejected completely.
+        let bad_manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "gen-bad",
+            "entries": [{
+                "rel_path": "../../outside-victim",
+                "name": "evil",
+                "version": "1.0.0",
+                "source_sri": root_sri,
+                "kind": "cas"
+            }]
+        });
+        std::fs::write(
+            project.join(".lpm/hoisted-v2.json"),
+            serde_json::to_vec(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+        let bad_index = V2BaselineIndex::for_project(&project, &lpm_root);
+        assert!(!bad_index.is_flat_hoisted());
+    }
+
+    #[test]
+    fn unique_baseline_lookup_finds_record_backed_and_adopted_v2_objects_without_integrity_marker()
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(root_dir.path().to_path_buf());
+        let store = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V2);
+        let snapshot = crate::v2::integrity::TreeSnapshot::for_object_tree(
+            crate::v2::tree_hash::TreeContentSchema::EntryDigestV2,
+            &format!("sha256-{}", "a".repeat(64)),
+            &format!("sha256-{}", "b".repeat(64)),
+            &format!("sha256-{}", "c".repeat(64)),
+        );
+
+        // 1. Record-backed object under `objects/<sri>/` with NO `.integrity` marker.
+        let sri_record = crate::compute_sri_hash(b"record-pkg-tarball-bytes");
+        let obj_dir = store.paths().object_dir(&sri_record).unwrap();
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(
+            obj_dir.join("package.json"),
+            r#"{"name":"record-pkg","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        let record = crate::v2::object_record::ObjectRecord::new(
+            &sri_record,
+            format!("sha256-{}", "d".repeat(64)),
+            snapshot.clone(),
+        );
+        crate::v2::object_record::write_object_record_before_publish(&obj_dir, &record).unwrap();
+
+        let found_record = find_unique_installed_package_baseline(&lpm_root, "record-pkg", "1.2.3")
+            .unwrap()
+            .expect("record-backed object without .integrity marker must be discovered");
+        assert_eq!(found_record.integrity, sri_record);
+        assert_eq!(found_record.pristine_dir, obj_dir);
+
+        // 2. Adopted object with NO `objects/<sri>/` directory — only metadata record
+        //    pointing to `links/<graph-key>/node_modules/<pkg>`.
+        let sri_adopted = crate::compute_sri_hash(b"adopted-pkg-tarball-bytes");
+        let adopted_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "adopted-pkg",
+            "2.0.0",
+            crate::v2::PlatformTuple::new("darwin", "arm64", None),
+            crate::v2::LinkerModeTag::Isolated,
+        ));
+        let adopted_obj_dir = store.paths().object_dir(&sri_adopted).unwrap();
+        write_object(
+            &store,
+            &sri_adopted,
+            &[(
+                "package.json",
+                b"{\"name\":\"adopted-pkg\",\"version\":\"2.0.0\"}",
+            )],
+        );
+        let link_result = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: std::sync::Arc::new(adopted_key.clone()),
+                source_sri: sri_adopted.clone(),
+                object_dir: adopted_obj_dir.clone(),
+                deps: vec![],
+                platform: std::sync::Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        let adopted_dir = link_result.link_dir.join("node_modules/adopted-pkg");
+        let adopted_rel = format!("links/{}/node_modules/adopted-pkg", adopted_key.dir_name());
+        std::fs::remove_dir_all(&adopted_obj_dir).unwrap();
+        let mut adopted_record = crate::v2::object_record::ObjectRecord::new(
+            &sri_adopted,
+            format!("sha256-{}", "e".repeat(64)),
+            snapshot,
+        );
+        adopted_record.adopted_link_pkg_dir = Some(adopted_rel);
+        crate::v2::object_record::replace_object_record(&adopted_obj_dir, &adopted_record).unwrap();
+
+        let found_adopted =
+            find_unique_installed_package_baseline(&lpm_root, "adopted-pkg", "2.0.0")
+                .unwrap()
+                .expect("adopted object must be discovered from object metadata record");
+        assert_eq!(found_adopted.integrity, sri_adopted);
+        assert_eq!(found_adopted.pristine_dir, adopted_dir);
     }
 }

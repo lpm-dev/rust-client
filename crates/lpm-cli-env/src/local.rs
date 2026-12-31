@@ -429,6 +429,13 @@ pub(super) fn env_import(
         (imported, warnings)
     };
     let count = imported.count;
+    let mut warnings = warnings;
+    for skipped in &imported.skipped_lines {
+        warnings.push(format!(
+            "line {}: skipped unreadable line ({})",
+            skipped.line, skipped.reason
+        ));
+    }
 
     if json_output {
         let mut envelope = super::history::with_history_field(serde_json::json!({
@@ -439,6 +446,9 @@ pub(super) fn env_import(
             "warnings": warnings,
             "value_warnings": super::characters::json_list(&imported.characters),
         }));
+        if !imported.skipped_lines.is_empty() {
+            envelope["skipped_lines"] = serde_json::json!(imported.skipped_lines);
+        }
         if !imported.fallback_dropped_keys.is_empty() {
             envelope["fallback_dropped_keys"] = serde_json::json!(imported.fallback_dropped_keys);
         }
@@ -469,6 +479,7 @@ pub(super) fn env_export(
     env_input: Option<&str>,
     file: &str,
     ci: bool,
+    allow_missing_env: bool,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -477,6 +488,7 @@ pub(super) fn env_export(
             project_dir,
             env_input,
             super::ci::CiEnvDestination::DotenvFile(file),
+            allow_missing_env,
             json_output,
         );
     }
@@ -520,7 +532,8 @@ pub(super) fn env_export(
             &secret_keys,
         )?;
         super::protection::note_omitted_hidden_keys(&out.omitted_keys);
-        let warnings = if out.emitted_count > 0 || !out.omitted_keys.is_empty() {
+        let written = out.emitted_count > 0 || !out.omitted_keys.is_empty();
+        let warnings = if written {
             let mut content = out.rendered;
             if !content.is_empty() && !content.ends_with('\n') {
                 content.push('\n');
@@ -546,12 +559,28 @@ pub(super) fn env_export(
                 serde_json::json!({
                     "success": true,
                     "exported": out.emitted_count,
+                    "written": written,
                     "omitted_hidden": out.omitted_keys.len(),
                     "to": file,
                     "env": env_label,
                     "warnings": warnings,
                 })
             );
+        } else if !written {
+            output::info_line(install_ui::terminal_line!(
+                "no secrets stored in {}; {} was not written",
+                env_label,
+                install_ui::cyan(file),
+            ));
+        } else if out.emitted_count == 0 {
+            print_secret_file_warnings(&warnings);
+            output::success_line(install_ui::terminal_line!(
+                "wrote {} with {} hidden secret{} omitted ({})",
+                install_ui::cyan(file),
+                install_ui::bold(&out.omitted_keys.len().to_string()),
+                if out.omitted_keys.len() == 1 { "" } else { "s" },
+                env_label,
+            ));
         } else {
             print_secret_file_warnings(&warnings);
             output::success_line(install_ui::terminal_line!(
@@ -569,7 +598,12 @@ pub(super) fn env_export(
         .values
         .get(env_label)
         .filter(|secrets| !secrets.is_empty())
-        .map(|secrets| (lpm_vault::format_env_file_content(secrets), secrets.len()));
+        .map(|secrets| {
+            lpm_vault::try_format_env_file_content(secrets)
+                .map(|rendered| (rendered, secrets.len()))
+        })
+        .transpose()
+        .map_err(LpmError::Env)?;
     let (count, warnings) = match content {
         None => (0, Vec::new()),
         Some((content, count)) => {
@@ -588,17 +622,25 @@ pub(super) fn env_export(
         }
     };
 
+    let written = count > 0;
     if json_output {
         println!(
             "{}",
             serde_json::json!({
                 "success": true,
                 "exported": count,
+                "written": written,
                 "to": file,
                 "env": env_label,
                 "warnings": warnings,
             })
         );
+    } else if !written {
+        output::info_line(install_ui::terminal_line!(
+            "no secrets stored in {}; {} was not written",
+            env_label,
+            install_ui::cyan(file),
+        ));
     } else {
         print_secret_file_warnings(&warnings);
         output::success_line(install_ui::terminal_line!(
@@ -684,8 +726,10 @@ pub(super) fn resolve_env_name_only(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<Option<String>, LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let config = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(
+        project_dir,
+        lpm_runner::dotenv::vault_error(LpmError::Env),
+    )?;
     let empty = std::collections::HashMap::new();
     match env_input {
         Some(input) => {
@@ -707,8 +751,10 @@ pub(super) fn resolve_env_from_flag(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<(Option<String>, Option<lpm_runner::lpm_json::LpmJsonConfig>), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| {
+            err.into_lpm_error_with_read_fallback(lpm_runner::dotenv::vault_error(LpmError::Env))
+        })?;
     let empty = std::collections::HashMap::new();
     match env_input {
         Some(input) => {

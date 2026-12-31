@@ -1,0 +1,44 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: overlap
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "command": "cron run",
+  "job": {
+    "id": "[job_id]",
+    "name": "live-log",
+    "scope": "project",
+    "project_root": "[project_root]",
+    "schedule": "0 9 * * MON-FRI",
+    "timezone": "UTC",
+    "target_kind": "exec",
+    "target_summary": "[cmd]",
+    "env_profile": null,
+    "timeout_secs": 3600,
+    "overlap": "skip",
+    "catch_up": "once",
+    "jitter_secs": 0,
+    "log_policy": "redacted",
+    "enabled": true,
+    "created_at": "[ts]",
+    "updated_at": "[ts]"
+  },
+  "run": {
+    "run_id": "[run_id]",
+    "job_id": "[job_id]",
+    "slot_utc": "[slot_utc]",
+    "started_at_utc": "[started_at_utc]",
+    "ended_at_utc": "[ended_at_utc]",
+    "duration_ms": "[duration_ms]",
+    "exit_code": null,
+    "signal": null,
+    "status": "skipped_overlap",
+    "trigger": "manual",
+    "message": "previous run is still active",
+    "log_file": null,
+    "lpm_version": "[lpm_version]"
+  },
+  "warnings": []
+}

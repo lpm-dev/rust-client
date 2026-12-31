@@ -21,29 +21,46 @@ impl PnpmPackageExtensionsPlan {
     }
 }
 
-/// Build a translation plan from `package.json > pnpm.packageExtensions` into
-/// `package.json > lpm.packageExtensions`.
+/// Build a translation plan from top-level `packageExtensions` and
+/// `package.json > pnpm.packageExtensions` into `package.json > lpm.packageExtensions`.
 pub(crate) fn build_plan(
     pkg: &PackageJson,
     effective_root: Option<&PackageJson>,
 ) -> PnpmPackageExtensionsPlan {
     let mut plan = PnpmPackageExtensionsPlan::default();
-    let Some(pnpm_ext) = pkg.pnpm.as_ref().map(|p| &p.package_extensions) else {
-        return plan;
-    };
-    if pnpm_ext.is_null() {
+    let top_level_ext = pkg.top_level_package_extensions_value();
+    let pnpm_ext = pkg.pnpm_package_extensions_value();
+    if top_level_ext.is_none() && pnpm_ext.is_none() {
         return plan;
     }
 
-    let pnpm_parsed = match parse_package_extensions(Some(pnpm_ext)) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            plan.errors.push(format!(
-                "invalid `pnpm.packageExtensions` configuration: {err}"
-            ));
-            return plan;
+    let mut combined = lpm_workspace::PackageExtensionsConfig::default();
+    if let Some(raw) = top_level_ext {
+        match parse_package_extensions(Some(raw)) {
+            Ok(parsed) => {
+                combined = lpm_workspace::merge_package_extensions(&combined, &parsed);
+            }
+            Err(err) => {
+                plan.errors
+                    .push(format!("invalid `packageExtensions` configuration: {err}"));
+                return plan;
+            }
         }
-    };
+    }
+    if let Some(raw) = pnpm_ext {
+        match parse_package_extensions(Some(raw)) {
+            Ok(parsed) => {
+                combined = lpm_workspace::merge_package_extensions(&combined, &parsed);
+            }
+            Err(err) => {
+                plan.errors.push(format!(
+                    "invalid `pnpm.packageExtensions` configuration: {err}"
+                ));
+                return plan;
+            }
+        }
+    }
+    let pnpm_parsed = combined;
     if pnpm_parsed.entries.is_empty() {
         return plan;
     }
@@ -102,7 +119,7 @@ pub(crate) fn build_plan(
 
     for (selector, pnpm_spec) in pnpm_parsed.entries {
         if let Some(lpm_spec) = existing_lpm.entries.get(&selector) {
-            if lpm_spec != &pnpm_spec {
+            if !lpm_spec.same_rules(&pnpm_spec) {
                 plan.errors.push(format!(
                     "conflict for `packageExtensions` selector `{selector}`: `pnpm.packageExtensions` and `lpm.packageExtensions` declare different specs; reconcile them before migrating"
                 ));
@@ -110,7 +127,7 @@ pub(crate) fn build_plan(
             continue;
         }
         if let Some(yaml_spec) = existing_yaml.entries.get(&selector)
-            && yaml_spec != &pnpm_spec
+            && !yaml_spec.same_rules(&pnpm_spec)
         {
             plan.errors.push(format!(
                 "conflict for `packageExtensions` selector `{selector}`: `pnpm.packageExtensions` and `pnpm-workspace.yaml > packageExtensions` declare different specs; reconcile them before migrating"
@@ -232,5 +249,48 @@ mod tests {
         }));
         let conflict_plan = build_plan(&pkg, Some(&root));
         assert!(conflict_plan.has_blocking_errors());
+    }
+
+    #[test]
+    fn build_plan_translates_top_level_package_extensions_idempotently() {
+        let pkg = package_json_from_value(&json!({
+            "name": "bun-or-npm12-app",
+            "version": "1.0.0",
+            "packageExtensions": {
+                "foo@*": {
+                    "dependencies": { "bar": "^1.0.0" }
+                }
+            }
+        }))
+        .unwrap();
+        let plan = build_plan(&pkg, None);
+        assert!(!plan.has_blocking_errors(), "{:?}", plan.errors);
+        assert!(plan.to_apply.contains_key("foo@*"));
+
+        // Re-running migration once lpm.packageExtensions matches must be a clean no-op.
+        let pkg_already_migrated = package_json_from_value(&json!({
+            "name": "bun-or-npm12-app",
+            "version": "1.0.0",
+            "packageExtensions": {
+                "foo@*": {
+                    "dependencies": { "bar": "^1.0.0" }
+                }
+            },
+            "lpm": {
+                "packageExtensions": {
+                    "foo@*": {
+                        "dependencies": { "bar": "^1.0.0" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let second_plan = build_plan(&pkg_already_migrated, None);
+        assert!(
+            !second_plan.has_blocking_errors(),
+            "{:?}",
+            second_plan.errors
+        );
+        assert!(!second_plan.has_entries());
     }
 }

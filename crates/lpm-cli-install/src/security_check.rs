@@ -229,7 +229,14 @@ impl<'m> Materializations<'m> {
         for candidate in materialized {
             match candidate.instance_id {
                 Some(instance_id) => {
-                    by_instance.entry(instance_id).or_insert(candidate);
+                    by_instance
+                        .entry(instance_id)
+                        .and_modify(|selected: &mut &'m MaterializedPackage| {
+                            if candidate.destination < selected.destination {
+                                *selected = candidate;
+                            }
+                        })
+                        .or_insert(candidate);
                 }
                 None => {
                     let key = (candidate.name.as_str(), candidate.version.as_str());

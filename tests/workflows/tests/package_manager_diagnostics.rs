@@ -62,6 +62,7 @@ fn package_manager_foreign_pm_warns_by_default_and_never_execs_foreign_binary() 
             "scripts": { "check": "echo ran-under-lpm" }
         }"#,
     );
+    project.write_file("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
 
     let sentinel = project.path().join("pnpm-was-executed");
     let bin_dir = project.path().join("fake-bin");
@@ -1033,5 +1034,86 @@ fn pm_on_fail_download_executes_verified_cached_version_and_blocks_repo_opt_in_a
     assert!(
         floor_stderr.contains("minimum security floor (0.91.0)"),
         "stderr={floor_stderr}"
+    );
+}
+
+#[test]
+fn install_with_foreign_package_manager_tailors_migrate_hint_to_lockfile_presence() {
+    // Without a foreign lockfile, `lpm install` must advise updating `packageManager`
+    // rather than suggesting `lpm migrate` (which would fail with no lockfile found).
+    let no_lock_project = TempProject::empty(
+        r#"{
+            "name": "pm-no-lock",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.0.0"
+        }"#,
+    );
+    let out_no_lock = lpm(&no_lock_project)
+        .args(["install"])
+        .output()
+        .expect("run lpm install without foreign lockfile");
+    assert!(
+        out_no_lock.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out_no_lock.stderr)
+    );
+    let stderr_no_lock = String::from_utf8_lossy(&out_no_lock.stderr);
+    assert!(
+        stderr_no_lock.contains("Update `packageManager`"),
+        "expected update hint without foreign lockfile, got: {stderr_no_lock}"
+    );
+    assert!(
+        !stderr_no_lock.contains("lpm migrate"),
+        "must not suggest lpm migrate without foreign lockfile: {stderr_no_lock}"
+    );
+
+    // With a foreign lockfile, `lpm install` is about to write `lpm.lock`, so its hint
+    // must tell the user to pass `--force` to `lpm migrate`.
+    let with_lock_project = TempProject::empty(
+        r#"{
+            "name": "pm-with-lock",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.0.0"
+        }"#,
+    );
+    with_lock_project.write_file("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let out_with_lock = lpm(&with_lock_project)
+        .args(["install"])
+        .output()
+        .expect("run lpm install with foreign lockfile");
+    assert!(
+        out_with_lock.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out_with_lock.stderr)
+    );
+    let stderr_with_lock = String::from_utf8_lossy(&out_with_lock.stderr);
+    assert!(
+        stderr_with_lock.contains("lpm migrate --force"),
+        "expected `lpm migrate --force` hint when install writes lpm.lock alongside pnpm-lock.yaml, got: {stderr_with_lock}"
+    );
+
+    // When `pm-on-fail = error` blocks `lpm install` before writing `lpm.lock`, the
+    // error hint must suggest `lpm migrate` without `--force`.
+    let blocked_project = TempProject::empty(
+        r#"{
+            "name": "pm-blocked-error",
+            "version": "1.0.0",
+            "packageManager": "pnpm@9.0.0"
+        }"#,
+    );
+    blocked_project.write_file("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let out_blocked = lpm(&blocked_project)
+        .env("LPM_PM_ON_FAIL", "error")
+        .args(["install"])
+        .output()
+        .expect("run blocked lpm install under error mode");
+    assert!(
+        !out_blocked.status.success(),
+        "install must fail when LPM_PM_ON_FAIL=error"
+    );
+    let stderr_blocked = String::from_utf8_lossy(&out_blocked.stderr);
+    assert!(
+        stderr_blocked.contains("lpm migrate") && !stderr_blocked.contains("lpm migrate --force"),
+        "blocked install that never wrote lpm.lock must suggest `lpm migrate` without `--force`, got: {stderr_blocked}"
     );
 }

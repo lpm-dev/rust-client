@@ -10,13 +10,13 @@ pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
 /// Maximum compressed tarball size eligible for in-memory buffering on
 /// memory-constrained hosts (< 4 GiB) before falling back to a temporary file spool.
 pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
-const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 12 * 1024 * 1024;
-/// Single-slot in-memory ceiling on >=8 GiB hosts so 12–36 MiB native/framework
+const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 8 * 1024 * 1024;
+/// Single-slot in-memory ceiling on >=8 GiB hosts so 8–36 MiB native/framework
 /// tarballs (`@next/swc`, `@turbo`, `react-native`) stay off temporary disk
 /// spools and decode with `libdeflate` while keeping at most one resident.
 const LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES: u64 = 36 * 1024 * 1024;
 const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
-const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
+const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
 
 pub(super) fn effective_large_slot_in_memory_tarball_bytes_for_memory_limit(
@@ -61,9 +61,9 @@ pub(super) fn effective_max_in_memory_tarball_bytes_for_memory_limit(
 
 /// Effective compressed tarball ceiling eligible for in-memory buffering.
 ///
-/// Hosts with at least 4 GiB of effective memory buffer tarballs up to 12 MiB
-/// directly in RAM (keeping packages like `typescript`, `next`, and `@swc/*`
-/// off the temporary spool file), while constrained hosts stay at 2 MiB.
+/// Hosts with at least 4 GiB of effective memory buffer tarballs up to 8 MiB
+/// directly in RAM while larger archives stream or use the single-slot fast
+/// lane, and constrained hosts stay at 2 MiB.
 pub fn effective_max_in_memory_tarball_bytes() -> u64 {
     effective_max_in_memory_tarball_bytes_for_memory_limit(
         lpm_common::resources::effective_memory_limit_bytes(),
@@ -537,7 +537,7 @@ impl RegistryClient {
             Some(_) => effective_max_in_memory_tarball_bytes().min(max_compressed_size),
             // Chunked responses have no declared Content-Length; cap their
             // upfront in-memory reservation at 2 MiB so concurrent chunked
-            // downloads don't exhaust the shared 48 MiB memory budget.
+            // downloads don't exhaust the shared 24 MiB memory budget.
             None => MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size),
         };
         let large_slot_cap =
@@ -573,11 +573,15 @@ impl RegistryClient {
         let mut compressed_size = 0u64;
         let mut spilled: Option<(TarballSpool, CompressedTarballSpoolReservation)> = None;
         let mut memory_permit = Some(memory_permit);
+        let safe_origin = lpm_common::safe_url_origin(response.url().as_str());
+        let artifact_label = Self::tarball_artifact_label(response.url());
 
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "failed to read tarball chunk: {error}"
-            )))
+            TarballBodyError::Transport(Self::tarball_chunk_read_error(
+                &artifact_label,
+                &safe_origin,
+                &error,
+            ))
         })? {
             compressed_size += chunk.len() as u64;
             if compressed_size > max_compressed_size {
@@ -662,11 +666,15 @@ impl RegistryClient {
         let mut hasher = Sha512::new();
         let mut spool = TarballSpool::create()?;
 
+        let safe_origin = lpm_common::safe_url_origin(response.url().as_str());
+        let artifact_label = Self::tarball_artifact_label(response.url());
         let mut compressed_size = 0;
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "failed to read tarball chunk: {error}"
-            )))
+            TarballBodyError::Transport(Self::tarball_chunk_read_error(
+                &artifact_label,
+                &safe_origin,
+                &error,
+            ))
         })? {
             compressed_size += chunk.len() as u64;
             if compressed_size > max_compressed_size {
@@ -693,6 +701,28 @@ impl RegistryClient {
             compressed_size,
             spool_reservation,
         )?)
+    }
+
+    fn tarball_artifact_label(url: &reqwest::Url) -> String {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or("tarball")
+            .to_string()
+    }
+
+    fn tarball_chunk_read_error(artifact: &str, origin: &str, error: &reqwest::Error) -> LpmError {
+        let kind = if error.is_timeout() {
+            "timed out while reading tarball"
+        } else {
+            "failed to read tarball chunk"
+        };
+        let chain = lpm_http::error_chain(error);
+        if origin.is_empty() {
+            LpmError::Network(format!("{kind} for {artifact}: {chain}"))
+        } else {
+            LpmError::Network(format!("{kind} for {artifact} from {origin}: {chain}"))
+        }
     }
 
     /// Download a tarball to a temp file with a custom size limit.
@@ -825,6 +855,90 @@ impl RegistryClient {
     /// [`MAX_COMPRESSED_TARBALL_SIZE`] (500 MB). The streaming sibling
     /// [`Self::download_tarball_streaming_routed`] is preferable when the
     /// consumer can stream-extract.
+    fn rewrite_tarball_url_for_registry_host<'a>(
+        &self,
+        url: &'a str,
+        target_base_url: &str,
+        mode: &crate::npmrc::ReplaceRegistryHost,
+    ) -> Result<std::borrow::Cow<'a, str>, LpmError> {
+        if *mode == crate::npmrc::ReplaceRegistryHost::Never {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        let source = reqwest::Url::parse(url).map_err(|_| {
+            LpmError::Registry(format!(
+                "tarball URL is invalid (got: {})",
+                lpm_common::safe_url_origin(url)
+            ))
+        })?;
+        if !matches!(source.scheme(), "http" | "https") {
+            return Err(LpmError::Registry(format!(
+                "tarball URL must use HTTPS (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+        if !source.username().is_empty() || source.password().is_some() {
+            return Err(LpmError::Registry(format!(
+                "tarball URL must not include embedded credentials (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+
+        // Preserve signed external URLs (query/fragment) unmodified.
+        if source.query().is_some() || source.fragment().is_some() {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        if !mode.matches_url(&source) {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        let target = reqwest::Url::parse(target_base_url).map_err(|_| {
+            LpmError::Registry(format!(
+                "configured registry URL is invalid (got: {})",
+                lpm_common::safe_url_origin(target_base_url)
+            ))
+        })?;
+        if !target.username().is_empty() || target.password().is_some() {
+            return Err(LpmError::Registry(format!(
+                "configured registry URL must not include embedded credentials (got: {})",
+                lpm_common::safe_url_origin(target_base_url)
+            )));
+        }
+
+        // Keep URLs already served by the active destination registry intact
+        // (e.g. GitLab group -> project download URLs or GitHub Packages /download/).
+        if crate::route::registry_serves_tarball(&source, &target) {
+            return Ok(std::borrow::Cow::Borrowed(url));
+        }
+
+        if raw_url_has_unsafe_path_components(url, source.path()) {
+            return Err(LpmError::Registry(format!(
+                "tarball URL contains unsafe path components (got: {})",
+                lpm_common::safe_url_origin(url)
+            )));
+        }
+
+        let target_prefix = target.path().trim_end_matches('/');
+        let source_path = source.path();
+        let already_prefixed = !target_prefix.is_empty()
+            && (source_path == target_prefix
+                || source_path
+                    .strip_prefix(target_prefix)
+                    .is_some_and(|rest| rest.starts_with('/') && !rest.starts_with("/-/")));
+        let rewritten_path = if target_prefix.is_empty() || already_prefixed {
+            source_path.to_string()
+        } else {
+            format!("{target_prefix}{source_path}")
+        };
+
+        let mut rewritten = target;
+        rewritten.set_path(&rewritten_path);
+        rewritten.set_query(None);
+        rewritten.set_fragment(None);
+        Ok(std::borrow::Cow::Owned(rewritten.to_string()))
+    }
+
     pub fn download_tarball_routed<'fut>(
         &'fut self,
         route_table: &'fut crate::route::RouteTable,
@@ -832,9 +946,16 @@ impl RegistryClient {
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<DownloadedTarball, LpmError>> {
         Box::pin(async move {
+            let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &target.base_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     let auth = Self::custom_route_tarball_auth_parsed(
                         &target.base_url,
                         auth.as_deref(),
@@ -852,7 +973,19 @@ impl RegistryClient {
                     self.download_tarball_to_file(url).await
                 }
                 crate::route::UpstreamRoute::LpmWorker => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = if *replace_mode == crate::npmrc::ReplaceRegistryHost::Never
+                        || self.is_base_url_scope(url)
+                    {
+                        std::borrow::Cow::Borrowed(url)
+                    } else {
+                        self.rewrite_tarball_url_for_registry_host(
+                            url,
+                            &self.npm_registry_url,
+                            replace_mode,
+                        )?
+                    };
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     self.download_tarball_to_file_with_auth_destination(
                         &destination,
@@ -862,7 +995,13 @@ impl RegistryClient {
                     .await
                 }
                 crate::route::UpstreamRoute::NpmDirect => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &self.npm_registry_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     let auth = self.npm_direct_tarball_auth_parsed(
                         route_table,
@@ -1003,9 +1142,16 @@ impl RegistryClient {
         url: &'fut str,
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
         Box::pin(async move {
+            let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &target.base_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     let auth = Self::custom_route_tarball_auth_parsed(
                         &target.base_url,
                         auth.as_deref(),
@@ -1019,13 +1165,31 @@ impl RegistryClient {
                     self.download_tarball_streaming(url).await
                 }
                 crate::route::UpstreamRoute::LpmWorker => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = if *replace_mode == crate::npmrc::ReplaceRegistryHost::Never
+                        || self.is_base_url_scope(url)
+                    {
+                        std::borrow::Cow::Borrowed(url)
+                    } else {
+                        self.rewrite_tarball_url_for_registry_host(
+                            url,
+                            &self.npm_registry_url,
+                            replace_mode,
+                        )?
+                    };
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     self.download_tarball_streaming_with_auth_destination(&destination, None)
                         .await
                 }
                 crate::route::UpstreamRoute::NpmDirect => {
-                    let destination = self.parse_and_check_tarball_destination(url)?;
+                    let effective_url = self.rewrite_tarball_url_for_registry_host(
+                        url,
+                        &self.npm_registry_url,
+                        replace_mode,
+                    )?;
+                    let destination =
+                        self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
                     let auth = self.npm_direct_tarball_auth_parsed(
                         route_table,
@@ -1108,7 +1272,7 @@ impl RegistryClient {
         expected_integrity: Option<&'fut str>,
     ) -> lpm_common::BoxFuture<'fut, Result<(Vec<u8>, String), LpmError>> {
         Box::pin(async move {
-            use lpm_common::integrity::{HashAlgorithm, Integrity};
+            use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
 
             let (data, computed_sha512_sri) = self.download_tarball_with_hash(url).await?;
 
@@ -1117,36 +1281,12 @@ impl RegistryClient {
                 return Ok((data, computed_sha512_sri));
             };
 
-            // Parse the declared SRI to learn its algorithm. Then re-hash (or
-            // reuse the existing sha512) as appropriate and compare raw hash
-            // bytes. String comparison breaks for sha256 declarations against
-            // the streaming sha512 hash.
-            let expected_int = Integrity::parse(expected)?;
-            let actual_int = match expected_int.algorithm {
-                HashAlgorithm::Sha512 => {
-                    // Reuse the streaming sha512 we already have —
-                    // re-hashing 100 MB just to bytes-compare when we
-                    // already have a string SRI would be wasteful.
-                    Integrity::parse(&computed_sha512_sri)?
-                }
-                HashAlgorithm::Sha256 => {
-                    // Re-hash with sha256. O(n) extra cost, but only
-                    // when the caller's algorithm differs from the
-                    // streaming default — rare.
-                    Integrity::from_bytes(HashAlgorithm::Sha256, &data)
-                }
-                HashAlgorithm::Sha1 => Integrity::from_bytes(HashAlgorithm::Sha1, &data),
+            let expected_sri = Sri::parse(expected)?;
+            let actual_int = match expected_sri.strongest_algorithm() {
+                HashAlgorithm::Sha512 => Integrity::parse(&computed_sha512_sri)?,
+                algo => Integrity::from_bytes(algo, &data),
             };
-            if expected_int.hash != actual_int.hash {
-                return Err(LpmError::IntegrityMismatch {
-                    subject: None,
-                    expected: expected.to_string(),
-                    actual: actual_int.to_string(),
-                });
-            }
-            // Match — return the SRI in the same algorithm the caller
-            // declared so downstream record-keeping stays algorithm-
-            // consistent.
+            expected_sri.verify_integrity(&actual_int)?;
             Ok((data, actual_int.to_string()))
         })
     }
@@ -1192,18 +1332,30 @@ async fn verify_downloaded_tarball_integrity(
     mut downloaded: DownloadedTarball,
     expected_integrity: &str,
 ) -> Result<DownloadedTarball, LpmError> {
-    use lpm_common::integrity::{HashAlgorithm, Integrity};
+    use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
 
-    let expected = Integrity::parse(expected_integrity)?;
-    if expected.algorithm == HashAlgorithm::Sha512 {
+    let expected = Sri::parse(expected_integrity)?;
+    if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
         let actual = Integrity::parse(&downloaded.sha512_sri)?;
         expected.verify_integrity(&actual)?;
-        downloaded.sri = expected.to_string();
+        downloaded.sri = actual.to_string();
         return Ok(downloaded);
     }
     tokio::task::spawn_blocking(move || {
-        expected.verify_file(downloaded.file.path())?;
-        downloaded.sri = expected.to_string();
+        use std::io::Read;
+        let mut file = std::fs::File::open(downloaded.file.path()).map_err(LpmError::Io)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut hasher = expected.hasher();
+        loop {
+            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = hasher.finish();
+        expected.verify_integrity(&actual)?;
+        downloaded.sri = actual.to_string();
         Ok(downloaded)
     })
     .await
@@ -1271,6 +1423,26 @@ pub(super) fn flush_tarball_file(writer: &mut impl std::io::Write) -> Result<(),
     })
 }
 
+fn raw_url_has_unsafe_path_components(raw_url: &str, parsed_path: &str) -> bool {
+    if lpm_common::path_has_encoded_traversal(parsed_path) {
+        return true;
+    }
+    let after_scheme = raw_url.split_once("://").map_or(raw_url, |(_, rest)| rest);
+    let before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query.contains('\\') || before_query.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    let raw_path = before_query
+        .find(['/', '\\'])
+        .map_or("", |idx| &before_query[idx..]);
+    if lpm_common::path_has_encoded_traversal(raw_path) {
+        return true;
+    }
+    raw_path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+}
+
 #[cfg(test)]
 mod large_in_memory_slot_tests {
     use super::*;
@@ -1304,7 +1476,7 @@ mod large_in_memory_slot_tests {
         let first = try_reserve_large_in_memory_tarball().expect("slot should start free");
         assert!(
             try_reserve_large_in_memory_tarball().is_none(),
-            "second concurrent >12 MiB download must spill to disk while slot is held"
+            "second concurrent >8 MiB download must spill to disk while slot is held"
         );
         drop(first);
         assert!(
@@ -1338,7 +1510,7 @@ mod large_in_memory_slot_tests {
         let client = RegistryClient::new().with_cache_dir(None);
         let url = format!("{}/large.tgz", server.uri());
 
-        // 1. First >12 MiB download acquires the single large slot and stays in memory.
+        // 1. First >8 MiB download acquires the single large slot and stays in memory.
         let resp1 = reqwest::get(&url).await.unwrap();
         let first = client
             .spool_tarball_response_adaptive(resp1)
@@ -1346,10 +1518,10 @@ mod large_in_memory_slot_tests {
             .expect("first large download should succeed");
         assert!(
             matches!(first, AdaptiveDownloadedTarball::InMemory(_)),
-            "first >12 MiB download should stay in memory via the large slot"
+            "first >8 MiB download should stay in memory via the large slot"
         );
 
-        // 2. While `first` holds the large slot permit, a second concurrent >12 MiB
+        // 2. While `first` holds the large slot permit, a second concurrent >8 MiB
         //    download must spill cleanly to a temp file spool.
         let resp2 = reqwest::get(&url).await.unwrap();
         let second = client

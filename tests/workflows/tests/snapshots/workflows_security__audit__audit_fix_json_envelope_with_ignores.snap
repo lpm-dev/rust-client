@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/audit.rs
+source: tests/workflows/tests/harnesses/../audit.rs
 expression: envelope
 ---
 {
@@ -8,6 +8,8 @@ expression: envelope
   "fixed": 1,
   "planned": 1,
   "ignored_osv_vulnerabilities": 1,
+  "remaining_vulnerabilities": 0,
+  "remaining": [],
   "packages": [
     {
       "name": "vuln-pkg",

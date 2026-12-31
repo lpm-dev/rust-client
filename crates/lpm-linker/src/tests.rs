@@ -8,7 +8,7 @@ use crate::platform::make_bin_target_executable;
 #[cfg(windows)]
 use crate::platform::validate_cmd_path;
 use crate::v1_isolated::{compute_link_stamp, link_stamp_matches};
-use crate::validation::{is_valid_self_ref_name, validate_bin_name};
+use crate::validation::{is_safe_node_modules_entry_name, validate_bin_name};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -552,7 +552,7 @@ fn force_relink_hoisted_cleans_and_recreates() {
 }
 
 #[test]
-fn self_reference_created_for_named_package() {
+fn isolated_linker_does_not_create_self_reference_for_named_package() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
 
@@ -573,18 +573,17 @@ fn self_reference_created_for_named_package() {
     }];
 
     let result = link_packages(project_dir.path(), &packages, false, Some("my-project")).unwrap();
-    assert!(result.self_referenced);
+    assert!(!result.self_referenced);
 
-    // Self-reference symlink should exist
     let self_link = project_dir.path().join("node_modules/my-project");
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "self-reference symlink should exist"
+        self_link.symlink_metadata().is_err(),
+        "isolated linker must not create a project self-link"
     );
 }
 
 #[test]
-fn self_reference_scoped_creates_scope_dir() {
+fn isolated_linker_does_not_create_scoped_self_reference() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
 
@@ -611,17 +610,12 @@ fn self_reference_scoped_creates_scope_dir() {
         Some("@myorg/my-project"),
     )
     .unwrap();
-    assert!(result.self_referenced);
+    assert!(!result.self_referenced);
 
-    // Scope directory should be created
     let scope_dir = project_dir.path().join("node_modules/@myorg");
-    assert!(scope_dir.is_dir(), "@myorg scope dir should exist");
-
-    // Self-reference symlink should exist
-    let self_link = project_dir.path().join("node_modules/@myorg/my-project");
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "scoped self-reference symlink should exist"
+        !scope_dir.exists(),
+        "@myorg scope dir should not be created for project self-reference"
     );
 }
 
@@ -1543,37 +1537,37 @@ fn bin_name_escape_not_linked() {
 
 #[test]
 fn self_ref_name_valid_plain() {
-    assert!(is_valid_self_ref_name("my-package"));
+    assert!(is_safe_node_modules_entry_name("my-package"));
 }
 
 #[test]
 fn self_ref_name_valid_scoped() {
-    assert!(is_valid_self_ref_name("@scope/my-package"));
+    assert!(is_safe_node_modules_entry_name("@scope/my-package"));
 }
 
 #[test]
 fn self_ref_name_invalid_traversal() {
-    assert!(!is_valid_self_ref_name("../../etc"));
+    assert!(!is_safe_node_modules_entry_name("../../etc"));
 }
 
 #[test]
 fn self_ref_name_invalid_empty() {
-    assert!(!is_valid_self_ref_name(""));
+    assert!(!is_safe_node_modules_entry_name(""));
 }
 
 #[test]
 fn self_ref_name_invalid_null_byte() {
-    assert!(!is_valid_self_ref_name("a\0b"));
+    assert!(!is_safe_node_modules_entry_name("a\0b"));
 }
 
 #[test]
 fn self_ref_name_invalid_backslash() {
-    assert!(!is_valid_self_ref_name("foo\\bar"));
+    assert!(!is_safe_node_modules_entry_name("foo\\bar"));
 }
 
 #[test]
 fn self_ref_name_invalid_absolute() {
-    assert!(!is_valid_self_ref_name("/etc/passwd"));
+    assert!(!is_safe_node_modules_entry_name("/etc/passwd"));
 }
 
 #[test]
@@ -2221,7 +2215,7 @@ fn interrupted_link_cleaned_up_and_relinked() {
 // ─── Hoisted self-reference tests ──────────────────────────────────
 
 #[test]
-fn hoisted_self_reference_created() {
+fn hoisted_linker_never_creates_self_reference() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
 
@@ -2243,11 +2237,11 @@ fn hoisted_self_reference_created() {
     let result =
         link_packages_hoisted(project_dir.path(), &packages, false, Some("my-project")).unwrap();
 
-    assert!(result.self_referenced);
+    assert!(!result.self_referenced);
     let self_link = project_dir.path().join("node_modules/my-project");
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "self-ref symlink should exist"
+        self_link.symlink_metadata().is_err(),
+        "hoisted linker must not create self-ref symlink"
     );
 }
 
@@ -2286,7 +2280,7 @@ fn hoisted_self_reference_skipped_when_dep_has_same_name() {
 }
 
 #[test]
-fn hoisted_self_reference_scoped() {
+fn hoisted_linker_never_creates_scoped_self_reference() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
 
@@ -2313,13 +2307,11 @@ fn hoisted_self_reference_scoped() {
     )
     .unwrap();
 
-    assert!(result.self_referenced);
+    assert!(!result.self_referenced);
     let scope_dir = project_dir.path().join("node_modules/@my-org");
-    assert!(scope_dir.exists(), "@scope dir should be created");
-    let self_link = scope_dir.join("my-project");
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "scoped self-ref should exist"
+        !scope_dir.exists(),
+        "@scope dir should not be created for project self-reference"
     );
 }
 
@@ -2752,7 +2744,7 @@ fn mode_switch_isolated_to_hoisted_handles_broken_leftover_symlink() {
 /// recreate that link so incremental hoisted installs on named projects
 /// keep `require("self")` working.
 #[test]
-fn incremental_hoisted_install_preserves_self_reference() {
+fn incremental_hoisted_install_cleans_stale_self_reference() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
     let store_path = create_fake_store_package(store_dir.path(), "dep");
@@ -2774,34 +2766,24 @@ fn incremental_hoisted_install_preserves_self_reference() {
     let self_name = "myproj";
     let self_link = project_dir.path().join("node_modules").join(self_name);
 
-    // First hoisted install — creates self-ref via the full re-link
-    // branch.
     let r1 = link_packages_hoisted(project_dir.path(), &packages, false, Some(self_name)).unwrap();
-    assert!(r1.self_referenced, "first install must create self-ref");
-    let meta1 = self_link.symlink_metadata().unwrap();
-    assert!(meta1.file_type().is_symlink());
+    assert!(!r1.self_referenced);
+    assert!(self_link.symlink_metadata().is_err());
 
-    // Second hoisted install with identical packages — hits the
-    // metadata-skip fast path (skipped > 0). Without the
-    // unconditional self-ref recreation, the sweep deletes the
-    // existing self-ref and the skip branch never restores it.
+    // Plant a legacy self-link and verify the incremental fast path removes it.
+    lpm_common::symlink::create_dir_symlink_or_junction(std::path::Path::new(".."), &self_link)
+        .unwrap();
     let r2 = link_packages_hoisted(project_dir.path(), &packages, false, Some(self_name)).unwrap();
     assert_eq!(r2.skipped, 1, "second install must hit metadata fast path");
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "incremental install must not drop the self-ref symlink"
+        self_link.symlink_metadata().is_err(),
+        "incremental hoisted install must clean stale self-link"
     );
-    assert!(
-        r2.self_referenced,
-        "LinkResult.self_referenced must remain true on incremental"
-    );
+    assert!(!r2.self_referenced);
 }
 
-/// Same regression for SCOPED self-reference names
-/// (`@org/pkg`). The sweep recurses into `@org/` and removes the
-/// scoped self-ref; recreation must handle the scope-dir parent.
 #[test]
-fn incremental_hoisted_install_preserves_scoped_self_reference() {
+fn incremental_hoisted_install_cleans_stale_scoped_self_reference() {
     let store_dir = tempfile::tempdir().unwrap();
     let project_dir = tempfile::tempdir().unwrap();
     let store_path = create_fake_store_package(store_dir.path(), "dep");
@@ -2821,29 +2803,24 @@ fn incremental_hoisted_install_preserves_scoped_self_reference() {
     }];
 
     let self_name = "@myorg/foo";
-    let self_link = project_dir
-        .path()
-        .join("node_modules")
-        .join("@myorg")
-        .join("foo");
+    let scope_dir = project_dir.path().join("node_modules").join("@myorg");
+    let self_link = scope_dir.join("foo");
 
     let r1 = link_packages_hoisted(project_dir.path(), &packages, false, Some(self_name)).unwrap();
-    assert!(r1.self_referenced);
-    assert!(
-        self_link
-            .symlink_metadata()
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(!r1.self_referenced);
+    assert!(self_link.symlink_metadata().is_err());
 
+    std::fs::create_dir_all(&scope_dir).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(std::path::Path::new("../.."), &self_link)
+        .unwrap();
     let r2 = link_packages_hoisted(project_dir.path(), &packages, false, Some(self_name)).unwrap();
     assert_eq!(r2.skipped, 1);
     assert!(
-        self_link.symlink_metadata().is_ok(),
-        "incremental install must not drop the scoped self-ref symlink"
+        self_link.symlink_metadata().is_err(),
+        "incremental hoisted install must remove stale scoped self-link"
     );
-    assert!(r2.self_referenced);
+    assert!(!scope_dir.exists(), "empty @scope dir should be removed");
+    assert!(!r2.self_referenced);
 }
 
 /// Hoisted → isolated convergence under scoped names

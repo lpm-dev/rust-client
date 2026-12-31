@@ -1,0 +1,20 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: envelope
+---
+{
+  "schema_version": 2,
+  "success": true,
+  "server": "lpm-registry",
+  "configured": [
+    "Claude Code"
+  ],
+  "command": "[LPM_PATH]",
+  "args": [
+    "mcp",
+    "serve",
+    "--registry",
+    "https://registry.example.com"
+  ],
+  "registry_server": "https://registry.example.com/mcp"
+}

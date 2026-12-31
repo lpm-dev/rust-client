@@ -1,9 +1,11 @@
 mod publication;
 
 use crate::commands::install::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
     NpmFirewallMaterializationPackage, SocketMaterialization,
-    begin_prepared_npm_firewall_materialization_preflight,
+    begin_prepared_npm_firewall_materialization_preflight, enforce_materialization_policies,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
+    registry_source_for_route,
 };
 use crate::commands::registry_reads::{
     RoutedPackageRef, fetch_routed_package_metadata, normalize_package_version_input,
@@ -25,6 +27,14 @@ pub async fn run(
     allow_unverified: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    if let Some(dir) = output_dir
+        && dir.is_empty()
+    {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "output directory passed to --output / -o cannot be empty".into(),
+        });
+    }
     let (package, version) = normalize_package_version_input("download", package, version)?;
     let context =
         prepare_routed_read_context(client, project_dir, &[package.to_string()], json_output)?;
@@ -34,22 +44,72 @@ pub async fn run(
         install_ui::phase_line(install_ui::TerminalLine::new("Resolving ").field(package));
     }
 
-    let (package_ref, metadata) = fetch_routed_package_metadata(&context, package).await?;
+    let (package_ref, mut metadata) = fetch_routed_package_metadata(&context, package).await?;
     let package_name = metadata.name.clone();
 
+    let resolver_policy = crate::release_age_selection::resolver_policy_for_project(
+        project_dir,
+        None,
+        false,
+        json_output,
+    )?;
+    if let RoutedPackageRef::Registry(route_name) = &package_ref
+        && resolver_policy.has_time_cutoff()
+    {
+        let route = context.route_table.route_for_package(route_name);
+        crate::release_age_selection::hydrate_release_times_if_needed(
+            &context.client,
+            &mut metadata,
+            &resolver_policy,
+            crate::release_age_selection::ReleaseTimeMetadataSource::Routed(&route),
+        )
+        .await?;
+    }
+
     let version_key = match version {
-        Some(spec) => metadata.resolve_version_spec(spec)?,
-        None => metadata
-            .latest_version_tag()
-            .map(str::to_string)
-            .ok_or_else(|| LpmError::NotFound(format!("no versions found for {package_name}")))?,
+        Some(spec) => {
+            if resolver_policy.has_time_cutoff() {
+                crate::release_age_selection::resolve_version_spec_with_policy(
+                    &metadata,
+                    spec,
+                    &resolver_policy,
+                )?
+            } else {
+                metadata.resolve_version_spec_for_lookup(spec, "download")?
+            }
+        }
+        None => {
+            if resolver_policy.has_time_cutoff() {
+                crate::release_age_selection::latest_allowed_version_or_policy_error(
+                    &metadata,
+                    &resolver_policy,
+                )?
+            } else {
+                metadata
+                    .latest_version_tag()
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        LpmError::NotFound(format!("no versions found for {package_name}"))
+                    })?
+            }
+        }
     };
 
-    let ver = metadata.version(&version_key).ok_or_else(|| {
-        LpmError::NotFound(format!(
-            "version {version_key} not found for {package_name}. Run `lpm info {package_name}` to see its published versions."
-        ))
-    })?;
+    let from_latest_tag = version.is_none()
+        || (version == Some("latest")
+            && metadata.dist_tags.get("latest").map(String::as_str) == Some(version_key.as_str()));
+    let ver = metadata
+        .version(&version_key)
+        .ok_or_else(|| unlisted_download_version(&package_name, &version_key, from_latest_tag))?;
+
+    let deprecation_reason = ver.deprecation_message().map(str::to_string);
+    if let Some(reason) = deprecation_reason.as_deref()
+        && !json_output
+    {
+        install_ui::warn_untrusted(&format!(
+            "{package_name}@{version_key} is deprecated: {reason}"
+        ));
+    }
 
     let tarball_url = ver.tarball_url().ok_or_else(|| {
         LpmError::Registry(format!("no tarball URL for {package_name}@{version_key}"))
@@ -57,7 +117,7 @@ pub async fn run(
 
     let integrity_str = ver.integrity_or_shasum();
     if let Some(sri) = integrity_str.as_ref() {
-        lpm_common::integrity::Integrity::parse(sri.as_ref())?;
+        lpm_common::Sri::parse(sri.as_ref())?;
     } else if !allow_unverified {
         return Err(LpmError::Registry(format!(
             "{package_name}@{version_key}: registry returned no integrity hash; refusing to download an unverified tarball. Use --allow-unverified to extract without verification"
@@ -88,6 +148,43 @@ pub async fn run(
     )?;
     let socket_firewall =
         SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
+
+    let policy_package = MaterializationPolicyPackage {
+        name: package_name.clone(),
+        version: version_key.clone(),
+        source: registry_source_for_route(
+            &context.route_table,
+            &context.client,
+            &package_ref.route_name(),
+        ),
+        resolved_url: Some(tarball_url.to_string()),
+        integrity: integrity_str.as_ref().map(|s| s.to_string()),
+        registry_signatures: ver
+            .dist
+            .as_ref()
+            .and_then(|d| d.signatures.clone())
+            .unwrap_or_default(),
+        attestations: ver.dist.as_ref().and_then(|d| d.attestations.clone()),
+        published_at: metadata.time.get(&version_key).cloned(),
+        expected_modified: metadata
+            .modified
+            .clone()
+            .or_else(|| metadata.time.get("modified").cloned()),
+        is_lpm: lpm_common::package_name::is_lpm_package(&package_name),
+        is_direct: true,
+    };
+    let policy_report = enforce_materialization_policies(
+        std::sync::Arc::new(context.client.clone_with_config()),
+        &context.route_table,
+        project_dir,
+        &[policy_package],
+        MaterializationPolicyOptions {
+            command: MaterializationCommand::Download,
+            json_output,
+            enforce_release_age: true,
+        },
+    )
+    .await?;
 
     if !json_output {
         let download_message = install_ui::TerminalLine::new("Downloading ")
@@ -192,6 +289,19 @@ pub async fn run(
         if let Some(socket_firewall_json) = socket_firewall_json {
             json["socket_firewall"] = socket_firewall_json;
         }
+        let mut warnings = policy_report.warnings;
+        if let Some(reason) = deprecation_reason.as_deref() {
+            json["deprecated"] = serde_json::json!(reason);
+            warnings.push(format!(
+                "{package_name}@{version_key} is deprecated: {reason}"
+            ));
+        }
+        if !warnings.is_empty() {
+            json["warnings"] = serde_json::json!(warnings);
+        }
+        if !policy_report.warning_details.is_empty() {
+            json["warning_details"] = serde_json::json!(policy_report.warning_details);
+        }
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {
         eprintln!(
@@ -258,6 +368,18 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+fn unlisted_download_version(package: &str, version: &str, from_latest_tag: bool) -> LpmError {
+    if from_latest_tag {
+        LpmError::Registry(format!(
+            "the registry's `latest` tag for {package} names {version}, which its metadata doesn't list"
+        ))
+    } else {
+        LpmError::NotFound(format!(
+            "version {version} not found for {package}. Run `lpm info {package}` to see its published versions."
+        ))
+    }
 }
 
 fn short_integrity(integrity: &str) -> String {
@@ -384,5 +506,15 @@ mod tests {
         ] {
             assert_eq!(masked_tarball_url(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn explicit_latest_tag_pointing_to_unlisted_version_is_registry_error() {
+        let dangling = super::unlisted_download_version("demo", "9.9.9", true);
+        assert_eq!(dangling.error_code(), "registry");
+        assert!(!dangling.to_string().contains("Run `lpm info demo`"));
+
+        let explicit_missing = super::unlisted_download_version("demo", "9.9.9", false);
+        assert_eq!(explicit_missing.error_code(), "not_found");
     }
 }

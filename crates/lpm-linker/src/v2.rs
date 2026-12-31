@@ -75,11 +75,13 @@ use crate::{
 mod bin_shims;
 pub use bin_shims::{
     LifecycleBin, LifecycleBinProvider, MissingBinTarget, WorkspaceMemberBinPlan,
-    WorkspaceMemberBinSource, create_lifecycle_bin_links, link_workspace_member_bins,
-    link_workspace_member_bins_with, relink_workspace_member_bins_from_record,
+    WorkspaceMemberBinSource, bin_shim_points_into_any_dir, create_lifecycle_bin_links,
+    link_workspace_member_bins, link_workspace_member_bins_with, reconcile_rebuilt_package_bins,
+    relink_workspace_member_bins_from_record, workspace_member_bin_shims_intact,
     workspace_member_bins_ready, workspace_member_bins_recorded,
 };
 mod compat_island;
+pub mod flat_hoist;
 mod keymap;
 pub mod project_store;
 mod reconcile;
@@ -87,27 +89,36 @@ mod reconcile;
 use self::bin_shims::create_bin_links_v2;
 use self::compat_island::CompatibilityLinks;
 pub use self::compat_island::project_compatibility_bins_ready;
+pub use self::flat_hoist::{
+    HOISTED_MANIFEST_MAX_BYTES, HOISTED_V2_ID_FILENAME, HOISTED_V2_MANIFEST_FILENAME,
+    HOISTED_V2_NM_ID_FILENAME, HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path,
+    hoisted_v2_manifest_path, hoisted_v2_nm_id_path, link_packages_flat_hoisted,
+    read_hoisted_v2_generation_id, refresh_flat_hoisted_bins, remove_hoisted_v2_state,
+    workspace_members_reference_shared_store,
+};
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
-    PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
-    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedFallbackEntryMeta,
-    SharedWorkspaceScan, detect_foreign_package_manager, ensure_virtual_store_id,
-    finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
-    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
-    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    DeferredSharedStorePrune, PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME,
+    PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest,
+    SharedFallbackEntryMeta, SharedWorkspaceScan, detect_foreign_package_manager,
+    ensure_virtual_store_id, finalize_deferred_isolated_store,
+    finalize_shared_workspace_store_prune, is_lpm_managed_symlink, link_dir_in,
+    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
+    project_link_package_dir, project_manifest_path, project_virtual_store_root,
+    prune_orphaned_local_store_entries, prune_removed_packages_from_project_store,
     prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
     read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
-    restore_pristine_project_package_dir,
+    restore_pristine_project_package_dir, scan_shared_workspace_ownership,
+    update_project_store_after_uninstall,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
 use self::reconcile::{
-    cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
-    ensure_real_dir,
+    cleanup_v1_state, create_root_symlinks, ensure_node_modules_dir_with_status, ensure_real_dir,
 };
 
 /// Cached immutable object flags forwarded from [`lpm_store::v2::ReusableObject`]
@@ -130,6 +141,10 @@ pub struct WarmObjectHints {
     /// link time before trusting cached flags or skipping per-file immutability
     /// probes (`DECISIONS.md` #10).
     pub published_record_identity: Option<lpm_store::v2::RecordFileIdentity>,
+    /// Expected regular package file count recorded at extraction time.
+    pub expected_file_count: Option<u64>,
+    /// Expected total unpacked byte length recorded at extraction time.
+    pub expected_total_bytes: Option<u64>,
 }
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object
@@ -149,6 +164,10 @@ pub struct V2Target {
     /// SRI of the source tarball. Required to locate the object dir
     /// at `<HOME>/.lpm/store/v2/objects/<sri>/`.
     pub source_sri: String,
+    /// Optional runtime ABI scope for scriptable/native packages when a
+    /// workspace's members declare heterogeneous Node.js selectors. `None`
+    /// on single projects, uniform workspaces, and pure-JS packages.
+    pub runtime_abi: Option<Arc<str>>,
     /// The project that owns the package's link entry, when the project's
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
@@ -221,6 +240,10 @@ pub struct LinkPlanV2 {
     /// `augmented_targets`. Direct-into-final-dir staging is disabled for any
     /// key in this set so duplicate instances never race on `final_dir`.
     duplicate_graph_keys: HashSet<String>,
+    /// Top-level `node_modules/<slot>` names reserved for direct workspace
+    /// member links so flat hoisting nests conflicting transitive packages
+    /// instead of placing them at root where workspace linking overwrites them.
+    pub reserved_root_slots: HashSet<String>,
     /// Whether already-materialized entries inside `virtual_store_root` may be
     /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
     pub trust_existing_local_store: bool,
@@ -232,6 +255,12 @@ pub struct LinkPlanV2 {
     /// because lifecycle execution always calls `detach_package_hardlinks`
     /// before running scripts.
     pub defer_script_detach: bool,
+    /// Active package import method controlling hardlink / CoW clone / copy
+    /// materialization from the global store into `node_modules/`.
+    pub package_import_method: lpm_common::PackageImportMethod,
+    /// True when the active import method tightened relative to the previous
+    /// recorded install (e.g. `auto`/`hardlink` -> `clone`/`copy` or `clone` -> `copy`).
+    pub import_method_tightened: bool,
     /// When `true` (shared recursive workspace install where neither dependency
     /// auto-build nor member lifecycle scripts will run before commit), skip
     /// the per-member additive hidden-fallback pass and let the single
@@ -296,6 +325,14 @@ impl LinkPlanV2 {
         self
     }
 
+    /// Reserve top-level `node_modules/<slot>` names (such as direct workspace
+    /// member links) so flat hoisting nests conflicting transitive packages
+    /// instead of placing them at root.
+    pub fn with_reserved_root_slots(mut self, slots: HashSet<String>) -> Self {
+        self.reserved_root_slots = slots;
+        self
+    }
+
     fn ensure_store_ready(
         &self,
         store: &Store,
@@ -307,7 +344,7 @@ impl LinkPlanV2 {
         #[cfg_attr(not(windows), allow(unused_mut))]
         if let Some(state) = ready.as_mut() {
             #[cfg(windows)]
-            if state.windows_refs_support.is_none() {
+            if self.package_import_method.allows_reflink() && state.windows_refs_support.is_none() {
                 let objects_root = store.paths().objects_root();
                 if objects_root.exists() {
                     state.windows_refs_support = Some(lpm_store::v2::windows_pair_refs_support(
@@ -327,6 +364,8 @@ impl LinkPlanV2 {
             &self.virtual_store_root,
             store,
             created_fresh,
+            self.package_import_method,
+            self.import_method_tightened,
         );
         *ready = Some(state.clone());
         Ok(state)
@@ -377,11 +416,40 @@ impl LinkPlanV2 {
         self
     }
 
+    /// Configure the typed package import method for this link plan.
+    pub fn with_package_import_method(mut self, method: lpm_common::PackageImportMethod) -> Self {
+        self.package_import_method = method;
+        self
+    }
+
+    /// Record whether the active import method tightened compared to the
+    /// previous install so existing entries are detached or restaged.
+    pub fn with_import_method_tightened(mut self, tightened: bool) -> Self {
+        self.import_method_tightened = tightened;
+        self
+    }
+
     /// Whether reusing an existing project-local entry for `target` under this
-    /// plan requires detaching previously hardlinked writes-beside files
-    /// (`@prisma/client`).
+    /// plan requires detaching previously hardlinked files (either because of a
+    /// writes-beside project scope like `@prisma/client` or because the active
+    /// `package-import-method` disallows hardlinks for a CAS-backed package).
     pub fn requires_reuse_detach(&self, target: &V2Target) -> bool {
         project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
+            || (target.target.materialization == Materialization::CasBacked
+                && !self.package_import_method.allows_hardlinks())
+    }
+
+    /// Whether reusing an existing project-local entry for `target` under this
+    /// plan requires project-scoped hardlink detachment (`@prisma/client`).
+    pub fn requires_project_scope_reuse_detach(&self, target: &V2Target) -> bool {
+        project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
+    }
+
+    /// Whether a reuse detach on `target` must always walk every file rather
+    /// than trusting an O(1) `package.json` `nlink == 1` probe.
+    pub fn requires_full_reuse_detach_walk(&self, target: &V2Target) -> bool {
+        self.import_method_tightened
+            || project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
     }
 
     /// Defer the per-member additive hidden-fallback write in a shared
@@ -549,6 +617,14 @@ pub fn link_packages_v2_with_plan(
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return flat_hoist::link_packages_flat_hoisted(
+            project_dir,
+            &plan,
+            store,
+            self_package_name,
+        );
+    }
     let augmented_slice = &plan.augmented_targets[..];
 
     // Materialize link entries in parallel for installs above the
@@ -696,12 +772,37 @@ pub fn finalize_existing_link_entries_with_authoritative_peer_context_and_compat
     finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
 }
 
+/// Reconciles the standalone hidden fallback directory
+/// (`<project>/node_modules/.lpm/node_modules/`) over `kept_targets` using the
+/// existing `plan.key_map`, without changing any surviving target's `GraphKey`
+/// or touching shared workspace stores.
+pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
+    plan: &LinkPlanV2,
+    kept_targets: &[Arc<V2Target>],
+) -> Result<usize, LpmError> {
+    if plan.is_shared_workspace_store {
+        return Ok(0);
+    }
+    project_store::reconcile_hidden_fallback_node_modules(
+        &plan.virtual_store_root,
+        kept_targets,
+        &plan.key_map,
+        plan.linker_mode,
+        plan.strict_hoist,
+        true,
+        None,
+    )
+}
+
 pub fn finalize_existing_link_entries_with_plan(
     project_dir: &Path,
     plan: &LinkPlanV2,
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, self_package_name);
+    }
     let materialized = existing_link_entry_packages(plan, store)?;
     let skipped = plan.augmented_targets.len();
     let finalize = link_v2_finalize_inner(project_dir, plan, store, self_package_name, true, true)?;
@@ -848,6 +949,86 @@ enum PeerContextMode {
     TrustTargets,
 }
 
+/// Keep `runtime_abi` only on scriptable/native targets so pure-JS packages
+/// continue sharing a single virtual-store entry even in heterogeneous-Node
+/// workspaces. Runs only when at least one target carries `runtime_abi`, so
+/// single projects and uniform workspaces perform zero extra checks.
+fn filter_runtime_abi_to_scriptable_targets(targets: &mut [V2Target], store: &Store) {
+    if !targets.iter().any(|t| t.runtime_abi.is_some()) {
+        return;
+    }
+    for target in targets {
+        if target.runtime_abi.is_none() {
+            continue;
+        }
+        let known_scriptless = target
+            .warm_object_hints
+            .as_ref()
+            .is_some_and(|h| h.no_lifecycle_scripts)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_lifecycle_scripts());
+        if known_scriptless {
+            target.runtime_abi = None;
+            continue;
+        }
+        if target.target.materialization == Materialization::CasBacked {
+            let source_dir = target
+                .warm_object_hints
+                .as_ref()
+                .and_then(|h| h.source_dir.clone())
+                .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok());
+            if let Some(dir) = source_dir
+                && dir.is_dir()
+                && !v2_target_has_lifecycle_scripts(&dir)
+            {
+                target.runtime_abi = None;
+            }
+        } else if target.target.store_path.is_dir()
+            && !v2_target_has_lifecycle_scripts(&target.target.store_path)
+        {
+            target.runtime_abi = None;
+        }
+    }
+}
+
+fn v2_target_has_lifecycle_scripts(source_dir: &Path) -> bool {
+    match source_dir.join("binding.gyp").symlink_metadata() {
+        Ok(_) => return true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    let raw = match lpm_common::read_text_file_capped_nofollow(
+        &source_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(raw) => raw,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
+        Err(_) => return true,
+    };
+    #[derive(serde::Deserialize)]
+    struct LifecycleScriptsOnly {
+        #[serde(default)]
+        scripts: Option<LifecycleScriptFields>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LifecycleScriptFields {
+        preinstall: Option<String>,
+        install: Option<String>,
+        postinstall: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<LifecycleScriptsOnly>(&raw) else {
+        return true;
+    };
+    parsed.scripts.is_some_and(|s| {
+        [s.preinstall, s.install, s.postinstall]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.trim().is_empty())
+    })
+}
+
 fn link_v2_prepare_inner(
     project_dir: &Path,
     targets: Vec<V2Target>,
@@ -866,28 +1047,37 @@ fn link_v2_prepare_inner(
         ensure_peer_context(&mut augmented_targets, store)?;
     }
     ensure_exact_edge_targets(&mut augmented_targets)?;
+    filter_runtime_abi_to_scriptable_targets(&mut augmented_targets, store);
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
         LinkerMode::Isolated => LinkerModeTag::Isolated,
-        LinkerMode::Hoisted => LinkerModeTag::Hoisted,
+        LinkerMode::Linked | LinkerMode::Hoisted => LinkerModeTag::Hoisted,
     };
     let augmented_targets: Vec<Arc<V2Target>> =
         augmented_targets.into_iter().map(Arc::new).collect();
-    let key_map = derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
+    let (key_map, duplicate_graph_keys) = if linker_mode == LinkerMode::Hoisted {
+        // Flat hoisted mode materializes physical directories directly from CAS
+        // objects and does not use virtual-store graph keys.
+        (KeyMap::default(), HashSet::new())
+    } else {
+        let key_map =
+            derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+        let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
+        for v2t in &augmented_targets {
+            if let Some(key) = key_map.get_for(v2t)
+                && !seen_keys.insert(key.dir_name())
+            {
+                duplicate_graph_keys.insert(key.dir_name().to_owned());
+            }
+        }
+        (key_map, duplicate_graph_keys)
+    };
     let meta_platform = Arc::new(LinkMetaPlatform {
         os: platform.os.clone(),
         cpu: platform.cpu.clone(),
         libc: platform.libc.clone(),
     });
-    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
-    let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
-    for v2t in &augmented_targets {
-        if let Some(key) = key_map.get_for(v2t)
-            && !seen_keys.insert(key.dir_name())
-        {
-            duplicate_graph_keys.insert(key.dir_name().to_owned());
-        }
-    }
     let (virtual_store_root, is_shared_workspace_store) =
         project_store::resolve_virtual_store_root(project_dir);
     Ok(LinkPlanV2 {
@@ -902,9 +1092,12 @@ fn link_v2_prepare_inner(
         strict_hoist: false,
         virtual_store_ready: std::sync::Mutex::new(None),
         duplicate_graph_keys,
+        reserved_root_slots: HashSet::new(),
         trust_existing_local_store: true,
         defer_store_pruning: false,
         defer_script_detach: false,
+        package_import_method: lpm_common::PackageImportMethod::Auto,
+        import_method_tightened: false,
         defer_hidden_fallback: false,
         single_flight_shared_store: false,
         shared_store_created_fresh: false,
@@ -1090,6 +1283,9 @@ pub fn link_v2_try_warm_hit(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
+        return Ok(None);
+    }
     let Some(pkg_dir) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
@@ -1103,7 +1299,10 @@ pub fn link_v2_try_warm_hit(
         return Ok(None);
     };
     if plan.requires_reuse_detach(target) {
-        crate::platform::detach_package_hardlinks(&pkg_dir)?;
+        crate::platform::detach_package_hardlinks_if_needed(
+            &pkg_dir,
+            plan.requires_full_reuse_detach_walk(target),
+        )?;
     }
     let elapsed_ms = start.elapsed().as_millis();
     let mat = MaterializedPackage {
@@ -1192,6 +1391,9 @@ pub fn refresh_links_after_package_mutation(
     plan: &LinkPlanV2,
     store: &Store,
 ) -> Result<usize, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return Ok(flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, None)?.bin_linked);
+    }
     let empty_compat = CompatibilityLinks::default();
     create_root_symlinks(
         project_dir,
@@ -1213,14 +1415,22 @@ pub fn refresh_links_after_package_mutation(
             None,
         )?;
     }
-    create_bin_links_v2(
+    let emitted_bins = create_bin_links_v2(
         project_dir,
         &plan.virtual_store_root,
         &plan.augmented_targets,
         store,
         &plan.key_map,
         &empty_compat,
-    )
+        plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+    )?;
+    if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
+        && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
+    {
+        manifest.bin_shims = Some(emitted_bins.clone());
+        manifest.write_atomic(project_dir)?;
+    }
+    Ok(emitted_bins.len())
 }
 
 /// Refresh only the root symlinks and `.bin` shims affected by mutated link
@@ -1234,6 +1444,11 @@ pub fn refresh_links_after_mutated_packages(
 ) -> Result<Option<usize>, LpmError> {
     if mutated_package_dirs.is_empty() {
         return Ok(None);
+    }
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return Ok(Some(
+            flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, None)?.bin_linked,
+        ));
     }
 
     let links_root = plan.virtual_store_root.as_path();
@@ -1280,15 +1495,22 @@ pub fn refresh_links_after_mutated_packages(
 
     if any_direct_mutated {
         let empty_compat = CompatibilityLinks::default();
-        let bin_count = create_bin_links_v2(
+        let emitted_bins = create_bin_links_v2(
             project_dir,
             links_root,
             &plan.augmented_targets,
             store,
             &plan.key_map,
             &empty_compat,
+            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
         )?;
-        Ok(Some(bin_count))
+        if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
+            && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
+        {
+            manifest.bin_shims = Some(emitted_bins.clone());
+            manifest.write_atomic(project_dir)?;
+        }
+        Ok(Some(emitted_bins.len()))
     } else {
         Ok(None)
     }
@@ -1345,6 +1567,8 @@ fn link_v2_finalize_inner(
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
             .collect();
         project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
+    } else if !plan.is_shared_workspace_store && !ready_state.created_fresh {
+        project_store::sweep_stale_project_store_temp_entries(&plan.virtual_store_root);
     }
     // Flush consolidated `.store-index` for standalone/isolated stores (and
     // eagerly for shared workspace stores when scripts may run before the
@@ -1430,7 +1654,7 @@ fn link_v2_finalize_inner(
     let root_symlinks_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
-    let bin_count = {
+    let emitted_bins = {
         let _s = tracing::info_span!("linker.finalize.bin_shims").entered();
         create_bin_links_v2(
             project_dir,
@@ -1439,42 +1663,41 @@ fn link_v2_finalize_inner(
             store,
             &plan.key_map,
             &empty_compat,
+            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
         )?
     };
+    let bin_count = emitted_bins.len();
     let bin_shims_ms = stage_timer.elapsed().as_millis();
 
     if flush_warm_index {
         store.flush_warm_link_index();
     }
 
-    let self_referenced = if let Some(self_name) = self_package_name {
-        let claimed = augmented_slice.iter().any(|v2t| {
+    let self_is_declared = self_package_name.is_some_and(|self_name| {
+        augmented_slice.iter().any(|v2t| {
             reconcile::root_link_names(&v2t.target)
                 .iter()
                 .any(|name| name == self_name)
-        });
-        create_self_ref(project_dir, self_name, claimed)?
-    } else {
-        false
-    };
-
-    let owned_self_name = self_package_name.filter(|name| {
-        self_referenced
-            || project_dir
-                .join("node_modules")
-                .join(name)
-                .symlink_metadata()
-                .is_ok_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+        }) || crate::validation::manifest_declares_dependency(project_dir, self_name)
     });
+    let _ = crate::validation::cleanup_stale_self_link(
+        project_dir,
+        self_package_name,
+        self_is_declared,
+    )?;
+
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
         augmented_slice,
         &plan.key_map,
-        owned_self_name,
         plan.linker_mode,
         plan.strict_hoist,
+        &emitted_bins,
     )?;
+
+    // Remove flat hoisted metadata when converging back to a virtual-store layout.
+    flat_hoist::remove_hoisted_v2_state(project_dir)?;
 
     if plan.is_shared_workspace_store && !plan.defer_store_pruning {
         let _ = project_store::prune_orphaned_local_store_entries(
@@ -1486,7 +1709,7 @@ fn link_v2_finalize_inner(
     Ok(LinkV2FinalizeResult {
         symlinked,
         bin_count,
-        self_referenced,
+        self_referenced: false,
         reconcile_ms,
         root_symlinks_ms,
         compatibility_ms,

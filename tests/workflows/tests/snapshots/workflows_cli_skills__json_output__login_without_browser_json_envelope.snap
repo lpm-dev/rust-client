@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: envelope
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error_code": "usage",
+  "kind": "invalid_value",
+  "error": "could not open a browser for interactive login; run `lpm login` in a terminal with a browser or set LPM_TOKEN in CI",
+  "hint": "Run `lpm login --help` for command usage."
+}

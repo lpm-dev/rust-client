@@ -699,3 +699,73 @@ async fn whoami_json_reports_file_backed_auth_storage_backend() {
         serde_json::json!(true)
     );
 }
+
+#[tokio::test]
+async fn whoami_never_contacts_a_cross_origin_redirect_target_and_rejects_empty_identity() {
+    use wiremock::MockServer;
+
+    let project = TempProject::empty(r#"{"name":"whoami-redirect","version":"1.0.0"}"#);
+    let origin = MockRegistry::start().await;
+    let foreign = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/foreign-whoami", foreign.uri())),
+        )
+        .expect(1)
+        .mount(origin.server())
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/foreign-whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(&foreign)
+        .await;
+
+    let redirected = lpm_with_registry(&project, &origin.url())
+        .args(["whoami", "--token", "tok-redirect", "--json"])
+        .output()
+        .expect("failed to run lpm whoami against cross-origin redirect");
+
+    assert!(
+        !redirected.status.success(),
+        "whoami must fail on cross-origin redirect\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&redirected.stdout),
+        String::from_utf8_lossy(&redirected.stderr),
+    );
+    let foreign_requests = foreign
+        .received_requests()
+        .await
+        .expect("wiremock requests");
+    assert!(
+        foreign_requests.is_empty(),
+        "whoami must never contact cross-origin redirect target, got {} request(s)",
+        foreign_requests.len()
+    );
+
+    // An empty 200 JSON body with no identity must also fail instead of printing "unknown".
+    let empty_origin = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/-/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(empty_origin.server())
+        .await;
+
+    let empty_identity = lpm_with_registry(&project, &empty_origin.url())
+        .args(["whoami", "--token", "tok-empty", "--json"])
+        .output()
+        .expect("failed to run lpm whoami against empty response");
+
+    assert!(
+        !empty_identity.status.success(),
+        "whoami response with no identity must fail instead of printing unknown\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&empty_identity.stdout),
+        String::from_utf8_lossy(&empty_identity.stderr),
+    );
+    let envelope = parse_json_output(&empty_identity.stdout);
+    assert_eq!(envelope["error_code"], "registry", "{envelope:#}");
+}

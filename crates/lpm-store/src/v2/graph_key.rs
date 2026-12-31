@@ -155,6 +155,11 @@ pub struct GraphKeyInputs {
     /// and never shares bytes with an unpatched install of the same
     /// coords. `None` for unpatched packages.
     pub patch_fingerprint: Option<String>,
+    /// Optional runtime ABI scope for isolating native/scriptable packages in
+    /// workspaces whose members pin heterogeneous Node.js ABIs. `None` on
+    /// single projects, uniform workspaces, and non-scriptable packages so
+    /// their graph keys remain byte-for-byte unchanged.
+    pub runtime_abi: Option<String>,
     /// Digest over the source of this package and the keys of the entries
     /// its dependency and peer links lead to. The name, version and source
     /// location of a package don't fix its bytes: a registry can serve
@@ -186,8 +191,17 @@ impl GraphKeyInputs {
             root_link_names: None,
             wrapper_id: None,
             patch_fingerprint: None,
+            runtime_abi: None,
             closure: [0; 32],
         }
+    }
+
+    /// Replace the optional runtime ABI disambiguator. `None` keeps the
+    /// default shared graph key; `Some(...)` isolates scriptable/native
+    /// packages across heterogeneous workspace Node ABIs.
+    pub fn with_runtime_abi(mut self, runtime_abi: Option<String>) -> Self {
+        self.runtime_abi = runtime_abi;
+        self
     }
 
     /// Replace the closure digest.
@@ -380,12 +394,12 @@ impl GraphKey {
         let patch_str = inputs.patch_fingerprint.as_deref().unwrap_or("");
         write_field(&mut hasher, b"patch_fingerprint", patch_str.as_bytes());
 
-        Self::linked(
-            &inputs.name,
-            &inputs.version,
-            hasher.finalize().as_bytes(),
-            &inputs.closure,
-        )
+        let mut own = *hasher.finalize().as_bytes();
+        if let Some(abi) = inputs.runtime_abi.as_deref() {
+            own = Self::runtime_abi_digest(&own, abi);
+        }
+
+        Self::linked(&inputs.name, &inputs.version, &own, &inputs.closure)
     }
 
     /// The key of the entry for a package whose own inputs hash to `own`
@@ -412,6 +426,18 @@ impl GraphKey {
         hasher.update(b"\0project\0");
         hasher.update(own);
         hasher.update(scope.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Fold an optional runtime ABI scope into a package's own digest so
+    /// scriptable/native packages in workspaces with heterogeneous Node ABIs
+    /// materialize into distinct link entries without affecting uniform
+    /// workspaces or pure-JS packages.
+    pub fn runtime_abi_digest(own: &[u8; 32], runtime_abi: &str) -> [u8; 32] {
+        let mut hasher = schema_hasher();
+        hasher.update(b"\0runtime_abi\0");
+        hasher.update(own);
+        hasher.update(runtime_abi.as_bytes());
         *hasher.finalize().as_bytes()
     }
 
@@ -1566,5 +1592,46 @@ mod tests {
         write_field(&mut expected, b"patch_fingerprint", b"");
         let expected_linked = GraphKey::linked_digest(expected.finalize().as_bytes(), &[0u8; 32]);
         assert_eq!(hoisted.digest(), &expected_linked);
+    }
+
+    #[test]
+    fn runtime_abi_splits_graph_keys_only_when_present() {
+        let platform = macos_arm64();
+        let plain = GraphKey::derive(&GraphKeyInputs::new(
+            "better-sqlite3",
+            "12.4.1",
+            platform.clone(),
+            LinkerModeTag::Isolated,
+        ));
+        let explicit_none = GraphKey::derive(
+            &GraphKeyInputs::new(
+                "better-sqlite3",
+                "12.4.1",
+                platform.clone(),
+                LinkerModeTag::Isolated,
+            )
+            .with_runtime_abi(None),
+        );
+        let node22 = GraphKey::derive(
+            &GraphKeyInputs::new(
+                "better-sqlite3",
+                "12.4.1",
+                platform.clone(),
+                LinkerModeTag::Isolated,
+            )
+            .with_runtime_abi(Some("node-abi-127-arm64".into())),
+        );
+        let node24 = GraphKey::derive(
+            &GraphKeyInputs::new(
+                "better-sqlite3",
+                "12.4.1",
+                platform,
+                LinkerModeTag::Isolated,
+            )
+            .with_runtime_abi(Some("node-abi-137-arm64".into())),
+        );
+        assert_eq!(plain, explicit_none);
+        assert_ne!(plain, node22);
+        assert_ne!(node22, node24);
     }
 }

@@ -39,6 +39,18 @@ pub struct PatchState {
     pub applied: Vec<AppliedPatchHit>,
 }
 
+/// Expected post-patch state of one relative file inside a patched package
+/// directory, used to verify on warm fast paths that patched outputs in
+/// `node_modules` have not been externally reverted or deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatchedOutputDigest {
+    pub rel_path: String,
+    /// Expected SHA-256 hex digest of the patched file, or `None` when the
+    /// patch deletes or renames the path away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
 /// On-disk shape of one applied patch hit. Mirrors `AppliedPatch` from
 /// the patch engine with owned strings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +78,10 @@ pub struct AppliedPatchHit {
     pub files_modified: usize,
     pub files_added: usize,
     pub files_deleted: usize,
+    /// Expected post-patch file digests for every file modified, added,
+    /// deleted, or renamed by this patch across each entry in `locations`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_digests: Vec<PatchedOutputDigest>,
 }
 
 impl PatchState {
@@ -191,6 +207,54 @@ pub fn write_state(project_dir: &Path, state: &PatchState) -> Result<(), LpmErro
 
     let final_path = lpm_dir.join(PATCH_STATE_FILENAME);
     lpm_common::write_file_atomic(&final_path, json.as_bytes()).map_err(LpmError::Io)
+}
+
+/// Verify that every applied patch recorded in `.lpm/patch-state.json` still
+/// has its expected post-patch file contents on disk across all recorded
+/// locations. Returns `false` if `.lpm/patch-state.json` is missing, omits
+/// output digests for an applied hit, or any patched file was externally
+/// reverted, modified, or deleted.
+pub fn outputs_match_disk(project_dir: &Path) -> bool {
+    const MAX_PATCHED_OUTPUT_CHECK_BYTES: u64 = 256 * 1024 * 1024;
+    let Some(state) = read_state(project_dir) else {
+        return false;
+    };
+    for hit in &state.applied {
+        if hit.locations.is_empty() || hit.output_digests.is_empty() {
+            return false;
+        }
+        for location in &hit.locations {
+            let loc_path = Path::new(location);
+            let full_location = if loc_path.is_absolute() {
+                loc_path.to_path_buf()
+            } else {
+                project_dir.join(loc_path)
+            };
+            let Ok(root) = crate::patch_fs::SafeRoot::open(&full_location) else {
+                return false;
+            };
+            for digest in &hit.output_digests {
+                let rel = Path::new(&digest.rel_path);
+                match &digest.sha256 {
+                    Some(expected) => {
+                        let Ok(actual) =
+                            root.sha256_regular_file(rel, MAX_PATCHED_OUTPUT_CHECK_BYTES)
+                        else {
+                            return false;
+                        };
+                        if actual != *expected {
+                            return false;
+                        }
+                    }
+                    None => match root.regular_file_exists(rel) {
+                        Ok(false) => {}
+                        _ => return false,
+                    },
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Delete the state file if it exists. Used when the user removes all
@@ -352,6 +416,7 @@ mod tests {
             files_modified: 1,
             files_added: 0,
             files_deleted: 0,
+            output_digests: Vec::new(),
         };
         write_state(dir.path(), &PatchState::capture(vec![hit.clone()])).unwrap();
 

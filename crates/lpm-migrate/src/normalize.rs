@@ -24,6 +24,7 @@ const SKIP_PREFIXES: &[&str] = &[
     "portal:",
     "workspace:",
     "patch:",
+    "runtime:",
     "git:",
     "git+",
     "github:",
@@ -59,6 +60,7 @@ pub fn to_lockfile_with_registries(
     let mut locked_packages: Vec<LockedPackage> = Vec::with_capacity(packages.len());
     let mut locked_at: HashMap<(String, String, Option<String>), usize> =
         HashMap::with_capacity(packages.len());
+    let mut skipped_targets: HashSet<(String, String)> = HashSet::new();
     let alias_targets: HashMap<(String, String), String> = if packages
         .iter()
         .any(|package| package.published_as.is_some())
@@ -90,7 +92,7 @@ pub fn to_lockfile_with_registries(
             continue;
         }
 
-        // Reject path traversal in package names
+        // Reject path traversal and invalid package names
         if contains_path_traversal(&pkg.name) || contains_path_traversal(pkg.published_name()) {
             skipped.push(SkippedPackage {
                 name: pkg.name.clone(),
@@ -98,11 +100,19 @@ pub fn to_lockfile_with_registries(
             });
             continue;
         }
+        if !lpm_lockfile::is_valid_package_name(pkg.published_name()) {
+            skipped.push(SkippedPackage {
+                name: pkg.name.clone(),
+                reason: format!("invalid package name: {}", pkg.published_name()),
+            });
+            continue;
+        }
 
-        // Skip file:/link:/git: dependencies
+        // Skip file:/link:/git:/runtime: dependencies
         if let Some(ref resolved) = pkg.resolved
             && let Some(prefix) = SKIP_PREFIXES.iter().find(|p| resolved.starts_with(**p))
         {
+            skipped_targets.insert((pkg.published_name().to_owned(), pkg.version.clone()));
             skipped.push(SkippedPackage {
                 name: pkg.name.clone(),
                 reason: format!("unsupported dependency type: {prefix}"),
@@ -111,10 +121,25 @@ pub fn to_lockfile_with_registries(
         }
 
         // Also check if version string itself is a non-registry reference
-        if SKIP_PREFIXES.iter().any(|p| pkg.version.starts_with(p)) {
+        if let Some(prefix) = SKIP_PREFIXES.iter().find(|p| pkg.version.starts_with(**p)) {
+            skipped_targets.insert((pkg.published_name().to_owned(), pkg.version.clone()));
             skipped.push(SkippedPackage {
                 name: pkg.name.clone(),
-                reason: format!("unsupported version specifier: {}", pkg.version),
+                reason: if *prefix == "runtime:" {
+                    format!("unsupported runtime dependency: {}", pkg.version)
+                } else {
+                    format!("unsupported version specifier: {}", pkg.version)
+                },
+            });
+            continue;
+        }
+
+        let version = sanitize_version_spec(&pkg.version).into_owned();
+        if lpm_semver::Version::parse(&version).is_err() {
+            skipped_targets.insert((pkg.published_name().to_owned(), version.clone()));
+            skipped.push(SkippedPackage {
+                name: pkg.name.clone(),
+                reason: format!("unsupported non-semver version: {version}"),
             });
             continue;
         }
@@ -133,7 +158,6 @@ pub fn to_lockfile_with_registries(
         // A copy fetched from a tarball URL is a different package from a
         // registry copy of the same version, and LPM keeps both apart.
         let spec_source = (pkg.fetched_from == FetchedFrom::DependencySpec).then(|| source.clone());
-        let version = sanitize_version_spec(&pkg.version).into_owned();
         let key = (pkg.published_as.unwrap_or(pkg.name), version, spec_source);
         if let Some(&index) = locked_at.get(&key) {
             let locked = &mut locked_packages[index];
@@ -163,7 +187,11 @@ pub fn to_lockfile_with_registries(
 
         let mut dependencies = Vec::with_capacity(pkg.dependencies.len());
         let mut alias_dependencies = Vec::new();
+        let mut seen_dep_slots: HashSet<String> = HashSet::with_capacity(pkg.dependencies.len());
         for (dependency, version) in pkg.dependencies {
+            if !lpm_lockfile::is_valid_package_name(&dependency) {
+                continue;
+            }
             if let Some(aliased) = version.strip_prefix("npm:")
                 && let Some(at_pos) = aliased
                     .char_indices()
@@ -172,16 +200,29 @@ pub fn to_lockfile_with_registries(
             {
                 let real_name = &aliased[..at_pos];
                 let real_ver = &aliased[at_pos + 1..];
-                if !real_name.is_empty() && !real_ver.is_empty() {
+                if !real_name.is_empty()
+                    && !real_ver.is_empty()
+                    && lpm_lockfile::is_valid_package_name(real_name)
+                {
                     let sanitized_ver = sanitize_version_spec(real_ver);
-                    dependencies.push(format!("{dependency}@{sanitized_ver}"));
-                    if real_name != dependency {
-                        alias_dependencies.push([dependency, real_name.to_owned()]);
+                    if lpm_semver::Version::parse(sanitized_ver.as_ref()).is_ok()
+                        && seen_dep_slots.insert(dependency.clone())
+                    {
+                        dependencies.push(format!("{dependency}@{sanitized_ver}"));
+                        if real_name != dependency {
+                            alias_dependencies.push([dependency, real_name.to_owned()]);
+                        }
                     }
                     continue;
                 }
             }
             let sanitized_version = sanitize_version_spec(&version);
+            if lpm_semver::Version::parse(sanitized_version.as_ref()).is_err() {
+                continue;
+            }
+            if !seen_dep_slots.insert(dependency.clone()) {
+                continue;
+            }
             dependencies.push(format!("{dependency}@{sanitized_version}"));
             if alias_targets.is_empty() {
                 continue;
@@ -237,6 +278,7 @@ pub fn to_lockfile_with_registries(
             .is_some_and(|s| s.starts_with("tarball+"))
             && pkg.integrity.is_none()
         {
+            skipped_targets.insert((pkg.name.clone(), pkg.version.clone()));
             skipped.push(SkippedPackage {
                 name: pkg.name.clone(),
                 reason:
@@ -248,6 +290,37 @@ pub fn to_lockfile_with_registries(
             true
         }
     });
+
+    if !skipped_targets.is_empty() {
+        let surviving: HashSet<(String, String)> = locked_packages
+            .iter()
+            .map(|pkg| (pkg.name.clone(), pkg.version.clone()))
+            .collect();
+        for pkg in &mut locked_packages {
+            let alias_map: HashMap<&str, &str> = pkg
+                .alias_dependencies
+                .iter()
+                .map(|[local, target]| (local.as_str(), target.as_str()))
+                .collect();
+            let mut kept_slots: HashSet<String> = HashSet::with_capacity(pkg.dependencies.len());
+            pkg.dependencies.retain(|edge| {
+                let Some(at) = edge.rfind('@') else {
+                    return false;
+                };
+                let local = &edge[..at];
+                let ver = &edge[at + 1..];
+                let target = alias_map.get(local).copied().unwrap_or(local);
+                let pair = (target.to_owned(), ver.to_owned());
+                let keep = surviving.contains(&pair) || !skipped_targets.contains(&pair);
+                if keep {
+                    kept_slots.insert(local.to_owned());
+                }
+                keep
+            });
+            pkg.alias_dependencies
+                .retain(|[local, _]| kept_slots.contains(local));
+        }
+    }
 
     // Sort by name, then version for deterministic output
     // The lockfile orders packages by name, version, then source identity,
@@ -264,6 +337,7 @@ pub fn to_lockfile_with_registries(
             lockfile_version: LOCKFILE_VERSION_WITH_STRUCTURED_PEERS,
             resolved_with: Some(crate::MIGRATED_LOCKFILE_RESOLVER.to_owned()),
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         importers: lpm_lockfile::ImporterSnapshots::new(),
         patches: lpm_lockfile::LockfilePatches::new(),
@@ -354,9 +428,7 @@ fn registry_origin_from_url(url: &url::Url) -> RegistryOrigin {
     let Some(host) = url.host_str() else {
         return RegistryOrigin::Custom;
     };
-    if host.eq_ignore_ascii_case("registry.npmjs.org")
-        || host.eq_ignore_ascii_case("registry.yarnpkg.com")
-    {
+    if lpm_common::is_public_npm_host(host) {
         RegistryOrigin::Npm
     } else if host.eq_ignore_ascii_case("lpm.dev") {
         RegistryOrigin::Lpm
@@ -1251,6 +1323,10 @@ mod tests {
         );
         app.dependencies = vec![
             (
+                "scoped-semver".to_string(),
+                "npm:@scope/pkg@1.0.0".to_string(),
+            ),
+            (
                 "scoped-tarball".to_string(),
                 "npm:@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string(),
             ),
@@ -1264,28 +1340,21 @@ mod tests {
         let (lockfile, skipped) = to_lockfile(vec![app]).unwrap();
         assert!(skipped.is_empty());
         let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
-        assert!(locked_app.dependencies.contains(
-            &"scoped-tarball@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string()
-        ));
-        assert!(
-            locked_app
-                .dependencies
-                .contains(&"auth-tarball@https://example.com/pkg-2.0.0.tgz".to_string())
+        assert_eq!(
+            locked_app.dependencies,
+            vec!["scoped-semver@1.0.0".to_string()]
         );
         assert!(
             !locked_app
                 .dependencies
                 .iter()
                 .any(|dep| dep.contains("user:tok") || dep.contains("token=secret")),
-            "credentials and query parameters in aliased tarball URLs must be stripped: {:?}",
+            "credentials and query parameters in aliased tarball URLs must not leak: {:?}",
             locked_app.dependencies
         );
         assert_eq!(
             locked_app.alias_dependencies,
-            vec![
-                ["auth-tarball".to_string(), "real-pkg".to_string()],
-                ["scoped-tarball".to_string(), "@scope/pkg".to_string()],
-            ]
+            vec![["scoped-semver".to_string(), "@scope/pkg".to_string()]]
         );
     }
 
@@ -1304,5 +1373,43 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].name, "custom-tarball");
         assert!(skipped[0].reason.contains("SRI"), "{}", skipped[0].reason);
+    }
+
+    #[test]
+    fn skips_non_semver_rows_and_drops_non_semver_dependency_edges() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let mut app = make_pkg(
+            "app",
+            "1.0.0",
+            Some("https://registry.npmjs.org/app/-/app-1.0.0.tgz"),
+        );
+        app.integrity = Some(valid_sri.to_string());
+        app.dependencies = vec![
+            ("ms".to_string(), "2.1.3".to_string()),
+            ("local-peer".to_string(), "link:../local-peer".to_string()),
+            (
+                "ws-pkg".to_string(),
+                "workspace:packages/ws-pkg".to_string(),
+            ),
+        ];
+
+        let mut ms = make_pkg(
+            "ms",
+            "2.1.3",
+            Some("https://registry.npmjs.org/ms/-/ms-2.1.3.tgz"),
+        );
+        ms.integrity = Some(valid_sri.to_string());
+
+        let mut runtime = make_pkg("node", "runtime:24.24.0", None);
+        runtime.integrity = Some(valid_sri.to_string());
+
+        let (lockfile, skipped) = to_lockfile(vec![app, ms, runtime]).unwrap();
+        lockfile
+            .to_toml()
+            .expect("normalized lockfile must serialize cleanly");
+        assert_eq!(lockfile.packages.len(), 2);
+        assert!(skipped.iter().any(|s| s.name == "node"));
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert_eq!(locked_app.dependencies, vec!["ms@2.1.3".to_string()]);
     }
 }

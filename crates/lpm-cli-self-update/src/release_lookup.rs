@@ -743,92 +743,132 @@ async fn probe_one(
         Source::GitHub => github_releases_url(channel),
     };
 
-    let mut req = client.get(&url).header("User-Agent", "lpm-cli");
-
     let cached_etag = cache.etag_for(channel, source).to_owned();
 
-    match source {
-        Source::Npm => {
-            req = req.header("Accept", "application/json");
-        }
-        Source::GitHub => {
-            req = req.header("Accept", "application/vnd.github.v3+json");
-            if let Some(token) = github_token_for_url(&url) {
-                req = req.header("Authorization", format!("Bearer {token}"));
+    enum ProbeAttemptResult {
+        NotModified,
+        Fresh {
+            etag: String,
+            body: serde_json::Value,
+        },
+    }
+
+    let attempt_result = lpm_http::retry_transient_http_bounded(
+        lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+        || async {
+            let mut req = client.get(&url).header("User-Agent", "lpm-cli");
+            match source {
+                Source::Npm => {
+                    req = req.header("Accept", "application/json");
+                }
+                Source::GitHub => {
+                    req = req.header("Accept", "application/vnd.github.v3+json");
+                    if let Some(token) = github_token_for_url(&url) {
+                        req = req.header("Authorization", format!("Bearer {token}"));
+                    }
+                }
             }
-        }
-    }
+            if !cached_etag.is_empty() && channel.accepts_version(cache.latest_for(channel)) {
+                req = req.header("If-None-Match", &cached_etag);
+            }
 
-    if !cached_etag.is_empty() && channel.accepts_version(cache.latest_for(channel)) {
-        req = req.header("If-None-Match", &cached_etag);
-    }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let retryable = lpm_http::is_transient_reqwest_error(&e);
+                    let err = LookupError::Transport(
+                        lpm_http::display_error(&e.without_url()).to_string(),
+                    );
+                    return if retryable {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            };
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
+            let status = resp.status();
+
+            if status.as_u16() == 304 {
+                return lpm_http::TransientHttpOutcome::Done(ProbeAttemptResult::NotModified);
+            }
+
+            if source == Source::GitHub
+                && status.as_u16() == 403
+                && resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("0")
+            {
+                let reset_at = resp
+                    .headers()
+                    .get("x-ratelimit-reset")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                return lpm_http::TransientHttpOutcome::Permanent(LookupError::RateLimited {
+                    reset_at,
+                });
+            }
+
+            if !status.is_success() {
+                let headers = resp.headers().clone();
+                let retryable = lpm_http::is_transient_http_status(status, &headers);
+                let retry_after = lpm_http::bounded_retry_after(&headers);
+                let excerpt = release_error_excerpt(resp).await;
+                let err = LookupError::HttpStatus {
+                    status: status.as_u16(),
+                    body_excerpt: excerpt,
+                };
+                return if retryable {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
+
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+
+            match parse_release_json(resp, "release response body").await {
+                Ok(body) => {
+                    lpm_http::TransientHttpOutcome::Done(ProbeAttemptResult::Fresh { etag, body })
+                }
+                Err(LookupError::Transport(msg)) => lpm_http::TransientHttpOutcome::Retry {
+                    error: LookupError::Transport(msg),
+                    retry_after: None,
+                },
+                Err(error) => lpm_http::TransientHttpOutcome::Permanent(error),
+            }
+        },
+    )
+    .await;
+
+    let (etag, body) = match attempt_result {
+        Ok(ProbeAttemptResult::NotModified) => {
+            let version = cache.latest_for(channel);
+            if channel.accepts_version(version) {
+                let version = version.to_owned();
+                cache.set_last_check_for(channel, now);
+                cache.set_last_failure_check_for(channel, 0);
+                return Ok(FetchOutcome::NotModified { version });
+            }
             cache.set_last_failure_check_for(channel, now);
-            return Err(LookupError::Transport(
-                lpm_http::display_error(&e.without_url()).to_string(),
-            ));
+            return Err(LookupError::MalformedResponse(format!(
+                "{source:?} returned not-modified without a valid cached {channel} version"
+            )));
         }
-    };
-
-    let status = resp.status();
-
-    // 304 Not Modified: cache stays valid, just bump the timestamp.
-    if status.as_u16() == 304 {
-        let version = cache.latest_for(channel);
-        if channel.accepts_version(version) {
-            let version = version.to_owned();
-            cache.set_last_check_for(channel, now);
-            cache.set_last_failure_check_for(channel, 0);
-            return Ok(FetchOutcome::NotModified { version });
-        }
-        cache.set_last_failure_check_for(channel, now);
-        return Err(LookupError::MalformedResponse(format!(
-            "{source:?} returned not-modified without a valid cached {channel} version"
-        )));
-    }
-
-    // 403 with primary rate limit (GitHub-specific) — npm doesn't gate
-    // anonymous reads this way, so the rate-limit detection is scoped
-    // to the GitHub path.
-    if source == Source::GitHub
-        && status.as_u16() == 403
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            == Some("0")
-    {
-        let reset_at = resp
-            .headers()
-            .get("x-ratelimit-reset")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        cache.set_last_failure_check_for(channel, now);
-        return Err(LookupError::RateLimited { reset_at });
-    }
-
-    if !status.is_success() {
-        let excerpt = release_error_excerpt(resp).await;
-        cache.set_last_failure_check_for(channel, now);
-        return Err(LookupError::HttpStatus {
-            status: status.as_u16(),
-            body_excerpt: excerpt,
-        });
-    }
-
-    // Capture etag BEFORE consuming the body.
-    let etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
-    let body = match parse_release_json(resp, "release response body").await {
-        Ok(v) => v,
+        Ok(ProbeAttemptResult::Fresh { etag, body }) => (etag, body),
         Err(error) => {
             cache.set_last_failure_check_for(channel, now);
             return Err(error);
@@ -919,50 +959,90 @@ pub fn fetch_github_release<'fut>(
             .build()
             .map_err(|e| LookupError::Transport(format!("failed to build HTTP client: {e}")))?;
 
-        let mut req = client
-            .get(&url)
-            .header("User-Agent", "lpm-cli")
-            .header("Accept", "application/vnd.github.v3+json");
-        if let Some(token) = github_token_for_url(&url) {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
+        let body = lpm_http::retry_transient_http_bounded(
+            lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+            || async {
+                let mut req = client
+                    .get(&url)
+                    .header("User-Agent", "lpm-cli")
+                    .header("Accept", "application/vnd.github.v3+json");
+                if let Some(token) = github_token_for_url(&url) {
+                    req = req.header("Authorization", format!("Bearer {token}"));
+                }
 
-        let resp = req.send().await.map_err(|e| {
-            LookupError::Transport(lpm_http::display_error(&e.without_url()).to_string())
-        })?;
+                let resp = match req.send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let retryable = lpm_http::is_transient_reqwest_error(&e);
+                        let err = LookupError::Transport(
+                            lpm_http::display_error(&e.without_url()).to_string(),
+                        );
+                        return if retryable {
+                            lpm_http::TransientHttpOutcome::Retry {
+                                error: err,
+                                retry_after: None,
+                            }
+                        } else {
+                            lpm_http::TransientHttpOutcome::Permanent(err)
+                        };
+                    }
+                };
 
-        let status = resp.status();
+                let status = resp.status();
 
-        if status.as_u16() == 404 {
-            return Err(LookupError::NotFound(format!(
-                "GitHub has no release at tag v{version}"
-            )));
-        }
+                if status.as_u16() == 404 {
+                    return lpm_http::TransientHttpOutcome::Permanent(LookupError::NotFound(
+                        format!("GitHub has no release at tag v{version}"),
+                    ));
+                }
 
-        if status.as_u16() == 403
-            && resp
-                .headers()
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                == Some("0")
-        {
-            let reset_at = resp
-                .headers()
-                .get("x-ratelimit-reset")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            return Err(LookupError::RateLimited { reset_at });
-        }
+                if status.as_u16() == 403
+                    && resp
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("0")
+                {
+                    let reset_at = resp
+                        .headers()
+                        .get("x-ratelimit-reset")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    return lpm_http::TransientHttpOutcome::Permanent(LookupError::RateLimited {
+                        reset_at,
+                    });
+                }
 
-        if !status.is_success() {
-            let excerpt = release_error_excerpt(resp).await;
-            return Err(LookupError::HttpStatus {
-                status: status.as_u16(),
-                body_excerpt: excerpt,
-            });
-        }
+                if !status.is_success() {
+                    let headers = resp.headers().clone();
+                    let retryable = lpm_http::is_transient_http_status(status, &headers);
+                    let retry_after = lpm_http::bounded_retry_after(&headers);
+                    let excerpt = release_error_excerpt(resp).await;
+                    let err = LookupError::HttpStatus {
+                        status: status.as_u16(),
+                        body_excerpt: excerpt,
+                    };
+                    return if retryable {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
 
-        let body = parse_release_json(resp, "release-by-tag body").await?;
+                match parse_release_json(resp, "release-by-tag body").await {
+                    Ok(body) => lpm_http::TransientHttpOutcome::Done(body),
+                    Err(LookupError::Transport(msg)) => lpm_http::TransientHttpOutcome::Retry {
+                        error: LookupError::Transport(msg),
+                        retry_after: None,
+                    },
+                    Err(error) => lpm_http::TransientHttpOutcome::Permanent(error),
+                }
+            },
+        )
+        .await?;
 
         let expected_tag = format!("v{version}");
         let tag_name = body
@@ -1724,7 +1804,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/@lpm-registry/cli/latest"))
             .respond_with(ResponseTemplate::new(503))
-            .expect(1)
+            .expect(lpm_http::DEFAULT_TRANSIENT_HTTP_ATTEMPTS as u64)
             .mount(&npm)
             .await;
 
@@ -1831,7 +1911,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/@lpm-registry/cli/nightly"))
             .respond_with(ResponseTemplate::new(503))
-            .expect(1)
+            .expect(lpm_http::DEFAULT_TRANSIENT_HTTP_ATTEMPTS as u64)
             .mount(&npm)
             .await;
         Mock::given(method("GET"))

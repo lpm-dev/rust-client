@@ -192,7 +192,7 @@ fn run_list(project_dir: &Path, json_output: bool, all: bool) -> Result<(), LpmE
         return Ok(());
     }
 
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Ports)?;
+    let config = lpm_json::read_lpm_json_preserving_typed_errors(project_dir, LpmError::Ports)?;
     let services = config
         .as_ref()
         .map(|c| &c.services)
@@ -213,7 +213,7 @@ fn run_declared_service_list(
     services: &std::collections::HashMap<String, lpm_json::ServiceConfig>,
     json_output: bool,
 ) {
-    let port_overrides = ports::read_port_overrides(project_dir);
+    let port_overrides = ports::read_port_override_entries(project_dir);
     let mut services: Vec<_> = services.iter().collect();
     services.sort_unstable_by(|left, right| left.0.cmp(right.0));
     if json_output {
@@ -254,8 +254,8 @@ fn run_declared_service_list(
             let status = match port_status {
                 ports::PortStatus::Free => crate::install_ui::terminal_line!(
                     "{} {}",
-                    install_ui::bullet(true),
-                    install_ui::status_ok("ready")
+                    install_ui::bullet(false),
+                    install_ui::dim("free")
                 ),
                 ports::PortStatus::InUse { pid, process_name } => {
                     let owner = match (&pid, &process_name) {
@@ -316,9 +316,14 @@ fn run_declared_service_list(
 fn service_list_port(
     name: &str,
     config: &lpm_json::ServiceConfig,
-    port_overrides: &HashMap<String, u16>,
+    port_overrides: &HashMap<String, ports::SavedPortOverride>,
 ) -> Option<u16> {
-    port_overrides.get(name).copied().or(config.port)
+    port_overrides
+        .get(name)
+        .copied()
+        .filter(|entry| entry.matches_configured_port(config.port))
+        .map(|entry| entry.port)
+        .or(config.port)
 }
 
 fn project_listening_ports(project_dir: &Path) -> Vec<ListeningPort> {
@@ -761,6 +766,7 @@ fn confirm_range_kill(
                 }
             ),
             help: "Check them with `lpm ports list --all`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
 
@@ -899,7 +905,13 @@ mod tests {
     #[test]
     fn service_list_port_uses_persisted_assignment_for_host_only_services() {
         let mut overrides = HashMap::new();
-        overrides.insert("web".to_string(), 3123);
+        overrides.insert(
+            "web".to_string(),
+            ports::SavedPortOverride {
+                port: 3123,
+                for_port: ports::SavedForPort::Unconfigured,
+            },
+        );
         let host_only = lpm_json::ServiceConfig {
             command: "node server.js".to_string(),
             host: Some("web.localhost".to_string()),
@@ -967,6 +979,81 @@ mod tests {
 
         assert_eq!(width, 22);
         assert_eq!(rendered, "safe?FORGED?rewritt...");
+    }
+
+    #[test]
+    fn service_list_port_ignores_stale_overrides_after_lpm_json_port_edit() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "api".to_string(),
+            ports::SavedPortOverride {
+                port: 44112,
+                for_port: ports::SavedForPort::Configured(44111),
+            },
+        );
+        overrides.insert(
+            "web".to_string(),
+            ports::SavedPortOverride {
+                port: 44200,
+                for_port: ports::SavedForPort::Unconfigured,
+            },
+        );
+        overrides.insert(
+            "legacy".to_string(),
+            ports::SavedPortOverride {
+                port: 44300,
+                for_port: ports::SavedForPort::Legacy,
+            },
+        );
+
+        let api_matching = lpm_json::ServiceConfig {
+            command: "node api.js".to_string(),
+            port: Some(44111),
+            ..Default::default()
+        };
+        assert_eq!(
+            service_list_port("api", &api_matching, &overrides),
+            Some(44112)
+        );
+
+        let api_edited = lpm_json::ServiceConfig {
+            command: "node api.js".to_string(),
+            port: Some(5000),
+            ..Default::default()
+        };
+        assert_eq!(
+            service_list_port("api", &api_edited, &overrides),
+            Some(5000)
+        );
+
+        let web_portless = lpm_json::ServiceConfig {
+            command: "node web.js".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            service_list_port("web", &web_portless, &overrides),
+            Some(44200)
+        );
+
+        let web_with_added_port = lpm_json::ServiceConfig {
+            command: "node web.js".to_string(),
+            port: Some(3001),
+            ..Default::default()
+        };
+        assert_eq!(
+            service_list_port("web", &web_with_added_port, &overrides),
+            Some(3001)
+        );
+
+        let legacy_cfg = lpm_json::ServiceConfig {
+            command: "node legacy.js".to_string(),
+            port: Some(8080),
+            ..Default::default()
+        };
+        assert_eq!(
+            service_list_port("legacy", &legacy_cfg, &overrides),
+            Some(44300)
+        );
     }
 
     fn listening_port(port: u16, pid: Option<u32>, process: Option<&str>) -> ListeningPort {

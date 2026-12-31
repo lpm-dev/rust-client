@@ -15,6 +15,68 @@ use std::path::Path;
 // Serde types
 // ---------------------------------------------------------------------------
 
+const MAX_PNPM_IMPORTER_DEPS: usize = 10_000;
+
+#[derive(Default)]
+struct PnpmBoundedDepMap(HashMap<String, PnpmDepVersion>);
+
+impl std::ops::Deref for PnpmBoundedDepMap {
+    type Target = HashMap<String, PnpmDepVersion>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PnpmBoundedDepMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DepMapVisitor;
+
+        impl<'de> Visitor<'de> for DepMapVisitor {
+            type Value = PnpmBoundedDepMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    formatter,
+                    "a dependency map with at most {MAX_PNPM_IMPORTER_DEPS} entries"
+                )
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0).min(128));
+                let mut count = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    if count == MAX_PNPM_IMPORTER_DEPS {
+                        return Err(serde::de::Error::custom(format!(
+                            "pnpm dependency map exceeds the {MAX_PNPM_IMPORTER_DEPS}-entry limit"
+                        )));
+                    }
+                    let value = map.next_value::<PnpmDepVersion>()?;
+                    out.insert(key, value);
+                    count += 1;
+                }
+                Ok(PnpmBoundedDepMap(out))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmBoundedDepMap::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmBoundedDepMap::default())
+            }
+        }
+
+        deserializer.deserialize_any(DepMapVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct PnpmLockfile {
     #[serde(default, rename = "lockfileVersion")]
@@ -23,8 +85,14 @@ struct PnpmLockfile {
     package_manager_dependencies: Option<NonEmptyYamlMap>,
     #[serde(default, rename = "configDependencies")]
     config_dependencies: Option<NonEmptyYamlMap>,
-    #[serde(default)]
+    #[serde(default, alias = "projects")]
     importers: Option<PnpmImportersSummary>,
+    #[serde(default)]
+    dependencies: PnpmBoundedDepMap,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: PnpmBoundedDepMap,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: PnpmBoundedDepMap,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
@@ -104,6 +172,7 @@ struct PnpmImportersSummary {
     importer_count: usize,
     has_bootstrap_deps: bool,
     has_project_deps: bool,
+    importers: Vec<(String, PnpmImporterEntry)>,
 }
 
 impl<'de> Deserialize<'de> for PnpmImportersSummary {
@@ -125,10 +194,22 @@ impl<'de> Deserialize<'de> for PnpmImportersSummary {
                 A: MapAccess<'de>,
             {
                 let mut summary = PnpmImportersSummary::default();
-                while let Some((_, entry)) = map.next_entry::<IgnoredAny, PnpmImporterEntry>()? {
+                while let Some((key, entry)) =
+                    map.next_entry::<PnpmScalarString, PnpmImporterEntry>()?
+                {
+                    if summary.importer_count >= MAX_PACKAGES {
+                        return Err(serde::de::Error::custom(format!(
+                            "importers map exceeds the {MAX_PACKAGES}-entry limit"
+                        )));
+                    }
                     summary.importer_count = summary.importer_count.saturating_add(1);
                     summary.has_bootstrap_deps |= entry.has_bootstrap_deps;
                     summary.has_project_deps |= entry.has_project_deps;
+                    if let Some(importer_key) = key.0
+                        && entry.has_project_deps
+                    {
+                        summary.importers.push((importer_key, entry));
+                    }
                 }
                 Ok(summary)
             }
@@ -178,6 +259,9 @@ impl<'de> Deserialize<'de> for PnpmImportersSummary {
 struct PnpmImporterEntry {
     has_bootstrap_deps: bool,
     has_project_deps: bool,
+    dependencies: HashMap<String, PnpmDepVersion>,
+    dev_dependencies: HashMap<String, PnpmDepVersion>,
+    optional_dependencies: HashMap<String, PnpmDepVersion>,
 }
 
 impl<'de> Deserialize<'de> for PnpmImporterEntry {
@@ -204,8 +288,20 @@ impl<'de> Deserialize<'de> for PnpmImporterEntry {
                         Some("packageManagerDependencies" | "configDependencies") => {
                             entry.has_bootstrap_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
                         }
-                        Some("dependencies" | "devDependencies" | "optionalDependencies") => {
-                            entry.has_project_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
+                        Some("dependencies") => {
+                            let deps = map.next_value::<PnpmBoundedDepMap>()?.0;
+                            entry.has_project_deps |= !deps.is_empty();
+                            entry.dependencies = deps;
+                        }
+                        Some("devDependencies") => {
+                            let deps = map.next_value::<PnpmBoundedDepMap>()?.0;
+                            entry.has_project_deps |= !deps.is_empty();
+                            entry.dev_dependencies = deps;
+                        }
+                        Some("optionalDependencies") => {
+                            let deps = map.next_value::<PnpmBoundedDepMap>()?.0;
+                            entry.has_project_deps |= !deps.is_empty();
+                            entry.optional_dependencies = deps;
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -473,6 +569,8 @@ impl<'de> Deserialize<'de> for PnpmScalarString {
 #[derive(Deserialize)]
 struct PnpmPackage {
     #[serde(default)]
+    version: Option<PnpmScalarString>,
+    #[serde(default)]
     resolution: Option<PnpmResolution>,
     #[serde(default)]
     dependencies: HashMap<String, PnpmDepVersion>,
@@ -488,6 +586,12 @@ struct PnpmPackage {
 struct PnpmResolution {
     integrity: Option<String>,
     tarball: Option<String>,
+    #[serde(default, rename = "type")]
+    resolution_type: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -511,12 +615,25 @@ pub fn parse(path: &Path, _version: u32) -> Result<Vec<MigratedPackage>, LpmErro
     parse_str(&content)
 }
 
+/// One decoded pnpm lockfile snapshot including direct per-importer pins.
+#[derive(Debug)]
+pub struct ParsedPnpmLockfile {
+    pub packages: Vec<MigratedPackage>,
+    pub direct_pins: crate::DirectImporterPins,
+}
+
 /// Parse pnpm lockfile contents from a string (for testing).
 ///
 /// pnpm 12 writes a two-document YAML stream separated by `---` when
 /// `packageManager` is set: document 1 holds package-manager boot dependencies
 /// and the last non-empty document holds the project lockfile.
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
+    parse_str_with_pins(content).map(|parsed| parsed.packages)
+}
+
+/// Single-pass bounded parser returning both migrated packages and direct
+/// per-importer version pins keyed by local dependency name.
+pub fn parse_str_with_pins(content: &str) -> Result<ParsedPnpmLockfile, LpmError> {
     const MAX_YAML_DOCUMENTS: usize = 4;
     let mut selected: Option<PnpmLockfile> = None;
     let mut doc_count = 0usize;
@@ -551,8 +668,11 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
                 .config_dependencies
                 .as_ref()
                 .is_some_and(|map| map.0);
+        let has_top_level_project_deps = !lockfile.dependencies.is_empty()
+            || !lockfile.dev_dependencies.is_empty()
+            || !lockfile.optional_dependencies.is_empty();
         let is_bootstrap_doc = match &lockfile.importers {
-            None => has_top_level_bootstrap,
+            None => has_top_level_bootstrap && !has_top_level_project_deps,
             Some(importers) => {
                 !importers.has_project_deps
                     && (importers.has_bootstrap_deps
@@ -572,15 +692,18 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     let lockfile = selected.ok_or_else(|| {
         LpmError::Migrate("failed to parse pnpm-lock.yaml: empty lockfile".to_string())
     })?;
-    let lockfile_version = lockfile.lockfile_version.ok_or_else(|| {
+    let lockfile_version = lockfile.lockfile_version.as_ref().ok_or_else(|| {
         LpmError::Migrate(
             "failed to parse pnpm-lock.yaml: missing field `lockfileVersion`".to_string(),
         )
     })?;
 
-    let format = detect_format(&lockfile_version)?;
+    let format = detect_format(lockfile_version)?;
     enforce_package_limit(lockfile.packages.len())?;
     enforce_package_limit(lockfile.snapshots.len())?;
+
+    let url_versions = build_url_version_map(&lockfile.packages, format);
+    let direct_pins = extract_pins_from_lockfile(&lockfile, format, &url_versions);
 
     let mut result = if format == PnpmFormat::V9 && !lockfile.snapshots.is_empty() {
         parse_v9_snapshots(&lockfile.packages, &lockfile.snapshots)
@@ -596,13 +719,240 @@ pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     });
 
     enforce_package_limit(result.len())?;
-    Ok(result)
+    Ok(ParsedPnpmLockfile {
+        packages: result,
+        direct_pins,
+    })
+}
+
+/// Extract direct per-importer locked semver versions from a pnpm lockfile snapshot.
+pub fn extract_direct_pins(content: &str) -> crate::DirectImporterPins {
+    parse_str_with_pins(content)
+        .map(|parsed| parsed.direct_pins)
+        .unwrap_or_default()
+}
+
+fn extract_pins_from_lockfile(
+    lockfile: &PnpmLockfile,
+    format: PnpmFormat,
+    url_versions: &HashMap<(String, String), String>,
+) -> crate::DirectImporterPins {
+    let collect_importer = |deps: &HashMap<String, PnpmDepVersion>,
+                            dev: &HashMap<String, PnpmDepVersion>,
+                            opt: &HashMap<String, PnpmDepVersion>| {
+        let mut raw = extract_deps(deps, format);
+        raw.extend(extract_deps(dev, format));
+        raw.extend(extract_deps(opt, format));
+        rewrite_url_dep_versions(&mut raw, url_versions);
+        let mut out = std::collections::BTreeMap::new();
+        for (dep_name, dep_ver) in raw {
+            let version = if let Some(aliased) = dep_ver.strip_prefix("npm:")
+                && let Some(at) = aliased
+                    .char_indices()
+                    .find(|&(i, c)| c == '@' && i > 0)
+                    .map(|(i, _)| i)
+            {
+                aliased[at + 1..].to_owned()
+            } else {
+                dep_ver
+            };
+            if lpm_semver::Version::parse(&version).is_ok() {
+                out.insert(dep_name, version);
+            }
+        }
+        out
+    };
+
+    let mut pins = crate::DirectImporterPins::new();
+    if let Some(importers) = lockfile.importers.as_ref() {
+        for (key, imp) in &importers.importers {
+            let imp_pins = collect_importer(
+                &imp.dependencies,
+                &imp.dev_dependencies,
+                &imp.optional_dependencies,
+            );
+            if !imp_pins.is_empty() {
+                let normalized = if key.is_empty() || key == "." {
+                    ".".to_owned()
+                } else {
+                    key.trim_start_matches("./").replace('\\', "/")
+                };
+                pins.insert(normalized, imp_pins);
+            }
+        }
+    } else {
+        let root_pins = collect_importer(
+            &lockfile.dependencies,
+            &lockfile.dev_dependencies,
+            &lockfile.optional_dependencies,
+        );
+        if !root_pins.is_empty() {
+            pins.insert(".".to_owned(), root_pins);
+        }
+    }
+    pins
+}
+
+fn resolve_pnpm_package_version_and_source(
+    key_version: String,
+    pkg: Option<&PnpmPackage>,
+) -> (String, Option<String>, FetchedFrom) {
+    let resolution = pkg.and_then(|p| p.resolution.as_ref());
+    let tarball = resolution.and_then(|r| r.tarball.clone());
+    if is_git_or_github_entry(&key_version, resolution) {
+        let git_resolved = resolution
+            .and_then(|r| r.repo.as_deref())
+            .map(|repo| {
+                if repo.starts_with("git+") || repo.starts_with("git:") {
+                    repo.to_owned()
+                } else {
+                    format!("git+{repo}")
+                }
+            })
+            .or_else(|| {
+                tarball.as_deref().map(|url| {
+                    if url.starts_with("git+")
+                        || url.starts_with("git:")
+                        || url.starts_with("github:")
+                    {
+                        url.to_owned()
+                    } else {
+                        format!("git+{url}")
+                    }
+                })
+            })
+            .unwrap_or_else(|| {
+                if key_version.starts_with("git+")
+                    || key_version.starts_with("git:")
+                    || key_version.starts_with("github:")
+                {
+                    key_version.clone()
+                } else {
+                    format!("git+{key_version}")
+                }
+            });
+        return (key_version, Some(git_resolved), FetchedFrom::DependencySpec);
+    }
+    let fetched_from = fetched_from_version(&key_version);
+    if fetched_from == FetchedFrom::DependencySpec {
+        let declared_version = pkg
+            .and_then(|p| p.version.as_ref())
+            .and_then(|v| v.0.as_deref())
+            .filter(|v| lpm_semver::Version::parse(v).is_ok())
+            .map(str::to_owned);
+        let resolved = tarball.or_else(|| Some(key_version.clone()));
+        let version = declared_version.unwrap_or(key_version);
+        return (version, resolved, fetched_from);
+    }
+    (key_version, tarball, fetched_from)
+}
+
+fn is_git_or_github_entry(key_version: &str, resolution: Option<&PnpmResolution>) -> bool {
+    if let Some(res) = resolution
+        && (res.resolution_type.as_deref() == Some("git")
+            || res.commit.is_some()
+            || res.repo.is_some()
+            || res
+                .tarball
+                .as_deref()
+                .is_some_and(is_github_or_git_reference))
+    {
+        return true;
+    }
+    is_github_or_git_reference(key_version)
+}
+
+fn is_github_or_git_reference(value: &str) -> bool {
+    if value.starts_with("git:")
+        || value.starts_with("git+")
+        || value.starts_with("github:")
+        || value.starts_with("github.com/")
+    {
+        return true;
+    }
+    url::Url::parse(value).ok().is_some_and(|url| {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("codeload.github.com") {
+            return true;
+        }
+        if host.eq_ignore_ascii_case("github.com") {
+            let path = url.path();
+            if path.contains("/releases/download/")
+                || path.ends_with(".tgz")
+                || path.ends_with(".tar.gz")
+            {
+                return false;
+            }
+            return true;
+        }
+        false
+    })
+}
+
+fn build_url_version_map(
+    packages: &HashMap<String, PnpmPackage>,
+    format: PnpmFormat,
+) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for (key, pkg) in packages {
+        let (name, key_version) = match format {
+            PnpmFormat::V9 => parse_v9_key(key),
+            PnpmFormat::V6 => parse_v6_key(key),
+            PnpmFormat::V5 => parse_v5_key(key),
+        };
+        if name.is_empty() || key_version.is_empty() {
+            continue;
+        }
+        if is_git_or_github_entry(&key_version, pkg.resolution.as_ref()) {
+            continue;
+        }
+        if fetched_from_version(&key_version) == FetchedFrom::DependencySpec
+            && let Some(declared) = pkg
+                .version
+                .as_ref()
+                .and_then(|v| v.0.as_deref())
+                .filter(|v| lpm_semver::Version::parse(v).is_ok())
+        {
+            map.insert((name, key_version), declared.to_owned());
+        }
+    }
+    map
+}
+
+fn rewrite_url_dep_versions(
+    dependencies: &mut [(String, String)],
+    url_versions: &HashMap<(String, String), String>,
+) {
+    if url_versions.is_empty() {
+        return;
+    }
+    for (dep_name, dep_ver) in dependencies.iter_mut() {
+        if let Some(aliased) = dep_ver.strip_prefix("npm:")
+            && let Some(at_pos) = aliased
+                .char_indices()
+                .find(|&(i, c)| c == '@' && i > 0)
+                .map(|(i, _)| i)
+        {
+            let real_name = &aliased[..at_pos];
+            let real_ver = &aliased[at_pos + 1..];
+            if let Some(semver) = url_versions.get(&(real_name.to_owned(), real_ver.to_owned())) {
+                *dep_ver = format!("npm:{real_name}@{semver}");
+            }
+            continue;
+        }
+        if let Some(semver) = url_versions.get(&(dep_name.clone(), dep_ver.clone())) {
+            *dep_ver = semver.clone();
+        }
+    }
 }
 
 fn parse_package_rows(
     packages: &HashMap<String, PnpmPackage>,
     format: PnpmFormat,
 ) -> Vec<MigratedPackage> {
+    let url_versions = build_url_version_map(packages, format);
     let mut result = Vec::with_capacity(packages.len());
 
     for (key, pkg) in packages {
@@ -614,23 +964,24 @@ fn parse_package_rows(
             continue;
         }
 
-        let (name, version) = match format {
+        let (name, key_version) = match format {
             PnpmFormat::V9 => parse_v9_key(key),
             PnpmFormat::V6 => parse_v6_key(key),
             PnpmFormat::V5 => parse_v5_key(key),
         };
 
-        if name.is_empty() || version.is_empty() {
+        if name.is_empty() || key_version.is_empty() {
             tracing::debug!("skipping unparseable pnpm key: {key}");
             continue;
         }
 
         // Skip entries that look like local links (no version semver)
-        if version.starts_with("link:") || version.starts_with("file:") {
+        if key_version.starts_with("link:") || key_version.starts_with("file:") {
             continue;
         }
 
-        let resolved = pkg.resolution.as_ref().and_then(|r| r.tarball.clone());
+        let (version, resolved, fetched_from) =
+            resolve_pnpm_package_version_and_source(key_version, Some(pkg));
         let integrity = pkg.resolution.as_ref().and_then(|r| r.integrity.clone());
 
         let mut dependencies = extract_deps(&pkg.dependencies, format);
@@ -639,11 +990,11 @@ fn parse_package_rows(
         // Mark optional deps separately but include them in the dependency list
         // since pnpm resolves them into the lockfile when they apply
         dependencies.extend(optional_deps);
+        rewrite_url_dep_versions(&mut dependencies, &url_versions);
 
         let is_dev = pkg.dev.unwrap_or(false);
         let is_optional = pkg.optional.unwrap_or(false);
 
-        let fetched_from = fetched_from_version(&version);
         result.push(MigratedPackage {
             lockfile_key: Some(key.clone()),
             name,
@@ -664,18 +1015,19 @@ fn parse_v9_snapshots(
     packages: &HashMap<String, PnpmPackage>,
     snapshots: &HashMap<String, PnpmSnapshot>,
 ) -> Vec<MigratedPackage> {
+    let url_versions = build_url_version_map(packages, PnpmFormat::V9);
     let mut result = Vec::with_capacity(snapshots.len());
     for (key, snapshot) in snapshots {
-        let (name, version) = parse_v9_key(key);
+        let (name, key_version) = parse_v9_key(key);
         if name.is_empty()
-            || version.is_empty()
-            || version.starts_with("link:")
-            || version.starts_with("file:")
+            || key_version.is_empty()
+            || key_version.starts_with("link:")
+            || key_version.starts_with("file:")
         {
             tracing::debug!("skipping unparseable pnpm snapshot key: {key}");
             continue;
         }
-        let metadata_key = format!("{name}@{version}");
+        let metadata_key = format!("{name}@{key_version}");
         let metadata = packages.get(&metadata_key).or_else(|| packages.get(key));
         if metadata.is_some_and(package_uses_local_resolution) {
             continue;
@@ -685,17 +1037,17 @@ fn parse_v9_snapshots(
             &snapshot.optional_dependencies,
             PnpmFormat::V9,
         ));
+        rewrite_url_dep_versions(&mut dependencies, &url_versions);
         dependencies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         dependencies.dedup();
 
-        let fetched_from = fetched_from_version(&version);
+        let (version, resolved, fetched_from) =
+            resolve_pnpm_package_version_and_source(key_version, metadata);
         result.push(MigratedPackage {
             lockfile_key: Some(key.clone()),
             name,
             version,
-            resolved: metadata
-                .and_then(|package| package.resolution.as_ref())
-                .and_then(|resolution| resolution.tarball.clone()),
+            resolved,
             integrity: metadata
                 .and_then(|package| package.resolution.as_ref())
                 .and_then(|resolution| resolution.integrity.clone()),
@@ -758,11 +1110,11 @@ fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmE
             ))
         })?;
     match major {
-        9 => Ok(PnpmFormat::V9),
+        9 | 13 => Ok(PnpmFormat::V9),
         6 => Ok(PnpmFormat::V6),
         5 => Ok(PnpmFormat::V5),
         _ => Err(LpmError::Migrate(format!(
-            "unsupported pnpm lockfile version {version}; supported major versions are 5, 6, and 9"
+            "unsupported pnpm lockfile version {version}; supported major versions are 5, 6, 9, and 13"
         ))),
     }
 }
@@ -1433,9 +1785,10 @@ packages:
 lockfileVersion: '9.0'
 packages:
   '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz':
-    resolution: {integrity: sha512-scoped, tarball: https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz}
+    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==, tarball: https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz}
+    version: 1.0.0
   app@1.0.0:
-    resolution: {integrity: sha512-app}
+    resolution: {integrity: sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==}
 snapshots:
   '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)': {}
   app@1.0.0:
@@ -1445,10 +1798,7 @@ snapshots:
 "#;
         let packages = parse_str(yaml).unwrap();
         let scoped = packages.iter().find(|p| p.name == "@scope/pkg").unwrap();
-        assert_eq!(
-            scoped.version,
-            "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"
-        );
+        assert_eq!(scoped.version, "1.0.0");
         assert_eq!(
             scoped.resolved.as_deref(),
             Some("https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz")
@@ -1865,5 +2215,164 @@ packages:
             "v5 git dep must not become an npm alias: {:?}",
             app.dependencies
         );
+    }
+
+    #[test]
+    fn parse_v13_yaml_and_json_with_projects_alias() {
+        let yaml = r#"
+lockfileVersion: '13.0'
+projects:
+  .:
+    dependencies:
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsFVVw6Qy6/M+cSyZDJhGAVoS1CNDaMhVTDcLP06bIXw==}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let yaml_pkgs = parse_str(yaml).expect("v13 yaml parses");
+        assert_eq!(yaml_pkgs.len(), 1);
+        assert_eq!(yaml_pkgs[0].name, "ms");
+        assert_eq!(yaml_pkgs[0].version, "2.1.3");
+
+        let json = r#"{
+  "lockfileVersion": "13.0",
+  "projects": {
+    ".": {
+      "dependencies": {
+        "ms": { "specifier": "^2.1.3", "version": "2.1.3" }
+      }
+    }
+  },
+  "packages": {
+    "ms@2.1.3": {
+      "resolution": { "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsFVVw6Qy6/M+cSyZDJhGAVoS1CNDaMhVTDcLP06bIXw==" }
+    }
+  },
+  "snapshots": {
+    "ms@2.1.3": {}
+  }
+}"#;
+        let json_pkgs = parse_str(json).expect("v13 json parses");
+        assert_eq!(json_pkgs.len(), 1);
+        assert_eq!(json_pkgs[0].name, "ms");
+        assert_eq!(json_pkgs[0].version, "2.1.3");
+    }
+
+    #[test]
+    fn parse_v9_handles_url_version_github_runtime_and_link_peers_for_valid_lockfile() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let yaml = format!(
+            r#"
+lockfileVersion: '9.0'
+packages:
+  xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz:
+    resolution: {{integrity: {valid_sri}, tarball: https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz}}
+    version: 0.20.3
+  gh-dep@https://codeload.github.com/org/repo/tar.gz/0123456789abcdef:
+    resolution: {{tarball: https://codeload.github.com/org/repo/tar.gz/0123456789abcdef}}
+    version: 1.0.0
+  node@runtime:24.24.0:
+    resolution: {{integrity: {valid_sri}}}
+  app@1.0.0:
+    resolution: {{integrity: {valid_sri}}}
+snapshots:
+  xlsx@https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz: {{}}
+  gh-dep@https://codeload.github.com/org/repo/tar.gz/0123456789abcdef: {{}}
+  node@runtime:24.24.0: {{}}
+  app@1.0.0(local-peer@link:../local-peer):
+    dependencies:
+      xlsx: https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
+      gh-dep: https://codeload.github.com/org/repo/tar.gz/0123456789abcdef
+      local-peer: link:../local-peer
+"#
+        );
+        let packages = parse_str(&yaml).unwrap();
+        let xlsx = packages.iter().find(|p| p.name == "xlsx").unwrap();
+        assert_eq!(xlsx.version, "0.20.3");
+        assert_eq!(xlsx.fetched_from, FetchedFrom::DependencySpec);
+
+        let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+        lockfile
+            .to_toml()
+            .expect("normalized pnpm lockfile must serialize cleanly");
+        assert!(
+            lockfile
+                .packages
+                .iter()
+                .any(|p| p.name == "xlsx" && p.version == "0.20.3")
+        );
+        assert!(
+            !lockfile
+                .packages
+                .iter()
+                .any(|p| p.name == "gh-dep" || p.name == "node")
+        );
+        assert!(skipped.iter().any(|s| s.name == "gh-dep"));
+        assert!(skipped.iter().any(|s| s.name == "node"));
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(locked_app.dependencies.contains(&"xlsx@0.20.3".to_string()));
+        assert!(
+            !locked_app
+                .dependencies
+                .iter()
+                .any(|d| d.contains("local-peer") || d.contains("gh-dep"))
+        );
+    }
+
+    #[test]
+    fn pnpm_keeps_github_release_tarball_urls_with_sri() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let yaml = format!(
+            r#"lockfileVersion: '9.0'
+packages:
+  my-pkg@https://github.com/org/repo/releases/download/v1.0.0/my-pkg-1.0.0.tgz:
+    resolution: {{integrity: {valid_sri}, tarball: https://github.com/org/repo/releases/download/v1.0.0/my-pkg-1.0.0.tgz}}
+    version: 1.0.0
+snapshots:
+  my-pkg@https://github.com/org/repo/releases/download/v1.0.0/my-pkg-1.0.0.tgz: {{}}
+"#
+        );
+        let packages = parse_str(&yaml).unwrap();
+        let pkg = packages.iter().find(|p| p.name == "my-pkg").unwrap();
+        assert_eq!(pkg.version, "1.0.0");
+        assert_eq!(
+            pkg.resolved.as_deref(),
+            Some("https://github.com/org/repo/releases/download/v1.0.0/my-pkg-1.0.0.tgz")
+        );
+        let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            lockfile
+                .packages
+                .iter()
+                .any(|p| p.name == "my-pkg" && p.version == "1.0.0")
+        );
+    }
+
+    #[test]
+    fn pnpm_accepts_null_and_empty_dependency_maps() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let yaml = format!(
+            r#"lockfileVersion: '9.0'
+dependencies:
+devDependencies: null
+importers:
+  .:
+    dependencies:
+    devDependencies: null
+    optionalDependencies:
+packages:
+  ms@2.1.3:
+    resolution: {{integrity: {valid_sri}}}
+snapshots:
+  ms@2.1.3: {{}}
+"#
+        );
+        let parsed = parse_str_with_pins(&yaml).expect("null/empty dependency maps must parse");
+        assert!(parsed.packages.iter().any(|p| p.name == "ms"));
     }
 }

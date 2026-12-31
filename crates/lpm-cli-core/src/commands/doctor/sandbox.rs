@@ -245,6 +245,17 @@ pub(super) fn probe_sandbox_backend_with_global(
                  ({required}+). {remediation}"
             ),
         ),
+        Err(SandboxError::LandlockUnavailable {
+            detected,
+            required,
+            remediation,
+        }) => Check::warn(
+            &doctor_catalog::SANDBOX_LANDLOCK_UNAVAILABLE,
+            &format!(
+                "Linux Landlock sandbox is unavailable on kernel {detected} \
+                 (requires Landlock ABI for {required}+). {remediation}"
+            ),
+        ),
         Err(error @ SandboxError::LpmHomeReachable { .. }) => Check::fail(
             &doctor_catalog::SANDBOX_LPM_HOME_REACHABLE,
             &error.to_string(),
@@ -286,6 +297,7 @@ mod tests {
             "sandbox_config_approval_required",
             "sandbox_unsupported_platform",
             "sandbox_kernel_too_old",
+            "sandbox_landlock_unavailable",
             "sandbox_lpm_home_reachable",
             "sandbox_probe_failed",
         ];

@@ -101,6 +101,10 @@ pub(crate) enum ReleaseCommands {
         #[arg(long)]
         allow_secrets: bool,
 
+        /// Allow publishing packages with raw executable TypeScript entrypoints.
+        #[arg(long = "allow-ts-exports")]
+        allow_ts_exports: bool,
+
         /// Publish to npm registry.
         #[arg(long)]
         npm: bool,

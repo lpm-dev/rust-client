@@ -17,14 +17,24 @@ pub(super) fn validate_selector(value: &str) -> Result<(), LpmError> {
 
 pub(super) fn selector<'a>(args: &[&'a str]) -> Result<Option<&'a str>, LpmError> {
     let mut org = None;
-    for arg in args {
-        let value = arg
-            .strip_prefix("--org=")
-            .ok_or_else(|| LpmError::Env(format!("unknown OIDC argument: {arg}")))?;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        let value = if let Some(value) = arg.strip_prefix("--org=") {
+            value
+        } else if arg == "--org" {
+            index += 1;
+            args.get(index)
+                .copied()
+                .ok_or_else(|| LpmError::Env("--org requires an organization slug".into()))?
+        } else {
+            return Err(LpmError::Env(format!("unknown OIDC argument: {arg}")));
+        };
         validate_selector(value)?;
         if org.replace(value).is_some() {
             return Err(LpmError::Env("supply --org only once".into()));
         }
+        index += 1;
     }
     Ok(org)
 }
@@ -182,4 +192,18 @@ pub(super) async fn disable(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_selector_accepts_equals_and_separate_flag_forms() {
+        assert_eq!(selector(&[]).unwrap(), None);
+        assert_eq!(selector(&["--org=acme-dev"]).unwrap(), Some("acme-dev"));
+        assert_eq!(selector(&["--org", "acme-dev"]).unwrap(), Some("acme-dev"));
+        assert!(selector(&["--org"]).is_err());
+        assert!(selector(&["--org=acme", "--org", "other"]).is_err());
+    }
 }

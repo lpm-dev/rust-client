@@ -4,7 +4,7 @@
 /// shims it links on Windows, and the schema of its store keys.
 fn current_hash_file(hash: &str) -> String {
     format!(
-        "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nh:fallback\nvs:.:none\nu:project:none\n",
+        "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\ny:1\nh:fallback\nvs:.:none\nu:project:none\n",
         lpm_linker::BIN_SHIM_FORMAT,
         lpm_store::v2::GraphKey::SCHEMA_VERSION,
         lpm_security::INSTALL_SCRIPT_RULES,
@@ -33,8 +33,29 @@ fn setup_installed_project(dir: &std::path::Path) {
     .unwrap();
 }
 
+struct IsolatedTestHome {
+    _env: crate::test_env::ScopedEnv,
+    _dir: tempfile::TempDir,
+}
+
+fn isolated_test_home() -> IsolatedTestHome {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(dir.path().as_os_str().to_os_string())),
+        ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+        ("LPM_SECURITY_POLICY_PATH", None),
+        ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+        ("LPM_PROVENANCE_ENFORCE", None),
+    ]);
+    IsolatedTestHome {
+        _env: env,
+        _dir: dir,
+    }
+}
+
 #[test]
 fn fast_exit_when_everything_matches() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
 
@@ -46,8 +67,18 @@ fn fast_exit_when_everything_matches() {
 
 #[test]
 fn fast_exit_allows_v2_compatibility_root() {
-    let _env =
-        crate::test_env::ScopedEnv::set([("LPM_STORE_VERSION", std::ffi::OsString::from("v2"))]);
+    let _home_dir = tempfile::tempdir().unwrap();
+    let _env = crate::test_env::ScopedEnv::update([
+        (
+            "LPM_HOME",
+            Some(_home_dir.path().as_os_str().to_os_string()),
+        ),
+        ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+        ("LPM_SECURITY_POLICY_PATH", None),
+        ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+        ("LPM_PROVENANCE_ENFORCE", None),
+        ("LPM_STORE_VERSION", Some(std::ffi::OsString::from("v2"))),
+    ]);
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
     std::fs::create_dir_all(
@@ -75,6 +106,7 @@ fn fast_exit_allows_v2_compatibility_root() {
 
 #[test]
 fn fast_exit_fails_when_package_json_changed() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
 
@@ -93,6 +125,7 @@ fn fast_exit_fails_when_package_json_changed() {
 
 #[test]
 fn fast_exit_fails_when_lockfile_changed() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
 
@@ -109,6 +142,7 @@ fn fast_exit_fails_when_lockfile_changed() {
 
 #[test]
 fn fast_exit_fails_when_no_lockfile() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
     std::fs::remove_file(dir.path().join("lpm.lock")).unwrap();
@@ -121,6 +155,7 @@ fn fast_exit_fails_when_no_lockfile() {
 
 #[test]
 fn fast_exit_fails_when_no_node_modules() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
     std::fs::remove_dir_all(dir.path().join("node_modules")).unwrap();
@@ -133,6 +168,7 @@ fn fast_exit_fails_when_no_node_modules() {
 
 #[test]
 fn fast_exit_fails_when_no_hash_file() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
     std::fs::remove_file(dir.path().join(".lpm").join("install-hash")).unwrap();
@@ -145,6 +181,7 @@ fn fast_exit_fails_when_no_hash_file() {
 
 #[test]
 fn fast_exit_fails_when_node_modules_modified() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
 
@@ -161,6 +198,7 @@ fn fast_exit_fails_when_node_modules_modified() {
 
 #[test]
 fn fast_exit_on_empty_project() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     // Completely empty directory — no package.json at all
     assert!(
@@ -308,6 +346,7 @@ fn v1_packages_need_an_analysis_cache_bound_to_their_recorded_integrity() {
 /// confirming that --force's bypass of this check is meaningful.
 #[test]
 fn force_bypass_is_meaningful() {
+    let _home = isolated_test_home();
     let dir = tempfile::tempdir().unwrap();
     setup_installed_project(dir.path());
 
@@ -587,6 +626,7 @@ fn the_up_to_date_check_refuses_a_lockfile_whose_roots_miss_the_manifest() {
         before: None,
         linker: None,
         no_engine_strict: false,
+        no_audit_after_install: false,
     };
 
     for (root_version, up_to_date) in [("1.0.0", true), ("2.0.0", false)] {
@@ -622,6 +662,7 @@ fn the_up_to_date_check_compares_catalog_dependencies_with_the_lockfiles_catalog
         before: None,
         linker: None,
         no_engine_strict: false,
+        no_audit_after_install: false,
     };
     let snapshot = |specifier: &str, version: &str| {
         lpm_lockfile::CatalogSnapshots::from([(
@@ -708,6 +749,7 @@ fn the_up_to_date_check_accepts_a_catalog_override_of_a_transitive_dependency() 
         before: None,
         linker: None,
         no_engine_strict: false,
+        no_audit_after_install: false,
     };
     let source = "registry+https://registry.npmjs.org";
     let locked = |name: &str, path: &str| lpm_lockfile::LockedPackage {
@@ -775,6 +817,7 @@ fn the_up_to_date_check_accepts_an_unapplied_catalog_override_of_a_direct_depend
         before: None,
         linker: None,
         no_engine_strict: false,
+        no_audit_after_install: false,
     };
     // The override doesn't change what the dependency's range selects, so
     // the lockfile records no snapshot for it.
@@ -811,6 +854,7 @@ fn sync_noop_bails_out_when_global_config_enables_strict_release_age() {
         before: None,
         linker: None,
         no_engine_strict: false,
+        no_audit_after_install: false,
     };
     let pkg = r#"{"name":"consumer","dependencies":{"leaf":"^1.0.0"}}"#;
     let project = tempfile::tempdir().unwrap();
@@ -842,6 +886,7 @@ fn sync_noop_bails_out_when_global_config_enables_strict_release_age() {
     let verified_key = crate::install_state::release_age_freshness_key(
         604_800,
         true,
+        &[],
         &[],
         false,
         lpm_resolver::ResolutionMode::Highest,

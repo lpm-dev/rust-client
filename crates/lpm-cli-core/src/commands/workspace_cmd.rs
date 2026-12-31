@@ -152,7 +152,8 @@ pub fn run_focus(
         let env_override =
             (effective.source == crate::workspace_focus::FocusSource::Env).then_some(true);
         if prune {
-            let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+            let (fresh_graph, fresh_focus, pruned) =
+                prune_with_install_lock(&workspace.root, Some(&written.filters))?;
             let post_env_override =
                 (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
             ("set", fresh_focus, fresh_graph, pruned, post_env_override)
@@ -165,7 +166,7 @@ pub fn run_focus(
             ("set", shown, graph, Vec::new(), env_override)
         }
     } else if prune {
-        let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root)?;
+        let (fresh_graph, fresh_focus, pruned) = prune_with_install_lock(&workspace.root, None)?;
         let env_override =
             (fresh_focus.source == crate::workspace_focus::FocusSource::Env).then_some(true);
         ("prune", fresh_focus, fresh_graph, pruned, env_override)
@@ -192,12 +193,13 @@ pub fn run_focus(
         return Ok(());
     }
 
-    print_human_focus(&report);
+    print_human_focus(&report, prune);
     Ok(())
 }
 
 fn prune_with_install_lock(
     workspace_root: &Path,
+    written_filters: Option<&[String]>,
 ) -> Result<
     (
         WorkspaceGraph,
@@ -234,16 +236,36 @@ fn prune_with_install_lock(
             let fresh_graph = WorkspaceGraph::from_workspace(&fresh_workspace);
             let fresh_focus =
                 crate::workspace_focus::resolve_workspace_focus(&fresh_workspace, &fresh_graph)?;
+            // When explicit filters were just persisted to `.lpm/focus.json`
+            // while `LPM_FOCUS` is overriding it in the environment, keep the
+            // union of the newly written focus closure and the active
+            // `LPM_FOCUS` closure so pruning never deletes the member the user
+            // just asked to focus.
+            let prune_scope = if let Some(filters) = written_filters
+                && fresh_focus.source == crate::workspace_focus::FocusSource::Env
+            {
+                let written_focus = crate::workspace_focus::resolve_focus_from_filters(
+                    &fresh_workspace,
+                    &fresh_graph,
+                    crate::workspace_focus::FocusSource::File,
+                    filters.to_vec(),
+                )?;
+                let mut combined = fresh_focus.clone();
+                combined.member_indices.extend(written_focus.member_indices);
+                combined
+            } else {
+                fresh_focus.clone()
+            };
             let pruned = crate::workspace_focus::prune_unfocused_node_modules(
                 &fresh_workspace,
-                &fresh_focus,
+                &prune_scope,
             )?;
             Ok((fresh_graph, fresh_focus, pruned))
         },
     )
 }
 
-fn print_human_focus(report: &WorkspaceFocusReport) {
+fn print_human_focus(report: &WorkspaceFocusReport, prune: bool) {
     if !report.focus.active {
         println!(
             "{} inactive (all {} workspace members in scope)",
@@ -311,7 +333,17 @@ fn print_human_focus(report: &WorkspaceFocusReport) {
         );
     }
     if report.env_override_active == Some(true) {
-        install_ui::warn("LPM_FOCUS environment variable is currently overriding .lpm/focus.json");
+        install_ui::warn(format_env_override_warning(report.action, prune));
+    }
+}
+
+fn format_env_override_warning(action: &str, prune: bool) -> &'static str {
+    if action == "set" && prune {
+        "LPM_FOCUS environment variable is currently overriding .lpm/focus.json (kept both closures during --prune; unset LPM_FOCUS to use .lpm/focus.json)"
+    } else if action == "set" {
+        "LPM_FOCUS environment variable is currently overriding .lpm/focus.json (unset LPM_FOCUS to use .lpm/focus.json)"
+    } else {
+        "LPM_FOCUS environment variable is currently overriding .lpm/focus.json"
     }
 }
 
@@ -320,8 +352,10 @@ fn build_single_package_context(project_dir: &Path) -> Result<WorkspaceContextRe
     let pkg = lpm_workspace::read_package_json(&pkg_path).map_err(|error| {
         LpmError::PackageJson(format!("failed to read {}: {error}", pkg_path.display()))
     })?;
-    let lpm_json = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(|error| LpmError::Task(format!("failed to read lpm.json: {error}")))?;
+    let lpm_json =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(project_dir, |error| {
+            LpmError::Task(format!("failed to read lpm.json: {error}"))
+        })?;
 
     let mut scripts: Vec<String> = pkg.scripts.keys().cloned().collect();
     scripts.sort();
@@ -384,8 +418,10 @@ fn build_workspace_context(
     workspace: &lpm_workspace::Workspace,
 ) -> Result<WorkspaceContextReport, LpmError> {
     let graph = WorkspaceGraph::from_workspace(workspace);
-    let root_lpm_json = lpm_runner::lpm_json::read_lpm_json(&workspace.root)
-        .map_err(|error| LpmError::Task(format!("failed to read root lpm.json: {error}")))?;
+    let root_lpm_json =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(&workspace.root, |error| {
+            LpmError::Task(format!("failed to read root lpm.json: {error}"))
+        })?;
     let mut root_tasks: Vec<String> = root_lpm_json
         .as_ref()
         .map(|cfg| cfg.tasks.keys().cloned().collect())
@@ -417,12 +453,13 @@ fn build_workspace_context(
         let mut scripts: Vec<String> = member.package.scripts.keys().cloned().collect();
         scripts.sort();
 
-        let member_lpm_json = lpm_runner::lpm_json::read_lpm_json(&member.path).map_err(|err| {
-            LpmError::Task(format!(
-                "failed to read {}: {err}",
-                member.path.join("lpm.json").display()
-            ))
-        })?;
+        let member_lpm_json =
+            lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(&member.path, |err| {
+                LpmError::Task(format!(
+                    "failed to read {}: {err}",
+                    member.path.join("lpm.json").display()
+                ))
+            })?;
         let effective_lpm_json = match root_lpm_json.as_ref() {
             Some(root_cfg) if !lpm_workspace::is_same_directory(&workspace.root, &member.path) => {
                 lpm_runner::lpm_json::inherit_workspace_root_tasks(
@@ -1152,5 +1189,27 @@ fn print_human_context(report: &WorkspaceContextReport) {
                 status
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_env_override_warning;
+
+    #[test]
+    fn env_override_warning_mentions_prune_only_when_prune_was_requested() {
+        let with_prune = format_env_override_warning("set", true);
+        assert!(with_prune.contains("--prune"));
+        assert!(with_prune.contains("unset LPM_FOCUS"));
+
+        let without_prune = format_env_override_warning("set", false);
+        assert!(
+            !without_prune.contains("--prune"),
+            "set without --prune must not claim closures were kept during --prune: {without_prune}"
+        );
+        assert!(without_prune.contains("unset LPM_FOCUS"));
+
+        let show = format_env_override_warning("show", false);
+        assert!(!show.contains("--prune"));
     }
 }

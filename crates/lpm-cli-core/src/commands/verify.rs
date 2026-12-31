@@ -21,9 +21,10 @@ use lpm_runner::execution::ExecutionSignals;
 use lpm_task::graph::WorkspaceGraph;
 
 use crate::commands::run::cache::{
-    CacheStoreRequest, CompletedTaskCacheIdentity, TaskDependencyIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, complete_task_cache_identity, is_task_cached_with_config,
-    prepare_cache_context_with_config, resolve_task_dependency_identities,
+    CacheLookupOutcome, CacheStoreRequest, CompletedTaskCacheIdentity, TaskDependencyIdentity,
+    WorkspaceCacheContract, WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    complete_task_cache_identity, is_task_cached_with_config, prepare_cache_context_with_config,
+    record_uncached_outputs_for_task, resolve_task_dependency_identities,
     try_cache_hit_with_context, try_cache_store_with_context, watch_task,
 };
 use crate::commands::run::format::{build_rerun_argv, compact_failure_tail, format_rerun_command};
@@ -37,6 +38,7 @@ pub struct VerifyOptions {
     pub affected: Option<String>,
     pub base: Option<String>,
     pub filters: Vec<String>,
+    pub fail_if_no_match: bool,
     pub no_cache: bool,
     pub json: bool,
     pub registry_url: Option<String>,
@@ -96,6 +98,8 @@ struct VerifyReport {
     scope: VerifyScope,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,7 +158,7 @@ impl VerifyPlan {
             return Ok(());
         }
         let dir = &self.targets[idx].dir;
-        let member_lpm = lpm_runner::lpm_json::read_lpm_json(dir).map_err(|err| {
+        let member_lpm = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(dir, |err| {
             LpmError::Task(format!(
                 "failed to read {}: {err}",
                 dir.join("lpm.json").display()
@@ -268,6 +272,60 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         }
     };
 
+    let mut initial_warnings: Vec<serde_json::Value> = Vec::new();
+    if !options.filters.is_empty() && plan.selected_indices.is_empty() {
+        let root_name = workspace
+            .as_ref()
+            .and_then(|ws| ws.root_package.name.as_deref());
+        let hint = super::filter::format_no_match_hint_for_sets_with_root(
+            &options.filters,
+            &[],
+            root_name,
+        );
+        let mut warning = serde_json::json!({
+            "code": "no_packages_matched",
+            "message": "No packages matched",
+            "filters": options.filters,
+        });
+        if let Some(hint_text) = hint.as_deref() {
+            warning["hint"] = serde_json::json!(hint_text);
+        }
+        if options.fail_if_no_match {
+            if options.json {
+                let report = VerifyReport {
+                    success: false,
+                    error: Some(
+                        "no workspace packages matched the filter (--fail-if-no-match)".to_string(),
+                    ),
+                    error_code: Some("no_packages_matched"),
+                    focus: plan.focus.clone(),
+                    scope,
+                    steps: Vec::new(),
+                    failures: Vec::new(),
+                    warnings: vec![warning],
+                    log_path: None,
+                    remediation: None,
+                    duration_ms: total_start.elapsed().as_millis() as u64,
+                };
+                let serialized = serde_json::to_string_pretty(&report)?;
+                println!("{serialized}");
+                return Err(LpmError::ExitCode(1));
+            }
+            install_ui::warn("No packages matched");
+            if let Some(hint_text) = hint {
+                eprintln!("\n{hint_text}\n");
+            }
+            return Err(LpmError::ExitCode(1));
+        }
+        if !options.json {
+            install_ui::warn("No packages matched");
+            if let Some(hint_text) = hint {
+                eprintln!("\n{hint_text}\n");
+            }
+        }
+        initial_warnings.push(warning);
+    }
+
     if lpm_runner::script::verify_active_matches_root(&root_dir) {
         return Err(LpmError::Task(
             "recursive `lpm verify` invocation detected (LPM_VERIFY_ACTIVE is already set for this project); avoid calling `lpm verify` from a verification script"
@@ -329,6 +387,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 plan.focus.clone(),
                 steps,
                 failures,
+                Vec::new(),
                 log_writer,
                 total_start,
                 options.json,
@@ -426,6 +485,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                         plan.focus.clone(),
                         steps,
                         failures,
+                        Vec::new(),
                         log_writer,
                         total_start,
                         options.json,
@@ -458,6 +518,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                         plan.focus.clone(),
                         steps,
                         failures,
+                        Vec::new(),
                         log_writer,
                         total_start,
                         options.json,
@@ -565,12 +626,14 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     };
 
     let focus_envelope = plan.focus.clone();
+    let json_output = options.json;
     let stage_result = tokio::task::spawn_blocking(move || {
         let signals = ExecutionSignals::new()?;
         let env_access = EnvAccessScope::current_or_new();
         let log_writer = Mutex::new(log_writer);
         let mut stage_steps = Vec::with_capacity(3);
         let mut stage_failures = Vec::new();
+        let mut stage_warnings = Vec::new();
         let mut interrupted_code: Option<i32> = None;
 
         for (stage_name, expansion) in stage_expansions {
@@ -588,11 +651,13 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 &target_bin_hints,
                 workspace_contract.as_ref(),
                 no_cache,
+                json_output,
                 concurrency,
                 &signals,
                 &env_access,
                 &mut stage_steps,
                 &mut stage_failures,
+                &mut stage_warnings,
                 &log_writer,
             ) {
                 interrupted_code = Some(code);
@@ -610,23 +675,31 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         if interrupted_code.is_none() {
             env_access.check()?;
         }
-        Ok::<_, LpmError>((stage_steps, stage_failures, log_writer, interrupted_code))
+        Ok::<_, LpmError>((
+            stage_steps,
+            stage_failures,
+            stage_warnings,
+            log_writer,
+            interrupted_code,
+        ))
     })
     .await
     .map_err(|err| LpmError::Internal(format!("verify stage worker panicked: {err}")))??;
 
-    let (stage_steps, stage_failures, log_writer, interrupted_code) = stage_result;
+    let (stage_steps, stage_failures, stage_warnings, log_writer, interrupted_code) = stage_result;
     if let Some(code) = interrupted_code {
         return Err(LpmError::ExitCode(code));
     }
     steps.extend(stage_steps);
     failures.extend(stage_failures);
+    initial_warnings.extend(stage_warnings);
 
     finish_verify(
         scope,
         focus_envelope,
         steps,
         failures,
+        initial_warnings,
         log_writer,
         total_start,
         options.json,
@@ -770,6 +843,7 @@ fn emit_focus_exclusion_verify(
         scope,
         steps: Vec::new(),
         failures: Vec::new(),
+        warnings: Vec::new(),
         log_path: None,
         remediation: Some(VerifyRemediation {
             actor: "agent",
@@ -783,9 +857,7 @@ fn emit_focus_exclusion_verify(
     };
 
     if json_output {
-        let mut value = serde_json::to_value(&report)?;
-        lpm_common::secret_mask::mask_json_values_only(&mut value);
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         install_ui::failed_untrusted(&exclusion.message);
     }
@@ -812,8 +884,7 @@ fn resolve_verify_plan(
             LpmError::PackageJson(format!("failed to read {}: {error}", pkg_path.display()))
         })?;
         let name = pkg.name.clone().unwrap_or_else(|| "project".to_string());
-        let lpm_config =
-            lpm_runner::lpm_json::read_lpm_json(&project_dir).map_err(LpmError::Task)?;
+        let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_task(&project_dir)?;
         let target = VerifyTarget {
             name: name.clone(),
             filter_spec: None,
@@ -943,6 +1014,8 @@ fn resolve_verify_plan(
             "HEAD",
         )?;
         ("filter", None, filter_set, None, false)
+    } else if focus.active {
+        ("focus", None, focus.member_indices.clone(), None, true)
     } else {
         ("all", None, (0..graph.members.len()).collect(), None, true)
     };
@@ -1120,7 +1193,12 @@ fn select_affected_with_untracked(
             test_patterns: &test_patterns,
         },
     )
-    .map_err(LpmError::Workspace)
+    .map_err(|err| match err {
+        lpm_task::affected::AffectedError::BaseRefNotFound { base_ref, detail } => {
+            LpmError::AffectedBaseNotFound { base_ref, detail }
+        }
+        lpm_task::affected::AffectedError::Other(msg) => LpmError::Workspace(msg),
+    })
 }
 
 fn check_install_freshness(
@@ -1250,11 +1328,19 @@ fn target_has_any_verify_stage(target: &VerifyTarget, skip_root_lpm_delegation: 
 /// Returns true only when a root workspace script fans out across workspace
 /// members (e.g. `lpm verify`, `lpm run --all test`, `lpm test --filter ...`)
 /// rather than running root-specific work like `lpm run integration` or `lpm exec vitest`.
-fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
+pub(crate) fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     let Some(lpm_pos) = tokens.iter().position(|tok| {
-        let lower = tok.to_ascii_lowercase();
-        matches!(lower.as_str(), "lpm" | "lpm.cmd" | "lpm.exe")
+        let trimmed = tok.trim_matches(|c| c == '"' || c == '\'');
+        let basename = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(trimmed);
+        let lower = basename.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "lpm" | "lpm.cmd" | "lpm.exe" | "lpm-rs" | "lpm-rs.exe"
+        )
     }) else {
         return false;
     };
@@ -1272,6 +1358,522 @@ fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
         ) || tok.starts_with("--filter=")
             || tok.starts_with("--affected=")
     })
+}
+
+/// Returns true when a root workspace script delegates execution to an external
+/// monorepo task orchestrator or workspace fan-out CLI (`turbo`, `nx`,
+/// `pnpm -r`/`--filter`, `yarn workspaces`, `npm --workspaces`/`-ws`, `lerna run`).
+pub(crate) fn script_delegates_to_external_workspace_orchestrator(cmd: &str) -> bool {
+    for segment in split_shell_command_segments(cmd) {
+        if segment_delegates_to_external_workspace_orchestrator(&segment) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn script_delegates_to_any_workspace_fanout(cmd: &str) -> bool {
+    script_delegates_to_workspace_fanout(cmd)
+        || script_delegates_to_external_workspace_orchestrator(cmd)
+}
+
+fn split_shell_command_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current_seg = Vec::new();
+    let mut current_tok = String::new();
+    let mut chars = cmd.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    let flush_token = |seg: &mut Vec<String>, tok: &mut String| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_segment = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>| {
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                // Only unescape `\"` and `\\` inside double quotes so Windows
+                // paths like `"C:\Program Files\node_modules\.bin\turbo.cmd"`
+                // retain their path separators.
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\')
+                {
+                    chars.next();
+                    current_tok.push(next);
+                } else {
+                    current_tok.push('\\');
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                current_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+            }
+            '\\' => {
+                // Preserve backslashes in Windows paths (e.g. `.\node_modules\.bin\turbo.cmd`)
+                // while still unescaping shell metacharacters and whitespace.
+                if let Some(&next) = chars.peek()
+                    && matches!(next, ' ' | '\t' | ';' | '&' | '|' | '"' | '\'')
+                {
+                    chars.next();
+                    current_tok.push(next);
+                } else {
+                    current_tok.push('\\');
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut current_seg, &mut current_tok);
+                if c == '\n' {
+                    flush_segment(&mut segments, &mut current_seg);
+                }
+            }
+            ';' => {
+                flush_token(&mut current_seg, &mut current_tok);
+                flush_segment(&mut segments, &mut current_seg);
+            }
+            '&' | '|' => {
+                flush_token(&mut current_seg, &mut current_tok);
+                if chars.peek() == Some(&ch) {
+                    chars.next();
+                }
+                flush_segment(&mut segments, &mut current_seg);
+            }
+            _ => current_tok.push(ch),
+        }
+    }
+    flush_token(&mut current_seg, &mut current_tok);
+    flush_segment(&mut segments, &mut current_seg);
+    segments
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn normalize_command_basename(tok: &str) -> String {
+    let basename = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    let lower = basename.to_ascii_lowercase();
+    for suffix in [".cmd", ".exe", ".ps1", ".bat"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn strip_version_spec_for_orchestrator(bin: &str) -> &str {
+    bin.split_once('@')
+        .filter(|(name, ver)| !name.is_empty() && !ver.is_empty())
+        .map_or(bin, |(name, _)| name)
+}
+
+fn is_orchestrator_binary(tok: &str) -> bool {
+    let bin = normalize_command_basename(tok);
+    matches!(
+        strip_version_spec_for_orchestrator(&bin),
+        "turbo" | "nx" | "lerna"
+    )
+}
+
+fn skip_leading_flags_until_positional(
+    tokens: &[String],
+    mut idx: usize,
+    value_flags: &[&str],
+) -> Option<usize> {
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            return Some(idx + 1);
+        }
+        if !tok.starts_with('-') {
+            return Some(idx);
+        }
+        if value_flags.contains(&tok) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn segment_delegates_to_external_workspace_orchestrator(tokens: &[String]) -> bool {
+    let mut idx = 0usize;
+    loop {
+        while idx < tokens.len() && is_env_assignment_token(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+        let bin = normalize_command_basename(&tokens[idx]);
+        let unwrapped_bin = strip_version_spec_for_orchestrator(&bin);
+        match unwrapped_bin {
+            "env" | "cross-env" => {
+                idx += 1;
+                while idx < tokens.len()
+                    && (tokens[idx].starts_with('-') || is_env_assignment_token(&tokens[idx]))
+                {
+                    if tokens[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "dotenv" | "dotenv-cli" | "dotenvx" => {
+                idx += 1;
+                if unwrapped_bin == "dotenvx" && tokens.get(idx).is_some_and(|tok| tok == "run") {
+                    idx += 1;
+                }
+                while idx < tokens.len() {
+                    let tok = tokens[idx].as_str();
+                    if tok == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(tok, "-e" | "-f" | "-v" | "-p" | "--env-file" | "--path") {
+                        idx += 2;
+                        continue;
+                    }
+                    if tok.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "corepack" => {
+                idx += 1;
+            }
+            "npx" | "pnpx" | "bunx" | "lpx" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let tok = tokens[idx].as_str();
+                    if tok == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(tok, "-p" | "--package" | "-c" | "--call") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "lpm" | "lpm-rs" => {
+                if tokens
+                    .get(idx + 1)
+                    .is_some_and(|sub| matches!(sub.as_str(), "exec" | "dlx"))
+                {
+                    idx = match skip_leading_flags_until_positional(
+                        tokens,
+                        idx + 2,
+                        &["--env", "--package", "-p"],
+                    ) {
+                        Some(next) => next,
+                        None => return false,
+                    };
+                } else {
+                    return false;
+                }
+            }
+            "pnpm" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if matches!(tok, "-r" | "--recursive" | "--filter" | "-F")
+                        || tok.starts_with("--filter=")
+                    {
+                        return true;
+                    }
+                    if matches!(
+                        tok,
+                        "-C" | "--dir" | "--workspace-concurrency" | "--reporter"
+                    ) {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "recursive" => return true,
+                    "exec" | "dlx" => {
+                        idx = match skip_leading_flags_until_positional(
+                            tokens,
+                            cur + 1,
+                            &["--package", "-p"],
+                        ) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            if matches!(tok, "-r" | "--recursive" | "--filter" | "-F")
+                                || tok.starts_with("--filter=")
+                            {
+                                return true;
+                            }
+                            if matches!(
+                                tok,
+                                "-C" | "--dir" | "--workspace-concurrency" | "--reporter"
+                            ) {
+                                run_idx += 2;
+                            } else {
+                                run_idx += 1;
+                            }
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "yarn" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if matches!(tok, "--cwd") {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "workspaces" => return true,
+                    "exec" | "dlx" => {
+                        idx = match skip_leading_flags_until_positional(
+                            tokens,
+                            cur + 1,
+                            &["-p", "--package"],
+                        ) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            run_idx += 1;
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "npm" => {
+                let mut cur = idx + 1;
+                let mut saw_sub = false;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if matches!(tok, "--workspaces" | "-ws" | "--workspace" | "-w")
+                        || tok.starts_with("--workspace=")
+                    {
+                        return true;
+                    }
+                    if !saw_sub && !tok.starts_with('-') {
+                        if tok == "exec" {
+                            let mut exec_cur = cur + 1;
+                            let mut next_idx = None;
+                            while exec_cur < tokens.len() {
+                                let exec_tok = tokens[exec_cur].as_str();
+                                if exec_tok == "--" {
+                                    if next_idx.is_none() {
+                                        next_idx = Some(exec_cur + 1);
+                                    }
+                                    break;
+                                }
+                                if matches!(exec_tok, "--workspaces" | "-ws" | "--workspace" | "-w")
+                                    || exec_tok.starts_with("--workspace=")
+                                {
+                                    return true;
+                                }
+                                if !exec_tok.starts_with('-') {
+                                    if next_idx.is_none() {
+                                        next_idx = Some(exec_cur);
+                                    }
+                                    exec_cur += 1;
+                                    continue;
+                                }
+                                if matches!(exec_tok, "-p" | "--package" | "-c" | "--call") {
+                                    exec_cur += 2;
+                                } else {
+                                    exec_cur += 1;
+                                }
+                            }
+                            idx = match next_idx {
+                                Some(next) => next,
+                                None => return false,
+                            };
+                            break;
+                        }
+                        saw_sub = true;
+                    }
+                    cur += 1;
+                }
+                if !saw_sub && cur < tokens.len() {
+                    continue;
+                }
+                return false;
+            }
+            "bun" => {
+                let mut cur = idx + 1;
+                while cur < tokens.len() {
+                    let tok = tokens[cur].as_str();
+                    if tok == "--" {
+                        return false;
+                    }
+                    if !tok.starts_with('-') {
+                        break;
+                    }
+                    if tok == "--filter" || tok.starts_with("--filter=") {
+                        return true;
+                    }
+                    if matches!(tok, "--cwd") {
+                        cur += 2;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                let Some(sub) = tokens.get(cur) else {
+                    return false;
+                };
+                match sub.as_str() {
+                    "x" => {
+                        idx = match skip_leading_flags_until_positional(tokens, cur + 1, &[]) {
+                            Some(next) => next,
+                            None => return false,
+                        };
+                    }
+                    "run" => {
+                        let mut run_idx = cur + 1;
+                        while run_idx < tokens.len() {
+                            let tok = tokens[run_idx].as_str();
+                            if tok == "--" {
+                                return false;
+                            }
+                            if !tok.starts_with('-') {
+                                break;
+                            }
+                            if tok == "--filter" || tok.starts_with("--filter=") {
+                                return true;
+                            }
+                            run_idx += 1;
+                        }
+                        return tokens
+                            .get(run_idx)
+                            .is_some_and(|script| is_orchestrator_binary(script));
+                    }
+                    _ if is_orchestrator_binary(sub) => {
+                        idx = cur;
+                    }
+                    _ => return false,
+                }
+            }
+            "turbo" => {
+                let rest = &tokens[idx + 1..];
+                return !rest.is_empty()
+                    && !rest
+                        .iter()
+                        .all(|tok| matches!(tok.as_str(), "--version" | "-v" | "--help" | "-h"));
+            }
+            "nx" => {
+                let rest = &tokens[idx + 1..];
+                if rest.is_empty()
+                    || rest
+                        .iter()
+                        .all(|tok| matches!(tok.as_str(), "--version" | "-v" | "--help" | "-h"))
+                {
+                    return false;
+                }
+                let first_pos = rest.iter().find(|tok| !tok.starts_with('-'));
+                if first_pos.is_some_and(|sub| {
+                    matches!(
+                        sub.as_str(),
+                        "graph" | "show" | "report" | "reset" | "daemon" | "init" | "list"
+                    )
+                }) {
+                    return false;
+                }
+                return first_pos.is_some()
+                    || rest.iter().any(|tok| {
+                        matches!(tok.as_str(), "-t" | "--target" | "--all" | "--projects")
+                            || tok.starts_with("--target=")
+                            || tok.starts_with("--projects=")
+                    });
+            }
+            "lerna" => {
+                let rest = &tokens[idx + 1..];
+                return rest
+                    .iter()
+                    .find(|tok| !tok.starts_with('-'))
+                    .is_some_and(|tok| matches!(tok.as_str(), "run" | "exec"));
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn pick_stage_task<'a>(
@@ -1509,6 +2111,7 @@ struct MemberStageResult {
     failed_tasks: Vec<String>,
     completed_identities: HashMap<String, Arc<CompletedTaskCacheIdentity>>,
     failures: Vec<VerifyFailure>,
+    warnings: Vec<serde_json::Value>,
     interrupted: Option<i32>,
     env_denied: bool,
 }
@@ -1524,11 +2127,13 @@ fn run_script_stage(
     target_bin_hints: &[Arc<ManagedRuntimeHint>],
     workspace_contract: Option<&WorkspaceCacheContract>,
     no_cache: bool,
+    json_output: bool,
     concurrency: usize,
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
     steps: &mut Vec<VerifyStepReport>,
     failures: &mut Vec<VerifyFailure>,
+    warnings: &mut Vec<serde_json::Value>,
     log_writer: &Mutex<FailureLogWriter>,
 ) -> Option<i32> {
     let stage_start = Instant::now();
@@ -1611,6 +2216,7 @@ fn run_script_stage(
                         target_bin_hints[idx].as_ref(),
                         workspace_contract,
                         no_cache,
+                        json_output,
                         signals,
                         env_access,
                         &stage_identities,
@@ -1650,6 +2256,7 @@ fn run_script_stage(
                                 target_bin_hints[member_idx].as_ref(),
                                 workspace_contract,
                                 no_cache,
+                                json_output,
                                 signals,
                                 env_access,
                                 &stage_identities,
@@ -1690,6 +2297,9 @@ fn run_script_stage(
             if !res.failures.is_empty() {
                 stage_failed = true;
                 failures.extend(res.failures);
+            }
+            if !res.warnings.is_empty() {
+                warnings.extend(res.warnings);
             }
             for task_name in res.failed_tasks {
                 stage_failed = true;
@@ -1732,6 +2342,7 @@ fn execute_member_stage_tasks(
     bin_hint: &ManagedRuntimeHint,
     workspace_contract: Option<&WorkspaceCacheContract>,
     no_cache: bool,
+    json_output: bool,
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
     stage_identities: &HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>>,
@@ -1748,6 +2359,7 @@ fn execute_member_stage_tasks(
         failed_tasks: Vec::new(),
         completed_identities: HashMap::new(),
         failures: Vec::new(),
+        warnings: Vec::new(),
         interrupted: None,
         env_denied: false,
     };
@@ -1758,7 +2370,8 @@ fn execute_member_stage_tasks(
         } else {
             task_name.as_str()
         };
-        let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
+        let rerun_argv =
+            build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, false, &[]);
         let rerun_command = format_rerun_command(&rerun_argv);
         if let Ok(mut writer) = log_writer.lock() {
             writer.write_entry(
@@ -1790,7 +2403,8 @@ fn execute_member_stage_tasks(
                     .or_else(|| scheduled_tasks.first().map(String::as_str))
                     .unwrap_or(stage_name);
                 let message = err.to_string();
-                let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), script, None, &[]);
+                let rerun_argv =
+                    build_rerun_argv(target.filter_spec.as_deref(), script, None, false, &[]);
                 let rerun_command = format_rerun_command(&rerun_argv);
                 if let Ok(mut writer) = log_writer.lock() {
                     writer.write_entry(
@@ -1869,6 +2483,7 @@ fn execute_member_stage_tasks(
             continue;
         }
 
+        let mut task_warnings = Vec::new();
         match run_single_task_with_cache(
             target,
             task_name,
@@ -1877,12 +2492,15 @@ fn execute_member_stage_tasks(
             workspace_contract,
             dependency_identities.as_deref(),
             no_cache,
+            json_output,
+            &mut task_warnings,
         ) {
             Ok((cached, identity)) => {
                 if env_access.check().is_err() {
                     result.env_denied = true;
                     return result;
                 }
+                result.warnings.extend(task_warnings);
                 if let Some(identity) = identity {
                     result
                         .completed_identities
@@ -1891,6 +2509,7 @@ fn execute_member_stage_tasks(
                 local_cached.insert(task_name.clone(), cached);
             }
             Err(err) => {
+                result.warnings.extend(task_warnings);
                 if let Err(LpmError::ExitCode(code)) = signals.check() {
                     result.interrupted = Some(code);
                     return result;
@@ -1912,7 +2531,7 @@ fn execute_member_stage_tasks(
                     task_name.as_str()
                 };
                 let rerun_argv =
-                    build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
+                    build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, false, &[]);
                 let rerun_command = format_rerun_command(&rerun_argv);
                 let tail = compact_failure_tail(&stdout, &stderr).unwrap_or_else(|| {
                     lpm_common::sanitize_terminal_multiline(&err.to_string()).into_owned()
@@ -2003,6 +2622,12 @@ fn build_workspace_dependency_identities(
     map
 }
 
+type SingleTaskVerifyOutcome = (bool, Option<Arc<CompletedTaskCacheIdentity>>);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-task verify execution passes target, task graph, runtime hint, cache contract, output mode, and warning sink"
+)]
 fn run_single_task_with_cache(
     target: &VerifyTarget,
     task_name: &str,
@@ -2011,7 +2636,9 @@ fn run_single_task_with_cache(
     workspace_contract: Option<&WorkspaceCacheContract>,
     dependency_identities: Option<&[TaskDependencyIdentity]>,
     no_cache: bool,
-) -> Result<(bool, Option<Arc<CompletedTaskCacheIdentity>>), LpmError> {
+    json_output: bool,
+    warnings: &mut Vec<serde_json::Value>,
+) -> Result<SingleTaskVerifyOutcome, LpmError> {
     let _pinned = lpm_runner::env_access::pin_vault_reads();
 
     let cache_context = if !no_cache
@@ -2028,6 +2655,7 @@ fn run_single_task_with_cache(
             bin_hint,
             target.lpm_config(),
             None,
+            json_output,
         )?
     } else {
         None
@@ -2036,16 +2664,63 @@ fn run_single_task_with_cache(
         .as_ref()
         .map(crate::commands::run::cache::CacheContext::activate_masking);
 
-    if let Some(ctx) = cache_context.as_ref()
-        && let Some(hit) = try_cache_hit_with_context(&target.dir, ctx)?
-    {
-        let identity = complete_task_cache_identity(
-            &target.dir,
-            task_name,
-            ctx,
-            &hit.meta.folders_without_env_project,
-        );
-        return Ok((true, identity));
+    let attach_package = |mut warning: serde_json::Value| -> serde_json::Value {
+        if target.is_workspace_member
+            && let Some(obj) = warning.as_object_mut()
+        {
+            obj.insert("package".to_string(), serde_json::json!(target.name));
+        }
+        warning
+    };
+
+    warnings.extend(
+        cache_context
+            .as_ref()
+            .map_or_else(Vec::new, |ctx| ctx.unmatched_input_warnings())
+            .into_iter()
+            .map(attach_package),
+    );
+
+    if let Some(ctx) = cache_context.as_ref() {
+        match try_cache_hit_with_context(&target.dir, ctx)? {
+            CacheLookupOutcome::Hit(hit) => {
+                crate::commands::run::format::emit_untracked_outputs_notice(
+                    task_name,
+                    &hit.untracked_outputs,
+                    json_output,
+                );
+                if !hit.untracked_outputs.is_empty() {
+                    warnings.push(attach_package(serde_json::json!({
+                        "code": "untracked_outputs",
+                        "task": task_name,
+                        "paths": hit.untracked_outputs,
+                    })));
+                }
+                let identity = complete_task_cache_identity(
+                    &target.dir,
+                    task_name,
+                    ctx,
+                    &hit.meta.folders_without_env_project,
+                );
+                return Ok((true, identity));
+            }
+            CacheLookupOutcome::Conflict(paths) => {
+                crate::commands::run::format::emit_output_conflict_notice(
+                    task_name,
+                    &paths,
+                    json_output,
+                );
+                if !paths.is_empty() {
+                    warnings.push(attach_package(serde_json::json!({
+                        "code": "output_conflict",
+                        "task": task_name,
+                        "cache_miss_reason": "output_conflict",
+                        "paths": paths,
+                    })));
+                }
+            }
+            CacheLookupOutcome::Miss => {}
+        }
     }
 
     let start = Instant::now();
@@ -2054,8 +2729,10 @@ fn run_single_task_with_cache(
     } else {
         None
     };
+    let pre_outputs =
+        capture_pre_execution_outputs_for_task(&target.dir, task_name, target.lpm_config());
 
-    let output = run_task_buffered_with_config(
+    let output = match run_task_buffered_with_config(
         &target.dir,
         task_name,
         &[],
@@ -2063,11 +2740,23 @@ fn run_single_task_with_cache(
         tasks,
         bin_hint,
         target.lpm_config(),
-    )?;
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            record_uncached_outputs_for_task(
+                &target.dir,
+                task_name,
+                target.lpm_config(),
+                &pre_outputs,
+                task_marker.as_ref(),
+            );
+            return Err(error);
+        }
+    };
 
     let identity = if let (Some(ctx), Some(marker)) = (cache_context.as_ref(), task_marker.as_ref())
     {
-        try_cache_store_with_context(
+        let outcome = try_cache_store_with_context(
             CacheStoreRequest {
                 task: marker,
                 project_dir: &target.dir,
@@ -2079,10 +2768,21 @@ fn run_single_task_with_cache(
                 duration_ms: start.elapsed().as_millis() as u64,
                 stdout: &output.stdout,
                 stderr: &output.stderr,
+                pre_outputs: &pre_outputs,
+                json_output,
             },
             ctx,
-        )
+        );
+        warnings.extend(outcome.warnings.into_iter().map(attach_package));
+        outcome.identity
     } else {
+        record_uncached_outputs_for_task(
+            &target.dir,
+            task_name,
+            target.lpm_config(),
+            &pre_outputs,
+            task_marker.as_ref(),
+        );
         None
     };
 
@@ -2182,11 +2882,16 @@ fn git_stdout_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verify completion gathers scope, focus, steps, failures, warnings, log writer, timing, and output mode"
+)]
 fn finish_verify(
     scope: VerifyScope,
     focus: Option<crate::workspace_focus::WorkspaceFocusEnvelope>,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
+    warnings: Vec<serde_json::Value>,
     log_writer: FailureLogWriter,
     total_start: Instant,
     json_output: bool,
@@ -2217,15 +2922,16 @@ fn finish_verify(
         scope,
         steps,
         failures,
+        warnings,
         log_path,
         remediation,
         duration_ms: total_start.elapsed().as_millis() as u64,
     };
 
     if json_output {
-        let mut value = serde_json::to_value(&report)?;
-        lpm_common::secret_mask::mask_json_values_only(&mut value);
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        let mut report = report;
+        mask_verify_report_text(&mut report);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_human_verify(&report);
     }
@@ -2298,5 +3004,193 @@ fn print_human_verify(report: &VerifyReport) {
                 sanitize_terminal_inline(log_path)
             );
         }
+    }
+}
+
+const STRUCTURAL_WARNING_KEYS: &[&str] = &[
+    "code",
+    "task",
+    "package",
+    "cache_miss_reason",
+    "pattern",
+    "patterns",
+    "filters",
+];
+
+fn mask_verify_warning_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) = lpm_common::secret_mask::mask_active_str(text)
+            {
+                *text = masked;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_verify_warning_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if STRUCTURAL_WARNING_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                mask_verify_warning_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask active secrets only in user/child text fields of `VerifyReport`
+/// (`steps[].reason`, `failures[].failure_tail`, and non-structural warning
+/// text) while keeping structural fields (`steps[].name`, `failures[].step`,
+/// `script`, `package`, `rerun_command`, `rerun_argv`, `remediation.command`,
+/// `log_path`, and warning metadata keys) intact.
+fn mask_verify_report_text(report: &mut VerifyReport) {
+    for step in &mut report.steps {
+        if let Some(reason) = step.reason.as_mut() {
+            *reason = lpm_common::secret_mask::mask_active_str(reason).into_owned();
+        }
+    }
+    for failure in &mut report.failures {
+        failure.failure_tail =
+            lpm_common::secret_mask::mask_active_str(&failure.failure_tail).into_owned();
+    }
+    for warning in &mut report.warnings {
+        mask_verify_warning_value(warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_json_masking_preserves_structural_fields_when_secret_matches_step_name() {
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::forced_value("DB_PASSWORD", "test"),
+        ]);
+        let _guard = lpm_common::secret_mask::activate_for_session(patterns);
+
+        let mut report = VerifyReport {
+            success: false,
+            error: Some("verification failed in test".into()),
+            error_code: Some("verify_failed"),
+            focus: None,
+            scope: VerifyScope {
+                mode: "project",
+                base_ref: None,
+                targets: vec!["test-app".into()],
+            },
+            steps: vec![VerifyStepReport {
+                name: "test",
+                status: "failed",
+                targets_run: Some(1),
+                cached: Some(0),
+                reason: Some("secret leaked: test".into()),
+                duration_ms: 12,
+            }],
+            failures: vec![VerifyFailure {
+                step: "test",
+                package: Some("test".into()),
+                script: Some("test".into()),
+                exit_code: Some(1),
+                failure_tail: "password is test".into(),
+                rerun_command: "lpm run test".into(),
+                rerun_argv: vec!["lpm".into(), "run".into(), "test".into()],
+            }],
+            warnings: vec![serde_json::json!({ "message": "warning with test inside" })],
+            log_path: Some(".lpm/logs/verify-test.log".into()),
+            remediation: Some(VerifyRemediation {
+                actor: "agent",
+                summary: "Fix the failing `test` verification step and re-run `lpm verify`.".into(),
+                command: "lpm run test".into(),
+            }),
+            duration_ms: 12,
+        };
+
+        mask_verify_report_text(&mut report);
+        let json = serde_json::to_value(&report).expect("serialize verify report");
+
+        // Structural fields must remain untouched.
+        assert_eq!(json["steps"][0]["name"], "test");
+        assert_eq!(json["failures"][0]["step"], "test");
+        assert_eq!(json["failures"][0]["package"], "test");
+        assert_eq!(json["failures"][0]["script"], "test");
+        assert_eq!(json["failures"][0]["rerun_command"], "lpm run test");
+        assert_eq!(
+            json["failures"][0]["rerun_argv"],
+            serde_json::json!(["lpm", "run", "test"])
+        );
+        assert_eq!(json["remediation"]["command"], "lpm run test");
+        assert_eq!(json["log_path"], ".lpm/logs/verify-test.log");
+
+        // Child/user text fields must be masked.
+        assert_eq!(
+            json["failures"][0]["failure_tail"],
+            "password is [hidden:DB_PASSWORD]"
+        );
+        assert_eq!(
+            json["steps"][0]["reason"],
+            "secret leaked: [hidden:DB_PASSWORD]"
+        );
+        assert_eq!(
+            json["warnings"][0]["message"],
+            "warning with [hidden:DB_PASSWORD] inside"
+        );
+    }
+
+    #[test]
+    fn verify_json_masking_preserves_structural_keys_inside_warnings() {
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::forced_value("DB_PASSWORD", "test"),
+        ]);
+        let _guard = lpm_common::secret_mask::activate_for_session(patterns);
+
+        let mut report = VerifyReport {
+            success: true,
+            error: None,
+            error_code: None,
+            focus: None,
+            scope: VerifyScope {
+                mode: "project",
+                base_ref: None,
+                targets: vec!["test".into()],
+            },
+            steps: Vec::new(),
+            failures: Vec::new(),
+            warnings: vec![serde_json::json!({
+                "code": "test",
+                "task": "test",
+                "package": "test",
+                "cache_miss_reason": "test",
+                "pattern": "test/**",
+                "patterns": ["test/*.ts"],
+                "filters": ["test"],
+                "paths": ["secret/test/file.ts"],
+                "message": "failed with test",
+            })],
+            log_path: None,
+            remediation: None,
+            duration_ms: 1,
+        };
+
+        mask_verify_report_text(&mut report);
+        let warning = &report.warnings[0];
+        assert_eq!(warning["code"], "test");
+        assert_eq!(warning["task"], "test");
+        assert_eq!(warning["package"], "test");
+        assert_eq!(warning["cache_miss_reason"], "test");
+        assert_eq!(warning["pattern"], "test/**");
+        assert_eq!(warning["patterns"], serde_json::json!(["test/*.ts"]));
+        assert_eq!(warning["filters"], serde_json::json!(["test"]));
+        assert_eq!(
+            warning["paths"],
+            serde_json::json!(["secret/[hidden:DB_PASSWORD]/file.ts"])
+        );
+        assert_eq!(warning["message"], "failed with [hidden:DB_PASSWORD]");
     }
 }

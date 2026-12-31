@@ -46,12 +46,14 @@ const PLATFORM_METADATA_COMPLETE: u8 = 1 << 2;
 const RELEASE_METADATA_COMPLETE: u8 = 1 << 3;
 const RELEASE_TIMES_PREDATE_PACKUMENT: u8 = 1 << 4;
 const HAS_STABLE_VERSION: u8 = 1 << 5;
+const HAS_ANY_VERSION_RELEASE_TIME: u8 = 1 << 6;
 const KNOWN_FLAGS: u8 = TRUST_METADATA_COMPLETE
     | VERSIONS_COMPLETE
     | PLATFORM_METADATA_COMPLETE
     | RELEASE_METADATA_COMPLETE
     | RELEASE_TIMES_PREDATE_PACKUMENT
-    | HAS_STABLE_VERSION;
+    | HAS_STABLE_VERSION
+    | HAS_ANY_VERSION_RELEASE_TIME;
 
 const VFLAG_NEEDS_PARSE: u32 = 1 << 0;
 const VFLAG_IS_PRE: u32 = 1 << 1;
@@ -1028,12 +1030,15 @@ fn materialize_sparse_v8(
         modified_unix,
         trust_metadata_complete: meta.flags & TRUST_METADATA_COMPLETE != 0,
         release_metadata_complete: meta.flags & RELEASE_METADATA_COMPLETE != 0,
+        has_any_version_release_time: meta.flags & HAS_ANY_VERSION_RELEASE_TIME != 0
+            || !release.records.is_empty(),
         release_times_predate_packument: meta.flags & RELEASE_TIMES_PREDATE_PACKUMENT != 0,
         versions_complete: false,
         covered_ranges,
         workspace_versions: meta.workspace_versions,
         preserve_workspace_versions: false,
         local_override_manifests: None,
+        recovered_exact_manifests: None,
         has_stable_version: meta.flags & HAS_STABLE_VERSION != 0,
         platform_metadata_complete: meta.flags & PLATFORM_METADATA_COMPLETE != 0,
         platform_hydrated_versions: meta.platform_hydrated_versions,
@@ -1050,6 +1055,7 @@ fn materialize_sparse_v8(
             peers: peers.into_boxed_slice(),
             signatures: signatures.into_boxed_slice(),
             extension_conflicts: Box::default(),
+            extension_warnings: Box::default(),
             deprecated_versions: deprecated_versions.into_boxed_slice(),
         }),
         release: Arc::new(release),
@@ -1407,12 +1413,15 @@ fn decode_v8_full(bytes: &[u8]) -> Option<ManifestProjection> {
         modified_unix,
         trust_metadata_complete: meta.flags & TRUST_METADATA_COMPLETE != 0,
         release_metadata_complete: meta.flags & RELEASE_METADATA_COMPLETE != 0,
+        has_any_version_release_time: meta.flags & HAS_ANY_VERSION_RELEASE_TIME != 0
+            || !release.records.is_empty(),
         release_times_predate_packument: meta.flags & RELEASE_TIMES_PREDATE_PACKUMENT != 0,
         versions_complete: meta.flags & VERSIONS_COMPLETE != 0,
         covered_ranges: meta.covered_ranges,
         workspace_versions: meta.workspace_versions,
         preserve_workspace_versions: false,
         local_override_manifests: None,
+        recovered_exact_manifests: None,
         has_stable_version,
         platform_metadata_complete: meta.flags & PLATFORM_METADATA_COMPLETE != 0,
         platform_hydrated_versions: meta.platform_hydrated_versions,
@@ -1429,6 +1438,7 @@ fn decode_v8_full(bytes: &[u8]) -> Option<ManifestProjection> {
             peers,
             signatures,
             extension_conflicts: Box::default(),
+            extension_warnings: Box::default(),
             deprecated_versions,
         }),
         release: Arc::new(release),
@@ -1494,6 +1504,10 @@ impl CachedPackageInfo {
                     RELEASE_TIMES_PREDATE_PACKUMENT,
                 ),
                 (self.has_stable_version, HAS_STABLE_VERSION),
+                (
+                    self.has_any_version_release_time(),
+                    HAS_ANY_VERSION_RELEASE_TIME,
+                ),
             ] {
                 if set {
                     flags |= flag;

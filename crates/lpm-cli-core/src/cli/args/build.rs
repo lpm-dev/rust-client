@@ -57,6 +57,9 @@ pub(crate) struct FmtArgs {
     /// Check formatting without writing (CI mode, exits non-zero if unformatted).
     #[arg(long)]
     pub(crate) check: bool,
+    /// Format with Oxfmt defaults even when a Prettier configuration is present.
+    #[arg(long = "use-oxfmt-defaults")]
+    pub(crate) use_oxfmt_defaults: bool,
     /// Run in all workspace packages. Mutually exclusive with filters
     /// and `--affected` — pick one selection mode.
     #[arg(long, conflicts_with_all = ["filter", "filter_prod", "affected"])]
@@ -127,6 +130,9 @@ pub(crate) struct CheckArgs {
     /// invocations (shares global/ambient scope across grouped members).
     #[arg(long)]
     pub(crate) grouped: bool,
+    /// Enable incremental type-checking (forwarded to the compiler).
+    #[arg(short = 'i', long)]
+    pub(crate) incremental: bool,
     /// Extra arguments passed to the selected engine.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
@@ -163,7 +169,7 @@ pub(crate) struct BundleArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
     /// Entry file to bundle.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_bundle_entry_value)]
     pub(crate) entry: Option<String>,
     /// Output directory for bundled files.
     #[arg(long)]
@@ -186,6 +192,15 @@ pub(crate) struct BundleArgs {
     /// Extra arguments passed through to rolldown.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
+}
+
+fn parse_bundle_entry_value(raw: &str) -> Result<String, String> {
+    if raw.starts_with("--") {
+        return Err(format!(
+            "`{raw}` looks like a flag rather than an entry path; pass a file path (or `./{raw}` if the filename starts with `--`)"
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 #[derive(Args)]
@@ -460,7 +475,7 @@ pub(crate) struct CiArgs {
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
-    /// Linking mode: `hoisted` or `isolated`.
+    /// Linking mode: `linked`, `isolated`, or `hoisted` (alias `flat`).
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
 
@@ -624,6 +639,10 @@ pub(crate) struct DevArgs {
     #[arg(long)]
     pub(crate) no_env_check: bool,
 
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
+
     /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
     #[arg(long)]
     pub(crate) scrub_env: bool,
@@ -674,8 +693,7 @@ pub(crate) struct DevArgs {
     #[arg(long)]
     pub(crate) allow_ca_bootstrap: bool,
 
-    /// Extra arguments passed to the dev script.
-    #[arg(trailing_var_arg = true)]
+    /// Service names to start (in services mode) or extra arguments after `--`.
     pub(crate) args: Vec<String>,
 }
 
@@ -761,6 +779,9 @@ pub(crate) struct VerifyArgs {
     /// Filter workspace packages to verify (repeatable).
     #[arg(long, short = 'F', value_name = "EXPR", value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
+    /// Exit non-zero if no workspace package matches the filter set.
+    #[arg(long)]
+    pub(crate) fail_if_no_match: bool,
     /// Bypass task cache during verification.
     #[arg(long)]
     pub(crate) no_cache: bool,

@@ -81,6 +81,37 @@ pub struct NodeEngineRequirement {
     pub source: String,
 }
 
+/// Three-state snapshot of `project_dir/package.json` for [`PreloadedProjectContext`].
+/// Distinguishes a genuinely absent manifest (`Absent`) from one that exists on
+/// disk but failed to read or parse (`Unprobed`), so downstream engine checks
+/// still surface malformed `package.json` errors instead of silently skipping.
+#[derive(Clone, Copy, Default)]
+pub enum PreloadedPackage<'a> {
+    #[default]
+    Unprobed,
+    Absent,
+    Parsed(&'a PackageJson),
+}
+
+/// Pre-parsed project manifest and workspace-discovery snapshot shared across a
+/// single command invocation (such as `lpm run`) to avoid repeated
+/// `package.json` reads and ancestor workspace probes. Must be dropped after
+/// any install and never carried across `--watch` iterations.
+#[derive(Clone, Copy, Default)]
+pub struct PreloadedProjectContext<'a> {
+    /// Raw text of `project_dir/package.json` (`Some(None)` only when confirmed
+    /// absent via NotFound; `None` if not yet probed or unreadable).
+    pub package_content: Option<Option<&'a str>>,
+    /// Parsed `project_dir/package.json`.
+    pub package: PreloadedPackage<'a>,
+    /// Enclosing workspace root and its parsed root manifest (`Some(None)` if
+    /// confirmed standalone; `None` if not yet probed).
+    pub workspace_root: Option<Option<(&'a Path, &'a PackageJson)>>,
+    /// Project-local `lpm.json` runtime specs `(node, bun)` when `lpm.json` has
+    /// already been loaded (`Some((None, None))` when checked and empty/absent).
+    pub lpm_json_runtime_specs: Option<(Option<&'a str>, Option<&'a str>)>,
+}
+
 /// Earlier `node --version` results a policy may use for an unchanged Node
 /// binary. It lives as long as its policy, so recording a new version does not
 /// hold up the command.
@@ -276,9 +307,6 @@ impl DependencyEnginePolicy {
         required: &str,
         optional: bool,
     ) -> Result<bool, LpmError> {
-        if self.is_engine_checks_disabled() && self.json_output {
-            return Ok(true);
-        }
         match self.decide_dependency(package_name, package_version, required, optional)? {
             DependencyEngineDecision::Keep => Ok(true),
             DependencyEngineDecision::KeepWithWarning(warning) => {
@@ -307,12 +335,12 @@ impl DependencyEnginePolicy {
         is_direct: bool,
         optional: bool,
     ) -> Result<(), LpmError> {
-        if self.is_engine_checks_disabled() && self.json_output {
-            return Ok(());
-        }
         if !is_direct && !optional {
-            let _ = self.enforce_dependency(package_name, package_version, required, false)?;
-            return Ok(());
+            match self.enforce_dependency(package_name, package_version, required, false) {
+                Ok(_) => return Ok(()),
+                Err(LpmError::EngineMismatch(ctx)) => return Err(LpmError::RunEngineMismatch(ctx)),
+                Err(err) => return Err(err),
+            }
         }
         let source = format!("{package_name}@{package_version} > engines.node");
         let Err(mismatch) = self.check_node_requirement(required, source) else {
@@ -322,7 +350,7 @@ impl DependencyEnginePolicy {
             if self.skips_optional_mismatches()
                 && (self.engine_strict.dependencies || self.effective_node_version().is_some())
             {
-                return Err(mismatch.into_error("node"));
+                return Err(mismatch.into_run_error("node"));
             }
             let suffix = if !self.engine_strict.root {
                 "engine-strict disabled, ignoring"
@@ -340,7 +368,7 @@ impl DependencyEnginePolicy {
             ));
             return Ok(());
         }
-        Err(mismatch.into_error("node"))
+        Err(mismatch.into_run_error("node"))
     }
 
     /// Decide one dependency's `engines.node` requirement without reporting it.
@@ -391,34 +419,53 @@ impl DependencyEnginePolicy {
     }
 
     pub fn warn_dependency_mismatch(&self, warning: &str) {
-        if self.json_output {
-            return;
-        }
         if self.effective_node_version().is_none() {
             if !self
                 .emitted_missing_node_warning
                 .swap(true, Ordering::Relaxed)
             {
-                output::warn(warning);
+                crate::install::report_capture::push_structured_warning(serde_json::json!({
+                    "code": "engine_mismatch",
+                    "message": warning,
+                }));
+                if !self.json_output {
+                    output::warn(warning);
+                }
             }
             return;
         }
         let prev = self.emitted_dep_warnings.fetch_add(1, Ordering::Relaxed);
         if prev < MAX_DEPENDENCY_ENGINE_WARNINGS {
-            output::warn(warning);
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if !self.json_output {
+                output::warn(warning);
+            }
         } else if prev == MAX_DEPENDENCY_ENGINE_WARNINGS {
             let suffix = if !self.engine_strict.root {
                 "engine-strict disabled, ignoring"
             } else {
                 "set engine-strict = true to enforce"
             };
-            output::warn(&format!(
-                "additional dependencies declare incompatible engines.node ({suffix})"
-            ));
+            let summary =
+                format!("additional dependencies declare incompatible engines.node ({suffix})");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": summary,
+            }));
+            if !self.json_output {
+                output::warn(&summary);
+            }
         }
     }
 
     pub fn warn(&self, warning: &str) {
+        crate::install::report_capture::push_structured_warning(serde_json::json!({
+            "code": "engine_mismatch",
+            "message": warning,
+        }));
         if !self.json_output {
             output::warn(warning);
         }
@@ -772,10 +819,15 @@ pub fn enforce_resolved_node_requirement_for_run(
     let result = policy.check_node_requirement(&required, source);
 
     if !engine_strict {
-        if let Err(mismatch) = result
-            && !json_output
-        {
-            output::warn(&format!("{mismatch} (engine-strict disabled, ignoring)"));
+        if let Err(mismatch) = result {
+            let warning = format!("{mismatch} (engine-strict disabled, ignoring)");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if !json_output {
+                output::warn(&warning);
+            }
         }
         return Ok(());
     }
@@ -837,25 +889,56 @@ pub fn resolve_execution_node_engine_requirements_with_override(
     start_dir: &Path,
     cli_no_engine_strict: bool,
 ) -> Result<Vec<NodeEngineRequirement>, LpmError> {
-    let workspace = crate::workspace_discovery_cache::find_workspace_root_package(start_dir)
-        .map_err(|error| LpmError::Workspace(format!("could not discover workspace: {error}")))?;
-    let (root_dir, root_pkg) = match workspace.as_ref() {
-        Some((root, root_package)) => (root.as_path(), root_package),
+    resolve_execution_node_engine_requirements_with_context(
+        start_dir,
+        cli_no_engine_strict,
+        &PreloadedProjectContext::default(),
+    )
+}
+
+pub fn resolve_execution_node_engine_requirements_with_context(
+    start_dir: &Path,
+    cli_no_engine_strict: bool,
+    context: &PreloadedProjectContext<'_>,
+) -> Result<Vec<NodeEngineRequirement>, LpmError> {
+    let owned_workspace;
+    let workspace_ref: Option<(&Path, &PackageJson)> = match context.workspace_root {
+        Some(known) => known,
         None => {
-            let package_path = start_dir.join("package.json");
-            if !package_path.exists() {
-                return Ok(Vec::new());
-            }
-            let package = read_package_json(&package_path).map_err(|error| {
-                LpmError::Workspace(format!("could not read package.json: {error}"))
-            })?;
+            owned_workspace =
+                crate::workspace_discovery_cache::find_workspace_root_package(start_dir).map_err(
+                    |error| LpmError::Workspace(format!("could not discover workspace: {error}")),
+                )?;
+            owned_workspace
+                .as_ref()
+                .map(|(root, pkg)| (root.as_path(), pkg))
+        }
+    };
+    let (root_dir, root_pkg) = match workspace_ref {
+        Some((root, root_package)) => (root, root_package),
+        None => {
+            let owned_pkg;
+            let package: &PackageJson = match context.package {
+                PreloadedPackage::Parsed(pkg) => pkg,
+                PreloadedPackage::Absent => return Ok(Vec::new()),
+                PreloadedPackage::Unprobed => {
+                    let package_path = start_dir.join("package.json");
+                    if !package_path.exists() {
+                        return Ok(Vec::new());
+                    }
+                    owned_pkg = read_package_json(&package_path).map_err(|error| {
+                        LpmError::Workspace(format!("could not read package.json: {error}"))
+                    })?;
+                    &owned_pkg
+                }
+            };
             let Some(required) = package.engines.get("node") else {
                 return Ok(Vec::new());
             };
             let engine_strict = engine_strict_config::resolve_for_root_in_dir(
                 cli_no_engine_strict,
                 start_dir,
-                &package,
+                package,
             );
             return Ok(vec![NodeEngineRequirement {
                 required: required.clone(),
@@ -864,22 +947,30 @@ pub fn resolve_execution_node_engine_requirements_with_override(
             }]);
         }
     };
-    let member_package = if start_dir != root_dir {
-        let package_path = start_dir.join("package.json");
-        if package_path.exists() {
-            Some(read_package_json(&package_path).map_err(|error| {
-                LpmError::Workspace(format!("could not read package.json: {error}"))
-            })?)
+    let owned_member_package;
+    let member_package: Option<&PackageJson> =
+        if !lpm_workspace::is_same_directory(start_dir, root_dir) {
+            match context.package {
+                PreloadedPackage::Parsed(pkg) => Some(pkg),
+                PreloadedPackage::Absent => None,
+                PreloadedPackage::Unprobed => {
+                    let package_path = start_dir.join("package.json");
+                    if package_path.exists() {
+                        owned_member_package =
+                            read_package_json(&package_path).map_err(|error| {
+                                LpmError::Workspace(format!("could not read package.json: {error}"))
+                            })?;
+                        Some(&owned_member_package)
+                    } else {
+                        None
+                    }
+                }
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let has_node_engine = root_pkg.engines.contains_key("node")
-        || member_package
-            .as_ref()
-            .is_some_and(|pkg| pkg.engines.contains_key("node"));
+        || member_package.is_some_and(|pkg| pkg.engines.contains_key("node"));
     if !has_node_engine {
         return Ok(Vec::new());
     }
@@ -887,7 +978,7 @@ pub fn resolve_execution_node_engine_requirements_with_override(
         engine_strict_config::resolve_for_root_in_dir(cli_no_engine_strict, root_dir, root_pkg);
     Ok(workspace_node_engine_requirements(
         root_pkg,
-        member_package.as_ref(),
+        member_package,
         engine_strict,
     ))
 }
@@ -961,18 +1052,23 @@ fn enforce_root_with_policy(
         return Ok(());
     }
 
-    if !policy.engine_strict.root && policy.json_output {
-        return Ok(());
-    }
-
     let lpm_result = check_lpm_engine(&root_pkg.engines);
     let node_result = root_pkg.engines.get("node").map_or(Ok(()), |required| {
         policy.check_node_requirement(required, "package.json > engines.node".to_string())
     });
 
     if !policy.engine_strict.root {
-        // Soft mode: surface mismatches as warnings once per workspace root, never abort.
+        // Soft mode: surface mismatches as structured warnings (for `--json`)
+        // and once per workspace root on stderr in human mode, never abort.
         let emit_once = |msg: &str| {
+            let warning = format!("{msg} (engine-strict disabled, ignoring)");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if policy.json_output {
+                return;
+            }
             static EMITTED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
             > = std::sync::OnceLock::new();
@@ -985,17 +1081,13 @@ fn enforce_root_with_policy(
                 guard.insert(key)
             };
             if should_emit {
-                output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
+                output::warn(&warning);
             }
         };
-        if let Err(msg) = &lpm_result
-            && !policy.json_output
-        {
+        if let Err(msg) = &lpm_result {
             emit_once(&msg.to_string());
         }
-        if let Err(msg) = &node_result
-            && !policy.json_output
-        {
+        if let Err(msg) = &node_result {
             emit_once(&msg.to_string());
         }
         return Ok(());
@@ -1262,7 +1354,16 @@ pub fn filter_manifest_compat_issues(
 }
 
 fn emit_manifest_compat_warnings(project_dir: &Path, pkg: &PackageJson, json_output: bool) {
+    let issues = filter_manifest_compat_issues(project_dir, pkg);
     if json_output {
+        for issue in issues {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": issue.code,
+                "message": issue.detail,
+                "remediation": issue.remediation,
+                "entries": issue.entries,
+            }));
+        }
         return;
     }
     // Recursive workspace installs run this preflight once per target
@@ -1270,7 +1371,7 @@ fn emit_manifest_compat_warnings(project_dir: &Path, pkg: &PackageJson, json_out
     // is reported once per process instead of once per target.
     static EMITTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
-    for issue in filter_manifest_compat_issues(project_dir, pkg) {
+    for issue in issues {
         let first_emission = EMITTED
             .get_or_init(Default::default)
             .lock()
@@ -1714,10 +1815,11 @@ mod tests {
             "20.11.0",
         ))));
 
-        assert!(matches!(
-            default_split_policy.enforce_dlx_package("tool", "2.0.0", ">=999.0.0", true, false),
-            Err(LpmError::EngineMismatch(_))
-        ));
+        let direct_err = default_split_policy
+            .enforce_dlx_package("tool", "2.0.0", ">=999.0.0", true, false)
+            .unwrap_err();
+        assert!(matches!(direct_err, LpmError::RunEngineMismatch(_)));
+        assert_eq!(direct_err.error_code(), "engine_mismatch");
         assert!(
             default_split_policy
                 .enforce_dlx_package("tool", "1.0.0", ">=999.0.0", false, false)
@@ -1725,7 +1827,7 @@ mod tests {
         );
         assert!(matches!(
             default_split_policy.enforce_dlx_package("opt-dep", "1.0.0", ">=999.0.0", false, true),
-            Err(LpmError::EngineMismatch(_))
+            Err(LpmError::RunEngineMismatch(_))
         ));
     }
 
@@ -1971,5 +2073,26 @@ mod tests {
         assert!(!lockfile_has_dependency_node_engines(
             "# node-engine = \">=20\"\n[[package]]\nname = \"a\"\n"
         ));
+    }
+
+    #[test]
+    fn preloaded_context_propagates_malformed_package_json_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{ invalid json").unwrap();
+
+        let context = PreloadedProjectContext {
+            package_content: Some(Some("{ invalid json")),
+            package: PreloadedPackage::Unprobed,
+            workspace_root: Some(None),
+            lpm_json_runtime_specs: Some((None, None)),
+        };
+        let err =
+            resolve_execution_node_engine_requirements_with_context(dir.path(), false, &context)
+                .err()
+                .expect("malformed package.json must still fail engine check");
+        assert!(
+            err.to_string().contains("could not read package.json"),
+            "unexpected error: {err}"
+        );
     }
 }

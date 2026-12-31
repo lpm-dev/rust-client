@@ -223,17 +223,18 @@ impl Theme for NoColorTheme {
             _ => String::new(),
         }
     }
-    fn checkbox_symbol(&self, state: &ThemeState, selected: bool, _active: bool) -> String {
-        // Without color, the active/inactive distinction collapses (the
-        // upstream theme differentiates by hue, not glyph). Render selected
-        // vs unselected via the glyph alone.
+    fn checkbox_symbol(&self, state: &ThemeState, selected: bool, active: bool) -> String {
+        // Without color, distinguish the focused row with a leading `>` marker
+        // and keep inactive rows aligned with two leading spaces.
         match state {
             ThemeState::Active | ThemeState::Error(_) => {
-                if selected {
-                    Emoji("◼", "[+]").to_string()
+                let prefix = if active { "> " } else { "  " };
+                let glyph = if selected {
+                    Emoji("◼", "[+]")
                 } else {
-                    Emoji("◻", "[ ]").to_string()
-                }
+                    Emoji("◻", "[ ]")
+                };
+                format!("{prefix}{glyph}")
             }
             _ => String::new(),
         }
@@ -355,5 +356,41 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn no_color_checkbox_symbol_distinguishes_focused_and_unfocused_rows_without_ansi() {
+        let theme = NoColorTheme;
+        let state = ThemeState::Active;
+
+        let active_checked = theme.checkbox_symbol(&state, true, true);
+        let inactive_checked = theme.checkbox_symbol(&state, true, false);
+        let active_unchecked = theme.checkbox_symbol(&state, false, true);
+        let inactive_unchecked = theme.checkbox_symbol(&state, false, false);
+
+        assert!(active_checked.starts_with("> "), "{active_checked:?}");
+        assert!(inactive_checked.starts_with("  "), "{inactive_checked:?}");
+        assert!(active_unchecked.starts_with("> "), "{active_unchecked:?}");
+        assert!(
+            inactive_unchecked.starts_with("  "),
+            "{inactive_unchecked:?}"
+        );
+        assert_ne!(active_checked, inactive_checked);
+        assert_ne!(active_unchecked, inactive_unchecked);
+        assert_ne!(active_checked, active_unchecked);
+        assert_ne!(inactive_checked, inactive_unchecked);
+
+        for sym in [
+            &active_checked,
+            &inactive_checked,
+            &active_unchecked,
+            &inactive_unchecked,
+        ] {
+            assert!(
+                !sym.contains('\x1b'),
+                "no-color checkbox symbol must not contain ANSI escapes: {sym:?}"
+            );
+        }
+        assert_eq!(theme.checkbox_symbol(&ThemeState::Submit, true, true), "");
     }
 }

@@ -54,9 +54,14 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) token: Option<String>,
 
-    /// Override the registry URL.
+    /// Override the LPM.dev registry URL (use NPM_CONFIG_REGISTRY or .npmrc for npm packages).
     #[arg(long, global = true, env = "LPM_REGISTRY_URL", hide_env_values = true)]
     pub(crate) registry: Option<String>,
+
+    /// Set during argument parsing when `--registry` came from the command line
+    /// rather than `LPM_REGISTRY_URL`.
+    #[arg(skip)]
+    pub(crate) registry_from_cli: bool,
 
     /// Output as JSON (for CI/scripting).
     #[arg(long, global = true)]
@@ -85,10 +90,12 @@ pub(crate) enum OutdatedRegistryScope {
 
 /// Linker mode as accepted by the `--linker` CLI flag. Clap clamps the input
 /// at parse time so any unknown value fails before the command runs. Mirrors
-/// `lpm_linker::LinkerMode::ACCEPTED_VALUES`.
+/// `lpm_linker::LinkerMode::ACCEPTED_VALUES` plus the `flat` alias for `hoisted`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum LinkerCli {
+    Linked,
     Isolated,
+    #[value(alias = "flat")]
     Hoisted,
 }
 
@@ -127,6 +134,7 @@ pub(crate) enum BundlePlatform {
 impl LinkerCli {
     pub(crate) fn into_linker_mode(self) -> lpm_linker::LinkerMode {
         match self {
+            Self::Linked => lpm_linker::LinkerMode::Linked,
             Self::Isolated => lpm_linker::LinkerMode::Isolated,
             Self::Hoisted => lpm_linker::LinkerMode::Hoisted,
         }
@@ -404,7 +412,7 @@ pub(crate) enum Commands {
     /// (`pull`, `push`, `share`, `pair`, `diff`, `validate`), platform
     /// integrations (`push --to <platform>`, `pull --from <platform>`,
     /// `connect`, `status`), and OIDC policies (`oidc allow`, `oidc list`,
-    /// `oidc pull`).
+    /// `oidc disable`; CI pulls use `pull --oidc`).
     Env(network::EnvArgs),
 
     /// Run script(s) from package.json.
@@ -448,6 +456,10 @@ pub(crate) enum Commands {
     /// FROM node:20-alpine
     /// COPY --from=pruned /prod/api /app
     /// ```
+    #[command(
+        about = "Materialize a workspace member into a self-contained deploy directory",
+        verbatim_doc_comment
+    )]
     Deploy(Box<lifecycle::DeployArgs>),
 
     /// Review and approve packages whose lifecycle scripts were blocked by
@@ -560,7 +572,7 @@ pub(crate) enum Commands {
     /// Manage local HTTPS certificates (status, trust, uninstall, generate, rotate, reconcile).
     Cert(security::CertArgs),
 
-    /// Explain why a package is installed.
+    /// Explain why a package is in your dependency tree.
     Why(lifecycle::WhyArgs),
 
     /// Visualize the dependency graph (tree, DOT, Mermaid, JSON, stats, HTML).
@@ -673,7 +685,7 @@ pub(crate) enum Commands {
 
     /// Hidden detached worker spawned by `internal-cron-tick` for each due job.
     #[command(name = "internal-cron-run", hide = true)]
-    InternalCronRun(cron::InternalCronRunArgs),
+    InternalCronRun(Box<cron::InternalCronRunArgs>),
 
     /// Hidden release-workflow gate: verifies a signed `SHA256SUMS.txt`
     /// from local files with the exact policy `lpm self-update` enforces.
@@ -690,6 +702,7 @@ pub(crate) enum Commands {
     /// lpm completions fish       > ~/.config/fish/completions/lpm.fish
     /// lpm completions powershell | Out-String | Invoke-Expression
     /// ```
+    #[command(about = "Generate a shell completion script", verbatim_doc_comment)]
     Completions(build::CompletionsArgs),
 
     /// Emit the JSON Schema for an LPM config file.
@@ -707,6 +720,10 @@ pub(crate) enum Commands {
     /// lpm schema lpm.toml
     /// lpm schema lpm.config.json
     /// ```
+    #[command(
+        about = "Emit the JSON Schema for an LPM config file",
+        verbatim_doc_comment
+    )]
     Schema(build::SchemaArgs),
 
     /// Run install freshness, typecheck, lint, and test verification in one command.
@@ -723,3 +740,93 @@ pub(crate) enum Commands {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod help_formatting_tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    fn raw_long_help(subcommand: &str) -> String {
+        let mut command = Cli::command();
+        let mut buffer = Vec::new();
+        command
+            .find_subcommand_mut(subcommand)
+            .expect("subcommand registered")
+            .write_long_help(&mut buffer)
+            .expect("write help");
+        String::from_utf8(buffer).expect("UTF-8 help")
+    }
+
+    #[test]
+    fn deploy_completions_and_schema_help_preserve_verbatim_line_breaks() {
+        let deploy = raw_long_help("deploy");
+        assert!(
+            deploy.contains("\n- `--filter` is required"),
+            "deploy help must preserve bullet list line breaks:\n{deploy}"
+        );
+        assert!(
+            deploy.contains("\nFROM workspace as pruned\nRUN lpm deploy /prod/api --filter api\n"),
+            "deploy help must preserve Dockerfile example lines:\n{deploy}"
+        );
+
+        let completions = raw_long_help("completions");
+        assert!(
+            completions.contains("\nlpm completions zsh"),
+            "completions help must preserve command examples on separate lines:\n{completions}"
+        );
+        assert!(
+            completions.contains("\nlpm completions fish"),
+            "completions help must preserve fish example line:\n{completions}"
+        );
+
+        let schema = raw_long_help("schema");
+        assert!(
+            schema.contains("\nlpm schema lpm.json                  # print to stdout\n"),
+            "schema help must preserve example lines without reflow:\n{schema}"
+        );
+    }
+
+    #[test]
+    fn why_help_uses_its_own_doc_comment_instead_of_flattened_path_limit_args() {
+        let why = raw_long_help("why");
+        assert!(
+            why.contains("Explain why a package is in your dependency tree"),
+            "why help must show WhyArgs doc comment:\n{why}"
+        );
+        assert!(
+            !why.contains("How many of a package's paths a why command shows"),
+            "why help must not inherit WhyPathLimitArgs doc comment:\n{why}"
+        );
+    }
+
+    #[test]
+    fn top_level_help_keeps_single_line_crisp_about_for_deploy_completions_schema_and_why() {
+        let mut command = Cli::command();
+        command.build();
+        for (name, expected) in [
+            (
+                "deploy",
+                "Materialize a workspace member into a self-contained deploy directory",
+            ),
+            ("completions", "Generate a shell completion script"),
+            ("schema", "Emit the JSON Schema for an LPM config file"),
+            ("why", "Explain why a package is in your dependency tree"),
+        ] {
+            let about = command
+                .find_subcommand(name)
+                .expect("subcommand registered")
+                .get_about()
+                .expect("subcommand has short about")
+                .to_string();
+            assert_eq!(about, expected, "unexpected short about for `lpm {name}`");
+            assert!(
+                !about.contains('\n'),
+                "short about for `lpm {name}` must be single-line: {about:?}"
+            );
+            assert!(
+                !about.ends_with('.'),
+                "short about for `lpm {name}` must not end with a trailing period: {about:?}"
+            );
+        }
+    }
+}

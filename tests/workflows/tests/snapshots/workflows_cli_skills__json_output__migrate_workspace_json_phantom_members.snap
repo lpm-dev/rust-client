@@ -1,0 +1,46 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: json
+---
+{
+  "success": true,
+  "source": "yarn",
+  "source_version": 8,
+  "package_count": 1,
+  "integrity_count": 0,
+  "skipped": [
+    {
+      "name": "ws-phantom-root",
+      "reason": "unsupported dependency type: workspace:"
+    },
+    {
+      "name": "@ws/app",
+      "reason": "unsupported dependency type: workspace:"
+    }
+  ],
+  "skipped_count": 2,
+  "warnings": [
+    "ignoring unsupported Yarn `portal:` resolution for 'portal-res'"
+  ],
+  "warning_count": 1,
+  "phantom_dependencies": [
+    {
+      "package": "ee-first",
+      "file": "src/index.js",
+      "line": 2,
+      "dev_recommended": false,
+      "member": "@ws/app (packages/app)"
+    },
+    {
+      "package": "etag",
+      "file": "build/b.mjs",
+      "line": 1,
+      "dev_recommended": true,
+      "member": "@ws/app (packages/app)"
+    }
+  ],
+  "workspace_members": 1,
+  "registry_changes": [],
+  "locked_versions_kept": 1,
+  "locked_versions_changed": 0
+}

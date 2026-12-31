@@ -88,6 +88,11 @@ pub const LPM_PM_SWITCHED_ENV: &str = "LPM_PM_SWITCHED";
 
 pub const LPM_SESSION_LOG_FILE_ENV: &str = "LPM_SESSION_LOG_FILE";
 
+/// Internal marker recording the exact hidden fallback `NODE_PATH` entries
+/// injected by an outer LPM invocation so nested LPM processes strip them
+/// before applying their own policy while preserving user `NODE_PATH` entries.
+pub const LPM_INTERNAL_INJECTED_NODE_PATH_ENV: &str = "LPM_INTERNAL_INJECTED_NODE_PATH";
+
 const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] = &[
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
     LPM_PM_SWITCHED_ENV,
@@ -217,12 +222,18 @@ fn is_lpm_ts_runtime_loader_path(spec: &str) -> bool {
         || file_name.eq_ignore_ascii_case("lpm_ts_runtime_loader.cjs")
 }
 
-struct NodeOptionsToken<'a> {
-    raw: &'a str,
-    unquoted: String,
+/// One whitespace-delimited token parsed from `NODE_OPTIONS`, preserving both
+/// its original raw slice (including quotes) and its unquoted value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOptionsToken<'a> {
+    pub raw: &'a str,
+    pub unquoted: String,
 }
 
-fn tokenize_node_options(input: &str) -> Vec<NodeOptionsToken<'_>> {
+/// Tokenize a `NODE_OPTIONS` string according to Node's double-quoted token
+/// syntax so callers can inspect or remove specific flags while keeping all
+/// remaining user tokens (including quoted multi-space paths) verbatim.
+pub fn tokenize_node_options(input: &str) -> Vec<NodeOptionsToken<'_>> {
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
     while let Some(&(idx, ch)) = chars.peek() {

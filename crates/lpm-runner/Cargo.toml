@@ -24,9 +24,11 @@ lpm-runtime = { path = "../lpm-runtime" }
 lpm-vault = { path = "../lpm-vault" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 flate2 = { workspace = true }
 serde_path_to_error = "0.1"
 schemars = { workspace = true }
+blake3 = { workspace = true }
 sha2 = { workspace = true }
 socket2 = "0.6"
 hex = { workspace = true }
@@ -52,6 +54,7 @@ sha2 = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.4"
+signal-hook-registry = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

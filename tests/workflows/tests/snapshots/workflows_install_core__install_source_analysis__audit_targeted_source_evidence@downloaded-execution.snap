@@ -1,5 +1,5 @@
 ---
-source: tests/workflows/tests/install_source_analysis.rs
+source: tests/workflows/tests/harnesses/../install_source_analysis.rs
 expression: envelope
 ---
 {
@@ -121,5 +121,8 @@ expression: envelope
   "vulnerabilities": [],
   "ignored_vulnerabilities": [],
   "expired_ignores": [],
-  "unused_ignores": []
+  "unused_ignores": [],
+  "policy_failures": [
+    "behavior"
+  ]
 }

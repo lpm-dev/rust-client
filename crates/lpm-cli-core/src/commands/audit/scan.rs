@@ -223,7 +223,7 @@ pub(super) async fn run_scan_with_preloaded(
         Ok(BehavioralSummary::skipped())
     } else if let Some(lock_path) = store_lock {
         let mut summary = None;
-        lpm_common::with_shared_lock(lock_path, || {
+        lpm_common::with_shared_lock_readonly_fallback(lock_path, || {
             summary = Some(run_behavioral_analysis_with_options(
                 &discovery,
                 &mut behavioral_results,

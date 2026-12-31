@@ -76,17 +76,46 @@ impl PortAllocation {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn read_overrides(&self, project_dir: &std::path::Path) -> HashMap<String, u16> {
         read_port_overrides_from(&self.root.ports_toml(), project_dir)
     }
 
+    pub(crate) fn read_override_entries(
+        &self,
+        project_dir: &std::path::Path,
+    ) -> HashMap<String, SavedPortOverride> {
+        read_port_override_entries_from(&self.root.ports_toml(), project_dir)
+    }
+
+    #[cfg(test)]
     pub(crate) fn write_override(
         &mut self,
         project_dir: &std::path::Path,
         service_name: &str,
         port: u16,
     ) {
-        write_port_override_to(&self.root.ports_toml(), project_dir, service_name, port);
+        self.write_override_for_port(project_dir, service_name, port, None);
+    }
+
+    pub(crate) fn write_override_for_port(
+        &mut self,
+        project_dir: &std::path::Path,
+        service_name: &str,
+        port: u16,
+        for_port: Option<u16>,
+    ) {
+        write_port_override_to(
+            &self.root.ports_toml(),
+            project_dir,
+            service_name,
+            port,
+            for_port,
+        );
+    }
+
+    pub(crate) fn remove_override(&mut self, project_dir: &std::path::Path, service_name: &str) {
+        remove_port_override_from(&self.root.ports_toml(), project_dir, service_name);
     }
 
     fn clear_overrides(&mut self, project_dir: &std::path::Path) -> Result<(), LpmError> {
@@ -489,8 +518,40 @@ pub fn kill_port_owner(port: u16) -> Result<(), String> {
                 }
                 Ok(())
             }
-            None => Err(format!("no process found using port {port}")),
+            None => Err(missing_port_owner_error(port, port_bind_addr_in_use(port))),
         }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn bind_probe_result_is_addr_in_use(result: &std::io::Result<()>) -> bool {
+    matches!(result, Err(err) if err.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+#[cfg(not(windows))]
+fn port_bind_addr_in_use(port: u16) -> bool {
+    let probes = [
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+    ];
+    probes.into_iter().any(|addr| {
+        let res = bind_without_listening(addr).map(|_| ());
+        bind_probe_result_is_addr_in_use(&res)
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn missing_port_owner_error(port: u16, addr_in_use: bool) -> String {
+    if addr_in_use {
+        format!(
+            "port {port} is in use, but its owning process could not be inspected (it may belong to another user); stop it with elevated privileges (for example `sudo lsof -iTCP:{port}`)"
+        )
+    } else {
+        format!("no process found using port {port}")
     }
 }
 
@@ -1437,22 +1498,28 @@ fn connect_outcome(result: std::io::Result<()>) -> ConnectProbe {
     }
 }
 
-/// Whether a connection failed because the system lacks the address's
+/// Whether a connection or bind failed because the system lacks the address's
 /// family, such as IPv6 turned off in the kernel, which no `ErrorKind`
 /// names.
-fn address_family_missing(error: &std::io::Error) -> bool {
+pub fn address_family_missing(error: &std::io::Error) -> bool {
     #[cfg(unix)]
     let missing = [
         libc::EAFNOSUPPORT,
         libc::EPROTONOSUPPORT,
         libc::EPFNOSUPPORT,
+        libc::EADDRNOTAVAIL,
     ];
     #[cfg(windows)]
     let missing = {
         use windows_sys::Win32::Networking::WinSock::{
-            WSAEAFNOSUPPORT, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT,
+            WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT,
         };
-        [WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT, WSAEPFNOSUPPORT]
+        [
+            WSAEAFNOSUPPORT,
+            WSAEPROTONOSUPPORT,
+            WSAEPFNOSUPPORT,
+            WSAEADDRNOTAVAIL,
+        ]
     };
     #[cfg(not(any(unix, windows)))]
     let missing: [i32; 0] = [];
@@ -1540,13 +1607,142 @@ pub(crate) struct DescendantProcessSnapshot {
 
 impl DescendantProcessSnapshot {
     #[cfg(unix)]
+    pub(crate) fn clear_root(&mut self, root_pid: u32) {
+        self.identities.remove(&root_pid);
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    pub(crate) fn merge(&mut self, root_pid: u32, other: Self) -> bool {
+        self.merge_with(root_pid, other, |pid| {
+            #[cfg(target_os = "linux")]
+            if linux_pid_is_zombie_or_dead(pid) {
+                return None;
+            }
+            process_identity_for_pid(pid)
+        })
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    fn merge_with(
+        &mut self,
+        root_pid: u32,
+        other: Self,
+        mut live_identity: impl FnMut(u32) -> Option<ProcessIdentity>,
+    ) -> bool {
+        if let Some(Some(expected_root)) = self.identities.get(&root_pid) {
+            let root_matches = other
+                .identities
+                .get(&root_pid)
+                .and_then(Option::as_ref)
+                .is_some_and(|other_root| expected_root.same_process_across_exec(other_root));
+            if !root_matches {
+                return false;
+            }
+        }
+        // Prune dead descendants so tracked identities stay bounded across the run.
+        self.identities.retain(|&pid, expected| {
+            if pid == root_pid {
+                return true;
+            }
+            expected.as_ref().is_some_and(|exp| {
+                live_identity(pid).is_some_and(|live| live.same_process_across_exec(exp))
+            })
+        });
+        for (pid, identity) in other.identities {
+            match identity {
+                Some(fresh) => {
+                    self.identities.insert(pid, Some(fresh));
+                }
+                None => {
+                    self.identities.entry(pid).or_insert(None);
+                }
+            }
+        }
+        self.uncertain_descendants |= other.uncertain_descendants;
+        true
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn has_surviving_descendants_in_pgrp(
+        &self,
+        root_pid: u32,
+        pgid: libc::pid_t,
+    ) -> bool {
+        self.identities.iter().any(|(&pid, expected)| {
+            if pid == root_pid {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            if linux_pid_is_zombie_or_dead(pid) {
+                return false;
+            }
+            let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: `getpgid` queries the current process group of `raw_pid`.
+            if unsafe { libc::getpgid(raw_pid) } != pgid {
+                return false;
+            }
+            expected.as_ref().is_some_and(|expected| {
+                process_identity_for_pid(pid)
+                    .is_some_and(|current| current.same_process_across_exec(expected))
+            })
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn signal_surviving_descendants_in_pgrp(
+        &self,
+        root_pid: u32,
+        pgid: libc::pid_t,
+        signal: i32,
+    ) {
+        for (&pid, expected) in &self.identities {
+            if pid == root_pid {
+                continue;
+            }
+            let Some(expected) = expected else {
+                continue;
+            };
+            #[cfg(target_os = "linux")]
+            if linux_pid_is_zombie_or_dead(pid) {
+                continue;
+            }
+            let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+                continue;
+            };
+            // SAFETY: `getpgid` queries the current process group of `raw_pid`.
+            if unsafe { libc::getpgid(raw_pid) } != pgid {
+                continue;
+            }
+            let Some(target) = process_identity_for_pid(pid)
+                .filter(|current| current.same_process_across_exec(expected))
+            else {
+                continue;
+            };
+            let _ = signal_unix_pid_if_process_identity(pid, &target, signal);
+        }
+    }
+
+    #[cfg(unix)]
     pub(crate) fn signal_surviving_descendants(&self, root_pid: u32, signal: i32) {
         for (&pid, expected) in &self.identities {
-            if pid != root_pid
-                && let Some(expected) = expected
-            {
-                let _ = signal_unix_pid_if_process_identity(pid, expected, signal);
+            if pid == root_pid {
+                continue;
             }
+            let Some(expected) = expected else {
+                continue;
+            };
+            #[cfg(target_os = "linux")]
+            if linux_pid_is_zombie_or_dead(pid) {
+                continue;
+            }
+            let live_identity = process_identity_for_pid(pid)
+                .filter(|current| current.same_process_across_exec(expected));
+            let target = live_identity.as_ref().unwrap_or(expected);
+            let _ = signal_unix_pid_if_process_identity(pid, target, signal);
         }
     }
 
@@ -1744,6 +1940,651 @@ fn wait_for_unreaped_child_exit_until(
         }
         std::thread::sleep(std::time::Duration::from_millis(10).min(deadline - now));
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct PgrpMember {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) identity: ProcessIdentity,
+}
+
+#[cfg(unix)]
+pub(crate) const LPM_DEV_RUN_ID_ENV: &str = "LPM_DEV_RUN_ID";
+
+#[cfg(unix)]
+pub(crate) struct SharedPgrpBaseline {
+    pgid: libc::pid_t,
+    self_pid: u32,
+    baseline: HashMap<u32, ProcessIdentity>,
+    #[cfg(target_os = "macos")]
+    baseline_unique_ids: HashSet<u64>,
+    #[cfg(target_os = "macos")]
+    child_pipe_read_handles: Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    run_id_env_entry: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl SharedPgrpBaseline {
+    pub(crate) fn capture_current(run_id: &str) -> Option<Self> {
+        // SAFETY: `getpgrp` has no preconditions.
+        let pgid = unsafe { libc::getpgrp() };
+        if pgid <= 0 {
+            return None;
+        }
+        let members = list_live_pgrp_members(pgid);
+        #[cfg(target_os = "macos")]
+        let baseline_unique_ids: HashSet<u64> = members
+            .iter()
+            .filter_map(|member| macos_unique_id_from_identity(&member.identity))
+            .collect();
+        let baseline = members
+            .into_iter()
+            .map(|member| (member.pid, member.identity))
+            .collect();
+        Some(Self {
+            pgid,
+            self_pid: std::process::id(),
+            baseline,
+            #[cfg(target_os = "macos")]
+            baseline_unique_ids,
+            #[cfg(target_os = "macos")]
+            child_pipe_read_handles: Vec::new(),
+            run_id_env_entry: format!("{LPM_DEV_RUN_ID_ENV}={run_id}").into_bytes(),
+        })
+    }
+
+    pub(crate) fn record_child_pipe_read_fd(
+        &mut self,
+        fd: std::os::fd::RawFd,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        #[cfg(target_os = "macos")]
+        {
+            let handle = macos_self_fd_pipe_handle(fd)?;
+            if let Some((_, existing_open)) = self
+                .child_pipe_read_handles
+                .iter()
+                .find(|(existing_handle, _)| *existing_handle == handle)
+            {
+                return Some(std::sync::Arc::clone(existing_open));
+            }
+            let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            self.child_pipe_read_handles
+                .push((handle, std::sync::Arc::clone(&is_open)));
+            Some(is_open)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = fd;
+            None
+        }
+    }
+
+    pub(crate) fn pgid(&self) -> libc::pid_t {
+        self.pgid
+    }
+
+    pub(crate) fn snapshot_dev_server_members(
+        &self,
+        root_pid: u32,
+        root_live_identity: Option<&ProcessIdentity>,
+        root_unique_id: Option<u64>,
+    ) -> DescendantProcessSnapshot {
+        #[cfg(not(target_os = "macos"))]
+        let _ = root_unique_id;
+        let members = list_live_pgrp_members(self.pgid);
+        let selected = select_surviving_pgrp_members(
+            &members,
+            self.self_pid,
+            &self.baseline,
+            root_pid,
+            root_live_identity,
+            |orphan| self.orphan_belongs_to_dev_run(orphan, root_unique_id),
+        );
+        let mut identities = HashMap::with_capacity(selected.len() + 1);
+        if let Some(root_id) = root_live_identity {
+            identities.insert(root_pid, Some(root_id.clone()));
+        }
+        for member in selected {
+            identities.insert(member.pid, Some(member.identity));
+        }
+        DescendantProcessSnapshot {
+            identities,
+            uncertain_descendants: false,
+        }
+    }
+
+    fn orphan_belongs_to_dev_run(&self, orphan: &PgrpMember, root_unique_id: Option<u64>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = root_unique_id;
+            linux_pid_has_env_entry(orphan.pid, &self.run_id_env_entry)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let parent_unique_id = macos_process_parent_unique_id(orphan.pid);
+            if root_unique_id.is_some() && parent_unique_id == root_unique_id {
+                return true;
+            }
+            if parent_unique_id.is_some_and(|puid| self.baseline_unique_ids.contains(&puid)) {
+                return false;
+            }
+            if macos_pid_has_env_entry(orphan.pid, &self.run_id_env_entry) {
+                return true;
+            }
+            macos_pid_holds_pipe_peer(orphan.pid, &self.child_pipe_read_handles)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (orphan, root_unique_id);
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn root_unique_id_from_identity(identity: &ProcessIdentity) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_unique_id_from_identity(identity)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = identity;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_unique_id_from_identity(identity: &ProcessIdentity) -> Option<u64> {
+    let rest = identity.as_str().strip_prefix("macos:")?;
+    let (unique_id, _) = rest.split_once(':')?;
+    unique_id.parse().ok()
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn parse_macos_procargs2_has_env(buf: &[u8], expected_entry: &[u8]) -> bool {
+    if buf.len() < 4 || expected_entry.is_empty() {
+        return false;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return false;
+    }
+    let mut pos = 4;
+    // Skip NUL-terminated exec_path.
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // Skip trailing NUL alignment padding after exec_path.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    // libuv's `uv_set_process_title` overwrites or NUL-pads the `argv` region
+    // in place without updating `argc`, making `argc`-based boundary counting
+    // ambiguous in `KERN_PROCARGS2` for exact-fit or empty titles. Because
+    // `LPM_DEV_RUN_ID` carries a random 128-bit per-run token, scanning all
+    // remaining NUL-terminated entries after `exec_path` for an exact
+    // whole-entry match is collision-free.
+    while pos < buf.len() {
+        if buf[pos] == 0 {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if &buf[start..pos] == expected_entry {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_has_env_entry(pid: u32, expected_entry: &[u8]) -> bool {
+    const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, raw_pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: queries the required byte length for `KERN_PROCARGS2` into `size`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || !(4..=MAX_PROCARGS_BYTES).contains(&size) {
+        return false;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` holds `size` writable bytes matching the queried length.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size > buf.len() {
+        return false;
+    }
+    parse_macos_procargs2_has_env(&buf[..size], expected_entry)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_has_env_entry(pid: u32, expected_entry: &[u8]) -> bool {
+    const MAX_ENVIRON_BYTES: u64 = 1024 * 1024;
+    let path = format!("/proc/{pid}/environ");
+    let Ok((bytes, _)) = lpm_common::read_file_capped_unlinked(Path::new(&path), MAX_ENVIRON_BYTES)
+    else {
+        return false;
+    };
+    bytes
+        .split(|&b| b == 0)
+        .any(|entry| entry == expected_entry)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_self_fd_pipe_handle(fd: std::os::fd::RawFd) -> Option<u64> {
+    const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+    const PIPE_FDINFO_SIZE: usize = 184;
+    const PIPE_HANDLE_OFFSET: usize = 160;
+
+    let self_pid = libc::pid_t::try_from(std::process::id()).ok()?;
+    let mut pipe_buf = [0u8; PIPE_FDINFO_SIZE];
+    // SAFETY: `pipe_buf` holds `PIPE_FDINFO_SIZE` bytes matching Darwin's `struct pipe_fdinfo`.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            self_pid,
+            fd,
+            PROC_PIDFDPIPEINFO,
+            pipe_buf.as_mut_ptr().cast(),
+            PIPE_FDINFO_SIZE as libc::c_int,
+        )
+    };
+    if written != PIPE_FDINFO_SIZE as libc::c_int {
+        return None;
+    }
+    let handle = u64::from_ne_bytes(
+        pipe_buf[PIPE_HANDLE_OFFSET..PIPE_HANDLE_OFFSET + 8]
+            .try_into()
+            .ok()?,
+    );
+    (handle != 0).then_some(handle)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_holds_pipe_peer(
+    pid: u32,
+    target_read_handles: &[(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)],
+) -> bool {
+    const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+    const PROX_FDTYPE_PIPE: u32 = 6;
+    const PIPE_FDINFO_SIZE: usize = 184;
+    const PIPE_PEERHANDLE_OFFSET: usize = 168;
+
+    if !target_read_handles
+        .iter()
+        .any(|(_, is_open)| is_open.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return false;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+    // SAFETY: null buffer queries required byte count for `PROC_PIDLISTFDS`.
+    let needed =
+        unsafe { libc::proc_pidinfo(raw_pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return false;
+    }
+    let mut capacity = (needed as usize / fd_size).saturating_add(16);
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut count = 0usize;
+    for _ in 0..2 {
+        // SAFETY: `proc_fdinfo` is a plain C struct valid when zero-initialized.
+        fds.resize(capacity, unsafe { std::mem::zeroed() });
+        let Ok(bytes) = libc::c_int::try_from(fds.len() * fd_size) else {
+            return false;
+        };
+        // SAFETY: `fds` holds `bytes` writable bytes for `PROC_PIDLISTFDS`.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        if filled <= 0 {
+            return false;
+        }
+        count = filled as usize / fd_size;
+        if (filled as usize) < fds.len() * fd_size {
+            break;
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    let mut pipe_buf = [0u8; PIPE_FDINFO_SIZE];
+    for fd_info in &fds[..count] {
+        if fd_info.proc_fdtype != PROX_FDTYPE_PIPE {
+            continue;
+        }
+        // SAFETY: `pipe_buf` holds `PIPE_FDINFO_SIZE` bytes matching Darwin's `struct pipe_fdinfo`.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                raw_pid,
+                fd_info.proc_fd,
+                PROC_PIDFDPIPEINFO,
+                pipe_buf.as_mut_ptr().cast(),
+                PIPE_FDINFO_SIZE as libc::c_int,
+            )
+        };
+        if written == PIPE_FDINFO_SIZE as libc::c_int
+            && let Ok(peer_bytes) =
+                pipe_buf[PIPE_PEERHANDLE_OFFSET..PIPE_PEERHANDLE_OFFSET + 8].try_into()
+        {
+            let peer = u64::from_ne_bytes(peer_bytes);
+            if peer != 0
+                && target_read_handles.iter().any(|(handle, is_open)| {
+                    *handle == peer && is_open.load(std::sync::atomic::Ordering::Acquire)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_pid_holds_ptmx_or_uninspectable(pid: libc::pid_t) -> bool {
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    const VNODE_FDINFOWITHPATH_SIZE: usize = 1200;
+    const VNODE_PATH_OFFSET: usize = 176;
+
+    if pid <= 0 {
+        return false;
+    }
+    let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
+    // SAFETY: null buffer queries required byte count for `PROC_PIDLISTFDS`.
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    }
+    let mut capacity = (needed as usize / fd_size).saturating_add(16);
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    let mut count = 0usize;
+    for _ in 0..2 {
+        // SAFETY: `proc_fdinfo` is a plain C struct valid when zero-initialized.
+        fds.resize(capacity, unsafe { std::mem::zeroed() });
+        let Ok(bytes) = libc::c_int::try_from(fds.len() * fd_size) else {
+            return false;
+        };
+        // SAFETY: `fds` holds `bytes` writable bytes for `PROC_PIDLISTFDS`.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        if filled <= 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        }
+        count = filled as usize / fd_size;
+        if (filled as usize) < fds.len() * fd_size {
+            break;
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    let mut vnode_buf = [0u8; VNODE_FDINFOWITHPATH_SIZE];
+    for fd_info in &fds[..count] {
+        if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        // SAFETY: `vnode_buf` holds `VNODE_FDINFOWITHPATH_SIZE` bytes matching
+        // Darwin's `struct vnode_fdinfowithpath`.
+        let written = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd_info.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                vnode_buf.as_mut_ptr().cast(),
+                VNODE_FDINFOWITHPATH_SIZE as libc::c_int,
+            )
+        };
+        if written == VNODE_FDINFOWITHPATH_SIZE as libc::c_int {
+            let path_bytes = &vnode_buf[VNODE_PATH_OFFSET..];
+            let len = path_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_bytes.len());
+            if &path_bytes[..len] == b"/dev/ptmx" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn select_surviving_pgrp_members(
+    members: &[PgrpMember],
+    self_pid: u32,
+    baseline: &HashMap<u32, ProcessIdentity>,
+    root_pid: u32,
+    root_live_identity: Option<&ProcessIdentity>,
+    mut orphan_is_owned: impl FnMut(&PgrpMember) -> bool,
+) -> Vec<PgrpMember> {
+    let by_pid: HashMap<u32, &PgrpMember> = members.iter().map(|m| (m.pid, m)).collect();
+    let is_baseline = |member: &PgrpMember| -> bool {
+        baseline
+            .get(&member.pid)
+            .is_some_and(|base_id| member.identity.same_process_across_exec(base_id))
+    };
+    let root_is_live_match = root_live_identity.is_some_and(|expected| {
+        by_pid
+            .get(&root_pid)
+            .is_some_and(|root| root.identity.same_process_across_exec(expected))
+    });
+
+    let mut owned_cache: HashMap<u32, bool> = HashMap::new();
+    let mut is_owned_cached = |candidate: &PgrpMember| -> bool {
+        if let Some(&cached) = owned_cache.get(&candidate.pid) {
+            return cached;
+        }
+        let owned = orphan_is_owned(candidate);
+        owned_cache.insert(candidate.pid, owned);
+        owned
+    };
+
+    let mut selected = Vec::new();
+    for member in members {
+        if member.pid == self_pid || member.pid == root_pid || is_baseline(member) {
+            continue;
+        }
+        let mut chain: Vec<&PgrpMember> = vec![member];
+        let mut cur = member.ppid;
+        let mut hops = 0usize;
+        let include = loop {
+            if hops > members.len() {
+                break false;
+            }
+            hops += 1;
+            if cur == self_pid {
+                // Direct child of LPM itself (not the dev server root).
+                break false;
+            }
+            if cur == root_pid {
+                if root_is_live_match {
+                    break true;
+                }
+                // Root has been reaped: require positive orphan ownership on some member
+                // of the visited chain and exclude any reused live process at `root_pid`.
+                break !by_pid.contains_key(&root_pid)
+                    && chain.iter().any(|ancestor| is_owned_cached(ancestor));
+            }
+            if let Some(parent) = by_pid.get(&cur) {
+                if is_baseline(parent) {
+                    break false;
+                }
+                if parent.ppid == cur {
+                    break false;
+                }
+                chain.push(parent);
+                cur = parent.ppid;
+            } else {
+                // Reparented orphan (parent exited or outside LPM's process group):
+                // require positive proof on some visited member of the ancestor chain
+                // (so a SIP child of a live owned orphan is also included).
+                break chain.iter().any(|ancestor| is_owned_cached(ancestor));
+            }
+        };
+        if include {
+            selected.push(member.clone());
+        }
+    }
+    selected
+}
+
+#[cfg(target_os = "macos")]
+fn list_live_pgrp_members(pgid: libc::pid_t) -> Vec<PgrpMember> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PID_BYTES: usize = std::mem::size_of::<libc::c_int>();
+    const SZOMB: u32 = 5;
+
+    let Ok(pgrp) = u32::try_from(pgid) else {
+        return Vec::new();
+    };
+    // SAFETY: a null buffer queries the required byte size for `PROC_PGRP_ONLY`.
+    let needed = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgrp, std::ptr::null_mut(), 0) };
+    let Ok(needed) = usize::try_from(needed) else {
+        return Vec::new();
+    };
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut capacity = needed / PID_BYTES + 16;
+    let mut pids = Vec::new();
+    let mut listed = 0usize;
+    for _ in 0..2 {
+        pids.resize(capacity, 0 as libc::c_int);
+        let Ok(bytes) = libc::c_int::try_from(pids.len() * PID_BYTES) else {
+            return Vec::new();
+        };
+        // SAFETY: `pids` holds `bytes` writable bytes for `proc_listpids`.
+        let filled =
+            unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgrp, pids.as_mut_ptr().cast(), bytes) };
+        let Ok(filled) = usize::try_from(filled) else {
+            return Vec::new();
+        };
+        listed = filled / PID_BYTES;
+        if filled < pids.len() * PID_BYTES {
+            break;
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return Vec::new();
+    };
+    let mut members = Vec::with_capacity(listed);
+    for &raw_pid in &pids[..listed] {
+        let Ok(pid) = u32::try_from(raw_pid) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        // SAFETY: `info` points to writable memory of `expected` bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if written != expected {
+            continue;
+        }
+        // SAFETY: `proc_pidinfo` initialized the complete `proc_bsdinfo` struct.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_status == SZOMB || info.pbi_pgid as libc::pid_t != pgid {
+            continue;
+        }
+        let Some(identity) = process_identity_for_pid(pid) else {
+            continue;
+        };
+        members.push(PgrpMember {
+            pid,
+            ppid: info.pbi_ppid,
+            identity,
+        });
+    }
+    members
+}
+
+#[cfg(target_os = "linux")]
+fn list_live_pgrp_members(pgid: libc::pid_t) -> Vec<PgrpMember> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let mut stat_path = entry.path();
+        stat_path.push("stat");
+        let Ok(stat) = lpm_common::read_text_file_capped(&stat_path, PROC_STAT_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        let Some((state, ppid, pgrp)) = parse_proc_stat_state_ppid_and_pgrp(&stat) else {
+            continue;
+        };
+        if pgrp != pgid || matches!(state, "Z" | "X" | "x") {
+            continue;
+        }
+        let Some(identity) = process_identity_for_pid(pid) else {
+            continue;
+        };
+        members.push(PgrpMember {
+            pid,
+            ppid,
+            identity,
+        });
+    }
+    members
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn list_live_pgrp_members(_pgid: libc::pid_t) -> Vec<PgrpMember> {
+    Vec::new()
 }
 
 #[cfg(target_os = "macos")]
@@ -2811,7 +3652,7 @@ fn linux_boot_id() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_process_identity(pid: u32) -> Option<ProcessIdentity> {
+fn macos_process_unique_ids(pid: u32) -> Option<(u64, u64, i32)> {
     #[repr(C)]
     struct ProcUniqueIdentifierInfo {
         uuid: [u8; 16],
@@ -2854,10 +3695,18 @@ fn macos_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
     // SAFETY: the successful call above initialized the complete structure.
     let info = unsafe { info.assume_init() };
-    Some(ProcessIdentity(format!(
-        "macos:{}:{}",
-        info.unique_id, info.id_version
-    )))
+    Some((info.unique_id, info.parent_unique_id, info.id_version))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_parent_unique_id(pid: u32) -> Option<u64> {
+    macos_process_unique_ids(pid).map(|(_, parent_unique_id, _)| parent_unique_id)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let (unique_id, _, id_version) = macos_process_unique_ids(pid)?;
+    Some(ProcessIdentity(format!("macos:{unique_id}:{id_version}")))
 }
 
 #[cfg(any(windows, test))]
@@ -4542,6 +5391,50 @@ fn list_listening_ports_linux_for_pids(
     Some(scan)
 }
 
+/// Returns `true` on Linux when `/proc/net/tcp` was read cleanly and has no
+/// IPv4 listening socket on `port`, and every IPv6 wildcard (`::`) listening
+/// socket in `/proc/net/tcp6` on `port` belongs to `owner_pid`.
+///
+/// When binding an IPv4 LAN address fails with `EADDRINUSE` and `/proc/net/tcp`
+/// has no IPv4 listener on that port, only a dual-stack IPv6 wildcard socket
+/// can occupy that IPv4 port; proving `owner_pid` is the sole `::` listener on
+/// `port` proves the child owns the endpoint.
+#[cfg(target_os = "linux")]
+pub fn linux_dual_stack_ipv6_wildcard_owned_by_pid(port: u16, owner_pid: u32) -> bool {
+    let Some(ipv4_ports) = linux_listening_ports_from(&[("/proc/net/tcp", false)]) else {
+        return false;
+    };
+    if ipv4_ports.contains(&port) {
+        return false;
+    }
+    let Some(ipv6_by_inode) = linux_listening_socket_index_from(&[("/proc/net/tcp6", true)]) else {
+        return false;
+    };
+    let wildcard_inodes: HashSet<u64> = ipv6_by_inode
+        .iter()
+        .filter_map(|(&inode, entries)| {
+            entries
+                .iter()
+                .any(|entry| {
+                    entry.port == port
+                        && entry.address.as_deref().is_none_or(|addr| {
+                            addr.parse::<IpAddr>()
+                                .is_ok_and(|parsed| parsed.is_unspecified())
+                        })
+                })
+                .then_some(inode)
+        })
+        .collect();
+    if wildcard_inodes.is_empty() {
+        return false;
+    }
+    let proc_pid_dir = PathBuf::from(format!("/proc/{owner_pid}"));
+    let mut matched_inodes = HashSet::new();
+    let (_, read_in_full) =
+        linux_socket_matches_for_pid(&proc_pid_dir, &ipv6_by_inode, &mut matched_inodes);
+    read_in_full && wildcard_inodes.is_subset(&matched_inodes)
+}
+
 #[cfg(target_os = "linux")]
 const LINUX_TCP_TABLES: [(&str, bool); 2] = [("/proc/net/tcp", false), ("/proc/net/tcp6", true)];
 
@@ -4895,11 +5788,17 @@ fn parse_proc_stat_parent_and_start_ticks(stat: &str) -> Option<(u32, u64)> {
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
-fn parse_proc_stat_state_and_pgrp(stat: &str) -> Option<(&str, libc::pid_t)> {
+fn parse_proc_stat_state_ppid_and_pgrp(stat: &str) -> Option<(&str, u32, libc::pid_t)> {
     let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
     let state = fields.next()?;
-    let _parent = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
     let pgrp = fields.next()?.parse::<libc::pid_t>().ok()?;
+    Some((state, ppid, pgrp))
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn parse_proc_stat_state_and_pgrp(stat: &str) -> Option<(&str, libc::pid_t)> {
+    let (state, _, pgrp) = parse_proc_stat_state_ppid_and_pgrp(stat)?;
     Some((state, pgrp))
 }
 
@@ -5564,6 +6463,63 @@ fn framework_label(framework: &lpm_cert::framework::Framework) -> Option<String>
 
 // ── Port Persistence ───────────────────────────────────────────────
 
+/// Which `lpm.json` configured-port state a saved override entry was recorded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedForPort {
+    /// Legacy integer entry (`service = 44112`) with no recorded `for_port`.
+    Legacy,
+    /// Structured table entry saved when the service had no `port` in `lpm.json`.
+    Unconfigured,
+    /// Structured table entry saved when the service declared an explicit `port`.
+    Configured(u16),
+}
+
+/// A persisted port override for a service in `~/.lpm/ports.toml`.
+///
+/// `for_port` records whether the override came from a legacy integer entry,
+/// a portless service, or an explicit `port` in `lpm.json`, so editing or
+/// adding `port` in `lpm.json` invalidates stale overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedPortOverride {
+    pub port: u16,
+    pub for_port: SavedForPort,
+}
+
+impl SavedPortOverride {
+    /// Whether this saved override still matches a service whose current
+    /// `lpm.json` configured port is `configured_port`.
+    pub fn matches_configured_port(self, configured_port: Option<u16>) -> bool {
+        match self.for_port {
+            SavedForPort::Legacy => true,
+            SavedForPort::Unconfigured => configured_port.is_none(),
+            SavedForPort::Configured(orig) => configured_port == Some(orig),
+        }
+    }
+}
+
+fn parse_nonzero_toml_port(value: &toml::Value) -> Option<u16> {
+    value
+        .as_integer()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+fn parse_saved_port_override(value: &toml::Value) -> Option<SavedPortOverride> {
+    if let Some(port) = parse_nonzero_toml_port(value) {
+        return Some(SavedPortOverride {
+            port,
+            for_port: SavedForPort::Legacy,
+        });
+    }
+    let table = value.as_table()?;
+    let port = parse_nonzero_toml_port(table.get("port")?)?;
+    let for_port = match table.get("for_port") {
+        Some(raw) => SavedForPort::Configured(parse_nonzero_toml_port(raw)?),
+        None => SavedForPort::Unconfigured,
+    };
+    Some(SavedPortOverride { port, for_port })
+}
+
 /// Read persisted port overrides for a project.
 ///
 /// Returns a map of service_name → port from `~/.lpm/ports.toml`.
@@ -5576,10 +6532,32 @@ pub fn read_port_overrides(project_dir: &std::path::Path) -> HashMap<String, u16
     read_port_overrides_from(&path, project_dir)
 }
 
+/// Read persisted port override entries (including `for_port` provenance) for
+/// a project from `~/.lpm/ports.toml`.
+pub fn read_port_override_entries(
+    project_dir: &std::path::Path,
+) -> HashMap<String, SavedPortOverride> {
+    let path = match ports_toml_path() {
+        Some(p) => p,
+        None => return HashMap::new(),
+    };
+    read_port_override_entries_from(&path, project_dir)
+}
+
 fn read_port_overrides_from(
     path: &std::path::Path,
     project_dir: &std::path::Path,
 ) -> HashMap<String, u16> {
+    read_port_override_entries_from(path, project_dir)
+        .into_iter()
+        .map(|(name, entry)| (name, entry.port))
+        .collect()
+}
+
+fn read_port_override_entries_from(
+    path: &std::path::Path,
+    project_dir: &std::path::Path,
+) -> HashMap<String, SavedPortOverride> {
     let content =
         match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
             Ok(c) => c,
@@ -5596,12 +6574,8 @@ fn read_port_overrides_from(
 
     if let Some(project) = doc.get(&project_key).and_then(|p| p.as_table()) {
         for (name, value) in project {
-            if let Some(port) = value
-                .as_integer()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-            {
-                result.insert(name.clone(), port);
+            if let Some(entry) = parse_saved_port_override(value) {
+                result.insert(name.clone(), entry);
             }
         }
     }
@@ -5614,6 +6588,7 @@ fn write_port_override_to(
     project_dir: &std::path::Path,
     service_name: &str,
     port: u16,
+    for_port: Option<u16>,
 ) {
     let content = lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .unwrap_or_default();
@@ -5625,9 +6600,46 @@ fn write_port_override_to(
         .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
 
     if let Some(table) = project_table.as_table_mut() {
-        table.insert(service_name.to_string(), toml::Value::Integer(port as i64));
+        let mut entry = toml::value::Table::new();
+        entry.insert("port".to_string(), toml::Value::Integer(i64::from(port)));
+        if let Some(orig) = for_port {
+            entry.insert(
+                "for_port".to_string(),
+                toml::Value::Integer(i64::from(orig)),
+            );
+        }
+        table.insert(service_name.to_string(), toml::Value::Table(entry));
     }
 
+    atomic_write_toml(path, &doc);
+}
+
+fn remove_port_override_from(
+    path: &std::path::Path,
+    project_dir: &std::path::Path,
+    service_name: &str,
+) {
+    let Ok(content) =
+        lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return;
+    };
+    let Ok(mut doc) = toml::from_str::<toml::value::Table>(&content) else {
+        return;
+    };
+    let project_key = project_hash(project_dir);
+    let remove_project =
+        if let Some(table) = doc.get_mut(&project_key).and_then(|p| p.as_table_mut()) {
+            if table.remove(service_name).is_none() {
+                return;
+            }
+            table.is_empty()
+        } else {
+            return;
+        };
+    if remove_project {
+        doc.remove(&project_key);
+    }
     atomic_write_toml(path, &doc);
 }
 
@@ -7648,6 +8660,95 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         allocation.write_override(&project_dir, "web", 4001);
 
         assert_eq!(allocation.read_overrides(&project_dir)["web"], 4001);
+        assert_eq!(
+            allocation.read_override_entries(&project_dir)["web"],
+            SavedPortOverride {
+                port: 4001,
+                for_port: SavedForPort::Unconfigured,
+            }
+        );
+    }
+
+    #[test]
+    fn port_override_entries_round_trip_for_port_and_parse_legacy_integers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project_dir = tmp.path().join("my-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_key = project_hash(&project_dir);
+        let path = tmp.path().join("ports.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[{project_key}]\nlegacy = 44112\nportless = {{ port = 44115 }}\nmodern = {{ port = 44113, for_port = 44111 }}\ninvalid_for_port = {{ port = 44114, for_port = 0 }}\n"
+            ),
+        )
+        .unwrap();
+
+        let entries = read_port_override_entries_from(&path, &project_dir);
+        let legacy = entries.get("legacy").copied().expect("legacy entry");
+        assert_eq!(
+            legacy,
+            SavedPortOverride {
+                port: 44112,
+                for_port: SavedForPort::Legacy,
+            }
+        );
+        assert!(legacy.matches_configured_port(None));
+        assert!(legacy.matches_configured_port(Some(3000)));
+
+        let portless = entries.get("portless").copied().expect("portless entry");
+        assert_eq!(
+            portless,
+            SavedPortOverride {
+                port: 44115,
+                for_port: SavedForPort::Unconfigured,
+            }
+        );
+        assert!(portless.matches_configured_port(None));
+        assert!(
+            !portless.matches_configured_port(Some(5000)),
+            "adding an explicit port to a previously portless service must invalidate its saved override"
+        );
+
+        let modern = entries.get("modern").copied().expect("modern entry");
+        assert_eq!(
+            modern,
+            SavedPortOverride {
+                port: 44113,
+                for_port: SavedForPort::Configured(44111),
+            }
+        );
+        assert!(modern.matches_configured_port(Some(44111)));
+        assert!(!modern.matches_configured_port(Some(5000)));
+        assert!(!modern.matches_configured_port(None));
+        assert!(!entries.contains_key("invalid_for_port"));
+
+        // `read_port_overrides_from` keeps returning a flat service -> port map
+        // for both legacy integer entries and structured entries.
+        let flat = read_port_overrides_from(&path, &project_dir);
+        assert_eq!(flat.get("legacy"), Some(&44112));
+        assert_eq!(flat.get("portless"), Some(&44115));
+        assert_eq!(flat.get("modern"), Some(&44113));
+
+        // Structured writes persist both `port` and `for_port`, and removing a
+        // single service removes only that service.
+        write_port_override_to(&path, &project_dir, "api", 5001, Some(5000));
+        assert_eq!(
+            read_port_override_entries_from(&path, &project_dir).get("api"),
+            Some(&SavedPortOverride {
+                port: 5001,
+                for_port: SavedForPort::Configured(5000),
+            })
+        );
+        remove_port_override_from(&path, &project_dir, "api");
+        assert!(
+            !read_port_override_entries_from(&path, &project_dir).contains_key("api"),
+            "removed override must no longer be present"
+        );
+        assert!(
+            read_port_override_entries_from(&path, &project_dir).contains_key("modern"),
+            "other overrides in the same project must remain intact"
+        );
     }
 
     #[test]
@@ -8227,5 +9328,439 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
             .expect("next free port must acquire cleanly");
         assert_ne!(first_port, second_port);
         drop((first_lease, second_lease));
+    }
+
+    #[test]
+    fn missing_port_owner_error_distinguishes_addr_in_use_from_permission_denied_and_free_port() {
+        assert!(bind_probe_result_is_addr_in_use(&Err(
+            std::io::Error::from(std::io::ErrorKind::AddrInUse)
+        )));
+        assert!(!bind_probe_result_is_addr_in_use(&Err(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+        assert!(!bind_probe_result_is_addr_in_use(&Ok(())));
+
+        let in_use = missing_port_owner_error(42981, true);
+        assert!(
+            in_use.contains("could not be inspected") && in_use.contains("sudo"),
+            "in-use port without visible PID must report uninspectable owner with sudo guidance: {in_use}"
+        );
+        assert!(!in_use.contains("no process found"));
+
+        let free = missing_port_owner_error(42981, false);
+        assert_eq!(free, "no process found using port 42981");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_snapshot_merge_replaces_reused_pid_prunes_dead_and_rejects_root_mismatch() {
+        let root_id = ProcessIdentity("macos:100:1".to_string());
+        let dead_child_id = ProcessIdentity("macos:200:1".to_string());
+        let old_worker_id = ProcessIdentity("macos:300:1".to_string());
+        let reused_worker_id = ProcessIdentity("macos:301:1".to_string());
+        let surviving_id = ProcessIdentity("macos:400:1".to_string());
+
+        let mut base = DescendantProcessSnapshot {
+            identities: HashMap::from([
+                (10, Some(root_id)),
+                (20, Some(dead_child_id)),
+                (30, Some(old_worker_id)),
+                (40, Some(surviving_id.clone())),
+            ]),
+            uncertain_descendants: false,
+        };
+
+        // Snapshot with a mismatched root identity must be rejected without mutating base.
+        let mismatched = DescendantProcessSnapshot {
+            identities: HashMap::from([
+                (10, Some(ProcessIdentity("macos:999:1".to_string()))),
+                (50, Some(ProcessIdentity("macos:500:1".to_string()))),
+            ]),
+            uncertain_descendants: false,
+        };
+        assert!(!base.merge_with(10, mismatched, |_| None));
+        assert!(!base.contains(50));
+        assert!(base.contains(20));
+
+        // Fresh snapshot with matching root (even after exec bumping id_version):
+        // - dead PID 20 is pruned,
+        // - reused PID 30 is updated to the new live descendant identity,
+        // - live PID 40 is preserved.
+        let fresh = DescendantProcessSnapshot {
+            identities: HashMap::from([
+                (10, Some(ProcessIdentity("macos:100:2".to_string()))),
+                (30, Some(reused_worker_id.clone())),
+            ]),
+            uncertain_descendants: false,
+        };
+        assert!(base.merge_with(10, fresh, |pid| match pid {
+            40 => Some(surviving_id.clone()),
+            _ => None,
+        }));
+        assert!(!base.contains(20), "dead descendant PID must be pruned");
+        assert_eq!(
+            base.identity(30),
+            Some(&reused_worker_id),
+            "reused PID that became a new live descendant must replace stale identity"
+        );
+        assert_eq!(base.identity(40), Some(&surviving_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_pgrp_filter_excludes_baseline_siblings_their_children_self_children_and_reused_reaped_root()
+     {
+        let id = |n: u64| ProcessIdentity(format!("macos:{n}:1"));
+        let self_pid = 100;
+        let tee_pid = 101;
+        let root_pid = 200;
+
+        let baseline = HashMap::from([(self_pid, id(100)), (tee_pid, id(101))]);
+
+        // Case 1: root is alive and matches expected identity.
+        let members = vec![
+            PgrpMember {
+                pid: self_pid,
+                ppid: 1,
+                identity: id(100),
+            },
+            PgrpMember {
+                pid: tee_pid,
+                ppid: 1,
+                identity: id(101),
+            },
+            PgrpMember {
+                pid: 102,
+                ppid: tee_pid,
+                identity: id(102),
+            },
+            PgrpMember {
+                pid: 103,
+                ppid: self_pid,
+                identity: id(103),
+            },
+            PgrpMember {
+                pid: root_pid,
+                ppid: self_pid,
+                identity: id(200),
+            },
+            PgrpMember {
+                pid: 201,
+                ppid: root_pid,
+                identity: id(201),
+            },
+            PgrpMember {
+                pid: 202,
+                ppid: 1,
+                identity: id(202),
+            },
+        ];
+        let root_id = id(200);
+        // Only PID 202 carries positive orphan ownership; unrelated orphan 203 must be excluded.
+        let mut members_with_unrelated_orphan = members;
+        members_with_unrelated_orphan.push(PgrpMember {
+            pid: 203,
+            ppid: 1,
+            identity: id(203),
+        });
+        let selected: HashSet<u32> = select_surviving_pgrp_members(
+            &members_with_unrelated_orphan,
+            self_pid,
+            &baseline,
+            root_pid,
+            Some(&root_id),
+            |orphan| orphan.pid == 202,
+        )
+        .into_iter()
+        .map(|m| m.pid)
+        .collect();
+        assert_eq!(
+            selected,
+            HashSet::from([201, 202]),
+            "must include live root descendant and positively owned orphan while excluding baseline, tee child, LPM child, and unowned orphan"
+        );
+
+        // Case 2: root has been reaped (`root_live_identity = None`) and its PID was reused
+        // by an unrelated process whose own child must NOT be selected through `root_pid`.
+        let reused_members = vec![
+            PgrpMember {
+                pid: self_pid,
+                ppid: 1,
+                identity: id(100),
+            },
+            PgrpMember {
+                pid: tee_pid,
+                ppid: 1,
+                identity: id(101),
+            },
+            PgrpMember {
+                pid: root_pid,
+                ppid: tee_pid,
+                identity: id(999),
+            },
+            PgrpMember {
+                pid: 300,
+                ppid: root_pid,
+                identity: id(300),
+            },
+            PgrpMember {
+                pid: 202,
+                ppid: 1,
+                identity: id(202),
+            },
+            // Child of owned orphan 202 (e.g. Apple SIP /bin/sleep under a live subshell).
+            PgrpMember {
+                pid: 204,
+                ppid: 202,
+                identity: id(204),
+            },
+            PgrpMember {
+                pid: 203,
+                ppid: 1,
+                identity: id(203),
+            },
+        ];
+        let selected_after_reap: HashSet<u32> = select_surviving_pgrp_members(
+            &reused_members,
+            self_pid,
+            &baseline,
+            root_pid,
+            None,
+            |orphan| orphan.pid == 202,
+        )
+        .into_iter()
+        .map(|m| m.pid)
+        .collect();
+        assert_eq!(
+            selected_after_reap,
+            HashSet::from([202, 204]),
+            "must include child of an owned orphan while excluding reused root descendants and unowned orphans"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_pgrp_filter_memoizes_orphan_ownership_checks_across_sibling_descendants() {
+        let id = |n: u64| ProcessIdentity(format!("macos:{n}:1"));
+        let self_pid = 100;
+        let root_pid = 200;
+        let baseline = HashMap::from([(self_pid, id(100))]);
+        let members = vec![
+            PgrpMember {
+                pid: 300,
+                ppid: 1,
+                identity: id(300),
+            },
+            PgrpMember {
+                pid: 301,
+                ppid: 300,
+                identity: id(301),
+            },
+            PgrpMember {
+                pid: 302,
+                ppid: 300,
+                identity: id(302),
+            },
+            PgrpMember {
+                pid: 303,
+                ppid: 300,
+                identity: id(303),
+            },
+        ];
+        let mut checks_per_pid: HashMap<u32, usize> = HashMap::new();
+        let selected: HashSet<u32> = select_surviving_pgrp_members(
+            &members,
+            self_pid,
+            &baseline,
+            root_pid,
+            None,
+            |candidate| {
+                *checks_per_pid.entry(candidate.pid).or_insert(0) += 1;
+                candidate.pid == 300
+            },
+        )
+        .into_iter()
+        .map(|m| m.pid)
+        .collect();
+        assert_eq!(selected, HashSet::from([300, 301, 302, 303]));
+        assert_eq!(
+            checks_per_pid.get(&300).copied(),
+            Some(1),
+            "shared reparented ancestor ownership check must be memoized once per PID"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_snapshot_clear_root_allows_post_reap_merges() {
+        let root_id = ProcessIdentity("macos:100:1".to_string());
+        let worker_a = ProcessIdentity("macos:201:1".to_string());
+        let worker_b = ProcessIdentity("macos:202:1".to_string());
+
+        let mut tracked = DescendantProcessSnapshot {
+            identities: HashMap::from([(10, Some(root_id)), (20, Some(worker_a.clone()))]),
+            uncertain_descendants: false,
+        };
+        let post_reap_fresh = DescendantProcessSnapshot {
+            identities: HashMap::from([(21, Some(worker_b.clone()))]),
+            uncertain_descendants: false,
+        };
+        // Before `clear_root`, a rootless snapshot is rejected because root identity is missing.
+        assert!(!tracked.merge_with(10, post_reap_fresh.clone(), |_| None));
+        assert!(!tracked.contains(21));
+
+        // After `clear_root`, post-reap rootless merges succeed and preserve live workers.
+        tracked.clear_root(10);
+        assert!(tracked.merge_with(10, post_reap_fresh, |pid| match pid {
+            20 => Some(worker_a.clone()),
+            _ => None,
+        }));
+        assert_eq!(tracked.identity(20), Some(&worker_a));
+        assert_eq!(tracked.identity(21), Some(&worker_b));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_procargs2_parser_matches_exact_dev_run_id_entry() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes()); // argc = 2
+        buf.extend_from_slice(b"/bin/sleep\0\0\0"); // exec_path + NUL alignment padding
+        buf.extend_from_slice(b"sleep\x0045\0"); // argv[0], argv[1]
+        buf.extend_from_slice(b"PATH=/usr/bin\0");
+        buf.extend_from_slice(b"LPM_DEV_RUN_ID=abc123\0");
+        buf.extend_from_slice(b"HOME=/tmp\0\0");
+
+        assert!(parse_macos_procargs2_has_env(
+            &buf,
+            b"LPM_DEV_RUN_ID=abc123"
+        ));
+        assert!(!parse_macos_procargs2_has_env(
+            &buf,
+            b"LPM_DEV_RUN_ID=other"
+        ));
+        assert!(
+            !parse_macos_procargs2_has_env(&buf, b"LPM_DEV_RUN_ID=abc"),
+            "substring of an entry must never match"
+        );
+        assert!(
+            !parse_macos_procargs2_has_env(&buf, b"/bin/sleep"),
+            "exec_path must never match"
+        );
+        assert!(!parse_macos_procargs2_has_env(&[0, 1], b"A=1"));
+
+        // Node workers calling `process.title = "next-server"` overwrite `argv` with
+        // NUL padding before the env block; the parser must scan past those NULs.
+        let mut titled = Vec::new();
+        titled.extend_from_slice(&3i32.to_ne_bytes()); // original argc = 3
+        titled.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        titled.extend_from_slice(b"next-server\0\0\0\0\0\0\0\0\0\0");
+        titled.extend_from_slice(b"PATH=/usr/bin\0");
+        titled.extend_from_slice(b"LPM_DEV_RUN_ID=deadbeef\0");
+        titled.extend_from_slice(b"HOME=/tmp\0\0");
+        assert!(parse_macos_procargs2_has_env(
+            &titled,
+            b"LPM_DEV_RUN_ID=deadbeef"
+        ));
+        assert!(!parse_macos_procargs2_has_env(
+            &titled,
+            b"LPM_DEV_RUN_ID=dead"
+        ));
+
+        // Exact-fit `process.title` filling the argv area with 1 NUL and `argc = 5`:
+        // `LPM_DEV_RUN_ID` at env index 0 and index 1 must both match.
+        let mut exact_title_idx0 = Vec::new();
+        exact_title_idx0.extend_from_slice(&5i32.to_ne_bytes());
+        exact_title_idx0.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        exact_title_idx0.extend_from_slice(b"node-worker-exact-fit\0");
+        exact_title_idx0.extend_from_slice(b"LPM_DEV_RUN_ID=example0\0");
+        exact_title_idx0.extend_from_slice(b"PATH=/usr/bin\0\0");
+        assert!(
+            parse_macos_procargs2_has_env(&exact_title_idx0, b"LPM_DEV_RUN_ID=example0"),
+            "env index 0 after exact-fit process.title (argc=5) must match"
+        );
+
+        let mut exact_title_idx1 = Vec::new();
+        exact_title_idx1.extend_from_slice(&5i32.to_ne_bytes());
+        exact_title_idx1.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        exact_title_idx1.extend_from_slice(b"node-worker-exact-fit\0");
+        exact_title_idx1.extend_from_slice(b"PATH=/usr/bin\0");
+        exact_title_idx1.extend_from_slice(b"LPM_DEV_RUN_ID=example1\0");
+        exact_title_idx1.extend_from_slice(b"HOME=/tmp\0\0");
+        assert!(
+            parse_macos_procargs2_has_env(&exact_title_idx1, b"LPM_DEV_RUN_ID=example1"),
+            "env index 1 after exact-fit process.title (argc=5) must match"
+        );
+
+        // Empty `process.title = ""` zeroes the entire argv area into NULs consumed as
+        // alignment padding after exec_path; `LPM_DEV_RUN_ID` at env index 0 and 1 must match.
+        let mut empty_title_idx0 = Vec::new();
+        empty_title_idx0.extend_from_slice(&5i32.to_ne_bytes());
+        empty_title_idx0.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        empty_title_idx0.extend_from_slice(b"\0\0\0\0\0\0\0\0\0\0\0\0");
+        empty_title_idx0.extend_from_slice(b"LPM_DEV_RUN_ID=empty0\0");
+        empty_title_idx0.extend_from_slice(b"PATH=/usr/bin\0\0");
+        assert!(
+            parse_macos_procargs2_has_env(&empty_title_idx0, b"LPM_DEV_RUN_ID=empty0"),
+            "env index 0 after empty process.title (argc=5) must match"
+        );
+
+        let mut empty_title_idx1 = Vec::new();
+        empty_title_idx1.extend_from_slice(&5i32.to_ne_bytes());
+        empty_title_idx1.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        empty_title_idx1.extend_from_slice(b"\0\0\0\0\0\0\0\0\0\0\0\0");
+        empty_title_idx1.extend_from_slice(b"PATH=/usr/bin\0");
+        empty_title_idx1.extend_from_slice(b"LPM_DEV_RUN_ID=empty1\0");
+        empty_title_idx1.extend_from_slice(b"HOME=/tmp\0\0");
+        assert!(
+            parse_macos_procargs2_has_env(&empty_title_idx1, b"LPM_DEV_RUN_ID=empty1"),
+            "env index 1 after empty process.title (argc=5) must match"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pipe_holder_proof_stops_matching_once_read_fd_liveness_flag_clears() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `pipe` writes two valid file descriptors when returning 0.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: newly created unique descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let _write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut other_fds = [-1 as libc::c_int; 2];
+        // SAFETY: `pipe` writes two valid file descriptors when returning 0.
+        assert_eq!(unsafe { libc::pipe(other_fds.as_mut_ptr()) }, 0);
+        // SAFETY: newly created unique descriptors; close write end so self does not hold it.
+        let other_read_fd = unsafe { OwnedFd::from_raw_fd(other_fds[0]) };
+        let other_write_fd = unsafe { OwnedFd::from_raw_fd(other_fds[1]) };
+        drop(other_write_fd);
+
+        let handle = macos_self_fd_pipe_handle(read_fd.as_raw_fd())
+            .expect("macOS pipe read FD must expose a non-zero kernel pipe handle");
+        let other_handle = macos_self_fd_pipe_handle(other_read_fd.as_raw_fd())
+            .expect("second macOS pipe read FD must expose a non-zero kernel pipe handle");
+        assert_ne!(handle, other_handle);
+
+        let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let other_is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tracked = vec![
+            (handle, std::sync::Arc::clone(&is_open)),
+            (other_handle, other_is_open),
+        ];
+
+        assert!(
+            macos_pid_holds_pipe_peer(std::process::id(), &tracked),
+            "process holding the write end must match while read FD liveness flag is true"
+        );
+
+        // Clearing only the first handle's flag keeps the top-of-function liveness
+        // check true via `other_is_open`, exercising the per-handle post-peer check.
+        is_open.store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            !macos_pid_holds_pipe_peer(std::process::id(), &tracked),
+            "closed first handle must stop matching even while another tracked handle remains open"
+        );
     }
 }

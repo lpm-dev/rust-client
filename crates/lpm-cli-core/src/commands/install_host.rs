@@ -71,6 +71,17 @@ impl InstallHost for CliInstallHost {
         crate::release_plan::ensure_no_pending_release_transaction(workspace_root)
     }
 
+    fn ensure_no_pending_release_transaction_for_install(
+        &self,
+        workspace_root: &Path,
+        holds_install_lock: bool,
+    ) -> Result<(), LpmError> {
+        crate::release_plan::ensure_no_pending_release_transaction_for_install(
+            workspace_root,
+            holds_install_lock,
+        )
+    }
+
     fn skills_ready_for_sync_noop(
         &self,
         project_dir: &Path,

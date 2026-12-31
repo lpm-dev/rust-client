@@ -2604,8 +2604,8 @@ fn empty_deps_install_writes_v6_install_hash() {
         lines[1]
     );
     assert!(
-        lines[2] == "l:isolated" || lines[2] == "l:hoisted",
-        "line 3 must be `l:isolated` or `l:hoisted`, got {:?}",
+        lines[2] == "l:linked" || lines[2] == "l:isolated" || lines[2] == "l:hoisted",
+        "line 3 must be `l:linked`, `l:isolated`, or `l:hoisted`, got {:?}",
         lines[2]
     );
 }
@@ -8368,16 +8368,12 @@ async fn install_failure_rolls_back_lockfile_and_invalidates_install_hash() {
         );
     }
 
-    // 6. Assert .lpm/install-hash was invalidated. The fast-exit check
-    //    in `is_install_up_to_date` requires this file; without it, the
-    //    next install re-runs the full pipeline and converges any drift
-    //    between the rolled-back lockfile and the still-mutated
-    //    node_modules/ tree (which the transaction guard does not snapshot).
+    // 6. A pre-mutation resolution failure (HTTP 404 before any disk write)
+    //    leaves package.json, lpm.lock, node_modules/, and .lpm/install-hash
+    //    untouched so the cached install state stays valid.
     assert!(
-        !install_hash_path.exists(),
-        "rollback must delete .lpm/install-hash so the next install \
-         re-resolves; otherwise the fast-exit check would fire on a \
-         project whose node_modules/ no longer matches its lockfile"
+        install_hash_path.exists(),
+        "pre-mutation 404 failure must leave .lpm/install-hash intact when nothing on disk changed"
     );
 
     // 7. Defensive: re-parse the post-rollback manifest and confirm the
@@ -20253,12 +20249,33 @@ async fn install_package_json_scoped_wildcard_release_age_exclude_allows_package
 }
 
 #[tokio::test]
-async fn install_min_release_age_exclude_cli_allows_fresh_direct_dependency() {
+async fn install_min_release_age_exclude_cli_requires_approval_before_allowing_fresh_dependency() {
     let project = TempProject::empty("");
     write_release_age_manifest(&project, Some(86_400));
 
     let mock = MockRegistry::start().await;
     mount_release_age_pkg(&mock, &iso8601_n_secs_ago(3_600)).await;
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--min-release-age-exclude",
+            RELEASE_AGE_PKG,
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install");
+    let envelope = assertions::assert_security_approval_required(&refused);
+    assert!(
+        envelope["error"]["requested_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "cooldown-bypass")),
+        "unapproved CLI exclude must require cooldown-bypass approval; got {envelope}",
+    );
+
+    write_signed_unlock(&project, &["cooldown-bypass"]);
 
     let out = lpm_with_registry(&project, &mock.url())
         .args([
@@ -20273,7 +20290,7 @@ async fn install_min_release_age_exclude_cli_allows_fresh_direct_dependency() {
 
     assert!(
         out.status.success(),
-        "CLI package exclude must allow the fresh direct dependency; stdout:\n{}\nstderr:\n{}",
+        "approved CLI package exclude must allow the fresh direct dependency; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
@@ -20454,17 +20471,29 @@ async fn install_global_config_min_release_age_below_floor_requires_security_app
     );
 }
 
-/// `package.json > lpm > minimumReleaseAge` overrides the global config.
-/// Package is 30min old; global says 1h (would block); manifest says
-/// 60s (would allow). Manifest layer wins → no cooldown block.
 #[tokio::test]
-async fn install_package_json_min_release_age_overrides_global_config() {
+async fn install_package_json_min_release_age_weakening_requires_approval_before_overriding_global()
+{
     let project = TempProject::empty("");
     write_release_age_manifest(&project, Some(60));
     write_release_age_global_config(&project, 3_600);
 
     let mock = MockRegistry::start().await;
     mount_release_age_pkg(&mock, &iso8601_n_secs_ago(1_800)).await;
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install"])
+        .output()
+        .expect("spawn lpm install");
+    let envelope = assertions::assert_security_approval_required(&refused);
+    assert!(
+        envelope["error"]["requested_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "cooldown-bypass")),
+        "unapproved package.json lowering below global config must require cooldown-bypass approval; got {envelope}",
+    );
+
+    write_signed_unlock(&project, &["cooldown-bypass"]);
 
     let out = lpm_with_registry(&project, &mock.url())
         .args(["install"])
@@ -20686,7 +20715,7 @@ async fn install_invalidates_freshness_cache_on_lpm_linker_flip() {
     // The linker default flipped Isolated → Hoisted; previously the test
     // flipped to "hoisted").
     let opposite = match lpm_linker::LinkerMode::default() {
-        lpm_linker::LinkerMode::Hoisted => "isolated",
+        lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => "isolated",
         lpm_linker::LinkerMode::Isolated => "hoisted",
     };
     let flipped = lpm_with_registry(&project, &mock.url())
@@ -23566,5 +23595,1193 @@ async fn install_update_updates_under_ci_and_rejects_package_args() {
         lock.find_package("up-pkg").unwrap().version,
         "1.1.0",
         "CI=true lpm install --update must resolve 1.1.0"
+    );
+}
+
+#[tokio::test]
+async fn install_flat_hoisted_materializes_physical_npm_v3_tree_and_resolves_nested_conflicts() {
+    let project = TempProject::empty(
+        r#"{"name":"my-flat-app","version":"1.0.0","dependencies":{"pkg-a":"^1.0.0","pkg-b":"^1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+
+    let shared_1 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "shared", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let shared_2 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "shared", "version": "2.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '2.0.0';\n")],
+    );
+    let pkg_c = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-c",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "shared": "^1.0.0" }
+        }),
+        &[("index.js", b"module.exports = () => require('shared');\n")],
+    );
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "bin": { "cli-a": "bin/cli.js" },
+            "dependencies": { "shared": "^1.0.0", "pkg-c": "^1.0.0" }
+        }),
+        &[
+            ("index.js", b"module.exports = () => require('shared');\n"),
+            ("bin/cli.js", b"#!/usr/bin/env node\nconsole.log('ok');\n"),
+        ],
+    );
+    let pkg_b = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "shared": "^2.0.0" }
+        }),
+        &[("index.js", b"module.exports = () => require('shared');\n")],
+    );
+
+    let m_shared = mock
+        .mount_full_package_metadata_routes(
+            "shared",
+            "2.0.0",
+            &[
+                ("1.0.0", serde_json::json!({}), Some(shared_1)),
+                ("2.0.0", serde_json::json!({}), Some(shared_2)),
+            ],
+        )
+        .await;
+    let m_c = mock
+        .mount_full_package_metadata_routes(
+            "pkg-c",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "shared": "^1.0.0" }),
+                Some(pkg_c),
+            )],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "shared": "^1.0.0", "pkg-c": "^1.0.0" }),
+                Some(pkg_a),
+            )],
+        )
+        .await;
+    let m_b = mock
+        .mount_full_package_metadata_routes(
+            "pkg-b",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "shared": "^2.0.0" }),
+                Some(pkg_b),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_shared, m_c, m_a, m_b])
+        .await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--no-security-summary",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .expect("run flat hoisted install");
+    assert!(
+        out.status.success(),
+        "flat hoisted install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("install --json output must be valid JSON");
+    assert_eq!(envelope["success"], serde_json::json!(true), "{envelope:#}");
+    assert_eq!(envelope["symlinked"], serde_json::json!(0), "{envelope:#}");
+    assert_eq!(
+        envelope["counts"]["project_root_symlink_created_count"],
+        serde_json::json!(0),
+        "{envelope:#}"
+    );
+    assert_eq!(
+        envelope["counts"]["bin_link_created_count"],
+        serde_json::json!(1),
+        "{envelope:#}"
+    );
+
+    let nm = project.path().join("node_modules");
+    assert!(
+        !nm.join(".lpm").exists(),
+        "flat hoisted layout must never create node_modules/.lpm"
+    );
+    assert!(
+        project.path().join(".lpm/hoisted-v2.json").is_file(),
+        "flat hoisted layout must record metadata in .lpm/hoisted-v2.json"
+    );
+    assert!(
+        !project.path().join(".lpm/hoisted").exists(),
+        "flat hoisted layout must never create .lpm/hoisted/"
+    );
+    assert!(
+        nm.join("my-flat-app").symlink_metadata().is_err(),
+        "install must never create a project self-link"
+    );
+
+    for rel in [
+        "pkg-a",
+        "pkg-b",
+        "pkg-c",
+        "shared",
+        "pkg-b/node_modules/shared",
+    ] {
+        let dir = nm.join(rel);
+        let lmeta = dir
+            .symlink_metadata()
+            .unwrap_or_else(|err| panic!("missing {rel}: {err}"));
+        assert!(
+            lmeta.is_dir() && !lpm_common::is_symlink_or_junction(&lmeta),
+            "flat hoisted entry {rel} must be a physical directory, not a symlink"
+        );
+    }
+
+    let root_shared: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(nm.join("shared/package.json")).unwrap())
+            .unwrap();
+    assert_eq!(root_shared["version"], "1.0.0");
+    let nested_shared: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(nm.join("pkg-b/node_modules/shared/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nested_shared["version"], "2.0.0");
+
+    #[cfg(unix)]
+    {
+        let bin_target = std::fs::read_link(nm.join(".bin/cli-a")).expect("read .bin/cli-a");
+        assert_eq!(
+            bin_target,
+            std::path::PathBuf::from("../pkg-a/bin/cli.js"),
+            "flat hoisted .bin shim must point directly to ../pkg-a/bin/cli.js"
+        );
+    }
+
+    // Verify Node's native module resolution resolves both versions cleanly.
+    if let Ok(node_out) = std::process::Command::new("node")
+        .current_dir(project.path())
+        .args([
+            "-e",
+            "console.log(require('pkg-a')() + '|' + require('pkg-b')())",
+        ])
+        .output()
+        && node_out.status.success()
+    {
+        assert_eq!(
+            String::from_utf8_lossy(&node_out.stdout).trim(),
+            "1.0.0|2.0.0"
+        );
+    }
+
+    // `--linker=flat` alias must be accepted and remain up-to-date against the hoisted install.
+    let flat_alias = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=flat",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run install --linker=flat");
+    assert!(
+        flat_alias.status.success(),
+        "install --linker=flat failed:\nstderr: {}",
+        String::from_utf8_lossy(&flat_alias.stderr)
+    );
+
+    // Switching back to `--linker=linked` must remove .lpm/hoisted-v2.json and materialize .lpm/.
+    let linked = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=linked",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("switch to linked mode");
+    assert!(
+        linked.status.success(),
+        "switch to linked mode failed:\nstderr: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    assert!(
+        !project.path().join(".lpm/hoisted-v2.json").exists(),
+        "switching to linked mode must remove .lpm/hoisted-v2.json"
+    );
+    assert!(
+        nm.join(".lpm").is_dir(),
+        "linked mode must materialize node_modules/.lpm"
+    );
+}
+
+#[tokio::test]
+async fn install_explicit_isolated_enforces_strict_hoist_without_hidden_fallback() {
+    let project = TempProject::empty(
+        r#"{"name":"my-isolated-app","version":"1.0.0","dependencies":{"pkg-a":"^1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+
+    let leaf = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "transitive-leaf", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    );
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "transitive-leaf": "^1.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('transitive-leaf');\n",
+        )],
+    );
+    let m_leaf = mock
+        .mount_full_package_metadata_routes(
+            "transitive-leaf",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({}), Some(leaf))],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "transitive-leaf": "^1.0.0" }),
+                Some(pkg_a),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_leaf, m_a]).await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=isolated",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let nm = project.path().join("node_modules");
+    assert!(nm.join("pkg-a/package.json").exists());
+    assert!(
+        nm.join("transitive-leaf").symlink_metadata().is_err(),
+        "isolated mode must not expose transitive deps at node_modules root"
+    );
+    assert!(
+        nm.join(".lpm/node_modules/transitive-leaf")
+            .symlink_metadata()
+            .is_err(),
+        "explicit isolated mode must enforce strict hoist with zero .lpm/node_modules fallback"
+    );
+    assert!(
+        nm.join("my-isolated-app").symlink_metadata().is_err(),
+        "isolated mode must not create a project self-link"
+    );
+}
+
+#[test]
+fn install_rejects_contradictory_linker_and_strict_hoist_options() {
+    let project = TempProject::empty(r#"{"name":"contradict-app","version":"1.0.0"}"#);
+
+    let isolated_no_strict = lpm(&project)
+        .args(["install", "--linker=isolated", "--no-strict-hoist"])
+        .output()
+        .expect("run contradictory isolated + no-strict-hoist");
+    assert!(
+        !isolated_no_strict.status.success(),
+        "isolated + --no-strict-hoist must fail closed"
+    );
+
+    let hoisted_strict = lpm(&project)
+        .args(["install", "--linker=hoisted", "--strict-hoist"])
+        .output()
+        .expect("run contradictory hoisted + strict-hoist");
+    assert!(
+        !hoisted_strict.status.success(),
+        "hoisted + --strict-hoist must fail closed"
+    );
+
+    let manifest_conflict = TempProject::empty(
+        r#"{"name":"contradict-manifest","version":"1.0.0","lpm":{"linker":"hoisted","strictHoist":true}}"#,
+    );
+    let manifest_out = lpm(&manifest_conflict)
+        .args(["install"])
+        .output()
+        .expect("run contradictory manifest");
+    assert!(
+        !manifest_out.status.success(),
+        "manifest lpm.linker=hoisted + lpm.strictHoist=true must fail closed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn install_auto_cleans_stale_self_link_on_up_to_date_and_preserves_user_real_dir() {
+    let project = TempProject::empty(
+        r#"{"name":"my-cleanup-app","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let ms = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "ms", "version": "2.1.3", "main": "index.js"}),
+        &[("index.js", b"module.exports = 1;\n")],
+    );
+    mock.with_full_package_metadata("ms", "2.1.3", &[("2.1.3", serde_json::json!({}), Some(ms))])
+        .await;
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+
+    let nm = project.path().join("node_modules");
+    let self_entry = nm.join("my-cleanup-app");
+    assert!(
+        self_entry.symlink_metadata().is_err(),
+        "fresh install must not create a project self-link"
+    );
+
+    // Plant a legacy self-link and verify an up-to-date install auto-cleans it.
+    std::os::unix::fs::symlink("..", &self_entry).expect("plant stale self-link");
+    let up_to_date = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run up-to-date install with stale self-link");
+    assert!(
+        up_to_date.status.success(),
+        "up-to-date install failed:\nstderr: {}",
+        String::from_utf8_lossy(&up_to_date.stderr)
+    );
+    assert!(
+        self_entry.symlink_metadata().is_err(),
+        "up-to-date install must auto-clean pre-existing stale self-link"
+    );
+
+    // A subsequent install must stay on the up-to-date path.
+    let second = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run second up-to-date install");
+    assert!(second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr)
+            .to_lowercase()
+            .contains("up to date"),
+        "re-install after stale self-link cleanup should stay up to date; got:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // A real user directory at node_modules/<self_name> must never be deleted.
+    std::fs::create_dir_all(&self_entry).expect("create user real dir");
+    std::fs::write(self_entry.join("keep.txt"), b"user data").expect("write sentinel");
+    lpm_with_registry(&project, &mock.url())
+        .args(["install", "--force", "--no-security-summary", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(self_entry.join("keep.txt")).expect("user dir must survive"),
+        b"user data"
+    );
+}
+
+#[tokio::test]
+async fn install_flat_hoisted_runs_direct_and_multi_location_transitive_lifecycle_scripts() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "flat-scripts-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "debug": "4.3.4",
+                "pkg-a": "1.0.0",
+                "pkg-b": "1.0.0",
+                "direct-script": "1.0.0"
+            }
+        }"#,
+    );
+    support::write_signed_unlock_for(&project, project.path(), &["scripts-allow", "sandbox-none"]);
+    let mock = MockRegistry::start().await;
+
+    let debug_4 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "debug", "version": "4.3.4", "main": "index.js"}),
+        &[("index.js", b"module.exports = '4.3.4';\n")],
+    );
+    let debug_2 = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "debug",
+            "version": "2.6.9",
+            "main": "index.js",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('built.txt', process.cwd())\""
+            }
+        }),
+        &[("index.js", b"module.exports = '2.6.9';\n")],
+    );
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "debug": "2.6.9" }
+        }),
+        &[("index.js", b"module.exports = require('debug');\n")],
+    );
+    let pkg_b = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "debug": "2.6.9" }
+        }),
+        &[("index.js", b"module.exports = require('debug');\n")],
+    );
+    let direct_script = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "direct-script",
+            "version": "1.0.0",
+            "main": "index.js",
+            "scripts": {
+                "postinstall": "node -e \"require('fs').writeFileSync('direct-built.txt', 'ok')\""
+            }
+        }),
+        &[("index.js", b"module.exports = 'direct';\n")],
+    );
+
+    let m_debug = mock
+        .mount_full_package_metadata_routes(
+            "debug",
+            "4.3.4",
+            &[
+                ("2.6.9", serde_json::json!({}), Some(debug_2)),
+                ("4.3.4", serde_json::json!({}), Some(debug_4)),
+            ],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "debug": "2.6.9" }),
+                Some(pkg_a),
+            )],
+        )
+        .await;
+    let m_b = mock
+        .mount_full_package_metadata_routes(
+            "pkg-b",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "debug": "2.6.9" }),
+                Some(pkg_b),
+            )],
+        )
+        .await;
+    let m_direct = mock
+        .mount_full_package_metadata_routes(
+            "direct-script",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({}), Some(direct_script))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_debug, m_a, m_b, m_direct])
+        .await;
+
+    let install_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run flat hoisted install with multi-location scripts");
+    assert!(
+        install_out.status.success(),
+        "flat hoisted install must succeed when one instance is placed in multiple nested dirs:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr),
+    );
+
+    let rebuild_out = lpm_with_registry(&project, &mock.url())
+        .args(["rebuild", "--all", "--no-sandbox"])
+        .output()
+        .expect("run rebuild --all under flat hoisted layout");
+    assert!(
+        rebuild_out.status.success(),
+        "rebuild --all failed under flat hoisted layout:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rebuild_out.stdout),
+        String::from_utf8_lossy(&rebuild_out.stderr),
+    );
+
+    let nm = project.path().join("node_modules");
+    assert_eq!(
+        std::fs::read_to_string(nm.join("direct-script/direct-built.txt"))
+            .expect("direct postinstall must run"),
+        "ok"
+    );
+    let built_a = std::fs::read_to_string(nm.join("pkg-a/node_modules/debug/built.txt"))
+        .expect("first nested debug@2.6.9 copy must run postinstall");
+    let built_b = std::fs::read_to_string(nm.join("pkg-b/node_modules/debug/built.txt"))
+        .expect("second nested debug@2.6.9 copy must run postinstall");
+    assert!(
+        built_a.contains("pkg-a") && built_b.contains("pkg-b"),
+        "each nested copy must run in its own directory: a={built_a:?}, b={built_b:?}"
+    );
+    assert!(
+        !nm.join("debug/built.txt").exists(),
+        "root debug@4.3.4 must not be confused with nested debug@2.6.9"
+    );
+}
+
+#[tokio::test]
+async fn install_flat_hoisted_applies_patched_dependencies_to_every_nested_copy() {
+    let mock = MockRegistry::start().await;
+
+    let debug_4 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "debug", "version": "4.3.4", "main": "index.js"}),
+        &[("index.js", b"module.exports = '4.3.4';\n")],
+    );
+    let debug_2 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "debug", "version": "2.6.9", "main": "index.js"}),
+        &[("index.js", b"module.exports = '2.6.9';\n")],
+    );
+    let debug_2_sri = lpm_store::compute_sri_hash(&debug_2);
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "debug": "2.6.9" }
+        }),
+        &[("index.js", b"module.exports = require('debug');\n")],
+    );
+    let pkg_b = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "debug": "2.6.9" }
+        }),
+        &[("index.js", b"module.exports = require('debug');\n")],
+    );
+
+    let project = TempProject::empty(
+        &serde_json::json!({
+            "name": "flat-patches-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "debug": "4.3.4",
+                "pkg-a": "1.0.0",
+                "pkg-b": "1.0.0"
+            },
+            "lpm": {
+                "patchedDependencies": {
+                    "debug@2.6.9": {
+                        "path": "patches/debug@2.6.9.patch",
+                        "originalIntegrity": debug_2_sri
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    project.write_file(
+        "patches/debug@2.6.9.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = '2.6.9';\n+module.exports = '2.6.9-patched';\n",
+    );
+
+    let m_debug = mock
+        .mount_full_package_metadata_routes(
+            "debug",
+            "4.3.4",
+            &[
+                ("2.6.9", serde_json::json!({}), Some(debug_2)),
+                ("4.3.4", serde_json::json!({}), Some(debug_4)),
+            ],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "debug": "2.6.9" }),
+                Some(pkg_a),
+            )],
+        )
+        .await;
+    let m_b = mock
+        .mount_full_package_metadata_routes(
+            "pkg-b",
+            "1.0.0",
+            &[(
+                "1.0.0",
+                serde_json::json!({ "debug": "2.6.9" }),
+                Some(pkg_b),
+            )],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_debug, m_a, m_b]).await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run flat hoisted install with patchedDependencies");
+    assert!(
+        out.status.success(),
+        "flat hoisted install with patchedDependencies failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let nm = project.path().join("node_modules");
+    assert_eq!(
+        std::fs::read_to_string(nm.join("pkg-a/node_modules/debug/index.js")).unwrap(),
+        "module.exports = '2.6.9-patched';\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nm.join("pkg-b/node_modules/debug/index.js")).unwrap(),
+        "module.exports = '2.6.9-patched';\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nm.join("debug/index.js")).unwrap(),
+        "module.exports = '4.3.4';\n"
+    );
+}
+
+#[tokio::test]
+async fn workspace_isolated_enforces_strict_hoist_and_flat_hoisted_hits_sync_noop() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-linker-root",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"pkg-a":"1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+
+    let leaf = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "leaf", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    );
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "leaf": "1.0.0" }
+        }),
+        &[("index.js", b"module.exports = require('leaf');\n")],
+    );
+    let m_leaf = mock
+        .mount_full_package_metadata_routes(
+            "leaf",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({}), Some(leaf))],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({ "leaf": "1.0.0" }), Some(pkg_a))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_leaf, m_a]).await;
+
+    // 1. Workspace `--linker=isolated` must NOT create `.lpm/node_modules/` hidden fallback.
+    let iso_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=isolated",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run workspace --linker=isolated install");
+    assert!(
+        iso_out.status.success(),
+        "workspace --linker=isolated failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&iso_out.stdout),
+        String::from_utf8_lossy(&iso_out.stderr),
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/.lpm/node_modules")
+            .symlink_metadata()
+            .is_err(),
+        "workspace --linker=isolated must enforce strict hoist with zero .lpm/node_modules fallback"
+    );
+
+    // 2. Two consecutive flat `--linker=hoisted` workspace installs must hit the fast no-op path.
+    let hoist1 = lpm_with_registry(&project, &mock.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("run first workspace --linker=hoisted install");
+    assert!(
+        hoist1.status.success(),
+        "first workspace --linker=hoisted failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hoist1.stdout),
+        String::from_utf8_lossy(&hoist1.stderr),
+    );
+    assert!(
+        project
+            .path()
+            .join("packages/app/.lpm/hoisted-v2.id")
+            .is_file(),
+        "flat hoisted workspace member must write O(1) .lpm/hoisted-v2.id sidecar"
+    );
+    assert!(
+        !project
+            .path()
+            .join("packages/app/node_modules/.lpm")
+            .exists(),
+        "flat hoisted workspace member must not have node_modules/.lpm"
+    );
+
+    // Use bare `lpm install --linker=hoisted --no-skills --json` (routing registry
+    // via env so the sync fast lane qualifies) and verify every workspace target
+    // reports `up_to_date: true` on the second consecutive flat hoisted install.
+    let hoist2 = lpm(&project)
+        .args(["install", "--linker=hoisted", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("run second workspace --linker=hoisted install");
+    assert!(
+        hoist2.status.success(),
+        "second workspace --linker=hoisted failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hoist2.stdout),
+        String::from_utf8_lossy(&hoist2.stderr),
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&hoist2.stdout)
+        .expect("workspace sync-noop --json must emit valid JSON");
+    assert_eq!(envelope["success"], serde_json::json!(true), "{envelope:#}");
+    let targets = envelope["targets"]
+        .as_array()
+        .expect("workspace sync-noop JSON must contain targets array");
+    assert!(!targets.is_empty(), "{envelope:#}");
+    assert!(
+        targets
+            .iter()
+            .all(|t| t["up_to_date"] == serde_json::json!(true)),
+        "second consecutive flat hoisted workspace install must hit sync-noop fast path with up_to_date=true on all targets: {envelope:#}"
+    );
+
+    // 3. Deleting a flat hoisted member's `node_modules` and recreating an empty
+    //    `node_modules` directory MUST invalidate sync-noop and force relinking
+    //    on both `lpm install` and `lpm ci`.
+    let app_nm = project.path().join("packages/app/node_modules");
+    std::fs::remove_dir_all(&app_nm).unwrap();
+    std::fs::create_dir_all(&app_nm).unwrap();
+    let ci_after_wipe = lpm(&project)
+        .args(["ci", "--linker=hoisted", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("run workspace ci after node_modules wipe");
+    assert!(
+        ci_after_wipe.status.success(),
+        "workspace ci after wipe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_after_wipe.stdout),
+        String::from_utf8_lossy(&ci_after_wipe.stderr),
+    );
+    assert!(
+        app_nm.join("pkg-a/index.js").is_file(),
+        "workspace ci must relink pkg-a after rm -rf node_modules && mkdir node_modules"
+    );
+    assert!(
+        app_nm.join(".lpm-hoisted-id").is_file(),
+        "relinked flat hoisted member must recreate node_modules/.lpm-hoisted-id"
+    );
+}
+
+#[tokio::test]
+async fn mixed_workspace_hoisted_root_linked_member_and_per_member_linker_override() {
+    let mock = MockRegistry::start().await;
+    let leaf = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "leaf", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    );
+    let pkg_a = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "pkg-a",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "leaf": "1.0.0" }
+        }),
+        &[("index.js", b"module.exports = require('leaf');\n")],
+    );
+    let pkg_b = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "pkg-b", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = 'pkg-b';\n")],
+    );
+    let m_leaf = mock
+        .mount_full_package_metadata_routes(
+            "leaf",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({}), Some(leaf))],
+        )
+        .await;
+    let m_a = mock
+        .mount_full_package_metadata_routes(
+            "pkg-a",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({ "leaf": "1.0.0" }), Some(pkg_a))],
+        )
+        .await;
+    let m_b = mock
+        .mount_full_package_metadata_routes(
+            "pkg-b",
+            "1.0.0",
+            &[("1.0.0", serde_json::json!({}), Some(pkg_b))],
+        )
+        .await;
+    mock.with_batch_metadata(vec![m_leaf, m_a, m_b]).await;
+
+    // Case A: root = hoisted, member = linked.
+    // The linked member must isolate into its own `packages/app/node_modules/.lpm`,
+    // root must have no `node_modules/.lpm`, both must resolve cleanly, and repeat
+    // install must hit sync-noop.
+    let project_a = TempProject::empty(
+        r#"{
+            "name": "ws-hoisted-root",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "pkg-b": "1.0.0" },
+            "lpm": { "linker": "hoisted" }
+        }"#,
+    );
+    project_a.write_file(".npmrc", &format!("registry={}\n", mock.url()));
+    project_a.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"pkg-a":"1.0.0"},"lpm":{"linker":"linked"}}"#,
+    );
+    project_a.write_file(
+        "packages/inherited/package.json",
+        r#"{"name":"inherited","version":"1.0.0","dependencies":{"pkg-b":"1.0.0"}}"#,
+    );
+    let run_a1 = lpm(&project_a)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("install mixed workspace root=hoisted member=linked");
+    assert!(
+        run_a1.status.success(),
+        "mixed workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_a1.stdout),
+        String::from_utf8_lossy(&run_a1.stderr),
+    );
+    assert!(
+        !project_a.path().join("node_modules/.lpm").exists(),
+        "flat hoisted workspace root must not leave node_modules/.lpm behind"
+    );
+    assert!(
+        project_a
+            .path()
+            .join("packages/app/node_modules/.lpm")
+            .is_dir(),
+        "linked workspace member under hoisted root must isolate into its own node_modules/.lpm"
+    );
+    assert!(
+        project_a
+            .path()
+            .join("packages/inherited/.lpm/hoisted-v2.json")
+            .is_file(),
+        "member without explicit lpm.linker must inherit root hoisted linker"
+    );
+    let member_pkg_a = project_a.path().join("packages/app/node_modules/pkg-a");
+    assert!(
+        member_pkg_a.join("index.js").is_file(),
+        "linked workspace member's pkg-a symlink must resolve cleanly"
+    );
+    let sync_noop_path = project_a.path().join(".lpm/workspace-sync-noop.json");
+    assert!(
+        sync_noop_path.is_file(),
+        "mixed-linker workspace must write .lpm/workspace-sync-noop.json"
+    );
+    let sync_noop: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_noop_path).unwrap()).unwrap();
+    let recorded_targets = sync_noop["targets"].as_array().unwrap();
+    let target_linker = |rel: &str| {
+        recorded_targets
+            .iter()
+            .find(|t| {
+                t["rel_path"]
+                    .as_str()
+                    .is_some_and(|p| p.replace('\\', "/") == rel)
+            })
+            .and_then(|t| t["linker"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(target_linker(".").as_deref(), Some("hoisted"));
+    assert_eq!(target_linker("packages/app").as_deref(), Some("linked"));
+    assert_eq!(
+        target_linker("packages/inherited").as_deref(),
+        Some("hoisted"),
+        "workspace-sync-noop.json must record root-inherited linker for member without explicit lpm.linker: {sync_noop:#}"
+    );
+
+    let run_a2 = lpm(&project_a)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("repeat mixed workspace install");
+    assert!(run_a2.status.success());
+    let env_a2: serde_json::Value = serde_json::from_slice(&run_a2.stdout).unwrap();
+    assert!(
+        env_a2["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["up_to_date"] == serde_json::json!(true)),
+        "repeat mixed workspace install must hit sync-noop: {env_a2:#}"
+    );
+
+    // Changing global hoist (`NPM_CONFIG_HOIST=false`) on a mixed workspace
+    // (root=hoisted, member=linked) must invalidate sync-noop and enforce
+    // strict_hoist on the linked member.
+    assert!(
+        project_a
+            .path()
+            .join("packages/app/node_modules/.lpm/node_modules")
+            .is_dir(),
+        "linked member should initially have hidden fallback dir"
+    );
+    let run_a3 = lpm(&project_a)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .env("NPM_CONFIG_HOIST", "false")
+        .output()
+        .expect("mixed workspace install with NPM_CONFIG_HOIST=false");
+    assert!(run_a3.status.success());
+    assert!(
+        !project_a
+            .path()
+            .join("packages/app/node_modules/.lpm/node_modules")
+            .exists(),
+        "NPM_CONFIG_HOIST=false must invalidate mixed-workspace sync-noop and disable hidden fallback on linked member"
+    );
+
+    // Case B: root = linked, member = hoisted -> `--linker=linked` must NOT return
+    // UpToDate; it must relink the hoisted member to linked, and a subsequent plain
+    // `lpm install` must relink the member back to hoisted.
+    let project_b = TempProject::empty(
+        r#"{
+            "name": "ws-linked-root",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "pkg-b": "1.0.0" }
+        }"#,
+    );
+    project_b.write_file(".npmrc", &format!("registry={}\n", mock.url()));
+    project_b.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"pkg-a":"1.0.0"},"lpm":{"linker":"hoisted"}}"#,
+    );
+    let run_b1 = lpm(&project_b)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("install mixed workspace root=linked member=hoisted");
+    assert!(run_b1.status.success());
+    assert!(
+        project_b
+            .path()
+            .join("packages/app/.lpm/hoisted-v2.json")
+            .is_file(),
+        "member must initially install as flat hoisted"
+    );
+
+    let run_b2 = lpm(&project_b)
+        .args(["install", "--linker=linked", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("override mixed workspace with --linker=linked");
+    assert!(
+        run_b2.status.success(),
+        "--linker=linked override failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_b2.stdout),
+        String::from_utf8_lossy(&run_b2.stderr),
+    );
+    assert!(
+        !project_b
+            .path()
+            .join("packages/app/.lpm/hoisted-v2.json")
+            .exists(),
+        "--linker=linked must relink the hoisted member to linked instead of hitting UpToDate"
+    );
+
+    // Reverting to plain `lpm install` (without --linker) must relink member back to hoisted.
+    let run_b3 = lpm(&project_b)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("revert mixed workspace back to member hoisted");
+    assert!(run_b3.status.success());
+    assert!(
+        project_b
+            .path()
+            .join("packages/app/.lpm/hoisted-v2.json")
+            .is_file(),
+        "plain install after --linker=linked override must restore member's hoisted layout"
+    );
+
+    // Contradictory CLI `--strict-hoist` against a hoisted member must NOT hit
+    // sync-noop; it must fail closed with a config error.
+    let run_b_bad_flag = lpm(&project_b)
+        .args(["install", "--strict-hoist", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("contradictory --strict-hoist on mixed workspace with hoisted member");
+    assert!(
+        !run_b_bad_flag.status.success(),
+        "--strict-hoist on workspace with hoisted member must fail closed instead of hitting sync-noop:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_b_bad_flag.stdout),
+        String::from_utf8_lossy(&run_b_bad_flag.stderr),
+    );
+
+    // Contradictory `--no-strict-hoist` against an isolated member must also fail closed.
+    project_b.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"pkg-a":"1.0.0"},"lpm":{"linker":"isolated"}}"#,
+    );
+    let run_b_iso = lpm(&project_b)
+        .args(["install", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("install mixed workspace with isolated member");
+    assert!(run_b_iso.status.success());
+    let run_b_bad_iso_flag = lpm(&project_b)
+        .args(["install", "--no-strict-hoist", "--no-skills", "--json"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("contradictory --no-strict-hoist on mixed workspace with isolated member");
+    assert!(
+        !run_b_bad_iso_flag.status.success(),
+        "--no-strict-hoist on workspace with isolated member must fail closed instead of hitting sync-noop:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_b_bad_iso_flag.stdout),
+        String::from_utf8_lossy(&run_b_bad_iso_flag.stderr),
+    );
+
+    // Case C: workspace starts with shared `<root>/node_modules/.lpm` (`root=linked`,
+    // `member=linked`). Switching root to `hoisted` and running a root-only
+    // `lpm install -w pkg-b@1.0.0` must preserve `<root>/node_modules/.lpm` so
+    // the linked member stays intact.
+    let project_c = TempProject::empty(
+        r#"{
+            "name": "ws-root-w-preserve",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project_c.write_file(".npmrc", &format!("registry={}\n", mock.url()));
+    project_c.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"pkg-a":"1.0.0"}}"#,
+    );
+    let run_c1 = lpm(&project_c)
+        .args(["install", "--no-skills"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("install linked workspace");
+    assert!(run_c1.status.success());
+    assert!(
+        project_c
+            .path()
+            .join("packages/app/node_modules/pkg-a/index.js")
+            .is_file()
+    );
+    project_c.write_file(
+        "package.json",
+        r#"{
+            "name": "ws-root-w-preserve",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "lpm": { "linker": "hoisted" }
+        }"#,
+    );
+    let run_c2 = lpm(&project_c)
+        .args(["install", "-w", "pkg-b@1.0.0", "--no-skills"])
+        .env("LPM_REGISTRY_URL", mock.url())
+        .output()
+        .expect("run root-only -w install after switching root to hoisted");
+    assert!(
+        run_c2.status.success(),
+        "root -w install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_c2.stdout),
+        String::from_utf8_lossy(&run_c2.stderr),
+    );
+    assert!(
+        project_c
+            .path()
+            .join("node_modules/pkg-b/index.js")
+            .is_file(),
+        "root -w install must materialize pkg-b"
+    );
+    assert!(
+        project_c
+            .path()
+            .join("packages/app/node_modules/pkg-a/index.js")
+            .is_file(),
+        "root -w hoisted install must preserve shared root .lpm store while linked members still point into it"
+    );
+
+    // `lpm doctor` on the hoisted root that intentionally kept `node_modules/.lpm`
+    // for linked sibling workspace members must not warn about mixed layout.
+    let doctor_c = lpm(&project_c)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run lpm doctor on hoisted root preserving shared .lpm");
+    let doctor_stdout = String::from_utf8_lossy(&doctor_c.stdout);
+    assert!(
+        !doctor_stdout.contains("both isolated + hoisted state present"),
+        "doctor must not warn mixed layout when root .lpm is preserved for linked workspace members:\n{doctor_stdout}"
     );
 }

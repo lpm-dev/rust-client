@@ -5124,3 +5124,75 @@ async fn release_publish_holds_the_exclusive_install_lock_through_upload() {
         "release publish must keep the install lock while holding the publication lock"
     );
 }
+
+#[test]
+fn release_plan_accepts_a_bump_of_a_member_referenced_by_folder_path() {
+    let project = TempProject::empty(
+        r#"{"name":"suite","private":true,"version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"core","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"core":"workspace:../core"}}"#,
+    );
+    project.write_file(
+        "packages/linker/package.json",
+        r#"{"name":"linker","version":"1.0.0","dependencies":{"core":"link:../core"}}"#,
+    );
+    project.write_file(
+        "packages/filer/package.json",
+        r#"{"name":"filer","version":"1.0.0","dependencies":{"core":"file:../core"}}"#,
+    );
+
+    let out = lpm(&project)
+        .args([
+            "release", "plan", "--filter", "core", "--bump", "patch", "--json",
+        ])
+        .output()
+        .expect("run release plan for folder-referenced member");
+    assert!(
+        out.status.success(),
+        "release plan failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["packages"][0]["name"], "core");
+    assert_eq!(env["packages"][0]["new_version"], "1.0.1");
+}
+
+#[test]
+fn release_plan_runs_from_a_members_source_subfolder() {
+    let project = TempProject::empty(
+        r#"{"name":"suite","private":true,"version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    project.write_file("packages/web/src/index.js", "export const x = 1;\n");
+    project.write_file(
+        "packages/core/package.json",
+        r#"{"name":"core","version":"1.0.0"}"#,
+    );
+
+    let out = lpm(&project)
+        .current_dir(project.path().join("packages/web/src"))
+        .args([
+            "release", "plan", "--filter", "web", "--bump", "patch", "--json",
+        ])
+        .output()
+        .expect("run release plan from member src subfolder");
+    assert!(
+        out.status.success(),
+        "release plan from packages/web/src failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["packages"][0]["name"], "web");
+    assert_eq!(env["packages"][0]["new_version"], "1.0.1");
+}

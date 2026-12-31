@@ -263,6 +263,7 @@ fn blocked_set_metadata_replay_preserves_previous_enrichment_only() {
         ],
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     state.blocked_set_fingerprint =
         crate::build_state::compute_blocked_set_fingerprint(&state.blocked_packages);
@@ -507,6 +508,7 @@ fn bc_with_tiers(green: usize, amber: usize, red: usize) -> crate::build_state::
             blocked_set_fingerprint: "unused-in-test".into(),
             authentication_tag: None,
             drift_ignore_override: None,
+            pending_trusted_packages: Vec::new(),
         },
         previous_fingerprint: None,
         should_emit_warning: false,
@@ -707,6 +709,7 @@ fn bc_with_blocked(
             blocked_set_fingerprint: "unused-in-test".into(),
             authentication_tag: None,
             drift_ignore_override: None,
+            pending_trusted_packages: Vec::new(),
         },
         previous_fingerprint: None,
         should_emit_warning: false,
@@ -881,6 +884,7 @@ fn blocked_metadata_replay_keeps_distinct_artifacts_separate_and_rejects_unsigne
         blocked_packages: rows,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     crate::build_state::write_build_state(project.path(), &state).unwrap();
     let replay = blocked_set_metadata_from_previous_state(project.path());
@@ -927,6 +931,7 @@ fn blocked_metadata_replay_omits_artifacts_without_integrity() {
         blocked_packages: rows,
         authentication_tag: None,
         drift_ignore_override: None,
+        pending_trusted_packages: Vec::new(),
     };
     crate::build_state::write_build_state(project.path(), &state).unwrap();
     assert!(

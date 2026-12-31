@@ -31,6 +31,38 @@ static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(true);
 static EXPLICIT_SCRUB_ENV_FLAG: AtomicBool = AtomicBool::new(false);
 static PROJECT_COMMAND_ENV_CONFIGURED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static SCOPED_RESOLVED_NODE_PATH: std::cell::RefCell<Option<crate::bin_path::ResolvedChildNodePath>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard scoping a pre-resolved `NODE_PATH` (with lossless `OsString`
+/// support and outer-injection tracking) onto `configure_command_env` for the
+/// current thread's script phases (`pre<script>`, `<script>`, `post<script>`).
+pub(crate) struct ScopedResolvedNodePath {
+    previous: Option<crate::bin_path::ResolvedChildNodePath>,
+}
+
+impl Drop for ScopedResolvedNodePath {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        SCOPED_RESOLVED_NODE_PATH.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn scope_resolved_node_path(
+    resolved: crate::bin_path::ResolvedChildNodePath,
+) -> ScopedResolvedNodePath {
+    let previous = SCOPED_RESOLVED_NODE_PATH.with(|cell| cell.borrow_mut().replace(resolved));
+    ScopedResolvedNodePath { previous }
+}
+
+fn current_resolved_node_path() -> Option<crate::bin_path::ResolvedChildNodePath> {
+    SCOPED_RESOLVED_NODE_PATH.with(|cell| cell.borrow().clone())
+}
+
 /// Returns the active inherited-env policy for child spawns.
 pub fn active_child_env_policy() -> ChildEnvPolicy {
     if STRICT_SCRUB_ENV.load(Ordering::Relaxed) {
@@ -59,6 +91,33 @@ pub fn set_strict_scrub_env(strict: bool) {
     PROJECT_COMMAND_ENV_CONFIGURED.store(true, Ordering::Relaxed);
 }
 
+/// Restores all three process-global inherited-env policy flags on drop.
+pub struct ScopedStrictScrubEnv {
+    prev_strict: bool,
+    prev_explicit: bool,
+    prev_configured: bool,
+}
+
+impl Drop for ScopedStrictScrubEnv {
+    fn drop(&mut self) {
+        STRICT_SCRUB_ENV.store(self.prev_strict, Ordering::Relaxed);
+        EXPLICIT_SCRUB_ENV_FLAG.store(self.prev_explicit, Ordering::Relaxed);
+        PROJECT_COMMAND_ENV_CONFIGURED.store(self.prev_configured, Ordering::Relaxed);
+    }
+}
+
+/// Temporarily override strict inherited-env scrubbing and restore the exact
+/// prior policy state (including unconfigured default strict scrubbing) on drop.
+pub fn scope_strict_scrub_env(strict: bool) -> ScopedStrictScrubEnv {
+    let guard = ScopedStrictScrubEnv {
+        prev_strict: STRICT_SCRUB_ENV.load(Ordering::Relaxed),
+        prev_explicit: EXPLICIT_SCRUB_ENV_FLAG.load(Ordering::Relaxed),
+        prev_configured: PROJECT_COMMAND_ENV_CONFIGURED.load(Ordering::Relaxed),
+    };
+    set_strict_scrub_env(strict);
+    guard
+}
+
 pub(crate) fn inherited_env_is_stripped(name: &str) -> bool {
     lpm_common::child_env::inherited_env_is_stripped_with_policy(name, active_child_env_policy())
 }
@@ -72,10 +131,22 @@ pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
 pub fn inherited_child_env_with_policy(
     policy: ChildEnvPolicy,
 ) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
+    let outer_injected_node_path =
+        std::env::var_os(crate::bin_path::LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
     std::env::vars_os()
         .filter_map(|(key, value)| {
             if lpm_common::child_env::inherited_env_key_is_stripped_with_policy(&key, policy) {
                 return None;
+            }
+            if outer_injected_node_path.is_some()
+                && ((cfg!(windows) && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_PATH"))
+                    || (!cfg!(windows) && key.as_encoded_bytes() == b"NODE_PATH"))
+            {
+                let (stripped, _) = crate::bin_path::strip_outer_injected_node_path(
+                    Some(&value),
+                    outer_injected_node_path.as_deref(),
+                );
+                return stripped.map(|cleaned| (key, cleaned));
             }
             if policy == ChildEnvPolicy::ProjectCommand
                 && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
@@ -234,6 +305,7 @@ struct DrainedStream {
     stopped_early: bool,
 }
 
+#[cfg(test)]
 fn drain_captured_stream_with_masker<R: std::io::Read>(
     reader: R,
     masker: lpm_common::secret_mask::ActiveStreamMasker,
@@ -246,6 +318,7 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
     .output
 }
 
+#[cfg(test)]
 fn drain_captured_stream_with_masker_until<R: std::io::Read>(
     mut reader: R,
     mut masker: lpm_common::secret_mask::ActiveStreamMasker,
@@ -541,14 +614,35 @@ impl Drop for StopSignalRegistrations {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+static TERMINAL_SIGINT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
+static DIRECTED_SIGINT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_SIGINT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "macos")]
+static LAST_SIGINT_SENDER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopSignalPlan {
+    #[cfg(not(target_os = "macos"))]
+    AlreadyDelivered,
+    #[cfg(target_os = "macos")]
+    AlreadyDeliveredWithLateFallback(libc::c_int),
+    ForwardNow(libc::c_int),
+}
+
 #[cfg(unix)]
 pub(crate) fn register_stop_signals(
     stop_requested: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<StopSignalRegistrations, LpmError> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
-    // The server runs in its own process group, so a closed terminal's SIGHUP
-    // reaches only LPM CLI, which must stop the server rather than exit.
+    // The server may run in its own process group, so a closed terminal's
+    // SIGHUP reaches only LPM CLI, which must stop the server rather than exit.
     let mut registrations = StopSignalRegistrations {
         registrations: Vec::with_capacity(4),
         _handled: lpm_common::termination::HandledSignals::enter(&[
@@ -558,11 +652,54 @@ pub(crate) fn register_stop_signals(
             lpm_common::termination::Signal::Quit,
         ]),
     };
-    for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+
+    // Register SIGINT with `SA_SIGINFO` directly via `signal_hook_registry`
+    // so terminal Ctrl+C can be distinguished from process-directed `kill -INT`.
+    {
+        let stop_requested = std::sync::Arc::clone(stop_requested);
+        // SAFETY: the action only updates lock-free atomics and reads `siginfo_t`
+        // fields (`si_code`, `si_pid`, or `si_pid()` on non-Linux/non-macOS Unix).
+        let registration = unsafe {
+            signal_hook_registry::register_sigaction(SIGINT, move |info: &libc::siginfo_t| {
+                lpm_common::termination::hold_for_shutdown();
+                #[cfg(target_os = "linux")]
+                {
+                    if info.si_code == libc::SI_KERNEL {
+                        TERMINAL_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        DIRECTED_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if info.si_code == 0 {
+                        LAST_SIGINT_SENDER_PID
+                            .store(info.si_pid, std::sync::atomic::Ordering::SeqCst);
+                        MACOS_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        DIRECTED_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    if info.si_pid() <= 0 {
+                        TERMINAL_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        DIRECTED_SIGINT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+        .map_err(|error| LpmError::Dev(format!("failed to install dev SIGINT handler: {error}")))?;
+        registrations.registrations.push(registration);
+    }
+
+    for signal in [SIGTERM, SIGHUP, SIGQUIT] {
         let stop_requested = std::sync::Arc::clone(stop_requested);
         // The server stops, and lpm then releases what the session holds: a
         // later signal mustn't cut that short once these handlers are gone.
-        // SAFETY: the action only stores to atomics.
+        // SAFETY: the action only updates lock-free atomics.
         let registration = unsafe {
             signal_hook::low_level::register(signal, move || {
                 lpm_common::termination::hold_for_shutdown();
@@ -597,7 +734,6 @@ pub(crate) fn register_stop_signals(
 
 /// How long the dev server's processes have to stop themselves after a
 /// console Ctrl+C or Ctrl+Break, before lpm ends what still runs.
-#[cfg(windows)]
 const DEV_SERVER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Waits, while `interrupted` holds, up to [`DEV_SERVER_STOP_GRACE`] for the
@@ -745,7 +881,9 @@ pub fn spawn_shell_with_endpoint(
         on_endpoint,
         on_shutdown_started,
         DevServerStopping {
-            terminate: crate::ports::terminate_child_process_tree,
+            terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
+            #[cfg(unix)]
+            grace_timeout: DEV_SERVER_STOP_GRACE,
             #[cfg(windows)]
             end_job: lpm_common::process_job::ProcessJob::end,
             #[cfg(windows)]
@@ -756,9 +894,12 @@ pub fn spawn_shell_with_endpoint(
 
 /// How lpm stops the dev server's processes, which tests replace.
 struct DevServerStopping<T> {
-    /// Ends the server's whole process tree by walking it: on Windows, only
-    /// for a server outside a Job, or one whose Job couldn't be ended.
-    terminate: T,
+    /// Optional test override for ending the server's process tree; `None` uses
+    /// shared-pgrp termination in foreground-TTY mode and `terminate_child_process_tree`
+    /// otherwise.
+    terminate: Option<T>,
+    #[cfg(unix)]
+    grace_timeout: std::time::Duration,
     /// Ends the server's Job, waiting up to the timeout for its processes to
     /// be gone: whether they were.
     #[cfg(windows)]
@@ -768,6 +909,100 @@ struct DevServerStopping<T> {
     /// until the window closes.
     #[cfg(windows)]
     console_interrupted: Box<dyn Fn() -> bool>,
+}
+
+fn should_inherit_endpoint_tty_stdin(
+    stdin_is_foreground_tty: bool,
+    masking_active: bool,
+    dashboard_active: bool,
+) -> bool {
+    stdin_is_foreground_tty && !masking_active && !dashboard_active
+}
+
+#[cfg(unix)]
+fn is_foreground_tty(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `isatty`, `tcgetpgrp`, and `getpgrp` take a raw descriptor / no pointer arguments.
+    unsafe {
+        if libc::isatty(fd) != 1 {
+            return false;
+        }
+        let fg = libc::tcgetpgrp(fd);
+        let own = libc::getpgrp();
+        fg > 0 && fg == own
+    }
+}
+
+#[cfg(unix)]
+fn with_sigttou_blocked<T>(f: impl FnOnce() -> T) -> T {
+    let mut block_set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mut prev_set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset`, `sigaddset`, and `pthread_sigmask` operate on valid stack `sigset_t`s.
+    let masked = unsafe {
+        if libc::sigemptyset(block_set.as_mut_ptr()) == 0
+            && libc::sigaddset(block_set.as_mut_ptr(), libc::SIGTTOU) == 0
+        {
+            libc::pthread_sigmask(libc::SIG_BLOCK, block_set.as_ptr(), prev_set.as_mut_ptr()) == 0
+        } else {
+            false
+        }
+    };
+    let result = f();
+    if masked {
+        // SAFETY: `prev_set` was initialized by the successful `pthread_sigmask` call above.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, prev_set.as_ptr(), std::ptr::null_mut());
+        }
+    }
+    result
+}
+
+#[cfg(unix)]
+struct StdinTermiosGuard {
+    fd: std::os::fd::RawFd,
+    own_pgrp: libc::pid_t,
+    saved_termios: libc::termios,
+}
+
+#[cfg(unix)]
+impl StdinTermiosGuard {
+    fn save_if(fd: std::os::fd::RawFd, enabled: bool) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        // SAFETY: `getpgrp` has no preconditions.
+        let own_pgrp = unsafe { libc::getpgrp() };
+        if own_pgrp <= 0 {
+            return None;
+        }
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `fd` is a valid terminal descriptor and `termios` is writable stack storage.
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
+            // SAFETY: `tcgetattr` succeeded and initialized `termios`.
+            let saved_termios = unsafe { termios.assume_init() };
+            Some(Self {
+                fd,
+                own_pgrp,
+                saved_termios,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinTermiosGuard {
+    fn drop(&mut self) {
+        with_sigttou_blocked(|| {
+            // SAFETY: `tcgetpgrp` and `tcsetattr` operate on `self.fd` with
+            // `SIGTTOU` blocked so dropping from a background group never stops the process.
+            unsafe {
+                if libc::tcgetpgrp(self.fd) == self.own_pgrp {
+                    let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved_termios);
+                }
+            }
+        });
+    }
 }
 
 fn spawn_shell_with_endpoint_using<T>(
@@ -782,16 +1017,39 @@ fn spawn_shell_with_endpoint_using<T>(
 where
     T: FnMut(&mut std::process::Child) -> std::io::Result<ExitStatus>,
 {
+    #[cfg(unix)]
+    let initial_sigint_counts = SigintCounters::snapshot();
     #[cfg(any(unix, windows))]
     let _stop_signal_registrations = register_stop_signals(&stop_requested)?;
     let mut command = prepare_shell_command(cmd)?.command;
-    // The server runs in its own process group, outside the terminal's
-    // foreground group, where switching the terminal to raw mode for key
-    // shortcuts would stop it with `SIGTTOU`. It gets no terminal input.
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     command.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 
-    let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
+    let inherit_tty_stdin = {
+        #[cfg(unix)]
+        let stdin_fg_tty = is_foreground_tty(libc::STDIN_FILENO);
+        #[cfg(not(unix))]
+        let stdin_fg_tty = {
+            use std::io::IsTerminal as _;
+            std::io::stdin().is_terminal()
+        };
+        should_inherit_endpoint_tty_stdin(
+            stdin_fg_tty,
+            lpm_common::secret_mask::has_active_patterns(),
+            crate::orchestrator::dashboard_owns_terminal(),
+        )
+    };
+    #[cfg(unix)]
+    let _stdin_termios_guard = StdinTermiosGuard::save_if(libc::STDIN_FILENO, inherit_tty_stdin);
+    #[cfg(unix)]
+    let own_process_group = !inherit_tty_stdin;
+    if inherit_tty_stdin {
+        // Keep interactive foreground-TTY servers in LPM's foreground process
+        // group so Ctrl+Z, stty tostop, and terminal Ctrl+C behave natively.
+        crate::child_io::configure_inherited_stdin_for_piped_child(&mut command);
+    } else {
+        let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -799,6 +1057,14 @@ where
     }
 
     let _directory = reach_directory_through_drive(&mut command)?;
+    #[cfg(unix)]
+    let mut shared_pgrp_baseline = if !own_process_group {
+        let dev_run_id = format!("{:032x}", rand::random::<u128>());
+        command.env(crate::ports::LPM_DEV_RUN_ID_ENV, &dev_run_id);
+        crate::ports::SharedPgrpBaseline::capture_current(&dev_run_id)
+    } else {
+        None
+    };
     let mut child = crate::env_access::spawn(&mut command).map_err(|error| {
         LpmError::Script(format!("failed to execute '{}': {error}", cmd.command))
     })?;
@@ -823,12 +1089,43 @@ where
         )));
     }
     let root_pid = child.id();
+    #[cfg(unix)]
+    let root_identity = (!own_process_group)
+        .then(|| crate::ports::process_identity_for_pid(root_pid))
+        .flatten();
+    #[cfg(unix)]
+    let root_unique_id = root_identity
+        .as_ref()
+        .and_then(crate::ports::root_unique_id_from_identity);
+    #[cfg(unix)]
+    let (stdout_pipe_open, stderr_pipe_open) = if let Some(baseline) = shared_pgrp_baseline.as_mut()
+    {
+        use std::os::fd::AsRawFd as _;
+        let stdout_open = child
+            .stdout
+            .as_ref()
+            .and_then(|stdout| baseline.record_child_pipe_read_fd(stdout.as_raw_fd()));
+        let stderr_open = child
+            .stderr
+            .as_ref()
+            .and_then(|stderr| baseline.record_child_pipe_read_fd(stderr.as_raw_fd()));
+        (stdout_open, stderr_open)
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let (stdout_pipe_open, stderr_pipe_open) = (None, None);
     let child_exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (candidate_tx, candidate_rx) =
         std::sync::mpsc::sync_channel(MAX_PENDING_ENDPOINT_CANDIDATES);
-    let stdout_handle =
-        spawn_endpoint_output_reader(child.stdout.take(), false, candidate_tx.clone());
-    let stderr_handle = spawn_endpoint_output_reader(child.stderr.take(), true, candidate_tx);
+    let stdout_handle = spawn_endpoint_output_reader(
+        child.stdout.take(),
+        false,
+        candidate_tx.clone(),
+        stdout_pipe_open,
+    );
+    let stderr_handle =
+        spawn_endpoint_output_reader(child.stderr.take(), true, candidate_tx, stderr_pipe_open);
 
     let resolver_project_dir = cmd.cwd.to_path_buf();
     let resolver_child_exited = std::sync::Arc::clone(&child_exited);
@@ -892,6 +1189,17 @@ where
                     shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                     #[cfg(windows)]
                     await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
+                    #[cfg(unix)]
+                    if let Some(baseline) = shared_pgrp_baseline.as_ref() {
+                        let stop_plan = initial_sigint_counts.resolve_stop_plan();
+                        await_unix_shared_pgrp_descendants(
+                            baseline,
+                            root_pid,
+                            root_unique_id,
+                            stopping.grace_timeout,
+                            stop_plan,
+                        );
+                    }
                 }
                 break Ok(status);
             }
@@ -910,6 +1218,23 @@ where
                 shutdown_result = crate::invoke_shutdown_started(&mut on_shutdown_started);
                 #[cfg(windows)]
                 await_dev_server_stop(&mut child, job.as_ref(), &*stopping.console_interrupted);
+                #[cfg(unix)]
+                let stop_plan = initial_sigint_counts.resolve_stop_plan();
+                #[cfg(unix)]
+                if let Some(result) = await_unix_dev_server_stop(
+                    &mut child,
+                    root_pid,
+                    own_process_group,
+                    shared_pgrp_baseline.as_ref(),
+                    root_identity.as_ref(),
+                    root_unique_id,
+                    stop_plan,
+                    stopping.grace_timeout,
+                ) {
+                    break result.map_err(|error| {
+                        LpmError::Script(format!("failed to stop '{}': {error}", cmd.command))
+                    });
+                }
             }
             // The Job holds the server's whole tree, so ending it needs no
             // walk of the tree, which fails once it meets a process it can't
@@ -941,7 +1266,27 @@ where
                     }
                 }
             }
-            break (stopping.terminate)(&mut child).map_err(|error| {
+            if let Some(ref mut terminate) = stopping.terminate {
+                break terminate(&mut child).map_err(|error| {
+                    LpmError::Script(format!("failed to stop '{}': {error}", cmd.command))
+                });
+            }
+            // In shared foreground-TTY mode, never walk detached sessions/process groups
+            // when forcing an unresponsive root down: kill only the root and verified
+            // shared-pgrp descendants so detached `setsid` daemons survive.
+            #[cfg(unix)]
+            if !own_process_group && let Some(baseline) = shared_pgrp_baseline.as_ref() {
+                break terminate_shared_pgrp_root_and_descendants(
+                    &mut child,
+                    baseline,
+                    root_identity.as_ref(),
+                    root_unique_id,
+                )
+                .map_err(|error| {
+                    LpmError::Script(format!("failed to stop '{}': {error}", cmd.command))
+                });
+            }
+            break crate::ports::terminate_child_process_tree(&mut child).map_err(|error| {
                 LpmError::Script(format!("failed to stop '{}': {error}", cmd.command))
             });
         }
@@ -949,7 +1294,20 @@ where
     };
     child_exited.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(unix)]
-    cleanup_endpoint_process_group(root_pid);
+    {
+        if own_process_group {
+            cleanup_endpoint_process_group(root_pid);
+        } else if let Some(baseline) = shared_pgrp_baseline.as_ref() {
+            // Root has been reaped; pass `None` for root identity so a reused PID is never walked.
+            let survivors = baseline.snapshot_dev_server_members(root_pid, None, root_unique_id);
+            survivors.signal_surviving_descendants_in_pgrp(
+                root_pid,
+                baseline.pgid(),
+                libc::SIGKILL,
+            );
+        }
+        drop(_stdin_termios_guard);
+    }
     #[cfg(windows)]
     if let Some(job) = job.as_ref().filter(|_| !job_ended) {
         match (stopping.end_job)(job, SERVICE_TREE_EXIT_TIMEOUT) {
@@ -1104,6 +1462,273 @@ fn compose_shell_and_shutdown_result(
 }
 
 #[cfg(unix)]
+fn endpoint_process_group_exists(root_pid: u32) -> bool {
+    let Ok(process_group) = libc::pid_t::try_from(root_pid) else {
+        return false;
+    };
+    if process_group <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 probes whether any process remains in the child-owned group.
+    let result = unsafe { libc::kill(-process_group, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+struct SigintCounters {
+    #[cfg(not(target_os = "macos"))]
+    terminal: usize,
+    directed: usize,
+    #[cfg(target_os = "macos")]
+    macos_sigint: usize,
+}
+
+#[cfg(unix)]
+impl SigintCounters {
+    fn snapshot() -> Self {
+        Self {
+            #[cfg(not(target_os = "macos"))]
+            terminal: TERMINAL_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire),
+            directed: DIRECTED_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire),
+            #[cfg(target_os = "macos")]
+            macos_sigint: MACOS_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn resolve_stop_plan(&self) -> StopSignalPlan {
+        #[cfg(not(target_os = "macos"))]
+        if TERMINAL_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire) != self.terminal {
+            return StopSignalPlan::AlreadyDelivered;
+        }
+        if DIRECTED_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire) != self.directed {
+            return StopSignalPlan::ForwardNow(libc::SIGINT);
+        }
+        #[cfg(target_os = "macos")]
+        if MACOS_SIGINT_COUNT.load(std::sync::atomic::Ordering::Acquire) != self.macos_sigint {
+            let sender = LAST_SIGINT_SENDER_PID.load(std::sync::atomic::Ordering::Acquire);
+            return if crate::ports::macos_pid_holds_ptmx_or_uninspectable(sender) {
+                StopSignalPlan::AlreadyDeliveredWithLateFallback(libc::SIGTERM)
+            } else {
+                StopSignalPlan::ForwardNow(libc::SIGINT)
+            };
+        }
+        StopSignalPlan::ForwardNow(libc::SIGTERM)
+    }
+}
+
+#[cfg(unix)]
+fn terminate_shared_pgrp_root_and_descendants(
+    child: &mut std::process::Child,
+    baseline: &crate::ports::SharedPgrpBaseline,
+    root_identity: Option<&crate::ports::ProcessIdentity>,
+    root_unique_id: Option<u64>,
+) -> std::io::Result<ExitStatus> {
+    let root_pid = child.id();
+    let members = baseline.snapshot_dev_server_members(root_pid, root_identity, root_unique_id);
+    members.signal_surviving_descendants_in_pgrp(root_pid, baseline.pgid(), libc::SIGKILL);
+    let _ = child.kill();
+    crate::ports::wait_for_ended_child(child, std::time::Instant::now() + SERVICE_TREE_EXIT_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn await_unix_shared_pgrp_descendants(
+    baseline: &crate::ports::SharedPgrpBaseline,
+    root_pid: u32,
+    root_unique_id: Option<u64>,
+    grace_timeout: std::time::Duration,
+    stop_plan: StopSignalPlan,
+) {
+    if grace_timeout.is_zero() {
+        return;
+    }
+    let pgid = baseline.pgid();
+    let mut tracked = baseline.snapshot_dev_server_members(root_pid, None, root_unique_id);
+    if !tracked.has_surviving_descendants_in_pgrp(root_pid, pgid) {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let grace_end = start + grace_timeout;
+    let mut late_fallback: Option<(libc::c_int, std::time::Instant, std::time::Duration)> = None;
+    let mut deadline = grace_end;
+    match stop_plan {
+        #[cfg(not(target_os = "macos"))]
+        StopSignalPlan::AlreadyDelivered => {}
+        #[cfg(target_os = "macos")]
+        StopSignalPlan::AlreadyDeliveredWithLateFallback(signal) => {
+            let fallback_grace = std::time::Duration::from_millis(400).min(grace_timeout / 2);
+            late_fallback = Some((signal, grace_end, fallback_grace));
+            deadline = grace_end + fallback_grace;
+        }
+        StopSignalPlan::ForwardNow(signal) => {
+            tracked.signal_surviving_descendants_in_pgrp(root_pid, pgid, signal);
+        }
+    }
+    while tracked.has_surviving_descendants_in_pgrp(root_pid, pgid) {
+        let now = std::time::Instant::now();
+        if let Some((signal, fire_at, fallback_grace)) = late_fallback
+            && now >= fire_at
+        {
+            late_fallback = None;
+            tracked.signal_surviving_descendants_in_pgrp(root_pid, pgid, signal);
+            deadline = now + fallback_grace;
+        }
+        if late_fallback.is_none() && now >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let fresh = baseline.snapshot_dev_server_members(root_pid, None, root_unique_id);
+        let _ = tracked.merge(root_pid, fresh);
+    }
+    if tracked.has_surviving_descendants_in_pgrp(root_pid, pgid) {
+        tracked.signal_surviving_descendants_in_pgrp(root_pid, pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
+fn await_unix_dev_server_stop(
+    child: &mut std::process::Child,
+    root_pid: u32,
+    own_process_group: bool,
+    shared_pgrp_baseline: Option<&crate::ports::SharedPgrpBaseline>,
+    root_identity: Option<&crate::ports::ProcessIdentity>,
+    root_unique_id: Option<u64>,
+    stop_plan: StopSignalPlan,
+    grace_timeout: std::time::Duration,
+) -> Option<std::io::Result<ExitStatus>> {
+    if grace_timeout.is_zero() {
+        return None;
+    }
+    let mut late_fallback: Option<(libc::c_int, std::time::Instant, std::time::Duration)> = None;
+    let start = std::time::Instant::now();
+    let grace_end = start + grace_timeout;
+    let mut deadline = grace_end;
+    let mut tracked_pgrp = if own_process_group {
+        // Always send SIGTERM to an isolated child process group: non-interactive
+        // shells ignore SIGINT in background `&` jobs, so SIGTERM lets them clean up.
+        if let Ok(pgid) = libc::pid_t::try_from(root_pid)
+            && pgid > 1
+        {
+            // SAFETY: negative PID targets the isolated child process group created at spawn.
+            let res = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            if res != 0 {
+                // SAFETY: fallback to the owned child's positive PID when the group already collapsed.
+                let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
+            }
+        }
+        None
+    } else {
+        let snapshot = shared_pgrp_baseline.map(|baseline| {
+            baseline.snapshot_dev_server_members(root_pid, root_identity, root_unique_id)
+        });
+        match stop_plan {
+            #[cfg(not(target_os = "macos"))]
+            StopSignalPlan::AlreadyDelivered => {}
+            #[cfg(target_os = "macos")]
+            StopSignalPlan::AlreadyDeliveredWithLateFallback(signal) => {
+                // Preserve the full `grace_timeout` for terminal Ctrl+C handlers without
+                // any duplicate signal, then give a PTY-master-directed `kill(pid, SIGINT)`
+                // one final graceful signal with an extra bounded window before SIGKILL.
+                let fallback_grace = std::time::Duration::from_millis(400).min(grace_timeout / 2);
+                late_fallback = Some((signal, grace_end, fallback_grace));
+                deadline = grace_end + fallback_grace;
+            }
+            StopSignalPlan::ForwardNow(signal) => {
+                if let Ok(pid) = libc::pid_t::try_from(root_pid)
+                    && pid > 1
+                {
+                    // SAFETY: positive PID targets only the owned child process.
+                    let _ = unsafe { libc::kill(pid, signal) };
+                }
+                if let (Some(baseline), Some(tracked)) = (shared_pgrp_baseline, snapshot.as_ref()) {
+                    tracked.signal_surviving_descendants_in_pgrp(root_pid, baseline.pgid(), signal);
+                }
+            }
+        }
+        snapshot
+    };
+
+    let mut exited_status = None;
+    loop {
+        if exited_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exited_status = Some(status);
+                    if let Some(tracked) = tracked_pgrp.as_mut() {
+                        tracked.clear_root(root_pid);
+                    }
+                }
+                Ok(None) => {
+                    if let (Some(baseline), Some(tracked)) =
+                        (shared_pgrp_baseline, tracked_pgrp.as_mut())
+                    {
+                        let fresh = baseline.snapshot_dev_server_members(
+                            root_pid,
+                            root_identity,
+                            root_unique_id,
+                        );
+                        let _ = tracked.merge(root_pid, fresh);
+                    }
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        if let Some(status) = exited_status {
+            let survivors_remain = if own_process_group {
+                endpoint_process_group_exists(root_pid)
+            } else if let (Some(baseline), Some(tracked)) =
+                (shared_pgrp_baseline, tracked_pgrp.as_mut())
+            {
+                // Root is now reaped; pass `None` so a reused root PID is never walked.
+                let fresh = baseline.snapshot_dev_server_members(root_pid, None, root_unique_id);
+                let _ = tracked.merge(root_pid, fresh);
+                tracked.has_surviving_descendants_in_pgrp(root_pid, baseline.pgid())
+            } else {
+                false
+            };
+            if !survivors_remain {
+                return Some(Ok(status));
+            }
+        }
+        let now = std::time::Instant::now();
+        if let Some((signal, fire_at, fallback_grace)) = late_fallback
+            && now >= fire_at
+        {
+            late_fallback = None;
+            if exited_status.is_none()
+                && let Ok(pid) = libc::pid_t::try_from(root_pid)
+                && pid > 1
+            {
+                // SAFETY: positive PID targets only the still-unreaped owned child process.
+                let _ = unsafe { libc::kill(pid, signal) };
+            }
+            if let (Some(baseline), Some(tracked)) = (shared_pgrp_baseline, tracked_pgrp.as_ref()) {
+                tracked.signal_surviving_descendants_in_pgrp(root_pid, baseline.pgid(), signal);
+            }
+            deadline = now + fallback_grace;
+        }
+        if late_fallback.is_none() && now >= deadline {
+            if let Some(status) = exited_status {
+                if own_process_group {
+                    cleanup_endpoint_process_group(root_pid);
+                } else if let (Some(baseline), Some(tracked)) =
+                    (shared_pgrp_baseline, tracked_pgrp.as_ref())
+                {
+                    tracked.signal_surviving_descendants_in_pgrp(
+                        root_pid,
+                        baseline.pgid(),
+                        libc::SIGKILL,
+                    );
+                }
+                return Some(Ok(status));
+            }
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
 fn cleanup_endpoint_process_group(root_pid: u32) {
     let Ok(process_group) = libc::pid_t::try_from(root_pid) else {
         return;
@@ -1118,21 +1743,36 @@ fn cleanup_endpoint_process_group(root_pid: u32) {
     }
 }
 
+struct PipeReadOpenGuard(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl Drop for PipeReadOpenGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.as_ref() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 fn spawn_endpoint_output_reader<R>(
     stream: Option<R>,
     is_stderr: bool,
     candidate_tx: std::sync::mpsc::SyncSender<lpm_common::LocalTarget>,
+    pipe_read_open: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::thread::JoinHandle<()>
 where
     R: std::io::Read + Send + 'static,
 {
     let masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
     std::thread::spawn(move || {
-        let Some(stream) = stream else {
+        // Declare `stream` before `_open_guard` so LIFO drop order always clears
+        // the liveness flag before `stream` drops and closes its OS file descriptor.
+        let Some(mut stream) = stream else {
+            drop(PipeReadOpenGuard(pipe_read_open));
             return;
         };
+        let _open_guard = PipeReadOpenGuard(pipe_read_open);
         drain_bounded_lines_with_masker_until(
-            stream,
+            &mut stream,
             MAX_ENDPOINT_OUTPUT_LINE_BYTES,
             masker,
             |line| {
@@ -1194,9 +1834,509 @@ pub struct CapturedOutput {
     pub stdout: String,
     /// Captured stderr (also streamed to terminal).
     pub stderr: String,
-    /// True when live stdout forwarding stopped early (such as on `BrokenPipe`),
-    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    /// True when live stdout forwarding stopped early (such as on `BrokenPipe`
+    /// or an orphaned post-exit pipe), leaving `stdout` incomplete and
+    /// unsuitable for task-cache storage.
     pub stdout_truncated: bool,
+    /// True when stderr capture stopped early (such as an orphaned post-exit
+    /// pipe), leaving `stderr` incomplete and unsuitable for task-cache storage.
+    pub stderr_truncated: bool,
+}
+
+impl CapturedOutput {
+    /// True when either stdout or stderr capture is incomplete and must not be
+    /// stored in the task cache.
+    pub const fn output_truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
+}
+
+/// Bounded post-exit idle grace for piped output reader threads so an orphaned
+/// background descendant that inherited stdio file descriptors cannot hang
+/// `lpm run` after the script process has exited, while still draining active
+/// output or slow downstream pagers without truncation.
+const POST_EXIT_PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Absolute post-exit deadline so a continuously writing orphaned background
+/// descendant that keeps resetting the idle timer cannot hang `lpm run`
+/// indefinitely. In-flight downstream stdio writes of already-read chunks are
+/// still allowed to finish before abandoning the pipe.
+const POST_EXIT_PIPE_DRAIN_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Maximum post-exit bytes for which blocked downstream `write_stdio` time is
+/// exempted from `POST_EXIT_PIPE_DRAIN_CAP`. Covers OS pipe buffer drain from
+/// an already-exited child under a slow pager, while preventing an endlessly
+/// writing background descendant from bypassing the post-exit deadline.
+const POST_EXIT_PIPE_ALLOWANCE_BYTES: usize = 1024 * 1024;
+
+struct StreamBufferState {
+    captured: String,
+    rolling_tail: RollingTail,
+    pending: Vec<u8>,
+    masker: lpm_common::secret_mask::ActiveStreamMasker,
+    finished: bool,
+    stopped_early: bool,
+    rendering_chunk: bool,
+    last_activity: std::time::Instant,
+    wait_start: Option<std::time::Instant>,
+    stdio_entered_at: Option<std::time::Instant>,
+    post_exit_stdio_time: std::time::Duration,
+    post_exit_bytes_read: usize,
+}
+
+fn push_captured_line_into(captured: &mut String, rolling_tail: &mut RollingTail, line: &str) {
+    if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
+        rolling_tail.push(line);
+    } else {
+        push_capped_line(captured, line);
+    }
+}
+
+impl StreamBufferState {
+    fn ingest_masked_bytes(&mut self, bytes: &[u8], mut lines_out: Option<&mut Vec<String>>) {
+        let mut remaining = bytes;
+        while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+            self.pending.extend_from_slice(&remaining[..newline]);
+            let line = String::from_utf8_lossy(&self.pending);
+            push_captured_line_into(&mut self.captured, &mut self.rolling_tail, &line);
+            if let Some(out) = lines_out.as_deref_mut() {
+                out.push(line.into_owned());
+            }
+            self.pending.clear();
+            remaining = &remaining[newline + 1..];
+        }
+        if !remaining.is_empty() && self.pending.len() < MAX_CAPTURED_STREAM_BYTES {
+            let keep = remaining
+                .len()
+                .min(MAX_CAPTURED_STREAM_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&remaining[..keep]);
+        }
+    }
+
+    fn flush_pending(&mut self, mut lines_out: Option<&mut Vec<String>>) {
+        if self.masker.is_active() {
+            let mut tail = Vec::new();
+            self.masker.finish(&mut tail);
+            if !tail.is_empty() {
+                self.ingest_masked_bytes(&tail, lines_out.as_deref_mut());
+            }
+        }
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            let line = String::from_utf8_lossy(&pending);
+            push_captured_line_into(&mut self.captured, &mut self.rolling_tail, &line);
+            if let Some(out) = lines_out {
+                out.push(line.into_owned());
+            }
+        }
+    }
+}
+
+struct SharedStreamCapture {
+    state: std::sync::Mutex<StreamBufferState>,
+    ready: std::sync::Condvar,
+    writing_to_stdio: std::sync::atomic::AtomicBool,
+    waiter_active: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl SharedStreamCapture {
+    fn new(masker: lpm_common::secret_mask::ActiveStreamMasker) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamBufferState {
+                captured: String::with_capacity(OUTPUT_READ_CHUNK_BYTES),
+                rolling_tail: RollingTail::default(),
+                pending: Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES),
+                masker,
+                finished: false,
+                stopped_early: false,
+                rendering_chunk: false,
+                last_activity: std::time::Instant::now(),
+                wait_start: None,
+                stdio_entered_at: None,
+                post_exit_stdio_time: std::time::Duration::ZERO,
+                post_exit_bytes_read: 0,
+            }),
+            ready: std::sync::Condvar::new(),
+            writing_to_stdio: std::sync::atomic::AtomicBool::new(false),
+            waiter_active: std::sync::atomic::AtomicBool::new(false),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn ingest_chunk(
+        &self,
+        bytes: &[u8],
+        masked_scratch: &mut Vec<u8>,
+        mut lines_out: Option<&mut Vec<String>>,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        guard.last_activity = std::time::Instant::now();
+        if guard.wait_start.is_some() {
+            guard.post_exit_bytes_read = guard.post_exit_bytes_read.saturating_add(bytes.len());
+        }
+        if guard.masker.is_active() {
+            masked_scratch.clear();
+            guard.masker.feed(bytes, masked_scratch);
+            if !masked_scratch.is_empty() {
+                guard.ingest_masked_bytes(masked_scratch, lines_out.as_deref_mut());
+            }
+        } else {
+            guard.ingest_masked_bytes(bytes, lines_out.as_deref_mut());
+        }
+        if lines_out.is_some_and(|out| !out.is_empty()) {
+            guard.rendering_chunk = true;
+        }
+        true
+    }
+
+    fn flush_at_eof(&self, mut lines_out: Option<&mut Vec<String>>) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        guard.flush_pending(lines_out.as_deref_mut());
+        if lines_out.is_some_and(|out| !out.is_empty()) {
+            guard.rendering_chunk = true;
+        }
+        true
+    }
+
+    fn finish_chunk_render(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rendering_chunk = false;
+        guard.last_activity = std::time::Instant::now();
+        if self.waiter_active.load(std::sync::atomic::Ordering::SeqCst) {
+            self.ready.notify_all();
+        }
+    }
+
+    fn finish(&self, stopped_early: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rendering_chunk = false;
+        guard.finished = true;
+        guard.stopped_early |= stopped_early;
+        self.ready.notify_all();
+    }
+
+    fn write_stdio<F>(&self, write: F) -> std::ops::ControlFlow<()>
+    where
+        F: FnOnce() -> std::ops::ControlFlow<()>,
+    {
+        self.writing_to_stdio
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.waiter_active.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .stdio_entered_at
+                .get_or_insert_with(std::time::Instant::now);
+        }
+        struct ResetGuard<'a>(&'a SharedStreamCapture);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                if self
+                    .0
+                    .waiter_active
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    let mut guard = self
+                        .0
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now = std::time::Instant::now();
+                    if let Some(entered) = guard.stdio_entered_at.take() {
+                        let start = guard.wait_start.map_or(entered, |ws| entered.max(ws));
+                        guard.post_exit_stdio_time = guard
+                            .post_exit_stdio_time
+                            .saturating_add(now.saturating_duration_since(start));
+                    }
+                    guard.last_activity = now;
+                    self.0
+                        .writing_to_stdio
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.0.ready.notify_all();
+                } else {
+                    self.0
+                        .writing_to_stdio
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if self
+                        .0
+                        .waiter_active
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let mut guard = self
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let now = std::time::Instant::now();
+                        if let Some(entered) = guard.stdio_entered_at.take() {
+                            let start = guard.wait_start.map_or(entered, |ws| entered.max(ws));
+                            guard.post_exit_stdio_time = guard
+                                .post_exit_stdio_time
+                                .saturating_add(now.saturating_duration_since(start));
+                        }
+                        guard.last_activity = now;
+                        self.0.ready.notify_all();
+                    }
+                }
+            }
+        }
+        let _reset = ResetGuard(self);
+        write()
+    }
+}
+
+struct ChunkRenderGuard<'a>(&'a SharedStreamCapture);
+
+impl Drop for ChunkRenderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_chunk_render();
+    }
+}
+
+fn drain_into_shared_capture<R: std::io::Read>(
+    mut reader: R,
+    shared: &SharedStreamCapture,
+    mut render: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) {
+    let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
+    let mut masked_scratch = Vec::new();
+    let mut lines = Vec::new();
+    let mut stopped_early = false;
+
+    loop {
+        if shared.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            stopped_early = true;
+            break;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        lines.clear();
+        if !shared.ingest_chunk(&chunk[..read], &mut masked_scratch, Some(&mut lines)) {
+            stopped_early = true;
+            break;
+        }
+        if !lines.is_empty() {
+            let _render_guard = ChunkRenderGuard(shared);
+            for line in &lines {
+                if render(line).is_break() {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+        if stopped_early {
+            break;
+        }
+    }
+
+    if stopped_early {
+        drop(reader);
+        shared.finish(true);
+        return;
+    }
+
+    lines.clear();
+    if shared.flush_at_eof(Some(&mut lines)) && !lines.is_empty() {
+        let _render_guard = ChunkRenderGuard(shared);
+        for line in &lines {
+            if render(line).is_break() {
+                shared.finish(true);
+                return;
+            }
+        }
+    }
+
+    shared.finish(false);
+}
+
+fn drain_into_shared_capture_only<R: std::io::Read>(mut reader: R, shared: &SharedStreamCapture) {
+    let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
+    let mut masked_scratch = Vec::new();
+    let mut stopped_early = false;
+
+    loop {
+        if shared.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            stopped_early = true;
+            break;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if !shared.ingest_chunk(&chunk[..read], &mut masked_scratch, None) {
+            stopped_early = true;
+            break;
+        }
+    }
+
+    if stopped_early {
+        drop(reader);
+        shared.finish(true);
+        return;
+    }
+
+    let _ = shared.flush_at_eof(None);
+    shared.finish(false);
+}
+
+fn wait_for_shared_capture(
+    shared: &SharedStreamCapture,
+    handle: std::thread::JoinHandle<()>,
+    child_exited_at: std::time::Instant,
+    idle_grace: std::time::Duration,
+    absolute_cap: std::time::Duration,
+    post_exit_pipe_allowance: usize,
+    mut on_cancel_flush: impl FnMut(&str),
+) -> DrainedStream {
+    shared
+        .waiter_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    struct WaiterGuard<'a>(&'a SharedStreamCapture);
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            self.0
+                .waiter_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _waiter_guard = WaiterGuard(shared);
+
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wait_start = std::time::Instant::now();
+    guard.wait_start = Some(wait_start);
+    guard.post_exit_stdio_time = std::time::Duration::ZERO;
+    guard.post_exit_bytes_read = 0;
+    guard.stdio_entered_at = shared
+        .writing_to_stdio
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then_some(wait_start);
+
+    loop {
+        if guard.finished {
+            let mut flushed_lines = Vec::new();
+            if shared.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                guard.flush_pending(Some(&mut flushed_lines));
+            }
+            let mut output = std::mem::take(&mut guard.captured);
+            std::mem::take(&mut guard.rolling_tail).append_to(&mut output);
+            let stopped_early = guard.stopped_early;
+            drop(guard);
+            let _ = handle.join();
+            for line in &flushed_lines {
+                on_cancel_flush(line);
+            }
+            return DrainedStream {
+                output,
+                stopped_early,
+            };
+        }
+
+        let now = std::time::Instant::now();
+        let in_stdio = shared
+            .writing_to_stdio
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let exempt_stdio = guard.post_exit_bytes_read <= post_exit_pipe_allowance;
+        let elapsed_for_cap = if exempt_stdio {
+            let current_stdio = if in_stdio {
+                let entered = *guard.stdio_entered_at.get_or_insert(now);
+                now.saturating_duration_since(entered.max(wait_start))
+            } else {
+                guard.stdio_entered_at = None;
+                std::time::Duration::ZERO
+            };
+            let total_stdio = guard.post_exit_stdio_time.saturating_add(current_stdio);
+            now.saturating_duration_since(wait_start)
+                .saturating_sub(total_stdio)
+        } else {
+            if !in_stdio {
+                guard.stdio_entered_at = None;
+            }
+            now.saturating_duration_since(wait_start)
+        };
+
+        let already_cancelled = shared.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        let cap_exceeded = elapsed_for_cap >= absolute_cap;
+        let idle_since = guard.last_activity.max(child_exited_at);
+        let elapsed_idle = now.saturating_duration_since(idle_since);
+        let idle_exceeded = !in_stdio && !guard.rendering_chunk && elapsed_idle >= idle_grace;
+
+        if already_cancelled || cap_exceeded || idle_exceeded {
+            if !already_cancelled {
+                shared
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if guard.rendering_chunk || in_stdio {
+                let (next, _) = shared
+                    .ready
+                    .wait_timeout(guard, idle_grace)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+                continue;
+            }
+            let mut flushed_lines = Vec::new();
+            guard.flush_pending(Some(&mut flushed_lines));
+            let mut output = std::mem::take(&mut guard.captured);
+            std::mem::take(&mut guard.rolling_tail).append_to(&mut output);
+            drop(guard);
+            for line in &flushed_lines {
+                on_cancel_flush(line);
+            }
+            return DrainedStream {
+                output,
+                stopped_early: true,
+            };
+        }
+
+        if in_stdio || guard.rendering_chunk {
+            let wait_dur = if in_stdio && exempt_stdio {
+                idle_grace
+            } else {
+                idle_grace.min(absolute_cap.saturating_sub(elapsed_for_cap))
+            };
+            let (next, _) = shared
+                .ready
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            continue;
+        }
+
+        let remaining = idle_grace
+            .saturating_sub(elapsed_idle)
+            .min(absolute_cap.saturating_sub(elapsed_for_cap));
+        let (next, _) = shared
+            .ready
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
+    }
 }
 
 /// Spawn a shell command with tee-captured stdout/stderr.
@@ -1232,19 +2372,17 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    // Tee stdout: read from pipe, write to terminal + capped buffer.
+    // Tee stdout: read from pipe, write to terminal + single capped buffer.
     // Stop reading and close the child pipe immediately if stdout breaks so
     // pipelines like `lpm run <long-script> | head -2` terminate promptly.
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> DrainedStream {
-        child_stdout.map_or_else(
-            || DrainedStream {
-                output: String::new(),
-                stopped_early: false,
-            },
-            |stdout| {
-                drain_captured_stream_with_masker_until(stdout, stdout_masker, |line| {
-                    let sanitized = sanitize_terminal_inline(line);
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture(stdout, &stdout_capture_reader, |line| {
+                let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+                stdout_capture_reader.write_stdio(|| {
                     if reserve_stdout {
                         let _ = std::io::Write::write_fmt(
                             &mut std::io::stderr().lock(),
@@ -1263,46 +2401,84 @@ pub fn spawn_shell_tee_with_reserved_stdout(
                         }
                     }
                 })
-            },
-        )
+            });
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    // Tee stderr: read from pipe, write to terminal + capped buffer
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
-                let sanitized = sanitize_terminal_inline(line);
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr().lock(),
-                    format_args!("{sanitized}\n"),
-                );
-            })
-        })
+    // Tee stderr: read from pipe, write to terminal + single capped buffer.
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture(stderr, &stderr_capture_reader, |line| {
+                let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+                stderr_capture_reader.write_stdio(|| {
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr().lock(),
+                        format_args!("{sanitized}\n"),
+                    );
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
     let DrainedStream {
         output: stdout,
         stopped_early: stdout_truncated,
-    } = stdout_handle.join().unwrap_or_else(|_| {
-        tracing::warn!("stdout reader thread panicked");
-        DrainedStream {
-            output: String::new(),
-            stopped_early: true,
-        }
-    });
-    let stderr = stderr_handle.join().unwrap_or_else(|_| {
-        tracing::warn!("stderr reader thread panicked");
-        String::new()
-    });
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+            if reserve_stdout {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr().lock(),
+                    format_args!("{sanitized}\n"),
+                );
+            } else {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stdout().lock(),
+                    format_args!("{sanitized}\n"),
+                );
+            }
+        },
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr().lock(),
+                format_args!("{sanitized}\n"),
+            );
+        },
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
         stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1351,30 +2527,60 @@ pub fn spawn_command_capture(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |_| {})
-        })
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture_only(stdout, &stdout_capture_reader);
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |_| {})
-        })
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture_only(stderr, &stderr_capture_reader);
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let DrainedStream {
+        output: stdout,
+        stopped_early: stdout_truncated,
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |_| {},
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |_| {},
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
-        stdout_truncated: false,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1409,6 +2615,14 @@ fn wait_with_passive_session(
     status
 }
 
+fn sanitize_live_task_line(line: &str, preserve_sgr: bool) -> std::borrow::Cow<'_, str> {
+    lpm_common::sanitize_task_output_line(line, preserve_sgr)
+}
+
+fn sanitize_prefixed_task_line(line: &str, preserve_sgr: bool) -> std::borrow::Cow<'_, str> {
+    lpm_common::sanitize_prefixed_task_output_line(line, preserve_sgr)
+}
+
 fn styled_output_prefix(prefix: &str, color: &str) -> String {
     if lpm_common::color::enabled() {
         format!("\x1b[{color}m[{}]\x1b[0m", sanitize_terminal_inline(prefix))
@@ -1418,16 +2632,44 @@ fn styled_output_prefix(prefix: &str, color: &str) -> String {
 }
 
 /// Replay captured output with the same prefixes as live task output.
-pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
+/// Routes stdout lines to `stdout` unless `to_stderr` is true.
+pub fn print_prefixed_stream(output: &str, prefix: &str, color: &str, to_stderr: bool) {
     use std::io::Write as _;
     let prefix = styled_output_prefix(prefix, color);
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    let mut stderr = std::io::stderr().lock();
-    for line in masked.lines() {
-        if writeln!(stderr, "{prefix} {}", sanitize_terminal_inline(line)).is_err() {
-            break;
+    let preserve_sgr = lpm_common::color::enabled();
+    if to_stderr {
+        let mut stderr = std::io::stderr().lock();
+        for line in masked.lines() {
+            if writeln!(
+                stderr,
+                "{prefix} {}",
+                sanitize_prefixed_task_line(line, preserve_sgr)
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
+    } else {
+        let mut stdout = std::io::stdout().lock();
+        for line in masked.lines() {
+            if writeln!(
+                stdout,
+                "{prefix} {}",
+                sanitize_prefixed_task_line(line, preserve_sgr)
+            )
+            .is_err()
+            {
+                break;
+            }
         }
     }
+}
+
+/// Replay captured output to stdout with the same prefixes as live task output.
+pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
+    print_prefixed_stream(output, prefix, color, false);
 }
 
 /// Spawn a shell command with prefixed output — each line gets a `[prefix]` tag.
@@ -1454,42 +2696,92 @@ pub fn spawn_shell_prefixed(
     let child_stderr = child.stderr.take();
 
     let prefix_out = styled_output_prefix(prefix, color);
+    let prefix_out_flush = prefix_out.clone();
     let prefix_err = prefix_out.clone();
+    let prefix_err_flush = prefix_out.clone();
 
-    // Prefixed stdout reader
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+    // Prefixed stdout reader writes child stdout to stdout.
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture(stdout, &stdout_capture_reader, |line| {
                 use std::io::Write as _;
-                let safe_line = sanitize_terminal_inline(line);
-                let _ = writeln!(std::io::stderr().lock(), "{prefix_out} {safe_line}");
-            })
-        })
+                let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+                stdout_capture_reader.write_stdio(|| {
+                    match writeln!(std::io::stdout().lock(), "{prefix_out} {safe_line}") {
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                            std::ops::ControlFlow::Break(())
+                        }
+                        _ => std::ops::ControlFlow::Continue(()),
+                    }
+                })
+            });
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    // Prefixed stderr reader
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
+    // Prefixed stderr reader keeps child stderr on stderr.
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture(stderr, &stderr_capture_reader, |line| {
                 use std::io::Write as _;
-                let safe_line = sanitize_terminal_inline(line);
-                let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
-            })
-        })
+                let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+                stderr_capture_reader.write_stdio(|| {
+                    let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
-    let stdout = stdout_handle.join().unwrap_or_else(|_| String::new());
-    let stderr = stderr_handle.join().unwrap_or_else(|_| String::new());
+    let DrainedStream {
+        output: stdout,
+        stopped_early: stdout_truncated,
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            use std::io::Write as _;
+            let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+            let _ = writeln!(std::io::stdout().lock(), "{prefix_out_flush} {safe_line}");
+        },
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            use std::io::Write as _;
+            let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+            let _ = writeln!(std::io::stderr().lock(), "{prefix_err_flush} {safe_line}");
+        },
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
-        stdout_truncated: false,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1677,6 +2969,7 @@ fn configure_command_env(
     // and set PATH last so `.env` cannot replace the bounded tool PATH.
     strip_inherited_env_hooks(command);
     strip_inherited_npm_managed_vars(command, envs, cfg!(windows));
+    command.env_remove(crate::dotenv::LPM_INJECTED_ENV_MANIFEST);
     strip_command_env_keys(command, remove_envs);
     #[cfg(unix)]
     if set_unix_pwd
@@ -1690,6 +2983,9 @@ fn configure_command_env(
     let _ = set_unix_pwd;
     if !envs.is_empty() {
         command.envs(envs);
+    }
+    if let Some(resolved) = current_resolved_node_path() {
+        resolved.apply_to_command(command);
     }
     command.env("PATH", path);
 }
@@ -2446,6 +3742,61 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn captured_and_prefixed_commands_return_promptly_when_background_child_holds_pipes_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs = empty_envs();
+
+        let start = std::time::Instant::now();
+        let captured = spawn_shell_capture(&ShellCommand {
+            command: "echo before-bg; (sleep 5) &",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(captured.status.success());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "spawn_shell_capture hung waiting on backgrounded pipe holder: {elapsed:?}"
+        );
+        assert!(
+            captured.stdout.contains("before-bg"),
+            "already-printed output must be retained: {:?}",
+            captured.stdout
+        );
+
+        let start_prefixed = std::time::Instant::now();
+        let prefixed = spawn_shell_prefixed(
+            &ShellCommand {
+                command: "echo prefixed-bg; (sleep 5) &",
+                cwd: dir.path(),
+                path: &path,
+                envs: &envs,
+                remove_envs: &[],
+            },
+            "bg",
+            "36",
+            None,
+        )
+        .unwrap();
+        let elapsed_prefixed = start_prefixed.elapsed();
+        assert!(prefixed.status.success());
+        assert!(
+            elapsed_prefixed < std::time::Duration::from_secs(2),
+            "spawn_shell_prefixed hung waiting on backgrounded pipe holder: {elapsed_prefixed:?}"
+        );
+        assert!(
+            prefixed.stdout.contains("prefixed-bg"),
+            "already-printed output must be retained: {:?}",
+            prefixed.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn signal_produces_128_plus_code() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
@@ -3077,7 +4428,7 @@ mod tests {
                 Ok(())
             })),
             DevServerStopping {
-                terminate: crate::ports::terminate_child_process_tree,
+                terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
                 end_job: lpm_common::process_job::ProcessJob::end,
                 console_interrupted: Box::new(console_interrupted),
             },
@@ -3254,10 +4605,10 @@ mod tests {
             Box::new(|_| {}),
             None,
             DevServerStopping {
-                terminate: move |child: &mut std::process::Child| {
+                terminate: Some(move |child: &mut std::process::Child| {
                     walk_record.store(true, std::sync::atomic::Ordering::SeqCst);
                     crate::ports::terminate_child_process_tree(child)
-                },
+                }),
                 end_job: end_leaving_processes_exiting,
                 console_interrupted: Box::new(|| false),
             },
@@ -3333,12 +4684,14 @@ mod tests {
                 ))
             })),
             DevServerStopping {
-                terminate: |child: &mut std::process::Child| {
+                terminate: Some(|child: &mut std::process::Child| {
                     let _ = crate::ports::terminate_child_process_tree(child);
                     Err(std::io::Error::other(
                         "injected endpoint process-tree termination failure",
                     ))
-                },
+                }),
+                #[cfg(unix)]
+                grace_timeout: std::time::Duration::ZERO,
             },
         )
         .unwrap_err();
@@ -3437,7 +4790,9 @@ mod tests {
             Box::new(|_| {}),
             None,
             DevServerStopping {
-                terminate: crate::ports::terminate_child_process_tree,
+                terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
+                #[cfg(unix)]
+                grace_timeout: DEV_SERVER_STOP_GRACE,
             },
         );
         let stopped_at = controller.join().unwrap();
@@ -3949,6 +5304,3165 @@ mod tests {
                 .get_envs()
                 .any(|(k, _)| k == std::ffi::OsStr::new(KEY)),
             "case-sensitive env stripping should not trigger on uppercased NPM_LIFECYCLE_EVENT"
+        );
+    }
+
+    #[test]
+    fn live_and_prefixed_task_output_preserve_tabs_and_safe_sgr_while_stripping_unsafe_controls() {
+        let input = "\x1b[31mred\x1b[0m a\tb\x1b]0;title\x07\x1b[2J";
+        let live_colored = sanitize_live_task_line(input, true);
+        assert_eq!(live_colored, "\x1b[31mred\x1b[0m a\tb");
+
+        let live_plain = sanitize_live_task_line(input, false);
+        assert_eq!(live_plain, "red a\tb");
+
+        let cr_line = sanitize_live_task_line("progress 1\rprogress 2", true);
+        assert_eq!(cr_line, "progress 1?progress 2");
+
+        let unclosed_live = sanitize_live_task_line("\x1b[31munclosed", true);
+        assert_eq!(unclosed_live, "\x1b[31munclosed\x1b[0m");
+
+        let prefixed_colored = sanitize_prefixed_task_line("\x1b[32mgreen a\tb", true);
+        assert_eq!(prefixed_colored, "\x1b[32mgreen a\tb\x1b[0m");
+
+        let prefixed_hostile = sanitize_prefixed_task_line(
+            "safe\x1b]52;c;AAAA\x07end\u{0090}hidden\u{009c}\x08\rrewritten",
+            true,
+        );
+        assert_eq!(prefixed_hostile, "safeend??rewritten");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_shell_with_endpoint_delivers_sigterm_grace_period_before_killing_single_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let cleanup_file = dir.path().join("cleanup");
+        let script = format!(
+            "trap 'echo sigterm > \"{0}\"; sleep 0.2; echo done >> \"{0}\"; exit 0' TERM; \
+             echo up > \"{1}\"; \
+             while :; do sleep 0.05; done",
+            cleanup_file.display(),
+            ready_file.display(),
+        );
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let envs = HashMap::new();
+        let cmd = ShellCommand {
+            command: &script,
+            cwd: dir.path(),
+            path: &path_env,
+            envs: &envs,
+            remove_envs: &[],
+        };
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_trigger = std::sync::Arc::clone(&stop_requested);
+        let ready_poll = ready_file;
+        let stopper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready_poll.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            stop_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let status = spawn_shell_with_endpoint(
+            &cmd,
+            None,
+            EndpointDiscovery {
+                timeout: std::time::Duration::from_secs(5),
+                required: false,
+            },
+            stop_requested,
+            Box::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        stopper.join().unwrap();
+
+        let recorded = std::fs::read_to_string(&cleanup_file).unwrap_or_default();
+        assert!(
+            recorded.contains("sigterm") && recorded.contains("done"),
+            "single dev server must receive SIGTERM and finish graceful cleanup before exit (status={status:?}, recorded={recorded:?})"
+        );
+    }
+
+    #[test]
+    fn endpoint_stdin_inherits_tty_only_when_interactive_and_unmasked() {
+        assert!(should_inherit_endpoint_tty_stdin(true, false, false));
+        assert!(!should_inherit_endpoint_tty_stdin(false, false, false));
+        assert!(!should_inherit_endpoint_tty_stdin(true, true, false));
+        assert!(!should_inherit_endpoint_tty_stdin(true, false, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_termios_guard_does_not_freeze_on_non_foreground_terminal() {
+        use std::os::fd::AsRawFd as _;
+
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        assert!(!is_foreground_tty(dev_null.as_raw_fd()));
+        assert!(StdinTermiosGuard::save_if(dev_null.as_raw_fd(), true).is_none());
+
+        // Guard created with a descriptor whose foreground group does not match
+        // must drop cleanly without SIGTTOU or error.
+        // SAFETY: zero-initialized `termios` is never applied because `tcgetpgrp` mismatches.
+        let zero_termios = unsafe { std::mem::zeroed::<libc::termios>() };
+        let guard = StdinTermiosGuard {
+            fd: dev_null.as_raw_fd(),
+            own_pgrp: 1,
+            saved_termios: zero_termios,
+        };
+        drop(guard);
+    }
+
+    #[cfg(unix)]
+    fn open_pty_pair(enable_tostop: bool) -> (std::fs::File, std::os::fd::OwnedFd) {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        static PTY_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        let (master_file, slave_fd) = {
+            // Serialize PTY allocation from `posix_openpt` through slave `open`:
+            // concurrent `posix_openpt` calls intermittently fail with ENXIO on Darwin,
+            // and `ptsname` uses a process-global static buffer.
+            let _guard = PTY_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: opens a new PTY master descriptor atomically with `O_CLOEXEC`.
+            let master_raw =
+                unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+            assert!(
+                master_raw >= 0,
+                "posix_openpt failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `master_raw` is a newly opened unique descriptor.
+            let master_file = unsafe { std::fs::File::from_raw_fd(master_raw) };
+            // SAFETY: `master_file` is an open PTY master descriptor; `PTY_OPEN_LOCK`
+            // serializes access to `ptsname`'s static buffer across test threads.
+            let slave_path = unsafe {
+                assert_eq!(
+                    libc::grantpt(master_file.as_raw_fd()),
+                    0,
+                    "grantpt failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                assert_eq!(
+                    libc::unlockpt(master_file.as_raw_fd()),
+                    0,
+                    "unlockpt failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let name_ptr = libc::ptsname(master_file.as_raw_fd());
+                assert!(
+                    !name_ptr.is_null(),
+                    "ptsname failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::ffi::CStr::from_ptr(name_ptr).to_owned()
+            };
+            // SAFETY: opens the granted PTY slave atomically with `O_CLOEXEC` and `O_NOCTTY`.
+            let slave_raw = unsafe {
+                libc::open(
+                    slave_path.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(
+                slave_raw >= 0,
+                "open PTY slave failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `slave_raw` is a newly opened unique descriptor.
+            let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+            (master_file, slave_fd)
+        };
+        // SAFETY: `master_file` and `slave_fd` are open PTY descriptors owned by this function.
+        unsafe {
+            let flags = libc::fcntl(master_file.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(
+                    master_file.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                );
+            }
+            if enable_tostop {
+                let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+                assert_eq!(
+                    libc::tcgetattr(slave_fd.as_raw_fd(), termios.as_mut_ptr()),
+                    0
+                );
+                let mut termios = termios.assume_init();
+                termios.c_lflag |= libc::TOSTOP;
+                assert_eq!(
+                    libc::tcsetattr(slave_fd.as_raw_fd(), libc::TCSANOW, &termios),
+                    0
+                );
+            }
+        }
+        (master_file, slave_fd)
+    }
+
+    #[cfg(unix)]
+    fn spawn_pty_test_helper(
+        test_filter: &str,
+        env_key: &str,
+        env_val: &std::path::Path,
+        enable_tostop: bool,
+    ) -> (std::process::Child, std::fs::File) {
+        let (master_file, slave_fd) = open_pty_pair(enable_tostop);
+
+        let slave_in = slave_fd.try_clone().unwrap();
+        let slave_out = slave_fd.try_clone().unwrap();
+        let slave_err = slave_fd.try_clone().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_filter, "--nocapture"])
+            .env(env_key, env_val)
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: only async-signal-safe `setsid` and `ioctl(TIOCSCTTY)` run in `pre_exec`.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    ))]
+                    let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    )))]
+                    let tiocsctty = libc::TIOCSCTTY;
+                    if libc::ioctl(libc::STDIN_FILENO, tiocsctty, 0 as libc::c_int) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd.spawn().unwrap();
+        drop(slave_fd);
+        (child, master_file)
+    }
+
+    #[cfg(unix)]
+    fn drain_pty_master(file: &mut std::fs::File, out: &mut Vec<u8>) {
+        use std::io::Read as _;
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: libc::pid_t, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: signal 0 probes whether the PID still exists.
+            if unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_dev_server_natural_exit_cleans_up_background_child_in_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let script = format!("sleep 30 & echo $! > \"{}\"; exit 0", pid_file.display());
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let envs = HashMap::new();
+        let cmd = ShellCommand {
+            command: &script,
+            cwd: dir.path(),
+            path: &path_env,
+            envs: &envs,
+            remove_envs: &[],
+        };
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = spawn_shell_with_endpoint(
+            &cmd,
+            None,
+            EndpointDiscovery::required(false),
+            stop_requested,
+            Box::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        assert!(status.success());
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_pid_gone(bg_pid, std::time::Duration::from_secs(2)),
+            "background child PID {bg_pid} must be terminated when single dev server exits"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_natural_exit_cleans_up_background_child() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_NATURAL_EXIT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let pid_file = dir.join("bg.pid");
+            let script = format!(
+                "sleep 30 & echo $! > \"{}\"; sleep 0.2; exit 0",
+                pid_file.display()
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_natural_exit_cleans_up_background_child",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("foreground PTY natural-exit helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "helper failed: {status}");
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_pid_gone(bg_pid, std::time::Duration::from_secs(2)),
+            "background child PID {bg_pid} must be cleaned up on natural exit in shared foreground TTY mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_dev_server_escalates_to_sigkill_when_worker_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let pid_file = dir.path().join("worker.pid");
+        let script = format!(
+            "(trap '' TERM; sleep 60) & echo $! > \"{0}\"; echo up > \"{1}\"; wait",
+            pid_file.display(),
+            ready_file.display()
+        );
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let envs = HashMap::new();
+        let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_trigger = std::sync::Arc::clone(&stop_requested);
+        let ready_poll = ready_file;
+        let stopper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready_poll.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            stop_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let _ = spawn_shell_with_endpoint_using(
+            &ShellCommand {
+                command: &script,
+                cwd: dir.path(),
+                path: &path_env,
+                envs: &envs,
+                remove_envs: &[],
+            },
+            None,
+            EndpointDiscovery::required(false),
+            stop_requested,
+            Box::new(|_| {}),
+            None,
+            DevServerStopping {
+                terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
+                grace_timeout: std::time::Duration::from_millis(150),
+            },
+        )
+        .unwrap();
+        stopper.join().unwrap();
+
+        let worker_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_pid_gone(worker_pid, std::time::Duration::from_secs(2)),
+            "SIGTERM-ignoring worker PID {worker_pid} must be SIGKILLed after grace timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_sets_stop_requested_runs_shutdown_callback_delivers_single_sigint_and_skips_postdev()
+     {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_CTRL_C_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let log_file = dir.join("signals.log");
+            let ready_file = dir.join("ready");
+            let postdev_file = dir.join("postdev_ran");
+            let shutdown_file = dir.join("shutdown_called");
+            let stop_flag_file = dir.join("stop_requested");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     for (const sig of ['SIGINT', 'SIGTERM']) {{\n\
+                       process.on(sig, () => {{\n\
+                         fs.appendFileSync({:?}, sig + '\\n');\n\
+                         setTimeout(() => process.exit(0), 100);\n\
+                       }});\n\
+                     }}\n\
+                     fs.writeFileSync({:?}, String(!!process.stdin.isTTY));\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    log_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let pkg = serde_json::json!({
+                "name": "pty-ctrl-c-test",
+                "version": "1.0.0",
+                "scripts": {
+                    "dev": format!("node \"{}\"", script_file.display()),
+                    "postdev": format!("echo ran > \"{}\"", postdev_file.display()),
+                }
+            });
+            std::fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let result = crate::script::run_dev_script_with_envs_and_config(
+                &dir,
+                &[],
+                None,
+                &[],
+                &crate::bin_path::ManagedRuntimeHint::Unknown,
+                None,
+                crate::script::DevScriptEndpointOptions {
+                    requested_port: None,
+                    default_port: None,
+                    default_envs: Vec::new(),
+                    discovery: EndpointDiscovery::required(false),
+                    stop_requested: std::sync::Arc::clone(&stop_requested),
+                    on_endpoint: Box::new(|_| {}),
+                    on_shutdown_started: Some(Box::new(move || {
+                        std::fs::write(&shutdown_file, "1").map_err(LpmError::Io)
+                    })),
+                    on_environment_loaded: None,
+                },
+            );
+            assert!(result.is_ok(), "run_dev_script failed: {result:?}");
+            std::fs::write(
+                &stop_flag_file,
+                if stop_requested.load(std::sync::atomic::Ordering::Acquire) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let log_file = dir.path().join("signals.log");
+        let postdev_file = dir.path().join("postdev_ran");
+        let shutdown_file = dir.path().join("shutdown_called");
+        let stop_flag_file = dir.path().join("stop_requested");
+
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_sets_stop_requested_runs_shutdown_callback_delivers_single_sigint_and_skips_postdev",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "PTY helper exited early with {status}: {}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+        assert_eq!(
+            std::fs::read_to_string(&ready_file).unwrap().trim(),
+            "true",
+            "single dev server must see stdin.isTTY == true in a foreground PTY"
+        );
+
+        // Send Ctrl-C (ETX 0x03) through the PTY master.
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("PTY child did not exit within 5s after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(
+            status.success(),
+            "PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+
+        let content = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["SIGINT"],
+            "terminal Ctrl-C must deliver a single SIGINT without a duplicate SIGTERM: {lines:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stop_flag_file).unwrap().trim(),
+            "true",
+            "Ctrl-C must set stop_requested in LPM"
+        );
+        assert!(
+            shutdown_file.exists(),
+            "Ctrl-C must invoke on_shutdown_started"
+        );
+        assert!(
+            !postdev_file.exists(),
+            "Ctrl-C must skip postdev hook even when the server exits 0 from its SIGINT handler"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_z_suspends_and_resumes_cleanly() {
+        use std::io::Write as _;
+
+        const SHELL_ENV: &str = "LPM_SHELL_PTY_CTRL_Z_SHELL_DIR";
+        const JOB_ENV: &str = "LPM_SHELL_PTY_CTRL_Z_JOB_DIR";
+
+        if let Some(dir) = std::env::var_os(JOB_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.on('SIGINT', () => process.exit(0));\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        if let Some(dir) = std::env::var_os(SHELL_ENV) {
+            use std::os::unix::process::CommandExt as _;
+
+            let dir = std::path::PathBuf::from(dir);
+            let stopped_file = dir.join("stopped");
+            // SAFETY: `getpgrp` has no preconditions.
+            let shell_pgrp = unsafe { libc::getpgrp() };
+            let mut job_cmd = Command::new(std::env::current_exe().unwrap());
+            job_cmd
+                .args([
+                    "--exact",
+                    "shell::tests::foreground_pty_ctrl_z_suspends_and_resumes_cleanly",
+                    "--nocapture",
+                ])
+                .env_remove(SHELL_ENV)
+                .env(JOB_ENV, &dir)
+                .process_group(0);
+            let mut job = job_cmd.spawn().unwrap();
+            let job_pid = libc::pid_t::try_from(job.id()).unwrap();
+            with_sigttou_blocked(|| {
+                // SAFETY: place the job in its own process group and grant it
+                // foreground control of this session's controlling PTY.
+                unsafe {
+                    let _ = libc::setpgid(job_pid, job_pid);
+                    assert_eq!(libc::tcsetpgrp(libc::STDIN_FILENO, job_pid), 0);
+                }
+            });
+
+            // Wait for Ctrl-Z to suspend the foreground job.
+            let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stopped = false;
+            while std::time::Instant::now() < stop_deadline {
+                let mut wstatus: libc::c_int = 0;
+                // SAFETY: `waitpid` with `WUNTRACED | WNOHANG` observes job stop.
+                let res = unsafe {
+                    libc::waitpid(job_pid, &mut wstatus, libc::WUNTRACED | libc::WNOHANG)
+                };
+                if res == job_pid && libc::WIFSTOPPED(wstatus) {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(stopped, "foreground job was not suspended by Ctrl-Z");
+
+            // Resume the job's process group (equivalent to `fg`) and signal test runner.
+            // SAFETY: negative PID resumes the suspended foreground job process group.
+            assert_eq!(unsafe { libc::kill(-job_pid, libc::SIGCONT) }, 0);
+            std::fs::write(&stopped_file, "resumed").unwrap();
+
+            let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = job.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= exit_deadline {
+                    let _ = job.kill();
+                    let _ = job.wait();
+                    panic!("resumed foreground job did not exit after Ctrl-C");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            with_sigttou_blocked(|| {
+                // SAFETY: restore foreground terminal control to the test shell.
+                unsafe {
+                    let _ = libc::tcsetpgrp(libc::STDIN_FILENO, shell_pgrp);
+                }
+            });
+            assert!(status.success(), "resumed foreground job failed: {status}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let stopped_file = dir.path().join("stopped");
+        let (mut shell_proc, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_z_suspends_and_resumes_cleanly",
+            SHELL_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = shell_proc.try_wait() {
+                panic!(
+                    "PTY shell helper exited early with {status}: {}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready_file.exists(), "PTY job did not become ready");
+
+        // Send Ctrl-Z (SUB 0x1a) through the PTY master.
+        master.write_all(&[0x1a]).unwrap();
+        master.flush().unwrap();
+
+        let resume_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stopped_file.exists() && std::time::Instant::now() < resume_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = shell_proc.try_wait() {
+                panic!(
+                    "PTY shell helper exited before resume with {status}: {}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            stopped_file.exists(),
+            "Ctrl-Z must suspend the foreground PTY job and resume cleanly"
+        );
+
+        // Now send Ctrl-C (ETX 0x03) to stop the resumed job cleanly.
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = shell_proc.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = shell_proc.kill();
+                let _ = shell_proc.wait();
+                panic!("resumed PTY shell helper did not exit within 5s after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(
+            status.success(),
+            "resumed PTY shell helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_tostop_does_not_suspend_parent_on_log_output() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_TOSTOP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: "echo tostop-stdout-ok; echo tostop-stderr-ok >&2",
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_tostop_does_not_suspend_parent_on_log_output",
+            CHILD_ENV,
+            dir.path(),
+            true,
+        );
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            let mut wstatus: libc::c_int = 0;
+            // SAFETY: check whether TOSTOP caused SIGTTOU suspension.
+            let res =
+                unsafe { libc::waitpid(child_pid, &mut wstatus, libc::WUNTRACED | libc::WNOHANG) };
+            if res == child_pid {
+                if libc::WIFSTOPPED(wstatus) {
+                    // SAFETY: terminate suspended helper so test does not leak it.
+                    unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    panic!("parent was suspended by SIGTTOU under stty tostop");
+                }
+                assert!(
+                    libc::WIFEXITED(wstatus) && libc::WEXITSTATUS(wstatus) == 0,
+                    "helper exited unexpectedly: wstatus={wstatus}"
+                );
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("TOSTOP PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status);
+        drain_pty_master(&mut master, &mut output);
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains("tostop-stdout-ok") && text.contains("tostop-stderr-ok"),
+            "expected forwarded logs under stty tostop, got: {text:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_kills_sigint_ignoring_server_after_grace() {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_IGNORE_SIGINT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let worker_pid_file = dir.join("worker.pid");
+            let script = format!(
+                "(trap '' INT TERM; sleep 60) & echo $! > \"{0}\"; trap '' INT TERM; echo up > \"{1}\"; sleep 60",
+                worker_pid_file.display(),
+                ready_file.display(),
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _ = spawn_shell_with_endpoint_using(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery::required(false),
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+                DevServerStopping {
+                    terminate: None::<
+                        fn(&mut std::process::Child) -> std::io::Result<std::process::ExitStatus>,
+                    >,
+                    grace_timeout: std::time::Duration::from_millis(150),
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let worker_pid_file = dir.path().join("worker.pid");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_kills_sigint_ignoring_server_after_grace",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+        // Give the wait loop one tick to snapshot the background worker before Ctrl-C.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGINT-ignoring PTY child did not exit within 5s after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+
+        let worker_pid: libc::pid_t = std::fs::read_to_string(&worker_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_pid_gone(worker_pid, std::time::Duration::from_secs(2)),
+            "SIGINT-ignoring worker PID {worker_pid} must be SIGKILLed after grace timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_immediate_exit_cleans_up_background_child_without_delay() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_IMMEDIATE_EXIT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let pid_file = dir.join("bg.pid");
+            let script = format!(
+                "sleep 45 >/dev/null 2>&1 & echo $! > \"{}\"; exit 3",
+                pid_file.display()
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert_eq!(status.code(), Some(3));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_immediate_exit_cleans_up_background_child_without_delay",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("immediate-exit foreground PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "helper failed: {status}");
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_pid_gone(bg_pid, std::time::Duration::from_secs(2)),
+            "background child PID {bg_pid} must be killed even when foreground server exits immediately without sleeping"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_preserves_detached_daemon_and_exits_promptly() {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_DETACHED_DAEMON_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let daemon_pid_file = dir.join("daemon.pid");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     const {{ spawn }} = require('child_process');\n\
+                     const daemon = spawn('sleep', ['300'], {{ detached: true, stdio: 'ignore' }});\n\
+                     daemon.unref();\n\
+                     fs.writeFileSync({:?}, String(daemon.pid));\n\
+                     process.on('SIGINT', () => process.exit(0));\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    daemon_pid_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let daemon_pid_file = dir.path().join("daemon.pid");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_preserves_detached_daemon_and_exits_promptly",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        let daemon_pid: libc::pid_t = std::fs::read_to_string(&daemon_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        struct KillOnDrop(libc::pid_t);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: terminates the detached test sleep daemon created by this test.
+                unsafe {
+                    let _ = libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+        let _daemon_cleanup = KillOnDrop(daemon_pid);
+
+        let sent_at = std::time::Instant::now();
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("detached-daemon PTY helper timed out after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let elapsed = sent_at.elapsed();
+        assert!(status.success(), "PTY helper failed: {status}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "Ctrl-C must exit promptly without stalling on a detached daemon (elapsed={elapsed:?})"
+        );
+
+        // SAFETY: signal 0 verifies the detached daemon is still alive after Ctrl-C.
+        assert_eq!(
+            unsafe { libc::kill(daemon_pid, 0) },
+            0,
+            "detached setsid daemon PID {daemon_pid} must survive Ctrl-C"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_idle_dev_server_spawns_zero_ps_subprocesses() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_ZERO_PS_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let script = format!("echo ready > \"{}\"; sleep 30", ready_file.display());
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim_bin = dir.path().join("bin");
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let ps_log = dir.path().join("ps_calls.log");
+        let ps_shim = shim_bin.join("ps");
+        std::fs::write(
+            &ps_shim,
+            format!(
+                "#!/bin/sh\necho called >> \"{}\"\nexec /bin/ps \"$@\"\n",
+                ps_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ps_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ready_file = dir.path().join("ready");
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{}", shim_bin.display(), prev_path);
+
+        // Spawn helper with our `ps` shim first in PATH.
+        let (mut master_file, slave_fd) = open_pty_pair(false);
+
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "shell::tests::foreground_pty_idle_dev_server_spawns_zero_ps_subprocesses",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, dir.path())
+        .env("PATH", &test_path)
+        .stdin(Stdio::from(slave_fd.try_clone().unwrap()))
+        .stdout(Stdio::from(slave_fd.try_clone().unwrap()))
+        .stderr(Stdio::from(slave_fd.try_clone().unwrap()));
+        {
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: async-signal-safe `setsid` and `ioctl(TIOCSCTTY)`.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    ))]
+                    let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "dragonfly",
+                        target_os = "ios"
+                    )))]
+                    let tiocsctty = libc::TIOCSCTTY;
+                    if libc::ioctl(libc::STDIN_FILENO, tiocsctty, 0 as libc::c_int) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(slave_fd);
+
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master_file, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        // Let the server sit idle for 400ms (8 wait-loop ticks).
+        let idle_until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < idle_until {
+            drain_pty_master(&mut master_file, &mut output);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        master_file.write_all(&[0x03]).unwrap();
+        master_file.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master_file, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("idle PTY helper timed out after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+        let ps_calls = std::fs::read_to_string(&ps_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            ps_calls, 0,
+            "idle foreground-TTY dev server must spawn zero `ps` subprocesses, got {ps_calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_directed_kill_sigint_forwards_graceful_signal_promptly() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_DIRECTED_SIGINT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let log_file = dir.join("signals.log");
+            let ready_file = dir.join("ready");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     for (const sig of ['SIGINT', 'SIGTERM']) {{\n\
+                       process.on(sig, () => {{\n\
+                         fs.appendFileSync({:?}, sig + '\\n');\n\
+                         process.exit(0);\n\
+                       }});\n\
+                     }}\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    log_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let log_file = dir.path().join("signals.log");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_directed_kill_sigint_forwards_graceful_signal_promptly",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        // Send a process-directed `kill -INT <lpm_pid>` from a non-ptmx sender
+        // (matching real shell `kill` / `/bin/kill` rather than the PTY master holder).
+        let sent_at = std::time::Instant::now();
+        let mut sender = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -INT {child_pid}; sleep 2")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = sender.kill();
+                let _ = sender.wait();
+                panic!("PTY helper timed out after directed kill -INT");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let elapsed = sent_at.elapsed();
+        let _ = sender.kill();
+        let _ = sender.wait();
+        assert!(status.success(), "PTY helper failed: {status}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "directed kill -INT must forward a graceful signal immediately (elapsed={elapsed:?})"
+        );
+        let content = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["SIGINT"],
+            "child must receive one forwarded graceful SIGINT from directed kill -INT: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_delivers_single_sigint_and_allows_800ms_graceful_shutdown() {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_800MS_SHUTDOWN_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let log_file = dir.join("signals.log");
+            let done_file = dir.join("done");
+            let ready_file = dir.join("ready");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.on('SIGINT', () => {{\n\
+                       fs.appendFileSync({:?}, 'SIGINT\\n');\n\
+                       setTimeout(() => {{\n\
+                         fs.writeFileSync({:?}, 'completed-800ms');\n\
+                         process.exit(0);\n\
+                       }}, 800);\n\
+                     }});\n\
+                     process.on('SIGTERM', () => {{\n\
+                       fs.appendFileSync({:?}, 'SIGTERM\\n');\n\
+                     }});\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    log_file.display().to_string(),
+                    done_file.display().to_string(),
+                    log_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let log_file = dir.path().join("signals.log");
+        let done_file = dir.path().join("done");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_delivers_single_sigint_and_allows_800ms_graceful_shutdown",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("800ms shutdown PTY helper timed out after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+        assert_eq!(
+            std::fs::read_to_string(&done_file).unwrap_or_default(),
+            "completed-800ms",
+            "800ms graceful shutdown handler must complete cleanly on Ctrl-C"
+        );
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["SIGINT".to_string()],
+            "terminal Ctrl-C must deliver exactly one SIGINT and zero follow-up signals during 800ms shutdown: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_process_group_kill_sigint_sends_sigterm_to_background_job() {
+        const CHILD_ENV: &str = "LPM_SHELL_OWN_PGRP_KILL_INT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let cleaned_file = dir.join("cleaned");
+            let worker_script = dir.join("w.sh");
+            std::fs::write(
+                &worker_script,
+                format!(
+                    "trap 'echo got-term > \"{}\"; exit 0' TERM\n\
+                     echo up > \"{}\"\n\
+                     while true; do sleep 1; done\n",
+                    cleaned_file.display(),
+                    ready_file.display(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("sh \"{}\" & wait", worker_script.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let cleaned_file = dir.path().join("cleaned");
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::tests::own_process_group_kill_sigint_sends_sigterm_to_background_job",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            if let Ok(Some(status)) = helper.try_wait() {
+                panic!("helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            ready_file.exists(),
+            "background worker did not become ready"
+        );
+
+        let sent_at = std::time::Instant::now();
+        let kill_status = Command::new("/bin/kill")
+            .args(["-INT", &helper.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill_status.success());
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = helper.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                panic!("own-pgrp helper timed out after kill -INT");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let elapsed = sent_at.elapsed();
+        assert!(status.success(), "helper failed: {status}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "own-pgrp stop must send SIGTERM to background & job rather than waiting 2s for SIGKILL (elapsed={elapsed:?})"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cleaned_file)
+                .unwrap_or_default()
+                .trim(),
+            "got-term",
+            "background & job must receive SIGTERM on stop in own-process-group mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_preserves_exited_baseline_sibling_orphan_and_lpm_helper_grandchild() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_POSITIVE_ORPHAN_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let sibling_pid_file = dir.join("sibling.pid");
+            let helper_pid_file = dir.join("helper.pid");
+            let dev_bg_pid_file = dir.join("dev_bg.pid");
+
+            // 1. Baseline sibling in LPM's process group is alive when `spawn_shell_with_endpoint`
+            //    captures its baseline, then spawns an orphan `sleep 45` and exits (simulating
+            //    `sh api.sh &`). Its orphan is NOT in the baseline map itself.
+            let mut baseline_sibling = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "sleep 0.1; sleep 45 >/dev/null 2>&1 & echo $! > \"{}\"",
+                        sibling_pid_file.display()
+                    ),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            // 2. Spawn an unrelated LPM helper child in the same process group during the run
+            //    that spawns an orphaned grandchild and exits while the dev server is running.
+            let helper_pid_file_thread = helper_pid_file.clone();
+            let helper_thread = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        &format!(
+                            "sleep 45 >/dev/null 2>&1 & echo $! > \"{}\"",
+                            helper_pid_file_thread.display()
+                        ),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+
+            // 3. Dev server spawns its own orphan and exits cleanly after the sibling/helper have exited.
+            let script = format!(
+                "sleep 45 >/dev/null 2>&1 & echo $! > \"{}\"; sleep 0.35; exit 0",
+                dev_bg_pid_file.display()
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let dev_status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            let _ = baseline_sibling.wait();
+            helper_thread.join().unwrap();
+            assert!(dev_status.success());
+
+            // Verify survival BEFORE this PTY session leader exits (exiting a session
+            // leader causes the kernel to SIGHUP its entire foreground process group).
+            let sibling_pid: libc::pid_t = std::fs::read_to_string(&sibling_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let helper_pid: libc::pid_t = std::fs::read_to_string(&helper_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let dev_bg_pid: libc::pid_t = std::fs::read_to_string(&dev_bg_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            struct KillMany([libc::pid_t; 3]);
+            impl Drop for KillMany {
+                fn drop(&mut self) {
+                    for pid in self.0 {
+                        // SAFETY: terminates test sleep processes spawned by this test.
+                        unsafe {
+                            let _ = libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            let _cleanup = KillMany([sibling_pid, helper_pid, dev_bg_pid]);
+
+            assert!(
+                wait_pid_gone(dev_bg_pid, std::time::Duration::from_secs(2)),
+                "dev server's own background orphan PID {dev_bg_pid} must be killed"
+            );
+            // SAFETY: signal 0 verifies unrelated orphans survived dev exit untouched.
+            assert_eq!(
+                unsafe { libc::kill(sibling_pid, 0) },
+                0,
+                "exited baseline sibling's orphan PID {sibling_pid} must NOT be killed"
+            );
+            // SAFETY: signal 0 verifies LPM helper's orphaned grandchild survived dev exit untouched.
+            assert_eq!(
+                unsafe { libc::kill(helper_pid, 0) },
+                0,
+                "LPM helper's orphaned grandchild PID {helper_pid} must NOT be killed"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_preserves_exited_baseline_sibling_orphan_and_lpm_helper_grandchild",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("positive-orphan PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "positive-orphan PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_unresponsive_root_sigkill_preserves_detached_daemon() {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_UNRESPONSIVE_DETACHED_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let daemon_pid_file = dir.join("daemon.pid");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     const {{ spawn }} = require('child_process');\n\
+                     const daemon = spawn('sleep', ['300'], {{ detached: true, stdio: 'ignore' }});\n\
+                     daemon.unref();\n\
+                     fs.writeFileSync({:?}, String(daemon.pid));\n\
+                     process.on('SIGINT', () => {{}});\n\
+                     process.on('SIGTERM', () => {{}});\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    daemon_pid_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint_using(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+                DevServerStopping {
+                    terminate: None::<
+                        fn(&mut std::process::Child) -> std::io::Result<std::process::ExitStatus>,
+                    >,
+                    grace_timeout: std::time::Duration::from_millis(150),
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let daemon_pid_file = dir.path().join("daemon.pid");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_unresponsive_root_sigkill_preserves_detached_daemon",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        let daemon_pid: libc::pid_t = std::fs::read_to_string(&daemon_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        struct KillOnDrop(libc::pid_t);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: terminates the detached test sleep daemon created by this test.
+                unsafe {
+                    let _ = libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+        let _daemon_cleanup = KillOnDrop(daemon_pid);
+
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("unresponsive-root PTY helper timed out after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+        // SAFETY: signal 0 verifies the detached daemon survived SIGKILL of the unresponsive root.
+        assert_eq!(
+            unsafe { libc::kill(daemon_pid, 0) },
+            0,
+            "detached setsid daemon PID {daemon_pid} must survive forced SIGKILL of unresponsive root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_waits_for_worker_cleanup_after_immediate_root_exit() {
+        use std::io::Write as _;
+
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_WORKER_CLEANUP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let worker_done_file = dir.join("worker_done");
+            let root_script = dir.join("root.js");
+            let worker_script = dir.join("worker.js");
+            std::fs::write(
+                &worker_script,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.on('SIGINT', () => {{\n\
+                       setTimeout(() => {{\n\
+                         fs.writeFileSync({:?}, 'worker-cleaned');\n\
+                         process.exit(0);\n\
+                       }}, 400);\n\
+                     }});\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    worker_done_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &root_script,
+                format!(
+                    "const {{ spawn }} = require('child_process');\n\
+                     spawn(process.execPath, [{:?}], {{ stdio: 'inherit' }});\n\
+                     process.on('SIGINT', () => process.exit(0));\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    worker_script.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", root_script.display());
+            let _ = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let worker_done_file = dir.path().join("worker_done");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_waits_for_worker_cleanup_after_immediate_root_exit",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "worker did not become ready");
+
+        let sent_at = std::time::Instant::now();
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("worker-cleanup PTY helper timed out after Ctrl-C");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let elapsed = sent_at.elapsed();
+        assert!(status.success(), "PTY helper failed: {status}");
+        assert_eq!(
+            std::fs::read_to_string(&worker_done_file).unwrap_or_default(),
+            "worker-cleaned",
+            "400ms shutdown worker must finish cleanly within grace after immediate root exit"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "helper must exit once worker finishes rather than stalling to 2s grace (elapsed={elapsed:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_natural_exit_cleans_up_node_process_title_orphan() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_NODE_TITLE_ORPHAN_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let worker_pid_file = dir.join("worker.pid");
+            let ready_file = dir.join("ready");
+            let parent_script = dir.join("parent.js");
+            let worker_script = dir.join("worker.js");
+            std::fs::write(
+                &worker_script,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.title = 'next-server';\n\
+                     fs.writeFileSync({:?}, String(process.pid));\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    worker_pid_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            // Spawn an intermediate shell that forks the Node worker (so Node's
+            // parent_unique_id is NOT root_unique_id) and exits once ready.
+            std::fs::write(
+                &parent_script,
+                format!(
+                    "const {{ spawn }} = require('child_process');\n\
+                     const fs = require('fs');\n\
+                     spawn(process.execPath, [{:?}], {{ stdio: 'ignore' }}).unref();\n\
+                     const poll = setInterval(() => {{\n\
+                       if (fs.existsSync({:?})) {{ clearInterval(poll); process.exit(0); }}\n\
+                     }}, 20);\n",
+                    worker_script.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", parent_script.display());
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            let worker_pid: libc::pid_t = std::fs::read_to_string(&worker_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                wait_pid_gone(worker_pid, std::time::Duration::from_secs(2)),
+                "Node worker PID {worker_pid} with modified process.title must be killed on dev exit"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_natural_exit_cleans_up_node_process_title_orphan",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("node process.title orphan PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "node process.title orphan PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_natural_exit_cleans_up_sleep_grandchild_under_live_subshell() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_SUBSHELL_SLEEP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let grandchild_pid_file = dir.join("grandchild.pid");
+            let ready_file = dir.join("ready");
+            // Live subshell spawns `/bin/sleep 45` (Apple SIP binary) as a grandchild
+            // while holding no stdio pipe, then waits; root shell exits immediately.
+            let script = format!(
+                "(/bin/sleep 45 >/dev/null 2>&1 & echo $! > \"{0}\"; echo ok > \"{1}\"; wait) >/dev/null 2>&1 &\n\
+                 while [ ! -f \"{1}\" ]; do /bin/sleep 0.02; done\n\
+                 exit 0",
+                grandchild_pid_file.display(),
+                ready_file.display(),
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            let grandchild_pid: libc::pid_t = std::fs::read_to_string(&grandchild_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                wait_pid_gone(grandchild_pid, std::time::Duration::from_secs(2)),
+                "grandchild /bin/sleep PID {grandchild_pid} under live subshell must be killed on dev exit"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_natural_exit_cleans_up_sleep_grandchild_under_live_subshell",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("subshell grandchild PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "subshell grandchild PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_master_holder_directed_kill_sigint_runs_graceful_fallback_before_sigkill() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_MASTER_KILL_INT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let done_file = dir.join("done");
+            let ready_file = dir.join("ready");
+            let script_file = dir.join("srv.js");
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     for (const sig of ['SIGINT', 'SIGTERM']) {{\n\
+                       process.on(sig, () => {{\n\
+                         fs.writeFileSync({:?}, 'graceful-' + sig);\n\
+                         process.exit(0);\n\
+                       }});\n\
+                     }}\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    done_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", script_file.display());
+            let _ = spawn_shell_with_endpoint_using(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+                DevServerStopping {
+                    terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
+                    grace_timeout: std::time::Duration::from_millis(800),
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let done_file = dir.path().join("done");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_master_holder_directed_kill_sigint_runs_graceful_fallback_before_sigkill",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_file.exists(), "PTY child did not become ready");
+
+        // Send directed `kill(pid, SIGINT)` directly from this PTY-master-holding process.
+        // SAFETY: positive PID targets only the PTY helper spawned by this test.
+        assert_eq!(unsafe { libc::kill(child_pid, libc::SIGINT) }, 0);
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("PTY helper timed out after master-holder directed kill -INT");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+        let done = std::fs::read_to_string(&done_file).unwrap_or_default();
+        assert!(
+            done == "graceful-SIGTERM" || done == "graceful-SIGINT",
+            "child must receive a graceful signal before SIGKILL even when directed kill -INT came from PTY master holder: {done:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_ctrl_c_preserves_full_two_second_grace_for_slow_sigint_handler() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_1700MS_SIGINT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let done_file = dir.join("done");
+            let script_file = dir.join("slow_sigint.js");
+            // Only handles SIGINT (default SIGTERM terminates immediately).
+            // Takes 1700ms to finish, which fits within the full 2.0s Ctrl+C grace window.
+            std::fs::write(
+                &script_file,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.once('SIGINT', () => {{\n\
+                       setTimeout(() => {{\n\
+                         fs.writeFileSync({:?}, 'finished-1700ms');\n\
+                         process.exit(0);\n\
+                       }}, 1700);\n\
+                     }});\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    done_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Replace `/bin/sh` with `node` so shells like `dash` do not re-raise
+            // SIGINT after `node` finishes its graceful shutdown with exit status 0.
+            let cmd_str = format!("exec node \"{}\"", script_file.display());
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(
+                status.success(),
+                "1700ms SIGINT handler exited with {status}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let done_file = dir.path().join("done");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_ctrl_c_preserves_full_two_second_grace_for_slow_sigint_handler",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            ready_file.exists(),
+            "slow SIGINT server did not become ready"
+        );
+
+        use std::io::Write as _;
+        master.write_all(&[0x03]).unwrap();
+        master.flush().unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("1700ms SIGINT PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "1700ms SIGINT server must complete cleanly within 2.0s Ctrl+C grace: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&done_file).unwrap_or_default(),
+            "finished-1700ms"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_master_holder_directed_kill_sigint_delivers_graceful_sigterm_to_worker_after_early_root_exit()
+     {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_MASTER_KILL_EARLY_ROOT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let ready_file = dir.join("ready");
+            let sigint_sent_file = dir.join("sigint_sent");
+            let worker_done_file = dir.join("worker_done");
+            let root_script = dir.join("root.js");
+            let worker_script = dir.join("worker.js");
+            std::fs::write(
+                &worker_script,
+                format!(
+                    "const fs = require('fs');\n\
+                     for (const sig of ['SIGTERM', 'SIGINT']) {{\n\
+                       process.on(sig, () => {{\n\
+                         fs.writeFileSync({:?}, 'worker-graceful-' + sig);\n\
+                         process.exit(0);\n\
+                       }});\n\
+                     }}\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    worker_done_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            // Root spawns worker and exits only after the test signals SIGINT to LPM,
+            // leaving the worker alive during the stop grace window without a timing race.
+            std::fs::write(
+                &root_script,
+                format!(
+                    "const {{ spawn }} = require('child_process');\n\
+                     const fs = require('fs');\n\
+                     spawn(process.execPath, [{:?}], {{ stdio: 'ignore' }}).unref();\n\
+                     const poll = setInterval(() => {{\n\
+                       if (fs.existsSync({:?})) {{\n\
+                         clearInterval(poll);\n\
+                         process.exit(0);\n\
+                       }}\n\
+                     }}, 15);\n",
+                    worker_script.display().to_string(),
+                    sigint_sent_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cmd_str = format!("node \"{}\"", root_script.display());
+            let _ = spawn_shell_with_endpoint_using(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+                DevServerStopping {
+                    terminate: None::<fn(&mut std::process::Child) -> std::io::Result<ExitStatus>>,
+                    grace_timeout: std::time::Duration::from_millis(500),
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let sigint_sent_file = dir.path().join("sigint_sent");
+        let worker_done_file = dir.path().join("worker_done");
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_master_holder_directed_kill_sigint_delivers_graceful_sigterm_to_worker_after_early_root_exit",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let mut output = Vec::new();
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < ready_deadline {
+            drain_pty_master(&mut master, &mut output);
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("PTY helper exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(ready_file.exists(), "worker did not become ready");
+
+        // Send directed `kill(pid, SIGINT)` directly from this PTY-master-holding process,
+        // then signal the root process to exit while LPM handles the stop.
+        // SAFETY: positive PID targets only the PTY helper spawned by this test.
+        assert_eq!(unsafe { libc::kill(child_pid, libc::SIGINT) }, 0);
+        std::fs::write(&sigint_sent_file, "sent").unwrap();
+
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= exit_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("early-root-exit PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "PTY helper failed: {status}");
+        let done = std::fs::read_to_string(&worker_done_file).unwrap_or_default();
+        assert!(
+            done == "worker-graceful-SIGTERM" || done == "worker-graceful-SIGINT",
+            "surviving worker after early root exit must receive graceful signal before SIGKILL: {done:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_natural_exit_cleans_up_pipe_holding_sip_grandchild_orphan() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_PIPE_SIP_GRANDCHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let grandchild_pid_file = dir.join("grandchild.pid");
+            // Intermediate subshell spawns Apple SIP `/bin/sleep 45` holding LPM's
+            // stdout pipe, writes its PID, and exits; then root exits immediately.
+            // Neither root_unique_id nor KERN_PROCARGS2 proves ownership on macOS,
+            // so cleanup relies on LPM's live stdout pipe-holder proof.
+            let script = format!(
+                "(/bin/sleep 45 & echo $! > \"{}\"); exit 0",
+                grandchild_pid_file.display(),
+            );
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &script,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            let grandchild_pid: libc::pid_t = std::fs::read_to_string(&grandchild_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                wait_pid_gone(grandchild_pid, std::time::Duration::from_secs(2)),
+                "pipe-holding SIP grandchild /bin/sleep PID {grandchild_pid} must be killed on dev exit"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_natural_exit_cleans_up_pipe_holding_sip_grandchild_orphan",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("pipe-holding SIP grandchild PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "pipe-holding SIP grandchild PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn endpoint_output_reader_clears_pipe_liveness_flag_before_closing_stream() {
+        struct DropCheckingReader {
+            is_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            observed_cleared_before_drop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::io::Read for DropCheckingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        impl Drop for DropCheckingReader {
+            fn drop(&mut self) {
+                let cleared = !self.is_open.load(std::sync::atomic::Ordering::Acquire);
+                self.observed_cleared_before_drop
+                    .store(cleared, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let observed_cleared_before_drop =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let handle = spawn_endpoint_output_reader(
+            Some(DropCheckingReader {
+                is_open: std::sync::Arc::clone(&is_open),
+                observed_cleared_before_drop: std::sync::Arc::clone(&observed_cleared_before_drop),
+            }),
+            false,
+            tx,
+            Some(std::sync::Arc::clone(&is_open)),
+        );
+        handle.join().unwrap();
+        assert!(
+            !is_open.load(std::sync::atomic::Ordering::Acquire),
+            "pipe liveness flag must be cleared when reader finishes"
+        );
+        assert!(
+            observed_cleared_before_drop.load(std::sync::atomic::Ordering::Acquire),
+            "pipe liveness flag must be cleared strictly before stream is dropped and FD closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_pty_natural_exit_cleans_up_exact_fit_node_process_title_orphan() {
+        const CHILD_ENV: &str = "LPM_SHELL_PTY_EXACT_FIT_NODE_TITLE_ORPHAN_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let worker_pid_file = dir.join("worker.pid");
+            let ready_file = dir.join("ready");
+            let parent_script = dir.join("parent.js");
+            let worker_script = dir.join("worker.js");
+            // Overwrite the entire argv span with an exact-fit title (0 extra NULs)
+            // while LPM_DEV_RUN_ID sits at env index 0 and argc = 6.
+            std::fs::write(
+                &worker_script,
+                format!(
+                    "const fs = require('fs');\n\
+                     process.title = 'x'.repeat(2048);\n\
+                     fs.writeFileSync({:?}, String(process.pid));\n\
+                     fs.writeFileSync({:?}, 'ready');\n\
+                     setInterval(() => {{}}, 1000);\n",
+                    worker_pid_file.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &parent_script,
+                format!(
+                    "const {{ spawn }} = require('child_process');\n\
+                     const fs = require('fs');\n\
+                     spawn(process.execPath, [{:?}, 'a', 'b', 'c', 'd'], {{\n\
+                       stdio: 'ignore',\n\
+                       env: {{ LPM_DEV_RUN_ID: process.env.LPM_DEV_RUN_ID }},\n\
+                     }}).unref();\n\
+                     const poll = setInterval(() => {{\n\
+                       if (fs.existsSync({:?})) {{ clearInterval(poll); process.exit(0); }}\n\
+                     }}, 20);\n",
+                    worker_script.display().to_string(),
+                    ready_file.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let path_env = std::env::var("PATH").unwrap_or_default();
+            let envs = HashMap::new();
+            let stop_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Keep `/bin/sh` as root (via `; true`) so `parent.js` has a distinct
+            // unique_id from `root_unique_id` and cleanup must prove ownership via
+            // `KERN_PROCARGS2` on macOS.
+            let cmd_str = format!("node \"{}\"; true", parent_script.display());
+            let status = spawn_shell_with_endpoint(
+                &ShellCommand {
+                    command: &cmd_str,
+                    cwd: &dir,
+                    path: &path_env,
+                    envs: &envs,
+                    remove_envs: &[],
+                },
+                None,
+                EndpointDiscovery {
+                    timeout: std::time::Duration::ZERO,
+                    required: false,
+                },
+                stop_requested,
+                Box::new(|_| {}),
+                None,
+            )
+            .unwrap();
+            assert!(status.success());
+            let worker_pid: libc::pid_t = std::fs::read_to_string(&worker_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            struct KillOnDrop(libc::pid_t);
+            impl Drop for KillOnDrop {
+                fn drop(&mut self) {
+                    // SAFETY: terminates the test worker if the assertion below fails.
+                    unsafe {
+                        let _ = libc::kill(self.0, libc::SIGKILL);
+                    }
+                }
+            }
+            let _cleanup = KillOnDrop(worker_pid);
+            assert!(
+                wait_pid_gone(worker_pid, std::time::Duration::from_secs(2)),
+                "Node worker PID {worker_pid} with exact-fit process.title and env index 0 must be killed on dev exit"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, mut master) = spawn_pty_test_helper(
+            "shell::tests::foreground_pty_natural_exit_cleans_up_exact_fit_node_process_title_orphan",
+            CHILD_ENV,
+            dir.path(),
+            false,
+        );
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            drain_pty_master(&mut master, &mut output);
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("exact-fit process.title orphan PTY helper timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "exact-fit process.title orphan PTY helper failed: {status} ({})",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn shared_capture_drains_active_stream_and_slow_stdio_past_idle_grace() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let idle_grace = std::time::Duration::from_millis(120);
+        let absolute_cap = std::time::Duration::from_secs(5);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (stdio_started_tx, stdio_started_rx) = std::sync::mpsc::channel();
+        let (stdio_release_tx, stdio_release_rx) = std::sync::mpsc::channel();
+        let first_line_blocked = std::sync::atomic::AtomicBool::new(false);
+
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |_| {
+                reader_shared.write_stdio(|| {
+                    if !first_line_blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stdio_started_tx.send(());
+                        let _ = stdio_release_rx.recv();
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        tx.send(b"line-1\n").unwrap();
+        stdio_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader should enter slow stdio write");
+
+        let feeder = std::thread::spawn(move || {
+            // Keep the first stdio write blocked well past `idle_grace` so the
+            // waiter must honor `writing_to_stdio` without truncating.
+            std::thread::sleep(std::time::Duration::from_millis(220));
+            let _ = stdio_release_tx.send(());
+            let _ = tx.send(b"line-2\n");
+            let _ = tx.send(b"line-3\n");
+            drop(tx);
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            idle_grace,
+            absolute_cap,
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |_| {},
+        );
+        feeder.join().unwrap();
+        assert!(
+            !drained.stopped_early,
+            "active stream with slow downstream stdio must never truncate"
+        );
+        assert_eq!(drained.output, "line-1\nline-2\nline-3\n");
+    }
+
+    #[test]
+    fn shared_capture_does_not_charge_blocked_stdio_write_against_absolute_cap() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let idle_grace = std::time::Duration::from_millis(200);
+        let absolute_cap = std::time::Duration::from_millis(150);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (stdio_started_tx, stdio_started_rx) = std::sync::mpsc::channel();
+        let (stdio_release_tx, stdio_release_rx) = std::sync::mpsc::channel();
+        let first_line_blocked = std::sync::atomic::AtomicBool::new(false);
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_reader = std::sync::Arc::clone(&delivered);
+
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    if !first_line_blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stdio_started_tx.send(());
+                        let _ = stdio_release_rx.recv();
+                    }
+                    delivered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        tx.send(b"line-1\n").unwrap();
+        stdio_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader should enter blocked stdio write");
+
+        let feeder = std::thread::spawn(move || {
+            // Block in write_stdio longer than absolute_cap, then deliver the rest of the stream.
+            std::thread::sleep(std::time::Duration::from_millis(260));
+            let _ = stdio_release_tx.send(());
+            let _ = tx.send(b"line-2\nline-3\n");
+            drop(tx);
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            idle_grace,
+            absolute_cap,
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |_| {},
+        );
+        feeder.join().unwrap();
+        assert!(
+            !drained.stopped_early,
+            "blocked write_stdio lasting longer than absolute_cap must not truncate"
+        );
+        assert_eq!(drained.output, "line-1\nline-2\nline-3\n");
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![
+                "line-1".to_string(),
+                "line-2".to_string(),
+                "line-3".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_capture_abandons_idle_orphaned_pipe_and_flushes_unterminated_line() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let secret = "super-secret-token-value-12345";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("TEST_SECRET", secret),
+        ]);
+        let masker = lpm_common::secret_mask::ActiveStreamMasker::from_pattern_set(patterns);
+
+        tx.send(b"initial\nERR-NO-NEWLINE").unwrap();
+        let emitted_after_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let emitted_clone = std::sync::Arc::clone(&emitted_after_cancel);
+        let shared = SharedStreamCapture::new(masker);
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    if line == "late" {
+                        emitted_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let mut flushed_to_live = Vec::new();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_secs(5),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| flushed_to_live.push(line.to_owned()),
+        );
+        assert!(drained.stopped_early);
+        assert_eq!(drained.output, "initial\nERR-NO-NEWLINE\n");
+        assert_eq!(flushed_to_live, vec!["ERR-NO-NEWLINE".to_string()]);
+        let _ = tx.send(b"late\n");
+        drop(tx);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !emitted_after_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "detached reader must not write to stdio after idle cancellation"
+        );
+    }
+
+    #[test]
+    fn shared_capture_bounds_continuously_writing_orphan_with_live_stdio_writes() {
+        let stop_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct ContinuousReader(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl std::io::Read for ContinuousReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                let msg = b"tick-a\ntick-b\n";
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rendered_reader = std::sync::Arc::clone(&rendered);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let writer_stop = std::sync::Arc::clone(&stop_writer);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ContinuousReader(writer_stop), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    rendered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let wait_start = std::time::Instant::now();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            wait_start,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(160),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| rendered.lock().unwrap().push(line.to_owned()),
+        );
+        stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            drained.stopped_early,
+            "continuous background writer with active write_stdio must still hit absolute_cap"
+        );
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(2),
+            "absolute post-exit cap must bound continuous background writers promptly"
+        );
+        let rendered_lines = rendered.lock().unwrap();
+        assert_eq!(
+            rendered_lines.len() % 2,
+            0,
+            "every ingested chunk must finish rendering all complete lines before cancelling: {rendered_lines:?}"
+        );
+        assert!(drained.output.contains("tick-a\ntick-b\n"));
+    }
+
+    #[test]
+    fn shared_capture_caps_slow_stdio_orphan_once_post_exit_pipe_allowance_is_exceeded() {
+        let stop_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct EndlessFastReader(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl std::io::Read for EndlessFastReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                let msg = b"flood-line-0123456789\n";
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let writer_stop = std::sync::Arc::clone(&stop_writer);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(EndlessFastReader(writer_stop), &reader_shared, |_| {
+                reader_shared.write_stdio(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let wait_start = std::time::Instant::now();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            wait_start,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(160),
+            64,
+            |_| {},
+        );
+        stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            drained.stopped_early,
+            "continuous post-exit writer exceeding pipe allowance must cancel despite slow write_stdio"
+        );
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(2),
+            "slow-stdio orphan past pipe allowance must cancel near absolute_cap, took {:?}",
+            wait_start.elapsed()
+        );
+        assert!(drained.output.contains("flood-line-0123456789\n"));
+    }
+
+    #[test]
+    fn shared_capture_does_not_truncate_second_stream_caught_between_chunk_writes_after_idle_grace()
+    {
+        struct TwoChunkReader {
+            step: usize,
+        }
+        impl std::io::Read for TwoChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                let msg: &[u8] = match self.step {
+                    1 => b"stderr-1\nstderr-2\n",
+                    2 => b"stderr-3\n",
+                    _ => return Ok(0),
+                };
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (between_writes_tx, between_writes_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rendered_reader = std::sync::Arc::clone(&rendered);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(TwoChunkReader { step: 0 }, &reader_shared, |line| {
+                let _ = reader_shared.write_stdio(|| {
+                    rendered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                });
+                if line == "stderr-1" {
+                    let _ = between_writes_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        });
+
+        between_writes_rx.recv().unwrap();
+        let child_exited_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(300))
+            .unwrap_or_else(std::time::Instant::now);
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = resume_tx.send(());
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            child_exited_at,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_secs(2),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| rendered.lock().unwrap().push(line.to_owned()),
+        );
+        release_thread.join().unwrap();
+
+        assert!(
+            !drained.stopped_early,
+            "second stream actively rendering a chunk must not be cancelled as idle"
+        );
+        assert_eq!(drained.output, "stderr-1\nstderr-2\nstderr-3\n");
+        assert_eq!(
+            *rendered.lock().unwrap(),
+            vec!["stderr-1", "stderr-2", "stderr-3"]
         );
     }
 }

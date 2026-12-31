@@ -14,6 +14,8 @@ pub(super) struct InstallSetupInput<'a> {
     pub(super) resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
     pub(super) timing: bool,
     pub(super) extra_declared_deps: &'a [String],
+    pub(super) emit_notices: bool,
+    pub(super) trusted_dependencies_override: Option<&'a lpm_workspace::TrustedDependencies>,
 }
 
 pub(super) struct InstallSetupContext {
@@ -43,7 +45,10 @@ pub(super) struct InstallSetupContext {
     pub(super) release_age_strict: bool,
     /// See [`crate::release_age_config::ReleaseAgeConfig`].
     pub(super) release_age_checks_locked_versions: bool,
+    pub(super) release_age_managed_cooldown_active: bool,
+    pub(super) release_age_allow_unverifiable_registries: Vec<String>,
     pub(super) release_age_setting: Option<&'static str>,
+    pub(super) effective_posture: crate::security_approval::EffectiveAuthorizedPosture,
     pub(super) resolver_trust_policy: lpm_resolver::TrustPolicyMode,
     pub(super) trust_policy_exclude: Vec<lpm_resolver::TrustPolicyExclusion>,
     pub(super) trust_policy_ignore_after_secs: Option<u64>,
@@ -54,6 +59,7 @@ pub(super) struct InstallSetupContext {
     pub(super) strict_peer_dependencies: bool,
     pub(super) pubgrub_opt_out: bool,
     pub(super) configured_linker_mode: lpm_linker::LinkerMode,
+    pub(super) package_import_method: lpm_common::PackageImportMethod,
     pub(super) peer_conflict_auto_isolation_allowed: bool,
     pub(super) auto_isolated_peer_conflicts: bool,
     pub(super) linker_mode: lpm_linker::LinkerMode,
@@ -79,6 +85,8 @@ pub fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<(), Lpm
         resolution_mode_override: None,
         timing: false,
         extra_declared_deps: &[],
+        emit_notices: false,
+        trusted_dependencies_override: None,
     })?;
     crate::source_analysis_config::resolve_install_time_source_analysis(
         &setup.global_config,
@@ -160,20 +168,24 @@ pub(super) fn prepare_install_setup_context(
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     pkg.validate_dependency_specs_at(Some(&pkg_json_path))
         .map_err(LpmError::PackageJson)?;
+    let discovered_workspace_root =
+        crate::workspace_discovery_cache::find_workspace_root(input.project_dir)
+            .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?;
     if input
         .project_dir
         .join("pnpm-workspace.yaml")
         .symlink_metadata()
         .is_ok()
-        && crate::workspace_discovery_cache::find_workspace_root(input.project_dir)
-            .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?
-            .is_none()
+        && discovered_workspace_root.is_none()
     {
         lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
             input.project_dir,
             &mut pkg,
         )
         .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
+    if discovered_workspace_root.is_none() {
+        validate_standalone_workspace_and_catalog_specs(&pkg, input.project_dir)?;
     }
 
     let (
@@ -192,6 +204,7 @@ pub(super) fn prepare_install_setup_context(
         &pkg,
         input.json_output,
         input.extra_declared_deps,
+        input.trusted_dependencies_override,
     )?;
     let socket_firewall = super::socket_firewall::SocketFirewall::resolve(
         &global_config,
@@ -231,6 +244,9 @@ pub(super) fn prepare_install_setup_context(
     let release_age_policy = release_age_config.minimum_release_age_policy;
     let release_age_strict = release_age_config.release_age_strict;
     let release_age_checks_locked_versions = release_age_config.checks_locked_versions;
+    let release_age_managed_cooldown_active = release_age_config.managed_cooldown_active;
+    let release_age_allow_unverifiable_registries =
+        release_age_config.allow_unverifiable_registries;
     let release_age_setting = release_age_config.package_manager_setting;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
     let trust_policy_config =
@@ -259,7 +275,12 @@ pub(super) fn prepare_install_setup_context(
         Some(&global_config),
     )?;
 
-    let auto_install_peers = resolve_auto_install_peers(&pkg, &global_config);
+    let auto_install_peers = resolve_auto_install_peers_in_dir(
+        &pkg,
+        input.project_dir,
+        input.policy_project_dir,
+        &global_config,
+    );
     let strict_peer_dependencies = resolve_strict_peer_dependencies(
         input.strict_peer_dependencies_override,
         &pkg,
@@ -287,21 +308,45 @@ pub(super) fn prepare_install_setup_context(
             LpmError::Config(format!(
                 "{e} \
              Update the offending surface or override with \
-             `--linker=<isolated|hoisted>`."
+             `--linker=<linked|isolated|hoisted>`."
             ))
         })?;
+    crate::linker_config::validate_linker_strict_hoist_combination(
+        configured_linker_mode,
+        crate::linker_config::current_strict_hoist_override(),
+        Some(&pkg),
+    )
+    .map_err(LpmError::Config)?;
+    let package_import_method = crate::linker_config::resolve_effective_package_import_method(
+        input.project_dir,
+        &global_config,
+        Some(&effective_posture),
+    )?;
     let peer_conflict_auto_isolation_allowed = matches!(
         linker_source,
         crate::linker_config::LinkerModeSource::Default
     );
+    let store_version = lpm_store::StoreVersion::from_env();
     let auto_isolated_peer_conflicts = peer_conflict_auto_isolation_allowed
         && lockfile_has_auto_isolated_peer_conflicts(&lockfile_path);
     let linker_mode = if auto_isolated_peer_conflicts {
-        lpm_linker::LinkerMode::Isolated
+        if store_version == lpm_store::StoreVersion::V1 {
+            lpm_linker::LinkerMode::Isolated
+        } else {
+            lpm_linker::LinkerMode::Linked
+        }
     } else {
         configured_linker_mode
     };
-    let store_version = lpm_store::StoreVersion::from_env();
+    if input.emit_notices {
+        crate::linker_config::emit_react_native_linker_notice(
+            input.project_dir,
+            &pkg,
+            linker_mode,
+            linker_source,
+            input.json_output,
+        );
+    }
     let mut manifest_deps = manifest_install_deps(&pkg);
     normalize_jsr_manifest_deps(&mut manifest_deps)?;
     let root_optional_dependency_names: HashSet<String> =
@@ -310,6 +355,13 @@ pub(super) fn prepare_install_setup_context(
         .dependencies
         .keys()
         .chain(pkg.optional_dependencies.keys())
+        .chain(pkg.peer_dependencies.keys().filter(|name| {
+            !pkg.dev_dependencies.contains_key(*name)
+                && !pkg
+                    .peer_dependencies_meta
+                    .get(*name)
+                    .is_some_and(|meta| meta.optional)
+        }))
         .cloned()
         .collect();
     reject_remote_tarball_url_deps_with_policy_extensions(
@@ -342,7 +394,10 @@ pub(super) fn prepare_install_setup_context(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries,
         release_age_setting,
+        effective_posture,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,
@@ -353,6 +408,7 @@ pub(super) fn prepare_install_setup_context(
         strict_peer_dependencies,
         pubgrub_opt_out,
         configured_linker_mode,
+        package_import_method,
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,
@@ -382,6 +438,7 @@ pub(super) fn check_project_policy(
         package,
         json_output,
         &[],
+        None,
     )
     .map(|(firewall, _)| firewall)
 }
@@ -396,6 +453,7 @@ fn check_project_policy_with_strict_imports(
     package: &lpm_workspace::PackageJson,
     json_output: bool,
     extra_declared_deps: &[String],
+    trusted_dependencies_override: Option<&lpm_workspace::TrustedDependencies>,
 ) -> Result<
     (
         crate::npm_firewall_config::RuntimeFirewall,
@@ -404,11 +462,20 @@ fn check_project_policy_with_strict_imports(
     LpmError,
 > {
     let strict_deps_imports = super::strict_deps::check(project_dir, package, extra_declared_deps)?;
-    crate::security_approval::ensure_project_policy_authorized(
-        policy_project_dir,
-        json_output,
-        crate::security_approval::ApprovalSource::ProjectConfig,
-    )?;
+    if let Some(trusted) = trusted_dependencies_override {
+        crate::security_approval::verify_project_trust_candidate_authorized(
+            policy_project_dir,
+            trusted,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    } else {
+        crate::security_approval::ensure_project_policy_authorized(
+            policy_project_dir,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    }
     let firewall = crate::npm_firewall_config::resolve_runtime_firewall(
         global_config,
         policy_project_dir,
@@ -432,7 +499,9 @@ fn check_project_policy_with_strict_imports(
 }
 
 /// Whether the install adds missing peers itself: the manifest's
-/// `lpm.autoInstallPeers`, else the global `auto-install-peers`, else yes.
+/// `lpm.autoInstallPeers`, else the workspace root's `lpm.autoInstallPeers`
+/// (when installing a workspace member), else the global `auto-install-peers`,
+/// else yes.
 pub(super) fn resolve_auto_install_peers(
     pkg: &lpm_workspace::PackageJson,
     global_config: &lpm_cli_config::GlobalConfig,
@@ -442,6 +511,392 @@ pub(super) fn resolve_auto_install_peers(
         .and_then(|l| l.auto_install_peers)
         .or_else(|| global_config.get_bool("auto-install-peers"))
         .unwrap_or(true)
+}
+
+pub(super) fn resolve_auto_install_peers_with_workspace_root(
+    pkg: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    global_config: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    pkg.lpm
+        .as_ref()
+        .and_then(|l| l.auto_install_peers)
+        .or_else(|| {
+            workspace_root
+                .and_then(|root| root.lpm.as_ref())
+                .and_then(|l| l.auto_install_peers)
+        })
+        .or_else(|| global_config.get_bool("auto-install-peers"))
+        .unwrap_or(true)
+}
+
+pub(super) fn resolve_auto_install_peers_in_dir(
+    pkg: &lpm_workspace::PackageJson,
+    project_dir: &Path,
+    policy_project_dir: &Path,
+    global_config: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    if let Some(val) = pkg.lpm.as_ref().and_then(|l| l.auto_install_peers) {
+        return val;
+    }
+    if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+        && let Some(val) = ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.auto_install_peers)
+    {
+        return val;
+    }
+    if let Some(ws) = crate::workspace_discovery_cache::active_workspace(project_dir) {
+        if let Some(val) = ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.auto_install_peers)
+        {
+            return val;
+        }
+        return global_config.get_bool("auto-install-peers").unwrap_or(true);
+    }
+    let read_manifest_auto_install_peers = |dir: &Path| -> Option<bool> {
+        let raw = lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let root_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+            lpm_common::strip_utf8_bom_str(&raw),
+        )
+        .ok()?;
+        root_pkg.lpm.as_ref().and_then(|l| l.auto_install_peers)
+    };
+    if !lpm_workspace::is_same_directory(project_dir, policy_project_dir)
+        && let Some(val) = read_manifest_auto_install_peers(policy_project_dir)
+    {
+        return val;
+    }
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+        && ws.declared
+        && !lpm_workspace::is_same_directory(&ws.root, project_dir)
+        && !lpm_workspace::is_same_directory(&ws.root, policy_project_dir)
+        && let Some(val) = read_manifest_auto_install_peers(&ws.root)
+    {
+        return val;
+    }
+    global_config.get_bool("auto-install-peers").unwrap_or(true)
+}
+
+/// Resolve whether `autoInstallPeers` is enabled for `project_dir`, honoring
+/// member manifest, workspace root manifest, and global config precedence.
+pub fn auto_install_peers_enabled(project_dir: &Path, pkg: &lpm_workspace::PackageJson) -> bool {
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    resolve_auto_install_peers_in_dir(pkg, project_dir, project_dir, &global_config)
+}
+
+/// Whether workspace resolution dedupes peer-dependent instances that differ
+/// only by conflict-free optional peers (default `true`, matching pnpm).
+///
+/// Precedence:
+/// 1. `package.json > lpm.dedupePeerDependents` (project, then workspace root)
+/// 2. `.npmrc` `dedupe-peer-dependents=true|false`
+/// 3. `~/.lpm/config.toml > dedupe-peer-dependents`
+/// 4. Default `true`
+pub(super) fn resolve_dedupe_peer_dependents(
+    project_dir: &Path,
+    pkg: Option<&lpm_workspace::PackageJson>,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    global_config: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    if let Some(val) = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.dedupe_peer_dependents)
+    {
+        return val;
+    }
+    if let Some(val) = workspace_root
+        .and_then(|root| root.lpm.as_ref())
+        .and_then(|l| l.dedupe_peer_dependents)
+    {
+        return val;
+    }
+    // Only walk workspace discovery when the caller did not already supply
+    // `workspace_root`, avoiding per-member filesystem walks on hot paths.
+    if workspace_root.is_none() {
+        if let Some((_, Some(ws))) =
+            crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+            && let Some(val) = ws
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.dedupe_peer_dependents)
+        {
+            return val;
+        }
+        if let Ok(Some((location, root_pkg))) =
+            lpm_workspace::find_workspace_location_with_package(project_dir)
+            && location.undeclared_project.is_none()
+            && !lpm_workspace::is_same_directory(&location.root, project_dir)
+            && let Some(val) = root_pkg.lpm.as_ref().and_then(|l| l.dedupe_peer_dependents)
+        {
+            return val;
+        }
+    }
+    let home = lpm_common::npm_home_dir();
+    if let Some(raw) = lpm_registry::NpmrcConfig::read_setting(
+        project_dir,
+        home.as_deref(),
+        "dedupe-peer-dependents",
+    ) {
+        if raw.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if raw.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if let Some(val) = global_config.get_bool("dedupe-peer-dependents") {
+        return val;
+    }
+    true
+}
+
+/// Pre-computed workspace-level `dedupePeerDependents` and `strictHoist`
+/// defaults loaded ONCE per workspace batch to avoid per-member config I/O.
+pub(super) struct WorkspaceDedupePolicyBatch {
+    global_config: lpm_cli_config::GlobalConfig,
+    workspace_root_dir: Option<PathBuf>,
+    canonical_workspace_root_dir: Option<PathBuf>,
+    workspace_root_pkg: Option<lpm_workspace::PackageJson>,
+    workspace_default_dedupe: bool,
+    workspace_default_strict_hoist: bool,
+}
+
+impl WorkspaceDedupePolicyBatch {
+    pub(super) fn load(workspace_root_dir: Option<&Path>) -> Self {
+        let global_config = lpm_cli_config::GlobalConfig::load();
+        let workspace_root_pkg = workspace_root_dir.and_then(|dir| {
+            lpm_common::read_text_file_capped(
+                &dir.join("package.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            )
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(
+                    &raw,
+                ))
+                .ok()
+            })
+        });
+        let workspace_default_dedupe = workspace_root_dir.map_or_else(
+            || {
+                global_config
+                    .get_bool("dedupe-peer-dependents")
+                    .unwrap_or(true)
+            },
+            |dir| {
+                resolve_dedupe_peer_dependents(
+                    dir,
+                    workspace_root_pkg.as_ref(),
+                    workspace_root_pkg.as_ref(),
+                    &global_config,
+                )
+            },
+        );
+        let workspace_default_strict_hoist = workspace_root_dir.is_some_and(|dir| {
+            crate::linker_config::resolve_effective_strict_hoist(
+                crate::linker_config::current_strict_hoist_override(),
+                workspace_root_pkg.as_ref(),
+                &global_config,
+                dir,
+            )
+        });
+        let canonical_workspace_root_dir = workspace_root_dir
+            .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        Self {
+            global_config,
+            workspace_root_dir: workspace_root_dir.map(Path::to_path_buf),
+            canonical_workspace_root_dir,
+            workspace_root_pkg,
+            workspace_default_dedupe,
+            workspace_default_strict_hoist,
+        }
+    }
+
+    pub(super) fn from_workspace(
+        workspace_root_dir: &Path,
+        workspace_root_pkg: &lpm_workspace::PackageJson,
+        global_config: lpm_cli_config::GlobalConfig,
+    ) -> Self {
+        let workspace_default_dedupe = resolve_dedupe_peer_dependents(
+            workspace_root_dir,
+            Some(workspace_root_pkg),
+            Some(workspace_root_pkg),
+            &global_config,
+        );
+        let workspace_default_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+            crate::linker_config::current_strict_hoist_override(),
+            Some(workspace_root_pkg),
+            &global_config,
+            workspace_root_dir,
+        );
+        let canonical_workspace_root_dir = Some(
+            std::fs::canonicalize(workspace_root_dir)
+                .unwrap_or_else(|_| workspace_root_dir.to_path_buf()),
+        );
+        Self {
+            global_config,
+            workspace_root_dir: Some(workspace_root_dir.to_path_buf()),
+            canonical_workspace_root_dir,
+            workspace_root_pkg: Some(workspace_root_pkg.clone()),
+            workspace_default_dedupe,
+            workspace_default_strict_hoist,
+        }
+    }
+
+    pub(super) fn workspace_dedupe_enabled(&self) -> bool {
+        self.workspace_default_dedupe && !self.workspace_default_strict_hoist
+    }
+
+    fn has_nested_npmrc(&self, project_dir: &Path) -> bool {
+        let Some(canon_root) = self.canonical_workspace_root_dir.as_deref() else {
+            return project_dir.join(".npmrc").is_file();
+        };
+        let canon_dir =
+            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        if !canon_dir.starts_with(canon_root) {
+            return project_dir.join(".npmrc").is_file();
+        }
+        let mut current = canon_dir.as_path();
+        while current != canon_root && current.starts_with(canon_root) {
+            if current.join(".npmrc").is_file() {
+                return true;
+            }
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            current = parent;
+        }
+        false
+    }
+
+    pub(super) fn resolve_dedupe_for_member(
+        &self,
+        project_dir: &Path,
+        pkg: &lpm_workspace::PackageJson,
+    ) -> bool {
+        if let Some(val) = pkg.lpm.as_ref().and_then(|l| l.dedupe_peer_dependents) {
+            return val;
+        }
+        if !self.has_nested_npmrc(project_dir) {
+            return self.workspace_default_dedupe;
+        }
+        resolve_dedupe_peer_dependents(
+            project_dir,
+            Some(pkg),
+            self.workspace_root_pkg.as_ref(),
+            &self.global_config,
+        )
+    }
+
+    pub(super) fn member_dedupe_eligible(&self, project_dir: &Path) -> bool {
+        let is_root = self
+            .workspace_root_dir
+            .as_deref()
+            .is_some_and(|root| lpm_workspace::is_same_directory(root, project_dir));
+        if is_root {
+            return self.workspace_dedupe_enabled();
+        }
+        let pkg = lpm_common::read_text_file_capped(
+            &project_dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(&raw))
+                .ok()
+        });
+        let has_member_npmrc = self.has_nested_npmrc(project_dir);
+        let strict_hoist = if !has_member_npmrc
+            && pkg
+                .as_ref()
+                .and_then(|p| p.lpm.as_ref())
+                .and_then(|l| l.strict_hoist)
+                .is_none()
+        {
+            self.workspace_default_strict_hoist
+        } else {
+            crate::linker_config::resolve_effective_strict_hoist(
+                crate::linker_config::current_strict_hoist_override(),
+                pkg.as_ref().or(self.workspace_root_pkg.as_ref()),
+                &self.global_config,
+                project_dir,
+            )
+        };
+        if strict_hoist {
+            return false;
+        }
+        if let Some(val) = pkg
+            .as_ref()
+            .and_then(|p| p.lpm.as_ref())
+            .and_then(|l| l.dedupe_peer_dependents)
+        {
+            return val;
+        }
+        if !has_member_npmrc {
+            return self.workspace_default_dedupe;
+        }
+        resolve_dedupe_peer_dependents(
+            project_dir,
+            pkg.as_ref(),
+            self.workspace_root_pkg.as_ref(),
+            &self.global_config,
+        )
+    }
+}
+
+pub(super) fn resolve_dedupe_peer_dependents_for_project(project_dir: &Path) -> bool {
+    let cfg = lpm_cli_config::GlobalConfig::load();
+    let pkg = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()
+    .and_then(|raw| {
+        serde_json::from_str::<lpm_workspace::PackageJson>(lpm_common::strip_utf8_bom_str(&raw))
+            .ok()
+    });
+    resolve_dedupe_peer_dependents(project_dir, pkg.as_ref(), None, &cfg)
+}
+
+fn validate_standalone_workspace_and_catalog_specs(
+    pkg: &lpm_workspace::PackageJson,
+    project_dir: &Path,
+) -> Result<(), LpmError> {
+    // Lockfile resolution still resolves `devDependencies` and
+    // `optionalDependencies` even under `--omit=dev`/`--omit=optional`, so
+    // validate all three sections while continuing to skip `peerDependencies`.
+    for (dep_name, spec) in pkg
+        .dependencies
+        .iter()
+        .chain(pkg.dev_dependencies.iter())
+        .chain(pkg.optional_dependencies.iter())
+    {
+        if spec.starts_with("workspace:") {
+            return Err(LpmError::Workspace(format!(
+                "dependency `{dep_name}` uses the `workspace:` protocol (`{spec}`), but no workspace was found from {}. Add a `workspaces` field to the root package.json (or a `pnpm-workspace.yaml`), or replace the specifier with a registry version.",
+                project_dir.display()
+            )));
+        }
+        if spec.starts_with("catalog:") && pkg.catalogs.is_empty() {
+            return Err(LpmError::Workspace(format!(
+                "dependency `{dep_name}` uses the `catalog:` protocol (`{spec}`), but no workspace catalog was found from {}. Run from a workspace that defines a catalog, or replace the specifier with a version range.",
+                project_dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -463,7 +918,60 @@ mod tests {
             resolution_mode_override: None,
             timing: false,
             extra_declared_deps: &[],
+            emit_notices: false,
+            trusted_dependencies_override: None,
         }
+    }
+
+    #[test]
+    fn standalone_validation_allows_local_catalogs_and_peer_workspace_while_rejecting_dev_and_optional_workspace()
+     {
+        let project = tempfile::tempdir().unwrap();
+
+        let mut with_catalogs = lpm_workspace::PackageJson::default();
+        with_catalogs
+            .dependencies
+            .insert("lodash".into(), "catalog:".into());
+        with_catalogs.catalogs.insert(
+            "default".into(),
+            HashMap::from([("lodash".into(), "^4.17.21".into())]),
+        );
+        validate_standalone_workspace_and_catalog_specs(&with_catalogs, project.path())
+            .expect("standalone package.json catalogs must be allowed");
+
+        let mut missing_catalogs = lpm_workspace::PackageJson::default();
+        missing_catalogs
+            .dependencies
+            .insert("lodash".into(), "catalog:".into());
+        let err =
+            validate_standalone_workspace_and_catalog_specs(&missing_catalogs, project.path())
+                .unwrap_err();
+        assert!(matches!(err, LpmError::Workspace(_)), "{err:?}");
+
+        let mut peer_ws = lpm_workspace::PackageJson::default();
+        peer_ws
+            .peer_dependencies
+            .insert("shared".into(), "workspace:*".into());
+        validate_standalone_workspace_and_catalog_specs(&peer_ws, project.path())
+            .expect("peerDependencies using workspace:* must not fail standalone install");
+
+        let mut dev_ws = lpm_workspace::PackageJson::default();
+        dev_ws
+            .dev_dependencies
+            .insert("local-tool".into(), "workspace:*".into());
+        assert!(matches!(
+            validate_standalone_workspace_and_catalog_specs(&dev_ws, project.path()),
+            Err(LpmError::Workspace(_))
+        ));
+
+        let mut opt_cat = lpm_workspace::PackageJson::default();
+        opt_cat
+            .optional_dependencies
+            .insert("opt-lib".into(), "catalog:".into());
+        assert!(matches!(
+            validate_standalone_workspace_and_catalog_specs(&opt_cat, project.path()),
+            Err(LpmError::Workspace(_))
+        ));
     }
 
     #[test]

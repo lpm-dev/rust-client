@@ -557,7 +557,7 @@ impl SpeculativeKeyTracker {
 /// speculation doesn't ask for manifests the worker won't send.
 pub(super) const SPECULATION_MAX_DEPTH: u32 = 5;
 pub(super) const DEFAULT_FUSION_NPM_FANOUT: usize = lpm_resolver::DEFAULT_NPM_FANOUT;
-pub(super) const DEFAULT_FUSION_OVERLAP_NPM_FANOUT: usize = 64;
+pub(super) const DEFAULT_FUSION_OVERLAP_NPM_FANOUT: usize = 128;
 pub(super) const MAX_NPM_FANOUT: usize = lpm_resolver::MAX_NPM_FANOUT;
 pub(super) const DEFAULT_FUSION_SPECULATION_PERMITS: usize = DEFAULT_MAX_CONCURRENT_DOWNLOADS;
 pub(super) const ENV_FUSION_SPECULATION_PERMITS: &str = "LPM_FUSION_SPECULATION_PERMITS";
@@ -592,7 +592,7 @@ pub(super) fn parse_bool_env_value(value: &str, default: bool) -> bool {
     lpm_cli_config::parse_env_bool(value).unwrap_or(default)
 }
 
-pub(super) fn registry_signature_verification_enabled(
+pub(crate) fn registry_signature_verification_enabled(
     global_config: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     std::env::var(ENV_VERIFY_REGISTRY_SIGNATURES)
@@ -2054,12 +2054,12 @@ mod tests {
 
     #[test]
     fn default_fusion_npm_fanout_uses_overlap_scheduling_cap_when_overlap_enabled() {
-        assert_eq!(default_fusion_npm_fanout(true, 0), 64);
+        assert_eq!(default_fusion_npm_fanout(true, 0), 128);
     }
 
     #[test]
     fn default_fusion_npm_fanout_uses_overlap_scheduling_cap_with_release_age() {
-        assert_eq!(default_fusion_npm_fanout(true, 86_400), 64);
+        assert_eq!(default_fusion_npm_fanout(true, 86_400), 128);
     }
 
     #[test]

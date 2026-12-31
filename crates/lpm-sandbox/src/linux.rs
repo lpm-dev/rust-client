@@ -108,7 +108,10 @@
 #![cfg(target_os = "linux")]
 
 use crate::landlock_rules::RuleAccess;
-use crate::posture_decision::{PostureDecision, REQUIRED_KERNEL_FOR_STRICT, decide_posture};
+use crate::posture_decision::{
+    PostureDecision, REQUIRED_KERNEL_FOR_FALLBACK, REQUIRED_KERNEL_FOR_STRICT, decide_posture,
+    landlock_probe_failure_error, meets_v1_floor,
+};
 use crate::{
     Sandbox, SandboxError, SandboxMode, SandboxOptions, SandboxPosture, SandboxSpec,
     SandboxedCommand,
@@ -133,7 +136,7 @@ const MIN_KERNEL_VERSION_STRICT: &str = REQUIRED_KERNEL_FOR_STRICT;
 /// fallback floor: V1 landed in 5.13. Used by the
 /// degraded posture's V1 probe to give an honest error if even V1
 /// is unreachable (landlock LSM disabled entirely).
-const MIN_KERNEL_VERSION_FALLBACK: &str = "5.13";
+const MIN_KERNEL_VERSION_FALLBACK: &str = REQUIRED_KERNEL_FOR_FALLBACK;
 
 /// Strict ABI: V4 (kernel 6.7+). Adds network access
 /// rules on top of V1's filesystem set; an empty
@@ -262,11 +265,12 @@ impl LandlockSandbox {
                                 TARGET_ABI_STRICT,
                                 /* with_network */ true,
                             ) {
-                                return Err(SandboxError::KernelTooOld {
-                                    detected: detected.to_string(),
-                                    required: MIN_KERNEL_VERSION_STRICT.to_string(),
-                                    remediation: strict_remediation(),
-                                });
+                                return Err(landlock_probe_failure_error(
+                                    detected,
+                                    MIN_KERNEL_VERSION_STRICT,
+                                    true,
+                                    strict_v4_probe_failed_remediation(),
+                                ));
                             }
                             BackendPosture::Strict
                         }
@@ -275,11 +279,13 @@ impl LandlockSandbox {
                                 TARGET_ABI_FALLBACK,
                                 /* with_network */ false,
                             ) {
-                                return Err(SandboxError::KernelTooOld {
-                                    detected: detected_kernel,
-                                    required: MIN_KERNEL_VERSION_FALLBACK.to_string(),
-                                    remediation: degraded_v1_probe_failed_remediation(),
-                                });
+                                let meets_floor = meets_v1_floor(&detected_kernel);
+                                return Err(landlock_probe_failure_error(
+                                    &detected_kernel,
+                                    MIN_KERNEL_VERSION_FALLBACK,
+                                    meets_floor,
+                                    degraded_v1_probe_failed_remediation(),
+                                ));
                             }
                             BackendPosture::Degraded { detected_kernel }
                         }
@@ -312,11 +318,13 @@ impl LandlockSandbox {
                         TARGET_ABI_FALLBACK,
                         /* with_network */ false,
                     ) {
-                        return Err(SandboxError::KernelTooOld {
-                            detected: detect_kernel_version().to_string(),
-                            required: MIN_KERNEL_VERSION_FALLBACK.to_string(),
-                            remediation: default_mode_probe_failed_remediation(),
-                        });
+                        let detected = detect_kernel_version();
+                        return Err(landlock_probe_failure_error(
+                            detected,
+                            MIN_KERNEL_VERSION_FALLBACK,
+                            meets_v1_floor(detected),
+                            default_mode_probe_failed_remediation(),
+                        ));
                     }
                     BackendPosture::Default
                 };
@@ -384,28 +392,32 @@ fn strict_remediation() -> String {
         .to_string()
 }
 
+fn strict_v4_probe_failed_remediation() -> String {
+    "Landlock V4 is unavailable to this process (disabled in the kernel, \
+     unsupported under emulation, or restricted by the container/LSM). \
+     Run on a native host with CONFIG_SECURITY_LANDLOCK=y, drop back to \
+     the default posture via `lpm config sandbox --set default`, or re-run \
+     with `--no-sandbox`."
+        .to_string()
+}
+
 /// Used when the user opted into degraded posture but even the V1
-/// fallback probe failed (landlock LSM disabled entirely). Points
-/// at the kernel upgrade or the wholesale escape hatch — the
-/// degraded opt-in can't help when V1 itself is unreachable.
+/// fallback probe failed (landlock LSM disabled or unavailable).
 fn degraded_v1_probe_failed_remediation() -> String {
-    "even the V1 (filesystem-only) fallback failed — landlock appears to \
-     be disabled on this kernel. Re-run with `--no-sandbox`, add the \
-     package to `package.json > lpm > trustedDependencies`, or rebuild \
-     the kernel with CONFIG_SECURITY_LANDLOCK=y."
+    "even the V1 (filesystem-only) fallback failed — Landlock is unavailable \
+     to this process (disabled in the kernel, unsupported under emulation, or \
+     restricted by the container/LSM). Run on a native host with \
+     CONFIG_SECURITY_LANDLOCK=y or re-run with `--no-sandbox`."
         .to_string()
 }
 
 /// Used when the user is on the relaxed default mode but the V1
-/// probe fails (landlock LSM disabled entirely). Same recourses as
-/// the degraded path — the default mode can't deliver any sandbox
-/// either if V1 is unreachable.
+/// probe fails (landlock LSM disabled or unavailable).
 fn default_mode_probe_failed_remediation() -> String {
-    "landlock appears to be disabled on this kernel (even the V1 \
-     filesystem-only baseline failed to load). Re-run with \
-     `--no-sandbox`, add the package to `package.json > lpm > \
-     trustedDependencies`, or rebuild the kernel with \
-     CONFIG_SECURITY_LANDLOCK=y."
+    "Landlock is unavailable to this process (even the V1 filesystem-only \
+     baseline failed to load — disabled in the kernel, unsupported under \
+     emulation, or restricted by the container/LSM). Run on a native host \
+     with CONFIG_SECURITY_LANDLOCK=y or re-run with `--no-sandbox`."
         .to_string()
 }
 
@@ -478,6 +490,24 @@ impl Sandbox for LandlockSandbox {
                 s.paths.len()
             );
         }
+        let overlay_sample_paths: Vec<String> = overlay_spec
+            .as_ref()
+            .map(|spec| {
+                spec.paths
+                    .iter()
+                    .take(3)
+                    .map(|path| {
+                        let raw = path.to_string_lossy();
+                        let path_ref = std::path::Path::new(raw.as_ref());
+                        path_ref
+                            .strip_prefix(&self.spec.project_dir)
+                            .unwrap_or(path_ref)
+                            .display()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Option wrapper lets a FnMut closure consume each layer's
         // input once (via `take`) while satisfying the FnMut bound
@@ -491,6 +521,12 @@ impl Sandbox for LandlockSandbox {
                     reason: format!("process containment filter failed: {error}"),
                 })?;
         let mut overlay_opt = overlay_spec;
+        let mut stage_pipe = [-1i32; 2];
+        // SAFETY: pipe2 writes two CLOEXEC file descriptors into the stack buffer.
+        let has_stage_pipe = overlay_opt.is_some()
+            && unsafe { libc::pipe2(stage_pipe.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+        let stage_read_fd = if has_stage_pipe { stage_pipe[0] } else { -1 };
+        let stage_write_fd = if has_stage_pipe { stage_pipe[1] } else { -1 };
         // Strict posture promises TCP-egress denial, so the child must
         // refuse `RulesetStatus::PartiallyEnforced` — a kernel build
         // that advertises V4 but only partially wires BindTcp/ConnectTcp
@@ -544,6 +580,14 @@ impl Sandbox for LandlockSandbox {
                     match crate::linux_secret_overlay::apply_secret_overlay_in_child(&spec) {
                         Ok(()) => {}
                         Err(stage) => {
+                            if stage_write_fd >= 0 {
+                                let code = stage.code();
+                                let _ = libc::write(
+                                    stage_write_fd,
+                                    (&code as *const u8).cast::<libc::c_void>(),
+                                    1,
+                                );
+                            }
                             write_stderr_as_safe(stage.diagnostic());
                             return Err(std::io::Error::from_raw_os_error(stage.errno()));
                         }
@@ -606,8 +650,45 @@ impl Sandbox for LandlockSandbox {
             });
         }
 
-        command.spawn().map_err(|e| SandboxError::SpawnFailed {
-            reason: format!("lpm-sandbox spawn failed: {e}"),
+        let spawn_result = command.spawn();
+        if stage_write_fd >= 0 {
+            // SAFETY: parent closes its copy of the CLOEXEC pipe write end.
+            unsafe { libc::close(stage_write_fd) };
+        }
+        let failed_overlay_stage = if stage_read_fd >= 0 {
+            let mut stage_byte = 0u8;
+            // SAFETY: parent reads at most 1 byte from the stage pipe if spawn failed.
+            let bytes_read = if spawn_result.is_err() {
+                unsafe {
+                    libc::read(
+                        stage_read_fd,
+                        (&mut stage_byte as *mut u8).cast::<libc::c_void>(),
+                        1,
+                    )
+                }
+            } else {
+                0
+            };
+            // SAFETY: parent closes the stage pipe read end.
+            unsafe { libc::close(stage_read_fd) };
+            (bytes_read == 1 && stage_byte != 0).then_some(stage_byte)
+        } else {
+            None
+        };
+
+        spawn_result.map_err(|e| {
+            let reason = if let Some(stage_code) = failed_overlay_stage
+                && !overlay_sample_paths.is_empty()
+            {
+                crate::linux_secret_overlay::format_secret_overlay_stage_error(
+                    stage_code,
+                    &overlay_sample_paths,
+                    &e,
+                )
+            } else {
+                format!("lpm-sandbox spawn failed: {e}")
+            };
+            SandboxError::SpawnFailed { reason }
         })
     }
 
@@ -1049,8 +1130,11 @@ mod tests {
                 assert_eq!(sb.backend_name(), "landlock");
                 assert_eq!(sb.posture(), SandboxPosture::Default);
             }
-            Err(SandboxError::KernelTooOld { required, .. }) => {
-                // Landlock LSM disabled entirely; V1 probe failed.
+            Err(
+                SandboxError::KernelTooOld { required, .. }
+                | SandboxError::LandlockUnavailable { required, .. },
+            ) => {
+                // Landlock LSM disabled or unavailable; V1 probe failed.
                 assert_eq!(required, MIN_KERNEL_VERSION_FALLBACK);
             }
             Err(other) => panic!("unexpected error variant: {other:?}"),
@@ -1105,6 +1189,18 @@ mod tests {
                     "remediation must name the wizard shortcut: {remediation}"
                 );
             }
+            Err(SandboxError::LandlockUnavailable {
+                detected,
+                required,
+                remediation,
+            }) => {
+                assert_eq!(required, MIN_KERNEL_VERSION_STRICT);
+                assert!(!detected.is_empty());
+                assert!(
+                    remediation.contains("--no-sandbox"),
+                    "remediation must name the escape hatch: {remediation}"
+                );
+            }
             Err(other) => panic!("unexpected error variant: {other:?}"),
         }
     }
@@ -1141,10 +1237,14 @@ mod tests {
                     other => panic!("unexpected posture from landlock backend: {other:?}"),
                 }
             }
-            Err(SandboxError::KernelTooOld { required, .. }) => {
-                // V1 fallback probe also failed — landlock LSM
-                // disabled entirely. Error names the 5.13 floor.
-                assert_eq!(required, MIN_KERNEL_VERSION_FALLBACK);
+            Err(
+                SandboxError::KernelTooOld { required, .. }
+                | SandboxError::LandlockUnavailable { required, .. },
+            ) => {
+                assert!(
+                    required == MIN_KERNEL_VERSION_FALLBACK
+                        || required == MIN_KERNEL_VERSION_STRICT
+                );
             }
             Err(other) => panic!("unexpected error variant: {other:?}"),
         }
@@ -1234,7 +1334,9 @@ mod tests {
         spec.project_dir = project.path().to_path_buf();
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("factory failed: {e:?}"),
         };
         let cmd = SandboxedCommand::new("/usr/bin/true").envs_cleared([("PATH", "/usr/bin:/bin")]);
@@ -1253,7 +1355,9 @@ mod tests {
         spec.project_dir = project.path().to_path_buf();
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("factory failed: {e:?}"),
         };
         // x32's own `ioctl` entry, 514, which a rule on the x86_64 number
@@ -1347,7 +1451,7 @@ mod tests {
         spec.tmpdir = PathBuf::from("/tmp");
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => {
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
                 let _ = std::fs::remove_dir_all(&probe_dir);
                 return;
             }
@@ -1400,7 +1504,9 @@ mod tests {
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("factory failed: {e:?}"),
         };
 
@@ -1460,7 +1566,9 @@ mod tests {
         };
         let sb = match new_for_platform(spec, SandboxMode::Enforce) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("factory failed: {e:?}"),
         };
 
@@ -1548,7 +1656,9 @@ mod tests {
             },
         ) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("factory failed: {e:?}"),
         };
         assert!(
@@ -1586,7 +1696,9 @@ mod tests {
             },
         ) {
             Ok(sb) => sb,
-            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(SandboxError::KernelTooOld { .. } | SandboxError::LandlockUnavailable { .. }) => {
+                return;
+            }
             Err(e) => panic!("strict factory failed: {e:?}"),
         };
         let dst = pkg_dir.join("moved.bin");

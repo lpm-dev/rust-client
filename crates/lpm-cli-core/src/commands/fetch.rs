@@ -1,7 +1,9 @@
 use crate::commands::install::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
     NpmFirewallMaterializationPackage, SocketMaterialization,
-    begin_prepared_npm_firewall_materialization_preflight,
+    begin_prepared_npm_firewall_materialization_preflight, enforce_materialization_policies,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
+    registry_source_for_route,
 };
 use crate::install_ui;
 use futures::{StreamExt, TryStreamExt};
@@ -65,17 +67,26 @@ struct FetchTarget {
     version: String,
     integrity: String,
     source: FetchSource,
+    registry_signatures: Vec<lpm_registry::RegistrySignature>,
+    published_at: Option<String>,
+    is_direct: bool,
 }
 
 #[derive(Debug, Eq)]
 struct FetchArtifactKey {
     integrity: String,
     source: FetchSource,
+    /// Registry targets must be verified per `(name, version)` coordinate so
+    /// two distinct registry packages sharing an integrity hash are never
+    /// coalesced into one verification and stamped together.
+    registry_coordinate: Option<(String, String)>,
 }
 
 impl PartialEq for FetchArtifactKey {
     fn eq(&self, other: &Self) -> bool {
-        self.integrity == other.integrity && self.source == other.source
+        self.integrity == other.integrity
+            && self.source == other.source
+            && self.registry_coordinate == other.registry_coordinate
     }
 }
 
@@ -83,6 +94,7 @@ impl Hash for FetchArtifactKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.integrity.hash(state);
         self.source.hash(state);
+        self.registry_coordinate.hash(state);
     }
 }
 
@@ -131,6 +143,10 @@ struct FetchJsonSummary {
     firewall: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket_firewall: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_details: Vec<serde_json::Value>,
 }
 
 pub async fn run(
@@ -177,13 +193,36 @@ pub async fn run(
         .collect();
     let reachable_for_platform =
         platform_reachable_indices(&lockfile, &all_packages, &target_platform);
+    let all_root_resolutions = lockfile.root_resolutions.values().chain(
+        lockfile
+            .importers
+            .values()
+            .flat_map(|importer| importer.root_resolutions.values()),
+    );
+    let mut direct_root_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+        std::collections::HashSet::new();
+    let mut direct_root_pairs: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::new();
+    let mut has_any_root_resolution = false;
+    for root in all_root_resolutions {
+        has_any_root_resolution = true;
+        if let Some(id) = root.instance_id {
+            direct_root_ids.insert(id);
+        }
+        direct_root_pairs.insert((root.package.as_str(), root.version.as_str()));
+    }
     let mut targets = Vec::with_capacity(all_packages.len());
     let mut results = Vec::new();
     for (idx, package) in all_packages.iter().enumerate() {
+        let is_direct = package
+            .instance_id
+            .is_some_and(|id| direct_root_ids.contains(&id))
+            || direct_root_pairs.contains(&(package.name.as_str(), package.version.as_str()))
+            || !has_any_root_resolution;
         let plan = if !reachable_for_platform[idx] {
             FetchPlan::Skip("platform".to_string())
         } else {
-            classify_compatible_package(package)?
+            classify_compatible_package(package, is_direct)?
         };
         match plan {
             FetchPlan::Fetch(target) => targets.push(target),
@@ -247,15 +286,13 @@ pub async fn run(
     let firewall_verdict = firewall_verdict?;
     let socket_firewall_json = socket_verdicts.report(json_output)?;
 
-    let work = coalesce_fetch_targets(targets);
-    let concurrency = max_concurrent_downloads();
-    let eager_package_names = work
+    let eager_package_names: Vec<String> = targets
         .iter()
-        .filter_map(|work| match &work.source {
-            FetchSource::Registry { .. } => work.targets.first().map(|target| target.name.clone()),
+        .filter_map(|target| match &target.source {
+            FetchSource::Registry { .. } => Some(target.name.clone()),
             FetchSource::RemoteTarball { .. } | FetchSource::GitHub { .. } => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     let eager_origins = route_table.effective_registry_origins(
         &eager_package_names,
         client.base_url(),
@@ -266,6 +303,48 @@ pub async fn run(
             .clone_with_config()
             .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?,
     );
+
+    let policy_packages: Vec<MaterializationPolicyPackage> = targets
+        .iter()
+        .map(|target| {
+            let (source, resolved_url) = match &target.source {
+                FetchSource::Registry { tarball_url, .. } => (
+                    registry_source_for_route(&route_table, &client, &target.name),
+                    tarball_url.clone(),
+                ),
+                FetchSource::RemoteTarball { url } => (format!("tarball+{url}"), Some(url.clone())),
+                FetchSource::GitHub { url } => (format!("git+{url}"), Some(url.clone())),
+            };
+            MaterializationPolicyPackage {
+                name: target.name.clone(),
+                version: target.version.clone(),
+                source,
+                resolved_url,
+                integrity: Some(target.integrity.clone()),
+                registry_signatures: target.registry_signatures.clone(),
+                attestations: None,
+                published_at: target.published_at.clone(),
+                expected_modified: None,
+                is_lpm: lpm_common::package_name::is_lpm_package(&target.name),
+                is_direct: target.is_direct,
+            }
+        })
+        .collect();
+    let policy_report = enforce_materialization_policies(
+        Arc::clone(&client),
+        &route_table,
+        project_dir,
+        &policy_packages,
+        MaterializationPolicyOptions {
+            command: MaterializationCommand::Fetch,
+            json_output,
+            enforce_release_age: true,
+        },
+    )
+    .await?;
+
+    let work = coalesce_fetch_targets(targets);
+    let concurrency = max_concurrent_downloads();
     let route_table = Arc::new(route_table);
     let store = Arc::new(store);
     let fetched: Vec<Vec<FetchPackageResult>> = futures::stream::iter(work)
@@ -302,6 +381,8 @@ pub async fn run(
             elapsed_ms: started.elapsed().as_millis(),
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
+            warnings: policy_report.warnings,
+            warning_details: policy_report.warning_details,
         };
         let mut report = serde_json::to_value(&summary).expect("the fetch summary serializes");
         crate::commands::install::attach_lockfile_libc_report(&mut report);
@@ -346,13 +427,78 @@ fn configured_v2_store_for_fetch(
 ) -> Result<Arc<lpm_store::v2::Store>, LpmError> {
     let object_integrity_policy =
         crate::commands::config::resolve_object_integrity_policy(global_config)?;
+    let user_method = global_config.get_package_import_method()?;
+    let env_method = lpm_cli_config::read_package_import_method_env()?;
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        Path::new("."),
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let user_npmrc = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, "~/.npmrc"))
+        .transpose()?;
+    let posture = crate::security_approval::load_effective_authorized_posture_readonly()?;
+    if let Some(method) = env_method {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        )?;
+    }
+    if let Some(method) = npm_config_env {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+        )?;
+    }
+    if let Some(method) = user_method {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            "~/.lpm/config.toml",
+        )?;
+    }
+    if let Some(method) = user_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture, method, "~/.npmrc",
+        )?;
+    }
+    let package_import_method = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user: user_method,
+            user_npmrc,
+            project_toml: None,
+            npmrc: None,
+            npm_config_env,
+            env: env_method,
+            force_security_floor: global_config
+                .get_bool("force-security-floor")
+                .unwrap_or(false),
+        },
+    )
+    .method;
     Ok(Arc::new(
         lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
             lpm_root,
             store_version,
             object_integrity_policy,
         )
-        .with_readonly_hardlink_objects(true),
+        .with_package_import_method(package_import_method),
     ))
 }
 
@@ -360,9 +506,12 @@ fn coalesce_fetch_targets(targets: Vec<FetchTarget>) -> Vec<FetchWork> {
     let mut artifacts: HashMap<FetchArtifactKey, Vec<FetchTarget>> =
         HashMap::with_capacity(targets.len());
     for target in targets {
+        let registry_coordinate = matches!(target.source, FetchSource::Registry { .. })
+            .then(|| (target.name.clone(), target.version.clone()));
         let key = FetchArtifactKey {
             integrity: target.integrity.clone(),
             source: target.source.clone(),
+            registry_coordinate,
         };
         artifacts.entry(key).or_default().push(target);
     }
@@ -388,11 +537,29 @@ async fn fetch_artifact(
         source,
         targets,
     } = work;
-    let cached = cached_targets(
-        &targets,
-        store_v2.is_some() || !matches!(source, FetchSource::Registry { .. }),
-        |target| is_cached(target, &store, store_v2.as_deref()),
-    );
+    let cached = if let Some(store_v2_arc) = store_v2.as_ref() {
+        let store_v2_bg = Arc::clone(store_v2_arc);
+        let integrity_bg = integrity.clone();
+        let reusable = tokio::task::spawn_blocking(move || {
+            store_v2_bg.reusable_object(&integrity_bg).ok().flatten()
+        })
+        .await
+        .unwrap_or(None);
+        targets
+            .iter()
+            .map(|target| {
+                reusable.as_ref().is_some_and(|obj| {
+                    obj.matches_requested_identity(&target.name, &target.version)
+                })
+            })
+            .collect()
+    } else {
+        cached_targets(
+            &targets,
+            !matches!(source, FetchSource::Registry { .. }),
+            |target| is_cached(target, &store, None),
+        )
+    };
     if cached.iter().all(|cached| *cached) {
         return Ok(targets
             .iter()
@@ -457,7 +624,22 @@ async fn fetch_artifact(
 
     let targets = tokio::task::spawn_blocking(move || -> Result<Vec<FetchTarget>, LpmError> {
         if let Some(store_v2) = store_v2 {
-            store_v2.extract_object_from_file(downloaded.file.path(), &downloaded.sri)?;
+            let store_for_extract = targets.first().map_or_else(
+                || (*store_v2).clone(),
+                |first| store_v2.with_verified_coordinate(&first.name, &first.version),
+            );
+            let (extracted, _) = store_for_extract.extract_object_from_file_returning_object(
+                downloaded.file.path(),
+                &downloaded.sri,
+            )?;
+            let mut bound = std::collections::HashSet::with_capacity(targets.len());
+            for target in &targets {
+                if bound.insert((&target.name, &target.version))
+                    && !extracted.has_verified_for(&target.name, &target.version)
+                {
+                    store_v2.record_verified_for(&downloaded.sri, &target.name, &target.version);
+                }
+            }
         } else {
             match source {
                 FetchSource::Registry { .. } => {
@@ -842,10 +1024,13 @@ fn classify_package(
     if !package_matches_platform(package, platform) {
         return Ok(FetchPlan::Skip("platform".to_string()));
     }
-    classify_compatible_package(package)
+    classify_compatible_package(package, true)
 }
 
-fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, LpmError> {
+fn classify_compatible_package(
+    package: &LockedPackage,
+    is_direct: bool,
+) -> Result<FetchPlan, LpmError> {
     let source = match package.source_kind() {
         Some(Ok(source)) => source,
         Some(Err(err)) => {
@@ -874,6 +1059,16 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                     registry_url,
                     tarball_url,
                 },
+                registry_signatures: package
+                    .registry_signatures
+                    .iter()
+                    .map(|sig| lpm_registry::RegistrySignature {
+                        keyid: sig.keyid.clone(),
+                        sig: sig.sig.clone(),
+                    })
+                    .collect(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
         Source::Tarball { url } if is_remote_tarball_url(&url) => {
@@ -883,6 +1078,9 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                 version: package.version.clone(),
                 integrity,
                 source: FetchSource::RemoteTarball { url },
+                registry_signatures: Vec::new(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
         Source::Tarball { .. } => Ok(FetchPlan::Skip("local_tarball".to_string())),
@@ -897,6 +1095,9 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                 version: package.version.clone(),
                 integrity,
                 source: FetchSource::GitHub { url: archive_url },
+                registry_signatures: Vec::new(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
     }
@@ -924,8 +1125,12 @@ fn is_cached(
 ) -> bool {
     if let Some(store_v2) = store_v2 {
         return store_v2
-            .reusable_object_dir(&target.integrity)
-            .is_ok_and(|object_dir| object_dir.is_some());
+            .reusable_object(&target.integrity)
+            .is_ok_and(|obj| {
+                obj.is_some_and(|reusable| {
+                    reusable.matches_requested_identity(&target.name, &target.version)
+                })
+            });
     }
 
     match &target.source {
@@ -1133,12 +1338,54 @@ impl FetchPlatform {
         }
 
         let os = normalize_os(parts[0]);
+        if !VALID_PLATFORM_OS.contains(&os.as_str()) {
+            return Err(format!(
+                "unknown os {:?} in --platform {raw:?}; expected one of: {}",
+                parts[0].trim(),
+                VALID_PLATFORM_OS.join(", ")
+            ));
+        }
         let cpu = normalize_cpu(parts[1]);
-        let libc = (parts.len() == 3).then(|| parts[2].trim().to_ascii_lowercase());
+        if !VALID_PLATFORM_CPU.contains(&cpu.as_str()) {
+            return Err(format!(
+                "unknown arch {:?} in --platform {raw:?}; expected one of: {}",
+                parts[1].trim(),
+                VALID_PLATFORM_CPU.join(", ")
+            ));
+        }
+        let libc = if parts.len() == 3 {
+            let value = parts[2].trim().to_ascii_lowercase();
+            if value == "gnu" {
+                return Err(format!(
+                    "unknown libc \"gnu\" in --platform {raw:?}; did you mean \"glibc\"? (expected glibc or musl)"
+                ));
+            }
+            if !VALID_PLATFORM_LIBC.contains(&value.as_str()) {
+                return Err(format!(
+                    "unknown libc {:?} in --platform {raw:?}; expected glibc or musl",
+                    parts[2].trim()
+                ));
+            }
+            Some(value)
+        } else {
+            None
+        };
 
         Ok(Self { os, cpu, libc })
     }
 }
+
+const VALID_PLATFORM_OS: &[&str] = &[
+    "aix", "android", "cygwin", "darwin", "freebsd", "haiku", "linux", "netbsd", "openbsd",
+    "sunos", "win32",
+];
+
+const VALID_PLATFORM_CPU: &[&str] = &[
+    "arm", "arm64", "ia32", "loong64", "mips", "mipsel", "ppc", "ppc64", "riscv64", "s390",
+    "s390x", "x64",
+];
+
+const VALID_PLATFORM_LIBC: &[&str] = &["glibc", "musl"];
 
 fn normalize_os(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1290,6 +1537,9 @@ mod tests {
             version: "1.0.0".to_string(),
             integrity: "sha512-test".to_string(),
             source,
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }
     }
 
@@ -1364,6 +1614,9 @@ mod tests {
             source: FetchSource::RemoteTarball {
                 url: "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz".to_string(),
             },
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }];
         let client = RegistryClient::new();
         let routes = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
@@ -1421,6 +1674,9 @@ mod tests {
                 registry_url: "legacy".to_string(),
                 tarball_url: None,
             },
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }];
         let client = RegistryClient::new();
         let custom = RouteTable::new(
@@ -1648,6 +1904,39 @@ mod tests {
         assert_eq!(
             kept_names,
             std::collections::BTreeSet::from(["child-a", "child-b", "wrapper"])
+        );
+    }
+
+    #[test]
+    fn configured_v2_store_for_fetch_fails_closed_on_unreadable_managed_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let broken_policy = dir.path().join("broken-policy.toml");
+        std::fs::write(&broken_policy, "not valid toml = [[[\n").unwrap();
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(broken_policy.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+        ]);
+
+        let root = LpmRoot::from_dir(lpm_home);
+        let cfg = crate::commands::config::GlobalConfig::empty();
+        let err = configured_v2_store_for_fetch(&root, &cfg, lpm_store::StoreVersion::V2)
+            .expect_err("broken managed policy must fail closed on lpm fetch");
+        assert!(
+            matches!(err, LpmError::Config(_)),
+            "expected Config error for broken managed policy, got: {err:?}"
+        );
+        assert_eq!(err.error_code(), "config");
+        assert!(
+            err.to_string().contains("managed security policy"),
+            "expected managed security policy diagnostic, got: {err}"
         );
     }
 }

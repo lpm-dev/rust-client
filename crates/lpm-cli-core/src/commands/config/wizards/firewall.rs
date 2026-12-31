@@ -167,6 +167,7 @@ async fn apply_firewall_selection(
                 )?;
                 crate::security_approval::tighten_persistent_npm_firewall_policies(
                     &crate::npm_firewall_config::config_policy_profile(config)?,
+                    json_output,
                 )?;
             }
         }
@@ -325,15 +326,14 @@ fn announce_firewall_selection_set(selection: FirewallWizardSelection, json_outp
                 "policies": policy_profile_json(profile),
             });
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                "firewall": firewall,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            "firewall": firewall,
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set {} = {}",
             FIREWALL_CONFIG_PATH,

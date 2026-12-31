@@ -16,6 +16,7 @@
 
 pub mod behavioral;
 mod gyp;
+pub mod license;
 pub mod native_build;
 pub mod provenance;
 pub mod quality;

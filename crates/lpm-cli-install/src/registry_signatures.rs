@@ -149,6 +149,9 @@ pub struct RegistrySignaturePackageResult {
     pub status: RegistrySignatureStatus,
     pub reason: Option<RegistrySignatureReason>,
     pub signatures_verified: usize,
+    pub hydrated_integrity: Option<String>,
+    pub hydrated_signatures: Vec<RegistrySignature>,
+    pub hydrated_published_at: Option<String>,
 }
 
 impl RegistrySignaturePackageResult {
@@ -359,7 +362,12 @@ async fn verify_one_package(
     allow_metadata_hydration: bool,
     timings: Option<&RegistrySignatureTimings>,
 ) -> RegistrySignaturePackageResult {
-    if input.name.starts_with("@lpm.dev/") && is_lpm_registry_source(&client, &input) {
+    if is_lpm_registry_package(
+        &client,
+        &input.name,
+        input.source.as_deref(),
+        input.resolved_url.as_deref(),
+    ) {
         return skipped(input, RegistrySignatureReason::LpmRegistryPackage);
     }
 
@@ -439,6 +447,9 @@ async fn verify_one_package(
     let fallback_version = version.clone();
     let signatures = input.signatures;
     let published_at = input.published_at;
+    let hydrated_integrity = integrity.clone();
+    let hydrated_signatures = signatures.clone();
+    let hydrated_published_at = published_at.clone();
     let verify_result = tokio::task::spawn_blocking(move || {
         let crypto_start = std::time::Instant::now();
         let verification = lpm_registry::verify_registry_signatures(
@@ -466,6 +477,9 @@ async fn verify_one_package(
                         status: RegistrySignatureStatus::Verified,
                         reason: None,
                         signatures_verified: count,
+                        hydrated_integrity: Some(hydrated_integrity),
+                        hydrated_signatures,
+                        hydrated_published_at,
                     }
                 }
                 Ok(RegistrySignatureVerification::NoSignatures) => RegistrySignaturePackageResult {
@@ -474,6 +488,9 @@ async fn verify_one_package(
                     status: RegistrySignatureStatus::NotVerified,
                     reason: Some(RegistrySignatureReason::MissingSignatures),
                     signatures_verified: 0,
+                    hydrated_integrity: Some(hydrated_integrity),
+                    hydrated_signatures,
+                    hydrated_published_at,
                 },
                 Err(error) => RegistrySignaturePackageResult {
                     name,
@@ -483,6 +500,9 @@ async fn verify_one_package(
                         error.to_string(),
                     )),
                     signatures_verified: 0,
+                    hydrated_integrity: Some(hydrated_integrity),
+                    hydrated_signatures,
+                    hydrated_published_at,
                 },
             }
         }
@@ -494,6 +514,9 @@ async fn verify_one_package(
                 join_error.to_string(),
             )),
             signatures_verified: 0,
+            hydrated_integrity: Some(hydrated_integrity),
+            hydrated_signatures,
+            hydrated_published_at,
         },
     }
 }
@@ -663,7 +686,12 @@ pub fn registries_read(
 ) -> crate::commands::registry_reads::RegistryReads {
     let mut reads = crate::commands::registry_reads::RegistryReads::NONE;
     for input in inputs {
-        if input.name.starts_with("@lpm.dev/") && is_lpm_registry_source(client, input) {
+        if is_lpm_registry_package(
+            client,
+            &input.name,
+            input.source.as_deref(),
+            input.resolved_url.as_deref(),
+        ) {
             continue;
         }
         match route_for_input(client, route_table, input) {
@@ -698,17 +726,22 @@ fn route_for_input(
     route_for_foreign_resolved_url(client, route_table, input, resolved_url)
 }
 
-fn is_lpm_registry_source(client: &RegistryClient, input: &RegistrySignatureInput) -> bool {
-    if let Some(source) = input.source.as_deref()
+pub(crate) fn is_lpm_registry_package(
+    client: &RegistryClient,
+    name: &str,
+    source: Option<&str>,
+    resolved_url: Option<&str>,
+) -> bool {
+    if !name.starts_with("@lpm.dev/") {
+        return false;
+    }
+    if let Some(source) = source
         && let Ok(lpm_lockfile::Source::Registry { url }) = lpm_lockfile::Source::parse(source)
     {
         return normalized_registry_endpoint(&url)
             == normalized_registry_endpoint(client.base_url());
     }
-    input
-        .resolved_url
-        .as_deref()
-        .is_some_and(|url| url_is_below_registry(url, client.base_url()))
+    resolved_url.is_some_and(|url| url_is_below_registry(url, client.base_url()))
 }
 
 fn normalized_registry_endpoint(raw: &str) -> Option<String> {
@@ -923,6 +956,9 @@ fn not_verified(
         status: RegistrySignatureStatus::NotVerified,
         reason: Some(reason),
         signatures_verified: 0,
+        hydrated_integrity: input.integrity,
+        hydrated_signatures: input.signatures,
+        hydrated_published_at: input.published_at,
     }
 }
 
@@ -936,6 +972,9 @@ fn skipped(
         status: RegistrySignatureStatus::Skipped,
         reason: Some(reason),
         signatures_verified: 0,
+        hydrated_integrity: input.integrity,
+        hydrated_signatures: input.signatures,
+        hydrated_published_at: input.published_at,
     }
 }
 

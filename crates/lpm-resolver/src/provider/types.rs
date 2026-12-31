@@ -319,6 +319,7 @@ pub struct LpmDependencyProvider {
     /// Cache conversions against the exact available-version snapshot and tag.
     pub(super) range_cache: Mutex<HashMap<RangeCacheKey, CachedRange>>,
     pub(super) refreshed_metadata: Mutex<HashSet<CanonicalKey>>,
+    pub(super) exact_locked_fallback_tried: Mutex<HashSet<(CanonicalKey, NpmVersion)>>,
     pub(super) available_versions_cache: Mutex<HashMap<ResolverPackage, CachedAvailableVersions>>,
     pub(super) include_optional_dependencies: bool,
 }

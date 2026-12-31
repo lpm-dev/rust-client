@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub struct WorkspaceFreshnessSnapshot {
     pub entries: Vec<(PathBuf, Vec<u8>)>,
+    pub entry_offsets: Vec<(usize, usize)>,
     pub flattened: Vec<u8>,
 }
 
@@ -20,13 +21,20 @@ impl WorkspaceFreshnessSnapshot {
                 .saturating_add(2)
         });
         let mut flattened = Vec::with_capacity(capacity);
+        let mut entry_offsets = Vec::with_capacity(entries.len());
         for (path, content) in &entries {
+            let start = flattened.len();
             flattened.extend_from_slice(path.to_string_lossy().as_bytes());
             flattened.push(0);
             flattened.extend_from_slice(content);
             flattened.push(0);
+            entry_offsets.push((start, flattened.len()));
         }
-        Self { entries, flattened }
+        Self {
+            entries,
+            entry_offsets,
+            flattened,
+        }
     }
 }
 
@@ -53,6 +61,12 @@ pub struct WorkspaceFreshnessCache {
 }
 
 impl WorkspaceFreshnessCache {
+    #[cfg(test)]
+    pub fn canonicalize_call_count(&self) -> usize {
+        self.canonicalize_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn invalidate(&self) {
         *self
             .snapshot
@@ -276,12 +290,14 @@ struct ActiveWorkspaceContext {
 
 tokio::task_local! {
     static ACTIVE_WORKSPACE: ActiveWorkspaceContext;
-    static ACTIVE_ROOT_PROVIDER_FINGERPRINT: Option<Arc<str>>;
+    static ACTIVE_ROOT_PROVIDER_FINGERPRINT: Option<Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>>;
 }
 
-pub async fn scope<F>(
+pub(crate) async fn scope<F>(
     workspace: Arc<Workspace>,
-    root_provider_fingerprint: Option<Arc<str>>,
+    root_provider_fingerprint: Option<
+        Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>,
+    >,
     freshness_cache: Arc<WorkspaceFreshnessCache>,
     future: F,
 ) -> F::Output
@@ -402,6 +418,23 @@ pub fn with_discovery<R>(
         },
         || ACTIVE_ROOT_PROVIDER_FINGERPRINT.sync_scope(None, f),
     )
+}
+
+/// Run `f` in a discovery scope of `workspace`, reusing the current task's
+/// `WorkspaceFreshnessCache` when it already scopes the same `Arc<Workspace>`.
+pub fn with_discovery_reusing_active<R>(workspace: Arc<Workspace>, f: impl FnOnce() -> R) -> R {
+    let same_active = ACTIVE_WORKSPACE
+        .try_with(|context| {
+            context
+                .workspace
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &workspace))
+        })
+        .unwrap_or(false);
+    if same_active {
+        return f();
+    }
+    with_discovery(workspace, Arc::new(WorkspaceFreshnessCache::default()), f)
 }
 
 pub fn workspace_freshness_snapshot(
@@ -603,6 +636,92 @@ pub fn find_workspace_root_package(
     lpm_workspace::find_workspace_root_package(start_dir)
 }
 
+/// Workspace root patch state for a declared non-root workspace member.
+/// Avoids cloning `PackageJson` when an active discovery scope is present.
+pub enum DeclaredMemberRootPatches {
+    Scoped(Arc<Workspace>),
+    Standalone(PathBuf, Box<lpm_workspace::PackageJson>),
+}
+
+impl DeclaredMemberRootPatches {
+    pub fn root_dir(&self) -> &Path {
+        match self {
+            Self::Scoped(ws) => ws.root.as_path(),
+            Self::Standalone(root, _) => root.as_path(),
+        }
+    }
+
+    pub fn root_patches(
+        &self,
+    ) -> &std::collections::HashMap<String, lpm_workspace::PatchedDependencyEntry> {
+        static EMPTY: std::sync::OnceLock<
+            std::collections::HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+        > = std::sync::OnceLock::new();
+        let pkg = match self {
+            Self::Scoped(ws) => &ws.root_package,
+            Self::Standalone(_, pkg) => pkg.as_ref(),
+        };
+        pkg.lpm.as_ref().map_or_else(
+            || EMPTY.get_or_init(std::collections::HashMap::new),
+            |lpm| &lpm.patched_dependencies,
+        )
+    }
+}
+
+/// Return workspace root patch info only if `project_dir` is an exact declared
+/// non-root workspace member AND the workspace root declares non-empty
+/// `lpm.patchedDependencies`. Zero `PackageJson` clones inside an active scope,
+/// and never falls through to disk when an active scope already knows there is
+/// no workspace.
+pub fn find_declared_member_workspace_with_root_patches(
+    project_dir: &Path,
+) -> Option<DeclaredMemberRootPatches> {
+    if let Ok(Some(scoped_answer)) = ACTIVE_WORKSPACE.try_with(|context| {
+        if !project_dir.starts_with(&context.scope_root) {
+            return None;
+        }
+        let Some(workspace) = context.workspace.as_ref() else {
+            return Some(None);
+        };
+        if workspace.root == project_dir {
+            return Some(None);
+        }
+        if workspace
+            .root_package
+            .lpm
+            .as_ref()
+            .is_none_or(|lpm| lpm.patched_dependencies.is_empty())
+        {
+            return Some(None);
+        }
+        let canonical = canonicalize_or_original(project_dir);
+        let is_declared = context
+            .freshness_cache
+            .canonical_member_paths(workspace)
+            .contains(&canonical);
+        Some(is_declared.then(|| DeclaredMemberRootPatches::Scoped(Arc::clone(workspace))))
+    }) {
+        return scoped_answer;
+    }
+    let (location, root_pkg) =
+        lpm_workspace::find_workspace_location_with_package(project_dir).ok()??;
+    if location.root != project_dir
+        && location.member == Some(project_dir)
+        && location.undeclared_project.is_none()
+        && root_pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| !lpm.patched_dependencies.is_empty())
+    {
+        Some(DeclaredMemberRootPatches::Standalone(
+            location.root,
+            Box::new(root_pkg),
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn read_workspace_root_package(
     root: &Path,
 ) -> Result<lpm_workspace::PackageJson, WorkspaceError> {
@@ -614,7 +733,9 @@ pub fn read_workspace_root_package(
     lpm_workspace::read_workspace_root_package(root)
 }
 
-pub fn root_provider_fingerprint_for_member(start_dir: &Path) -> Option<Arc<str>> {
+pub(crate) fn root_provider_fingerprint_source_for_member(
+    start_dir: &Path,
+) -> Option<Arc<crate::install::workspace_resolution::RootProviderFingerprintSource>> {
     let workspace = active_workspace(start_dir)?;
     if start_dir == workspace.root {
         return None;
@@ -629,8 +750,8 @@ pub fn root_provider_fingerprint_for_locked_member(
     start_dir: &Path,
     locked_fingerprint: Option<&str>,
 ) -> Option<Arc<str>> {
-    locked_fingerprint?;
-    root_provider_fingerprint_for_member(start_dir)
+    let locked = locked_fingerprint?;
+    Some(root_provider_fingerprint_source_for_member(start_dir)?.fingerprint_matching(Some(locked)))
 }
 
 pub fn refresh_target(workspace: &mut Workspace, target_dir: &Path) -> Result<(), WorkspaceError> {
@@ -708,6 +829,7 @@ mod tests {
             root: directory.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
         let builds = AtomicUsize::new(0);
@@ -743,6 +865,7 @@ mod tests {
             root: directory.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
         let scoped_cache = Arc::clone(&cache);
@@ -764,6 +887,7 @@ mod tests {
             root: root.to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
         })
     }
 
@@ -872,6 +996,7 @@ mod tests {
             root: root.path().to_path_buf(),
             root_package: lpm_workspace::PackageJson::default(),
             members,
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
 
@@ -955,6 +1080,7 @@ mod tests {
                     ..lpm_workspace::PackageJson::default()
                 },
             }],
+            skipped_member_symlinks: Vec::new(),
         });
         let cache = Arc::new(WorkspaceFreshnessCache::default());
 
@@ -979,5 +1105,36 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn with_discovery_reusing_active_shares_memoized_cache_across_nested_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace {
+            root: dir.path().to_path_buf(),
+            root_package: lpm_workspace::PackageJson::default(),
+            members: Vec::new(),
+            skipped_member_symlinks: Vec::new(),
+        });
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        with_discovery_reusing_active(Arc::clone(&workspace), || {
+            let outer = memoized(&workspace, || {
+                Ok::<usize, std::convert::Infallible>(
+                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                )
+            })
+            .unwrap();
+            let inner = with_discovery_reusing_active(Arc::clone(&workspace), || {
+                memoized(&workspace, || {
+                    Ok::<usize, std::convert::Infallible>(
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                    )
+                })
+                .unwrap()
+            });
+            assert!(Arc::ptr_eq(&outer, &inner));
+            assert_eq!(*inner, 1);
+        });
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

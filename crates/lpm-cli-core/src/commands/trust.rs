@@ -506,36 +506,47 @@ fn render_binding_delta(name: &str, prev: &Option<String>, curr: &Option<String>
 
 // ─── lpm trust prune ───────────────────────────────────────────────
 
-/// Determine which `trustedDependencies` keys are stale — their
-/// package NAME no longer appears anywhere in the resolved tree.
-///
-/// "Name no longer in the resolved tree" means: the lockfile has
-/// zero entries with this name, regardless of version. Per-version
-/// drift (same name, different version) is NOT stale here — that's
-/// BindingDrift at install time.
+#[derive(Debug, Default)]
+struct InstalledLockPackages {
+    names: std::collections::HashSet<String>,
+    name_versions: std::collections::HashSet<(String, String)>,
+}
+
+/// Determine which `trustedDependencies` keys are stale — either their package
+/// name no longer appears in the lockfile, or a version-pinned rich entry
+/// (`name@version` or `name@version#artifact`) names a version that is no
+/// longer locked.
 fn compute_stale_keys(
     trusted: &TrustedDependencies,
-    installed_names: &std::collections::HashSet<String>,
+    installed: &InstalledLockPackages,
 ) -> Vec<String> {
     let mut stale: Vec<String> = Vec::new();
     match trusted {
         TrustedDependencies::Legacy(names) => {
             for n in names {
-                if !installed_names.contains(n) {
+                if !installed.names.contains(n) {
                     stale.push(n.clone());
                 }
             }
         }
         TrustedDependencies::Rich(map) => {
             for key in map.keys() {
-                // Rich keys are "name@version"; extract the name half
-                // (everything before the LAST `@`, so scoped packages
-                // like `@scope/pkg@1.2.3` work).
-                let name = match key.rfind('@') {
-                    Some(at) if at > 0 => &key[..at],
-                    _ => key.as_str(),
+                let coordinate = key.split_once('#').map_or(key.as_str(), |(coord, _)| coord);
+                let is_stale = match coordinate.rfind('@') {
+                    Some(at) if at > 0 => {
+                        let name = &coordinate[..at];
+                        let version = &coordinate[at + 1..];
+                        if version.is_empty() || version == "*" {
+                            !installed.names.contains(name)
+                        } else {
+                            !installed
+                                .name_versions
+                                .contains(&(name.to_string(), version.to_string()))
+                        }
+                    }
+                    _ => !installed.names.contains(coordinate),
                 };
-                if !installed_names.contains(name) {
+                if is_stale {
                     stale.push(key.clone());
                 }
             }
@@ -545,21 +556,29 @@ fn compute_stale_keys(
     stale
 }
 
-/// Read the resolved-tree names from `lpm.lock`. Returns an empty
-/// set on missing / malformed lockfile (which prune then interprets
-/// as "no names installed → everything looks stale"; we refuse to
-/// prune in that case at the caller level).
-fn installed_names_from_lockfile(
-    project_dir: &Path,
-) -> Result<std::collections::HashSet<String>, LpmError> {
-    let lockfile = lpm_lockfile::Lockfile::read_for_project(project_dir)
-        .map_err(|e| {
-            LpmError::NotFound(format!(
-                "no usable lpm.lock found — run `lpm install` before pruning trust entries: {e}"
-            ))
-        })?
-        .lockfile;
-    Ok(lockfile.packages.into_iter().map(|p| p.name).collect())
+/// Read the resolved-tree package names and `(name, version)` pairs from
+/// `lpm.lock`.
+fn installed_packages_from_lockfile(project_dir: &Path) -> Result<InstalledLockPackages, LpmError> {
+    let importer_set = lpm_lockfile::ImporterSet::read(
+        project_dir,
+        lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+    )
+    .map_err(|e| {
+        LpmError::NotFound(format!(
+            "no usable lpm.lock found — run `lpm install` before pruning trust entries: {e}"
+        ))
+    })?;
+    let packages = importer_set.distinct_packages().map_err(|e| {
+        LpmError::NotFound(format!(
+            "no usable lpm.lock found — run `lpm install` before pruning trust entries: {e}"
+        ))
+    })?;
+    let mut installed = InstalledLockPackages::default();
+    for pkg in packages {
+        installed.names.insert(pkg.name.clone());
+        installed.name_versions.insert((pkg.name, pkg.version));
+    }
+    Ok(installed)
 }
 
 async fn run_prune(
@@ -620,6 +639,7 @@ async fn run_prune(
                 trust_entry_word(stale.len())
             ),
             help: "Preview them with `--dry-run`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     let initial_workspace_root = discover_workspace_root(project_dir)?;
@@ -643,9 +663,9 @@ async fn run_prune(
 fn load_prune_state(project_dir: &Path) -> Result<(serde_json::Value, Vec<String>), LpmError> {
     let manifest =
         crate::commands::manifest_metadata::read_json_file(&project_dir.join("package.json"))?;
-    let installed_names = installed_names_from_lockfile(project_dir)?;
+    let installed = installed_packages_from_lockfile(project_dir)?;
     let trusted = extract_trusted_dependencies(&manifest)?;
-    let stale = compute_stale_keys(&trusted, &installed_names);
+    let stale = compute_stale_keys(&trusted, &installed);
     Ok((manifest, stale))
 }
 
@@ -795,7 +815,7 @@ fn _binding_anchor(_b: &TrustedDependencyBinding) {}
 mod tests {
     use super::*;
     use lpm_workspace::TrustedDependencyBinding;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use tempfile::tempdir;
 
     fn rich_td(entries: &[(&str, Option<&str>, Option<&str>)]) -> TrustedDependencies {
@@ -811,10 +831,6 @@ mod tests {
             );
         }
         TrustedDependencies::Rich(map)
-    }
-
-    fn name_set(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|s| (*s).to_string()).collect()
     }
 
     // ── compute_full_diff ──────────────────────────────────────────
@@ -868,27 +884,46 @@ mod tests {
 
     // ── compute_stale_keys ─────────────────────────────────────────
 
+    fn installed_pairs(entries: &[(&str, &str)]) -> InstalledLockPackages {
+        let mut installed = InstalledLockPackages::default();
+        for (name, version) in entries {
+            installed.names.insert((*name).to_string());
+            installed
+                .name_versions
+                .insert(((*name).to_string(), (*version).to_string()));
+        }
+        installed
+    }
+
     #[test]
-    fn prune_rich_entries_by_name_strips_version_for_lookup() {
-        // esbuild@0.25.1 trusted; lockfile has esbuild@0.25.2 → name
-        // still installed, NOT stale. sharp@1.0.0 trusted; lockfile
-        // has no sharp → stale.
-        let td = rich_td(&[("esbuild@0.25.1", None, None), ("sharp@1.0.0", None, None)]);
-        let installed = name_set(&["esbuild", "lodash"]);
+    fn prune_rich_entries_checks_exact_locked_version_and_artifact_suffix() {
+        let td = rich_td(&[
+            ("esbuild@0.25.1", None, None),
+            ("esbuild@0.25.2", None, None),
+            ("esbuild@0.25.2#linux-arm64", None, None),
+            ("sharp@1.0.0", None, None),
+        ]);
+        let installed = installed_pairs(&[("esbuild", "0.25.2"), ("lodash", "4.17.21")]);
         let stale = compute_stale_keys(&td, &installed);
-        assert_eq!(stale, vec!["sharp@1.0.0".to_string()]);
+        assert_eq!(
+            stale,
+            vec!["esbuild@0.25.1".to_string(), "sharp@1.0.0".to_string()]
+        );
     }
 
     #[test]
     fn prune_rich_scoped_package_name_extraction() {
-        // `@scope/pkg@1.2.3` must strip to `@scope/pkg` (last `@`,
-        // not the first one).
         let td = rich_td(&[("@myorg/secret@1.0.0", None, None)]);
-        let installed_with = name_set(&["@myorg/secret"]);
-        let installed_without: HashSet<String> = HashSet::new();
+        let installed_with = installed_pairs(&[("@myorg/secret", "1.0.0")]);
+        let installed_other_version = installed_pairs(&[("@myorg/secret", "2.0.0")]);
+        let installed_without = InstalledLockPackages::default();
         assert!(
             compute_stale_keys(&td, &installed_with).is_empty(),
-            "scoped name in lockfile → not stale"
+            "matching scoped name@version in lockfile → not stale"
+        );
+        assert_eq!(
+            compute_stale_keys(&td, &installed_other_version),
+            vec!["@myorg/secret@1.0.0".to_string()],
         );
         assert_eq!(
             compute_stale_keys(&td, &installed_without),
@@ -899,7 +934,7 @@ mod tests {
     #[test]
     fn prune_legacy_entries_by_bare_name() {
         let td = TrustedDependencies::Legacy(vec!["esbuild".into(), "gone".into()]);
-        let installed = name_set(&["esbuild"]);
+        let installed = installed_pairs(&[("esbuild", "0.25.2")]);
         let stale = compute_stale_keys(&td, &installed);
         assert_eq!(stale, vec!["gone".to_string()]);
     }
@@ -907,21 +942,19 @@ mod tests {
     #[test]
     fn prune_empty_trusted_yields_no_stale() {
         let td = TrustedDependencies::default();
-        let installed = name_set(&[]);
+        let installed = InstalledLockPackages::default();
         let stale = compute_stale_keys(&td, &installed);
         assert!(stale.is_empty());
     }
 
     #[test]
-    fn prune_ignores_version_drift_not_stale() {
-        // Regression: PER-version entries (esbuild@1 trusted but the
-        // tree has esbuild@2) are NOT pruned by this command. The
-        // name IS installed; version drift is a BindingDrift concern.
-        let td = rich_td(&[("esbuild@1.0.0", None, None)]);
-        let installed = name_set(&["esbuild"]);
-        assert!(
-            compute_stale_keys(&td, &installed).is_empty(),
-            "version drift must NOT be flagged as stale by `trust prune`"
+    fn prune_flags_superseded_version_entries_when_newer_version_is_locked() {
+        let td = rich_td(&[("esbuild@1.0.0", None, None), ("esbuild@2.0.0", None, None)]);
+        let installed = installed_pairs(&[("esbuild", "2.0.0")]);
+        assert_eq!(
+            compute_stale_keys(&td, &installed),
+            vec!["esbuild@1.0.0".to_string()],
+            "old version entry must be flagged as stale once superseded"
         );
     }
 
@@ -1026,6 +1059,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: Some("test".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),
@@ -1154,6 +1188,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: Some("test".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),
@@ -1204,6 +1239,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: Some("test".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),
@@ -1248,6 +1284,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: Some("test".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),
@@ -1269,5 +1306,109 @@ mod tests {
 
         let after = std::fs::read_to_string(&pkg_json).unwrap();
         assert_eq!(after, original, "error path must not write package.json");
+    }
+
+    #[test]
+    fn trust_prune_at_workspace_root_preserves_member_locked_packages_and_prunes_stale_versions() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        let sri_current = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let sri_old = "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==";
+        std::fs::write(
+            dir.path().join("package.json"),
+            format!(
+                r#"{{
+  "name": "ws-root",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "lpm": {{
+    "trustedDependencies": {{
+      "esbuild@0.25.0": {{ "integrity": "{sri_current}", "scriptHash": "sha256-000" }},
+      "esbuild@0.24.0": {{ "integrity": "{sri_old}", "scriptHash": "sha256-old" }}
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"esbuild":"0.25.0"}}"#,
+        )
+        .unwrap();
+
+        let mut member_lock = lpm_lockfile::Lockfile::new();
+        let pkg = lpm_lockfile::LockedPackage {
+            name: "esbuild".into(),
+            version: "0.25.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(sri_current.into()),
+            instance_id: Some(lpm_common::PackageInstanceId::derive(
+                "esbuild",
+                "0.25.0",
+                "registry+https://registry.npmjs.org",
+                "root/esbuild",
+            )),
+            ..Default::default()
+        };
+        member_lock.root_resolutions.insert(
+            "esbuild".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "esbuild".into(),
+                version: "0.25.0".into(),
+                source: pkg.source.clone(),
+                instance_id: pkg.instance_id,
+            },
+        );
+        member_lock.importers.insert(
+            ".".into(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([(
+                    "esbuild".into(),
+                    "0.25.0".into(),
+                )]),
+                ..Default::default()
+            },
+        );
+        member_lock.packages.push(pkg);
+
+        let mut ws_lock = lpm_lockfile::Lockfile::new();
+        ws_lock
+            .absorb_importer("packages/app", member_lock)
+            .unwrap();
+        ws_lock
+            .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let (_, stale) = load_prune_state(dir.path()).unwrap();
+        assert_eq!(
+            stale,
+            vec!["esbuild@0.24.0".to_string()],
+            "workspace root trust prune must keep member-locked esbuild@0.25.0 and prune stale esbuild@0.24.0"
+        );
+
+        // Inside a sibling member that does NOT depend on esbuild, esbuild@0.25.0 is stale.
+        let other = dir.path().join("packages/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("package.json"),
+            r#"{"name":"other","version":"1.0.0","lpm":{"trustedDependencies":{"esbuild@0.25.0":{"integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","scriptHash":"sha256-0000000000000000000000000000000000000000000000000000000000000000"}}}}"#,
+        )
+        .unwrap();
+        let other_lock = lpm_lockfile::Lockfile::new();
+        let mut updated_ws = lpm_lockfile::Lockfile::read_full_for_project(dir.path()).unwrap();
+        updated_ws
+            .absorb_importer("packages/other", other_lock)
+            .unwrap();
+        updated_ws
+            .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let (_, other_stale) = load_prune_state(&other).unwrap();
+        assert_eq!(
+            other_stale,
+            vec!["esbuild@0.25.0".to_string()],
+            "member trust prune must scope to that member's own projection"
+        );
     }
 }

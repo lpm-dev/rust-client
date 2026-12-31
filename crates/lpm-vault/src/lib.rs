@@ -1295,12 +1295,10 @@ fn is_valid_vault_key(name: &str) -> bool {
 }
 
 fn reject_invalid_keys<'a>(pairs: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
-    // A rejected key is shown with its hidden characters as escapes, since a
-    // no-break space or a zero-width space is often why it's rejected.
     let bad: Vec<String> = pairs
         .into_iter()
         .filter(|k| !is_valid_vault_key(k))
-        .map(|k| lpm_env::show_hidden_characters(k).text)
+        .map(lpm_env::describe_invalid_env_var_name)
         .collect();
     if bad.is_empty() {
         Ok(())
@@ -1542,6 +1540,57 @@ fn try_get_all_environments_with_protection_scoped(
                 },
                 values_blob_projected,
             ))
+        })
+    })
+}
+
+/// List stored environment names (non-empty values, personal overrides, or
+/// brokered mirrors) visible under `EnvironmentScope::single(requested_env)`
+/// without escalating to `AllProjectEnvironments` or recording
+/// `override_marker::Access::Environments` on the task cache.
+pub fn list_stored_environment_names_for_env(
+    project_dir: &Path,
+    requested_env: &str,
+) -> Result<Vec<String>, String> {
+    let Some(vault_id) = vault_id::read_vault_id(project_dir) else {
+        return Ok(Vec::new());
+    };
+    validate_explicit_vault_id(&vault_id)?;
+    let scope = broker::EnvironmentScope::single(requested_env);
+    with_linked_project_vault_transaction(project_dir, &vault_id, |directory| {
+        broker::with_operation_scope(&vault_id, scope.clone(), || {
+            let read = read_all_environments_excluding_overrides_scoped_unlocked(
+                directory,
+                &vault_id,
+                scope.clone(),
+            )?;
+            let mut names = std::collections::BTreeSet::new();
+            if let Some(values) = &read.values {
+                for (env_name, env_vars) in values {
+                    if !env_vars.is_empty() {
+                        names.insert(env_name.clone());
+                    }
+                }
+            }
+            let (all_overrides, _, _) = read_all_overrides_for_effective_store_scoped_unlocked(
+                directory,
+                &vault_id,
+                read.used_file_fallback,
+                scope,
+            )?;
+            for (env_name, ov) in &all_overrides {
+                if !ov.is_empty() {
+                    names.insert(env_name.clone());
+                }
+            }
+            if let EffectiveBrokered::Mirror(mirror) = &read.brokered {
+                for (env_name, entries) in &mirror.0 {
+                    if !entries.is_empty() {
+                        names.insert(env_name.clone());
+                    }
+                }
+            }
+            Ok(names.into_iter().collect())
         })
     })
 }
@@ -2733,11 +2782,14 @@ fn write_env(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 /// The number of values copied and skipped by [`copy_environment`].
 pub struct EnvironmentCopyResult {
     pub copied: usize,
     pub skipped: usize,
+    /// Keys from `default` that stopped being inherited on this first write to
+    /// an empty named environment.
+    pub fallback_dropped_keys: Vec<String>,
 }
 
 /// One dotenv source considered during batched vault initialization.
@@ -2775,6 +2827,18 @@ pub struct EnvironmentFileInitializationResult {
     pub created_empty: bool,
     /// Each imported value that holds characters that are hard to see, by key.
     pub characters: Vec<(String, lpm_env::ValueCharacters)>,
+    /// Keys from `default` that stopped being inherited on this first write to
+    /// an empty named environment.
+    pub fallback_dropped_keys: Vec<String>,
+}
+
+/// A non-empty, non-comment `.env` line that could not be parsed into `KEY=value`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkippedEnvLine {
+    /// 1-based line number in the input.
+    pub line: usize,
+    /// Value-free reason why the line was skipped.
+    pub reason: &'static str,
 }
 
 /// What importing a .env file wrote.
@@ -2787,6 +2851,8 @@ pub struct EnvFileImport {
     /// Keys from `default` that stopped being inherited on this first write to
     /// an empty named environment.
     pub fallback_dropped_keys: Vec<String>,
+    /// Non-empty, non-comment lines skipped during parsing (line numbers only, no values).
+    pub skipped_lines: Vec<SkippedEnvLine>,
 }
 
 #[cfg(test)]
@@ -2825,6 +2891,7 @@ struct EnvironmentInitializationVault {
     project_name: String,
     project_path: String,
     environments: EnvironmentMap,
+    payload_digest: Option<[u8; 32]>,
     changed: bool,
     _lock_pin: Option<storage_transaction::VaultLockPinGuard>,
 }
@@ -2928,19 +2995,20 @@ fn load_environment_initialization_vault<'a>(
             .unwrap_or_else(|_| project_dir.to_path_buf())
             .display()
             .to_string();
-        let (environments, lock_pin) = match vault_id.as_deref() {
+        let (environments, payload_digest, lock_pin) = match vault_id.as_deref() {
             Some(vault_id) => {
-                let ((envs, _), pin) =
+                let ((envs, digest), pin) =
                     read_all_environments_for_write_unlocked(directory, vault_id)?;
-                (envs.unwrap_or_default(), Some(pin))
+                (envs.unwrap_or_default(), digest, Some(pin))
             }
-            None => (HashMap::new(), None),
+            None => (HashMap::new(), None, None),
         };
         *state = Some(EnvironmentInitializationVault {
             vault_id,
             project_name,
             project_path,
             environments,
+            payload_digest,
             changed: false,
             _lock_pin: lock_pin,
         });
@@ -2964,8 +3032,27 @@ pub(crate) fn initialize_environments_from_files(
         initializations,
         overwrite,
         None,
+        None,
         &history::Source::new(history::Action::InitFromFiles),
     )
+    .map_err(|err| match err.error {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {}: {:?}",
+                err.environment, preview.blocking
+            )
+        }
+    })
+}
+
+/// Schema validation or storage failure during multi-environment initialization.
+#[derive(Debug)]
+pub struct EnvironmentInitWriteError {
+    pub environment: String,
+    pub error: ValidatedWriteError,
 }
 
 /// Initialize dotenv sources while reusing an earlier decoded inventory snapshot when unchanged.
@@ -2981,6 +3068,39 @@ pub fn initialize_environments_from_files_with_snapshot(
         initializations,
         overwrite,
         Some(snapshot),
+        None,
+        source,
+    )
+    .map_err(|err| match err.error {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {}: {:?}",
+                err.environment, preview.blocking
+            )
+        }
+    })
+}
+
+/// Initialize dotenv sources atomically, validating every changed environment's
+/// final values against `check` inside the vault write lock so either all
+/// environments are written or none.
+pub fn initialize_environments_from_files_with_snapshot_and_schema(
+    project_dir: &Path,
+    initializations: &[EnvironmentFileInitialization],
+    overwrite: bool,
+    snapshot: EnvironmentInitializationSnapshot,
+    check: &SchemaWriteCheck<'_>,
+    source: &history::Source,
+) -> Result<Vec<EnvironmentFileInitializationResult>, EnvironmentInitWriteError> {
+    initialize_environments_from_files_inner(
+        project_dir,
+        initializations,
+        overwrite,
+        Some(snapshot),
+        Some(check),
         source,
     )
 }
@@ -2990,8 +3110,13 @@ fn initialize_environments_from_files_inner(
     initializations: &[EnvironmentFileInitialization],
     overwrite: bool,
     snapshot: Option<EnvironmentInitializationSnapshot>,
+    check: Option<&SchemaWriteCheck<'_>>,
     source: &history::Source,
-) -> Result<Vec<EnvironmentFileInitializationResult>, String> {
+) -> Result<Vec<EnvironmentFileInitializationResult>, EnvironmentInitWriteError> {
+    let storage_err = |message: String| EnvironmentInitWriteError {
+        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+        error: ValidatedWriteError::Storage(message),
+    };
     if initializations.is_empty() {
         return Ok(Vec::new());
     }
@@ -3000,145 +3125,396 @@ fn initialize_environments_from_files_inner(
         .iter()
         .find(|value| !selected_environment::is_valid_environment_name(&value.environment))
     {
-        return Err(format!(
+        return Err(storage_err(format!(
             "environment name {:?} is invalid",
             initialization.environment
-        ));
+        )));
     }
 
-    let prepared = prepare_environment_file_initializations(
-        initializations,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )?;
-    let needs_vault_access = prepared.iter().any(|source| {
-        source.secrets.is_some()
-            || (!source.file_present && source.initialization.create_if_missing)
-    });
-    if !needs_vault_access {
-        return Ok(prepared
-            .into_iter()
-            .map(|source| EnvironmentFileInitializationResult {
-                file_present: source.file_present,
-                file_variable_count: source.file_variable_count,
-                imported_count: (source.file_present && source.initialization.import_if_present)
-                    .then_some(0),
-                created_empty: false,
-                characters: Vec::new(),
-            })
-            .collect());
-    }
-
-    let project_name = vault_id::read_project_name(project_dir);
-    let project_path = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf())
-        .display()
-        .to_string();
-
-    with_project_vault_transaction(|directory| {
-        let current_vault_id = vault_id::read_vault_id(project_dir);
-        if let Some(vault_id) = current_vault_id.as_deref() {
-            links::require(directory, project_dir, vault_id)?;
-        }
-        let mut state = match snapshot {
-            Some(snapshot) if snapshot.vault_id == current_vault_id => {
-                let gen_before = storage_transaction::vault_lock_release_generation();
-                let mut current_digest = match current_vault_id.as_deref() {
-                    Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
-                    None => None,
-                };
-                let pin = storage_transaction::enter_vault_lock_pin();
-                if let Some(vault_id) = current_vault_id.as_deref()
-                    && storage_transaction::vault_lock_release_generation() != gen_before
-                {
-                    #[cfg(target_os = "macos")]
-                    if !force_file_vault_backend() {
-                        keychain::recover_project_transaction_unlocked()?;
+    let mut pending_snapshot = snapshot;
+    for attempt in 0..2 {
+        let prepared = prepare_environment_file_initializations(
+            initializations,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(storage_err)?;
+        let needs_vault_access = prepared.iter().any(|source| {
+            source.secrets.is_some()
+                || (!source.file_present && source.initialization.create_if_missing)
+        });
+        if !needs_vault_access {
+            if let Some(check) = check
+                && let Some(expected) = check.expected_payload_digest
+            {
+                let current_digest = with_project_vault_transaction(|directory| {
+                    match vault_id::read_vault_id(project_dir).as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id),
+                        None => Ok(None),
                     }
-                    current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
+                })
+                .map_err(storage_err)?;
+                if expected != current_digest {
+                    return Err(EnvironmentInitWriteError {
+                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                        error: ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ),
+                    });
                 }
-                (current_digest == snapshot.payload_digest).then_some(
-                    EnvironmentInitializationVault {
-                        vault_id: current_vault_id,
-                        project_name: project_name.clone(),
-                        project_path: project_path.clone(),
-                        environments: snapshot.environments,
-                        changed: false,
-                        _lock_pin: Some(pin),
-                    },
-                )
             }
-            _ => None,
-        };
-        let mut results = Vec::with_capacity(initializations.len());
-        for source in prepared {
-            let initialization = source.initialization;
-            if !source.file_present {
-                if initialization.create_if_missing {
-                    let vault =
-                        load_environment_initialization_vault(&mut state, project_dir, directory)?;
-                    if !vault.environments.contains_key(&initialization.environment) {
-                        vault
-                            .environments
-                            .insert(initialization.environment.clone(), HashMap::new());
-                        vault.changed = true;
-                    }
-                }
-                results.push(EnvironmentFileInitializationResult {
-                    file_present: false,
-                    file_variable_count: 0,
-                    imported_count: None,
-                    created_empty: initialization.create_if_missing,
+            return Ok(prepared
+                .into_iter()
+                .map(|source| EnvironmentFileInitializationResult {
+                    file_present: source.file_present,
+                    file_variable_count: source.file_variable_count,
+                    imported_count: (source.file_present
+                        && source.initialization.import_if_present)
+                        .then_some(0),
+                    created_empty: false,
                     characters: Vec::new(),
+                    fallback_dropped_keys: Vec::new(),
+                })
+                .collect());
+        }
+
+        let project_name = vault_id::read_project_name(project_dir);
+        let project_path = project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_dir.to_path_buf())
+            .display()
+            .to_string();
+
+        let snapshot_for_attempt = pending_snapshot.take();
+        let mut validation_error: Option<EnvironmentInitWriteError> = None;
+        let outcome = with_project_vault_transaction(|directory| {
+            let current_vault_id = vault_id::read_vault_id(project_dir);
+            if let Some(vault_id) = current_vault_id.as_deref() {
+                links::require(directory, project_dir, vault_id)?;
+            }
+            let mut state = match snapshot_for_attempt {
+                Some(snapshot) if snapshot.vault_id == current_vault_id => {
+                    let gen_before = storage_transaction::vault_lock_release_generation();
+                    let mut current_digest = match current_vault_id.as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
+                        None => None,
+                    };
+                    let pin = storage_transaction::enter_vault_lock_pin();
+                    if let Some(vault_id) = current_vault_id.as_deref()
+                        && storage_transaction::vault_lock_release_generation() != gen_before
+                    {
+                        #[cfg(target_os = "macos")]
+                        if !force_file_vault_backend() {
+                            keychain::recover_project_transaction_unlocked()?;
+                        }
+                        current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
+                    }
+                    (current_digest == snapshot.payload_digest).then_some(
+                        EnvironmentInitializationVault {
+                            vault_id: current_vault_id,
+                            project_name: project_name.clone(),
+                            project_path: project_path.clone(),
+                            environments: snapshot.environments,
+                            payload_digest: current_digest,
+                            changed: false,
+                            _lock_pin: Some(pin),
+                        },
+                    )
+                }
+                _ => None,
+            };
+            let mut before_environments: Option<EnvironmentMap> =
+                check.and_then(|_| state.as_ref().map(|vault| vault.environments.clone()));
+            let mut written_edits: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, String>,
+            > = std::collections::BTreeMap::new();
+            let mut results = Vec::with_capacity(initializations.len());
+            let mut result_environments: Vec<String> = Vec::with_capacity(initializations.len());
+            for source in prepared {
+                let initialization = source.initialization;
+                result_environments.push(initialization.environment.clone());
+                if !source.file_present {
+                    if initialization.create_if_missing {
+                        let vault = load_environment_initialization_vault(
+                            &mut state,
+                            project_dir,
+                            directory,
+                        )?;
+                        if check.is_some() && before_environments.is_none() {
+                            before_environments = Some(vault.environments.clone());
+                        }
+                        if !vault.environments.contains_key(&initialization.environment) {
+                            vault
+                                .environments
+                                .insert(initialization.environment.clone(), HashMap::new());
+                            vault.changed = true;
+                        }
+                    }
+                    results.push(EnvironmentFileInitializationResult {
+                        file_present: false,
+                        file_variable_count: 0,
+                        imported_count: None,
+                        created_empty: initialization.create_if_missing,
+                        characters: Vec::new(),
+                        fallback_dropped_keys: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let (imported_count, characters) = match source.secrets {
+                    Some(secrets) => {
+                        let vault = load_environment_initialization_vault(
+                            &mut state,
+                            project_dir,
+                            directory,
+                        )?;
+                        if check.is_some() && before_environments.is_none() {
+                            before_environments = Some(vault.environments.clone());
+                        }
+                        let target = vault
+                            .environments
+                            .entry(initialization.environment.clone())
+                            .or_default();
+                        if check.is_some() {
+                            let env_edits = written_edits
+                                .entry(initialization.environment.clone())
+                                .or_default();
+                            for (key, value) in secrets.iter() {
+                                if overwrite || !target.contains_key(key) {
+                                    env_edits.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                        let imported = merge_imported_secrets(target, secrets, overwrite);
+                        if imported.count > 0 {
+                            vault.changed = true;
+                        }
+                        (Some(imported.count), imported.characters)
+                    }
+                    None if initialization.import_if_present => (Some(0), Vec::new()),
+                    None => (None, Vec::new()),
+                };
+                results.push(EnvironmentFileInitializationResult {
+                    file_present: true,
+                    file_variable_count: source.file_variable_count,
+                    imported_count,
+                    created_empty: false,
+                    characters,
+                    fallback_dropped_keys: Vec::new(),
                 });
-                continue;
             }
 
-            let (imported_count, characters) = match source.secrets {
-                Some(secrets) => {
-                    let vault =
-                        load_environment_initialization_vault(&mut state, project_dir, directory)?;
-                    let target = vault
-                        .environments
-                        .entry(initialization.environment.clone())
-                        .or_default();
-                    let imported = merge_imported_secrets(target, secrets, overwrite);
-                    if imported.count > 0 {
-                        vault.changed = true;
-                    }
-                    (Some(imported.count), imported.characters)
+            if let Some(check) = check
+                && let Some(expected) = check.expected_payload_digest
+            {
+                let current_digest = match state.as_ref() {
+                    Some(vault) => vault.payload_digest,
+                    None => match vault_id::read_vault_id(project_dir).as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
+                        None => None,
+                    },
+                };
+                if expected != current_digest {
+                    validation_error = Some(EnvironmentInitWriteError {
+                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                        error: ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ),
+                    });
+                    return Ok(NewVaultAttempt::ValidationFailed);
                 }
-                None if initialization.import_if_present => (Some(0), Vec::new()),
-                None => (None, Vec::new()),
-            };
-            results.push(EnvironmentFileInitializationResult {
-                file_present: true,
-                file_variable_count: source.file_variable_count,
-                imported_count,
-                created_empty: false,
-                characters,
-            });
-        }
+            }
 
-        if let Some(vault) = state.filter(|vault| vault.changed) {
-            let vault_id = match vault.vault_id {
-                Some(vault_id) => vault_id,
-                None => vault_id::get_or_create_vault_id(project_dir)?,
-            };
-            links::require_for_write(directory, project_dir, &vault_id)?;
-            let recording = history::scope::begin(&vault_id, source);
-            write_all_environments_unlocked(
-                directory,
-                &vault_id,
-                &vault.project_name,
-                &vault.project_path,
-                &vault.environments,
-                &recording,
-            )?;
-        }
+            if let Some(vault) = state.filter(|vault| vault.changed) {
+                let mut dropped_by_env: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                if let Some(check) = check {
+                    if let Some(verify) = check.verify_snapshot
+                        && let Err(detail) = verify()
+                    {
+                        validation_error = Some(EnvironmentInitWriteError {
+                            environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                            error: ValidatedWriteError::SourceChanged(detail),
+                        });
+                        return Ok(NewVaultAttempt::ValidationFailed);
+                    }
+                    if !written_edits.is_empty() {
+                        let brokered = match vault.vault_id.as_deref() {
+                            Some(id) => {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if force_file_vault_backend() {
+                                        fallback::companion::read_brokered_for_write_unlocked(
+                                            directory, id,
+                                        )?
+                                    } else {
+                                        broker::with_operation_scope(
+                                            id,
+                                            broker::EnvironmentScope::AllProjectEnvironments,
+                                            || keychain::read_brokered_for_write_unlocked(id),
+                                        )?
+                                    }
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    fallback::companion::read_brokered_for_write_unlocked(
+                                        directory, id,
+                                    )?
+                                }
+                            }
+                            None => EffectiveBrokered::None,
+                        };
+                        let empty_envs = EnvironmentMap::new();
+                        let before = before_environments.as_ref().unwrap_or(&empty_envs);
+                        let per_env_check = SchemaWriteCheck {
+                            schema: check.schema,
+                            verify_snapshot: None,
+                            expected_payload_digest: check.expected_payload_digest,
+                        };
+                        if let Some(default_pairs) = written_edits.get(lpm_env::DEFAULT_ENVIRONMENT)
+                            && !default_pairs.is_empty()
+                        {
+                            let edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = default_pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                                .collect();
+                            match validate_edits_against_state(
+                                &per_env_check,
+                                lpm_env::DEFAULT_ENVIRONMENT,
+                                before,
+                                vault.payload_digest,
+                                &brokered,
+                                &edits,
+                            ) {
+                                Ok(outcome) => {
+                                    if !outcome.fallback_dropped_keys.is_empty() {
+                                        dropped_by_env.insert(
+                                            lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                            outcome.fallback_dropped_keys,
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    validation_error = Some(EnvironmentInitWriteError {
+                                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                        error,
+                                    });
+                                    return Ok(NewVaultAttempt::ValidationFailed);
+                                }
+                            }
+                        }
+                        let mut before_with_final_default = before.clone();
+                        if let Some(final_default) =
+                            vault.environments.get(lpm_env::DEFAULT_ENVIRONMENT)
+                        {
+                            before_with_final_default.insert(
+                                lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                final_default.clone(),
+                            );
+                        }
+                        let pre_existing_default = before.get(lpm_env::DEFAULT_ENVIRONMENT);
+                        let pre_existing_default_brokered =
+                            brokered_keys_for_env(&brokered, lpm_env::DEFAULT_ENVIRONMENT)
+                                .unwrap_or_default();
+                        for (env_name, pairs) in &written_edits {
+                            if env_name == lpm_env::DEFAULT_ENVIRONMENT || pairs.is_empty() {
+                                continue;
+                            }
+                            let edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                                .collect();
+                            match validate_edits_against_state(
+                                &per_env_check,
+                                env_name,
+                                &before_with_final_default,
+                                vault.payload_digest,
+                                &brokered,
+                                &edits,
+                            ) {
+                                Ok(outcome) => {
+                                    let real_dropped: Vec<String> = outcome
+                                        .fallback_dropped_keys
+                                        .into_iter()
+                                        .filter(|key| {
+                                            pre_existing_default
+                                                .is_some_and(|map| map.contains_key(key))
+                                                || pre_existing_default_brokered.contains(key)
+                                        })
+                                        .collect();
+                                    if !real_dropped.is_empty() {
+                                        dropped_by_env.insert(env_name.clone(), real_dropped);
+                                    }
+                                }
+                                Err(error) => {
+                                    validation_error = Some(EnvironmentInitWriteError {
+                                        environment: env_name.clone(),
+                                        error,
+                                    });
+                                    return Ok(NewVaultAttempt::ValidationFailed);
+                                }
+                            }
+                        }
+                    }
+                }
+                let vault_id = match vault.vault_id {
+                    Some(vault_id) => vault_id,
+                    None => match vault_id::create_vault_id_if(
+                        project_dir,
+                        check.and_then(|c| c.verify_snapshot),
+                    ) {
+                        Ok(Some(vault_id)) => vault_id,
+                        Ok(None) => return Ok(NewVaultAttempt::RaceCreated),
+                        Err(error) => {
+                            validation_error = Some(EnvironmentInitWriteError {
+                                environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                error,
+                            });
+                            return Ok(NewVaultAttempt::ValidationFailed);
+                        }
+                    },
+                };
+                links::require_for_write(directory, project_dir, &vault_id)?;
+                let recording = history::scope::begin(&vault_id, source);
+                write_all_environments_unlocked(
+                    directory,
+                    &vault_id,
+                    &vault.project_name,
+                    &vault.project_path,
+                    &vault.environments,
+                    &recording,
+                )?;
+                for (result, env_name) in results.iter_mut().zip(result_environments.iter()) {
+                    if result.imported_count.is_some_and(|count| count > 0)
+                        && let Some(dropped) = dropped_by_env.remove(env_name)
+                    {
+                        result.fallback_dropped_keys = dropped;
+                    }
+                }
+            }
 
-        Ok(results)
-    })
+            Ok(NewVaultAttempt::Committed(results))
+        })
+        .map_err(storage_err)?;
+
+        match outcome {
+            NewVaultAttempt::Committed(results) => return Ok(results),
+            NewVaultAttempt::ValidationFailed => {
+                return Err(validation_error.expect("init aborted with validation error"));
+            }
+            NewVaultAttempt::RaceCreated if attempt == 0 => continue,
+            NewVaultAttempt::RaceCreated => {
+                return Err(storage_err(
+                    "vault configuration changed concurrently during initialization; retry the command"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    unreachable!("init retry loop returns within two attempts")
 }
 
 /// Copy values between two environments in one vault transaction.
@@ -3175,13 +3551,69 @@ pub fn copy_environment_with_schema_secrets(
     schema_secret_keys: &std::collections::HashSet<String>,
     history_source: &history::Source,
 ) -> Result<Option<EnvironmentCopyResult>, String> {
+    copy_environment_inner(
+        project_dir,
+        source,
+        target,
+        overwrite,
+        schema_secret_keys,
+        None,
+        history_source,
+    )
+    .map_err(|err| match err {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {target}: {:?}",
+                preview.blocking
+            )
+        }
+    })
+}
+
+/// Like [`copy_environment_with_schema_secrets`], also validating the final
+/// destination environment values against `check` inside the vault write lock
+/// so an invalid merge writes nothing.
+pub fn copy_environment_with_schema(
+    project_dir: &Path,
+    source: &str,
+    target: &str,
+    overwrite: bool,
+    schema_secret_keys: &std::collections::HashSet<String>,
+    check: &SchemaWriteCheck<'_>,
+    history_source: &history::Source,
+) -> Result<Option<EnvironmentCopyResult>, ValidatedWriteError> {
+    copy_environment_inner(
+        project_dir,
+        source,
+        target,
+        overwrite,
+        schema_secret_keys,
+        Some(check),
+        history_source,
+    )
+}
+
+fn copy_environment_inner(
+    project_dir: &Path,
+    source: &str,
+    target: &str,
+    overwrite: bool,
+    schema_secret_keys: &std::collections::HashSet<String>,
+    check: Option<&SchemaWriteCheck<'_>>,
+    history_source: &history::Source,
+) -> Result<Option<EnvironmentCopyResult>, ValidatedWriteError> {
     if source == target {
-        return Err("source and target environments are the same".to_owned());
+        return Err(ValidatedWriteError::Storage(
+            "source and target environments are the same".to_owned(),
+        ));
     }
-    let Some(vault_id) = linked_vault_id(project_dir)? else {
+    let Some(vault_id) = linked_vault_id(project_dir).map_err(ValidatedWriteError::Storage)? else {
         return Ok(None);
     };
-    validate_explicit_vault_id(&vault_id)?;
+    validate_explicit_vault_id(&vault_id).map_err(ValidatedWriteError::Storage)?;
     let project_name = vault_id::read_project_name(project_dir);
     let project_path = project_dir
         .canonicalize()
@@ -3189,7 +3621,8 @@ pub fn copy_environment_with_schema_secrets(
         .display()
         .to_string();
 
-    with_project_vault_transaction(|directory| {
+    let mut validation_error: Option<ValidatedWriteError> = None;
+    let outcome = with_project_vault_transaction(|directory| {
         broker::with_operation_scope(
             &vault_id,
             broker::EnvironmentScope::AllProjectEnvironments,
@@ -3214,12 +3647,18 @@ pub fn copy_environment_with_schema_secrets(
                         "refusing to copy environments from a projected partial environment view; approve all environment classes in LPM Vault",
                     )));
                 }
+                let payload_digest = if check.is_some_and(|c| c.expected_payload_digest.is_some()) {
+                    vault_payload_digest_unlocked(directory, &vault_id)?
+                } else {
+                    None
+                };
                 let protection = read.protection;
+                let brokered = read.brokered;
                 let used_file_fallback = read.used_file_fallback;
                 let cross_class_tainted_keys = read.cross_class_tainted_keys;
                 let mut environments = read.values.unwrap_or_default();
                 if environments.get(source).is_none_or(HashMap::is_empty) {
-                    return Ok(None);
+                    return Ok(Some(None));
                 }
 
                 if protection.is_protected() {
@@ -3372,7 +3811,31 @@ pub fn copy_environment_with_schema_secrets(
                     .collect();
                 let skipped = environments[source].len() - source_pairs.len();
                 let copied = source_pairs.len();
+                let mut fallback_dropped_keys = Vec::new();
                 if copied > 0 {
+                    if let Some(check) = check {
+                        let mut edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = source_pairs
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                            .collect();
+                        edits.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                        match validate_edits_against_state(
+                            check,
+                            target,
+                            &environments,
+                            payload_digest,
+                            &brokered,
+                            &edits,
+                        ) {
+                            Ok(outcome) => {
+                                fallback_dropped_keys = outcome.fallback_dropped_keys;
+                            }
+                            Err(error) => {
+                                validation_error = Some(error);
+                                return Ok(None);
+                            }
+                        }
+                    }
                     let target_secrets = environments.entry(target.to_owned()).or_default();
                     for (key, value) in source_pairs {
                         target_secrets.insert(key, value);
@@ -3385,11 +3848,37 @@ pub fn copy_environment_with_schema_secrets(
                         &environments,
                         &recording,
                     )?;
+                } else if let Some(check) = check {
+                    if let Some(expected) = check.expected_payload_digest
+                        && expected != payload_digest
+                    {
+                        validation_error = Some(ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ));
+                        return Ok(None);
+                    }
+                    if let Some(verify) = check.verify_snapshot
+                        && let Err(detail) = verify()
+                    {
+                        validation_error = Some(ValidatedWriteError::SourceChanged(detail));
+                        return Ok(None);
+                    }
                 }
-                Ok(Some(EnvironmentCopyResult { copied, skipped }))
+                Ok(Some(Some(EnvironmentCopyResult {
+                    copied,
+                    skipped,
+                    fallback_dropped_keys,
+                })))
             },
         )
     })
+    .map_err(ValidatedWriteError::Storage)?;
+
+    match outcome {
+        Some(result) => Ok(result),
+        None => Err(validation_error.expect("copy aborted with validation error")),
+    }
 }
 
 pub fn replace_all_environments(
@@ -4165,12 +4654,18 @@ pub fn import_env_content(
     overwrite: bool,
     source: &history::Source,
 ) -> Result<EnvFileImport, String> {
-    let parsed = wiping::ParsedValues::from(parse_env_content(content));
+    let (parsed, skipped_lines) = parse_env_content_with_diagnostics(content);
+    let parsed = wiping::ParsedValues::from(parsed);
     if parsed.is_empty() {
-        return Ok(EnvFileImport::default());
+        return Ok(EnvFileImport {
+            skipped_lines,
+            ..EnvFileImport::default()
+        });
     }
     let vault_id = linked_vault_id_for_write(project_dir)?;
-    import_parsed(project_dir, &vault_id, env, parsed, overwrite, source)
+    let mut imported = import_parsed(project_dir, &vault_id, env, parsed, overwrite, source)?;
+    imported.skipped_lines = skipped_lines;
+    Ok(imported)
 }
 
 /// [`import_env_content`] into the project `checked` was for, refused when
@@ -4183,12 +4678,18 @@ pub fn import_env_content_checked(
     overwrite: bool,
     source: &history::Source,
 ) -> Result<EnvFileImport, String> {
-    let parsed = wiping::ParsedValues::from(parse_env_content(content));
+    let (parsed, skipped_lines) = parse_env_content_with_diagnostics(content);
+    let parsed = wiping::ParsedValues::from(parsed);
     if parsed.is_empty() {
-        return Ok(EnvFileImport::default());
+        return Ok(EnvFileImport {
+            skipped_lines,
+            ..EnvFileImport::default()
+        });
     }
     let vault_id = checked.vault_id(project_dir, "the values to import were read")?;
-    import_parsed(project_dir, &vault_id, env, parsed, overwrite, source)
+    let mut imported = import_parsed(project_dir, &vault_id, env, parsed, overwrite, source)?;
+    imported.skipped_lines = skipped_lines;
+    Ok(imported)
 }
 
 /// [`import_env_file`] validated against `check` inside the write lock.
@@ -4235,11 +4736,18 @@ pub fn import_env_content_with_schema(
     check: &SchemaWriteCheck<'_>,
     source: &history::Source,
 ) -> Result<EnvFileImport, ValidatedWriteError> {
-    let parsed = wiping::ParsedValues::from(parse_env_content(content));
+    let (parsed, skipped_lines) = parse_env_content_with_diagnostics(content);
+    let parsed = wiping::ParsedValues::from(parsed);
     if parsed.is_empty() {
-        return Ok(EnvFileImport::default());
+        return Ok(EnvFileImport {
+            skipped_lines,
+            ..EnvFileImport::default()
+        });
     }
-    import_parsed_validated(project_dir, None, env, parsed, overwrite, check, source)
+    let mut imported =
+        import_parsed_validated(project_dir, None, env, parsed, overwrite, check, source)?;
+    imported.skipped_lines = skipped_lines;
+    Ok(imported)
 }
 
 /// [`import_env_content_checked`] validated against `check` inside the write lock.
@@ -4252,11 +4760,15 @@ pub fn import_env_content_checked_with_schema(
     check: &SchemaWriteCheck<'_>,
     source: &history::Source,
 ) -> Result<EnvFileImport, ValidatedWriteError> {
-    let parsed = wiping::ParsedValues::from(parse_env_content(content));
+    let (parsed, skipped_lines) = parse_env_content_with_diagnostics(content);
+    let parsed = wiping::ParsedValues::from(parsed);
     if parsed.is_empty() {
-        return Ok(EnvFileImport::default());
+        return Ok(EnvFileImport {
+            skipped_lines,
+            ..EnvFileImport::default()
+        });
     }
-    import_parsed_validated(
+    let mut imported = import_parsed_validated(
         project_dir,
         Some(checked),
         env,
@@ -4264,7 +4776,9 @@ pub fn import_env_content_checked_with_schema(
         overwrite,
         check,
         source,
-    )
+    )?;
+    imported.skipped_lines = skipped_lines;
+    Ok(imported)
 }
 
 fn import_parsed_validated(
@@ -4277,7 +4791,7 @@ fn import_parsed_validated(
     source: &history::Source,
 ) -> Result<EnvFileImport, ValidatedWriteError> {
     if let Some(bad) = parsed.keys().filter(|key| !is_valid_vault_key(key)).min() {
-        let shown = lpm_env::show_hidden_characters(bad).text;
+        let shown = lpm_env::describe_invalid_env_var_name(bad);
         return Err(ValidatedWriteError::Storage(format!(
             "env keys must match [A-Za-z_][A-Za-z0-9_]* (rejected: \"{shown}\")"
         )));
@@ -4466,15 +4980,22 @@ fn import_parsed(
     )
 }
 
-/// Serialize a secret map into sorted dotenv lines, applying the
-/// same quoting rules both export paths share.
-pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
+/// Serialize a secret map into sorted dotenv lines, failing closed with an
+/// error naming the offending key if any value cannot be quoted losslessly in
+/// dotenv syntax.
+pub fn try_format_env_file_content(secrets: &HashMap<String, String>) -> Result<String, String> {
     use lpm_env::DotenvQuotes;
 
-    let mut entries: Vec<(&str, &str, DotenvQuotes)> = secrets
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str(), DotenvQuotes::of(value)))
-        .collect();
+    let mut entries: Vec<(&str, &str, DotenvQuotes)> = Vec::with_capacity(secrets.len());
+    for (key, value) in secrets {
+        let quotes = DotenvQuotes::try_of(value).ok_or_else(|| {
+            format!(
+                "cannot losslessly export environment variable `{key}` in dotenv syntax ({})",
+                DotenvQuotes::unquotable_dotenv_reason(value),
+            )
+        })?;
+        entries.push((key.as_str(), value.as_str(), quotes));
+    }
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
 
     // Reserved at once, so no block the text outgrows keeps a copy of a value.
@@ -4482,9 +5003,9 @@ pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
         let escapes = match quotes {
             DotenvQuotes::Double => value
                 .chars()
-                .filter(|character| matches!(character, '\\' | '"' | '\r' | '\t'))
+                .filter(|character| matches!(character, '"' | '\n' | '\r'))
                 .count(),
-            DotenvQuotes::None | DotenvQuotes::Single => 0,
+            DotenvQuotes::None | DotenvQuotes::Single | DotenvQuotes::Backtick => 0,
         };
         size.saturating_add(key.len())
             .saturating_add(value.len())
@@ -4502,14 +5023,18 @@ pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
                 output.push_str(value);
                 output.push('\'');
             }
+            DotenvQuotes::Backtick => {
+                output.push('`');
+                output.push_str(value);
+                output.push('`');
+            }
             DotenvQuotes::Double => {
                 output.push('"');
                 for character in value.chars() {
                     match character {
-                        '\\' => output.push_str("\\\\"),
                         '"' => output.push_str("\\\""),
+                        '\n' => output.push_str("\\n"),
                         '\r' => output.push_str("\\r"),
-                        '\t' => output.push_str("\\t"),
                         other => output.push(other),
                     }
                 }
@@ -4518,7 +5043,35 @@ pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
         }
         output.push('\n');
     }
-    output
+    Ok(output)
+}
+
+/// Serialize a secret map into sorted dotenv lines, applying the
+/// same quoting rules both export paths share.
+pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
+    try_format_env_file_content(secrets).unwrap_or_else(|error| {
+        tracing::warn!("{error}");
+        let mut entries: Vec<(&str, &str)> = secrets
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let mut output = String::new();
+        for (key, value) in entries {
+            output.push_str(key);
+            output.push_str("=\"");
+            for character in value.chars() {
+                match character {
+                    '"' => output.push_str("\\\""),
+                    '\n' => output.push_str("\\n"),
+                    '\r' => output.push_str("\\r"),
+                    other => output.push(other),
+                }
+            }
+            output.push_str("\"\n");
+        }
+        output
+    })
 }
 
 /// The default environment's secrets as dotenv lines and their count, or
@@ -4526,7 +5079,11 @@ pub fn format_env_file_content(secrets: &HashMap<String, String>) -> String {
 /// `lpm_common::project_secret`, which keeps the file out of git.
 pub fn export_env_content(project_dir: &Path) -> Result<Option<(String, usize)>, String> {
     let secrets = try_get_all(project_dir)?;
-    Ok((!secrets.is_empty()).then(|| (format_env_file_content(&secrets), secrets.len())))
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let content = try_format_env_file_content(&secrets)?;
+    Ok(Some((content, secrets.len())))
 }
 
 /// [`export_env_content`] for the environment `env`.
@@ -4535,7 +5092,11 @@ pub fn export_env_content_from_env(
     env: &str,
 ) -> Result<Option<(String, usize)>, String> {
     let secrets = try_get_all_env(project_dir, env)?;
-    Ok((!secrets.is_empty()).then(|| (format_env_file_content(&secrets), secrets.len())))
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let content = try_format_env_file_content(&secrets)?;
+    Ok(Some((content, secrets.len())))
 }
 
 // ─── Platform dispatch ─────────────────────────────────────────────
@@ -4759,27 +5320,44 @@ fn write_all_environments(
 ///
 /// Public so callers like `vars init` can count variables before importing.
 pub fn parse_env_content(content: &str) -> HashMap<String, String> {
+    parse_env_content_with_diagnostics(content).0
+}
+
+pub fn parse_env_content_with_diagnostics(
+    content: &str,
+) -> (HashMap<String, String>, Vec<SkippedEnvLine>) {
     use zeroize::Zeroize as _;
-    let entries = parse_env_entries(content);
+    let (entries, skipped) = parse_env_entries_with_diagnostics(content);
     let mut parsed = HashMap::with_capacity(entries.len());
     for (key, value) in entries {
         if let Some(mut replaced) = parsed.insert(key, value) {
             replaced.zeroize();
         }
     }
-    parsed
+    (parsed, skipped)
 }
 
 /// The entries of a .env file in file order, a later one for the same key
 /// after an earlier one. `lpm run` reads files with this parser too, so a
 /// file runs with the values it imports with.
 pub fn parse_env_entries(content: &str) -> Vec<(String, String)> {
+    parse_env_entries_with_diagnostics(content).0
+}
+
+/// Like [`parse_env_entries`], also returning 1-based line numbers and
+/// value-free reasons for non-empty, non-comment lines that could not be parsed.
+pub fn parse_env_entries_with_diagnostics(
+    content: &str,
+) -> (Vec<(String, String)>, Vec<SkippedEnvLine>) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut entries = Vec::new();
+    let mut skipped = Vec::new();
     let mut lines = content.lines();
+    let mut line_no = 0usize;
 
-    while let Some(line) = lines.next() {
-        let line = line.trim_start_matches(is_dotenv_blank);
+    while let Some(raw_line) = lines.next() {
+        line_no += 1;
+        let line = raw_line.trim_start_matches(is_dotenv_blank);
 
         // Skip empty lines and comments
         if is_dotenv_blank_line(line) || line.starts_with('#') {
@@ -4791,17 +5369,34 @@ pub fn parse_env_entries(content: &str) -> Vec<(String, String)> {
 
         if let Some((key, value)) = line.split_once('=') {
             let key = trim_dotenv_blanks(key).to_string();
-            let mut value = parse_env_value(value, &mut lines);
+            let start_line = line_no;
+            let mut consumed = 0usize;
+            let mut value = parse_env_value(value, &mut lines, &mut consumed);
+            line_no += consumed;
 
             if key.is_empty() {
                 zeroize::Zeroize::zeroize(&mut value);
+                skipped.push(SkippedEnvLine {
+                    line: start_line,
+                    reason: "empty key before '='",
+                });
             } else {
                 entries.push((key, value));
             }
+        } else {
+            let reason = if line.contains(':') {
+                "uses ':' instead of '=' (expected KEY=value)"
+            } else {
+                "missing '=' separator (expected KEY=value)"
+            };
+            skipped.push(SkippedEnvLine {
+                line: line_no,
+                reason,
+            });
         }
     }
 
-    entries
+    (entries, skipped)
 }
 
 /// Reads the value after a key's `=`, quotes and comment included. A quote
@@ -4810,13 +5405,14 @@ pub fn parse_env_entries(content: &str) -> Vec<(String, String)> {
 fn parse_env_value<'content>(
     written: &'content str,
     lines: &mut std::str::Lines<'content>,
+    consumed_lines: &mut usize,
 ) -> String {
     let value = written.trim_start_matches(is_dotenv_blank);
     let quoted = if let Some(rest) = value.strip_prefix('"') {
-        parse_double_quoted_env_value(rest, lines)
+        parse_double_quoted_env_value(rest, lines, consumed_lines)
     } else {
         ['\'', '`'].into_iter().find_map(|quote| {
-            parse_literal_quoted_env_value(value.strip_prefix(quote)?, quote, lines)
+            parse_literal_quoted_env_value(value.strip_prefix(quote)?, quote, lines, consumed_lines)
         })
     };
     quoted.unwrap_or_else(|| trim_dotenv_blanks(without_dotenv_comment(written)).to_string())
@@ -4900,8 +5496,21 @@ fn merge_imported_secrets(
 fn parse_double_quoted_env_value<'content>(
     value: &'content str,
     lines: &mut std::str::Lines<'content>,
+    consumed_lines: &mut usize,
 ) -> Option<String> {
-    let fragments = quoted_fragments(value, lines, |fragment| find_closing_quote(fragment, '"'))?;
+    let fragments = if let Some(close) = single_line_trailing_escaped_close(value, lines) {
+        smallvec::smallvec![&value[..close]]
+    } else {
+        quoted_fragments(value, lines, consumed_lines, |fragment| {
+            find_closing_quote(fragment, '"')
+        })
+        .or_else(|| {
+            quoted_fragments(value, lines, consumed_lines, |fragment| {
+                find_closing_quote(fragment, '"')
+                    .or_else(|| find_trailing_escaped_closing_quote(fragment, '"'))
+            })
+        })?
+    };
     // Decoding never lengthens a line, so the value never outgrows its block.
     let mut decoded = String::with_capacity(spanned_length(&fragments));
     for (index, fragment) in fragments.iter().enumerate() {
@@ -4917,6 +5526,109 @@ fn parse_double_quoted_env_value<'content>(
     Some(decoded)
 }
 
+/// Recognize a single-line trailing `\"` closing delimiter at end-of-line
+/// only in the two structural cases where Pass 1 would otherwise mis-consume a
+/// quote from an inline comment (`DIR="C:\tools\" # "comment"`) or from the
+/// opening quote of a subsequent multiline assignment (`NEXT="\nline2"`),
+/// without truncating genuine multiline values that happen to end line 1 with `\"`.
+fn single_line_trailing_escaped_close(value: &str, lines: &std::str::Lines<'_>) -> Option<usize> {
+    let escaped_close = find_trailing_escaped_closing_quote(value, '"')?;
+
+    // Case A: Line 1 has an unescaped quote.
+    if let Some(close) = find_closing_quote(value, '"') {
+        // If that unescaped quote closes line 1 cleanly (e.g. `KEY="foo \" # bar"`),
+        // let Pass 1 handle it normally.
+        if ends_a_dotenv_line(&value[close + 1..]) {
+            return None;
+        }
+        // Only treat `escaped_close` as closing line 1 ahead of a `# "comment"`
+        // quote when it precedes `close` and line 1 up through `escaped_close`
+        // has an odd number of escaped quotes (distinguishing `C:\tools\" # "c"`
+        // from paired quotes like `echo \"hi\" # "greet"`).
+        if escaped_close < close && count_escaped_quotes(&value[..=escaped_close], '"') % 2 == 1 {
+            return Some(escaped_close);
+        }
+        return None;
+    }
+
+    // Case B: Line 1 has no unescaped quote. Scan ahead to the first line
+    // containing an unescaped quote; close on line 1 only if:
+    //  1. Every intervening line before it is blank, a `#` comment, or a valid
+    //     dotenv `KEY=...` assignment (so free-form multiline body lines like
+    //     `echo next` never trigger single-line truncation).
+    //  2. That first quote ends its line AND everything before it is `[export ]KEY=`
+    //     (the opening quote of a new multiline assignment like `NEXT="`, not a
+    //     closing quote of this multiline value like `MODE=example"` or `export B=\"2\""`).
+    //  3. A subsequent line actually closes that supposed `NEXT="` opening quote
+    //     (so `K="a\"\nB="\nAFTER=ok` stays one multiline value).
+    let mut ahead = lines.clone();
+    while let Some(next_line) = ahead.next() {
+        if let Some(quote_idx) = find_closing_quote(next_line, '"') {
+            if ends_a_dotenv_line(&next_line[quote_idx + 1..])
+                && is_assignment_opening_prefix(&next_line[..quote_idx])
+                && has_closing_line_after(&ahead)
+            {
+                return Some(escaped_close);
+            }
+            return None;
+        }
+        let trimmed = next_line.trim_start_matches(is_dotenv_blank);
+        if !is_dotenv_blank_line(trimmed)
+            && !trimmed.starts_with('#')
+            && !line_starts_dotenv_assignment(trimmed)
+        {
+            return None;
+        }
+    }
+
+    None
+}
+
+fn line_starts_dotenv_assignment(trimmed: &str) -> bool {
+    let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+    let Some((key, _)) = trimmed.split_once('=') else {
+        return false;
+    };
+    lpm_env::is_valid_env_var_name(trim_dotenv_blanks(key))
+}
+
+fn has_closing_line_after(ahead: &std::str::Lines<'_>) -> bool {
+    for line in ahead.clone() {
+        if let Some(close) =
+            find_closing_quote(line, '"').or_else(|| find_trailing_escaped_closing_quote(line, '"'))
+        {
+            return ends_a_dotenv_line(&line[close + 1..]);
+        }
+    }
+    false
+}
+
+fn count_escaped_quotes(value: &str, quote: char) -> usize {
+    let mut count = 0usize;
+    let mut preceding_backslashes = 0usize;
+    for ch in value.chars() {
+        if ch == '\\' {
+            preceding_backslashes += 1;
+            continue;
+        }
+        if ch == quote && preceding_backslashes % 2 == 1 {
+            count += 1;
+        }
+        preceding_backslashes = 0;
+    }
+    count
+}
+
+fn is_assignment_opening_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_start_matches(is_dotenv_blank);
+    let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+    let Some((key, after_eq)) = trimmed.split_once('=') else {
+        return false;
+    };
+    after_eq.trim_matches(is_dotenv_blank).is_empty()
+        && lpm_env::is_valid_env_var_name(trim_dotenv_blanks(key))
+}
+
 /// The lines a quoted value spans, from the text after its opening quote:
 /// each line `closes` finds no closing quote in, then the one it does, up to
 /// that quote. A quote after the first line closes the value only when blanks
@@ -4928,6 +5640,7 @@ fn parse_double_quoted_env_value<'content>(
 fn quoted_fragments<'content>(
     first: &'content str,
     lines: &mut std::str::Lines<'content>,
+    consumed_lines: &mut usize,
     closes: impl Fn(&str) -> Option<usize>,
 ) -> Option<smallvec::SmallVec<[&'content str; 1]>> {
     let mut ahead = lines.clone();
@@ -4939,6 +5652,7 @@ fn quoted_fragments<'content>(
                 return None;
             }
             fragments.push(&fragment[..close]);
+            *consumed_lines = fragments.len().saturating_sub(1);
             *lines = ahead;
             return Some(fragments);
         }
@@ -4975,17 +5689,30 @@ fn append_unescaped_double_quoted(output: &mut String, value: &str, pending_esca
         }
 
         match ch {
-            'n' => output.push('\n'),
-            'r' => output.push('\r'),
-            't' => output.push('\t'),
-            '"' => output.push('"'),
-            '\\' => output.push('\\'),
+            'n' => {
+                output.push('\n');
+                *pending_escape = false;
+            }
+            'r' => {
+                output.push('\r');
+                *pending_escape = false;
+            }
+            '"' => {
+                output.push('"');
+                *pending_escape = false;
+            }
+            '\\' => {
+                output.push('\\');
+                // Keep pending_escape = true so `\\"` or `\\n` treats the
+                // second backslash as introducing the escape sequence while
+                // preserving the first backslash literally.
+            }
             other => {
                 output.push('\\');
                 output.push(other);
+                *pending_escape = false;
             }
         }
-        *pending_escape = false;
     }
 }
 
@@ -4999,6 +5726,7 @@ fn parse_literal_quoted_env_value<'content>(
     value: &'content str,
     quote: char,
     lines: &mut std::str::Lines<'content>,
+    consumed_lines: &mut usize,
 ) -> Option<String> {
     if let Some(close_idx) = value.find(quote) {
         if ends_a_dotenv_line(&value[close_idx + 1..]) {
@@ -5011,7 +5739,9 @@ fn parse_literal_quoted_env_value<'content>(
         });
     }
 
-    let fragments = quoted_fragments(value, lines, |fragment| fragment.find(quote))?;
+    let fragments = quoted_fragments(value, lines, consumed_lines, |fragment| {
+        fragment.find(quote)
+    })?;
     let mut collected = String::with_capacity(spanned_length(&fragments));
     for (index, fragment) in fragments.iter().enumerate() {
         if index > 0 {
@@ -5027,24 +5757,35 @@ fn find_closing_quote(value: &str, quote: char) -> Option<usize> {
         return value.find(quote);
     }
 
-    let mut escaped = false;
+    let mut preceding_backslashes = 0usize;
     for (idx, ch) in value.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-
         if ch == '\\' {
-            escaped = true;
+            preceding_backslashes += 1;
             continue;
         }
-
-        if ch == quote {
+        if ch == quote && preceding_backslashes.is_multiple_of(2) {
             return Some(idx);
         }
+        preceding_backslashes = 0;
     }
 
     None
+}
+
+fn find_trailing_escaped_closing_quote(value: &str, quote: char) -> Option<usize> {
+    let mut last_at_eol = None;
+    let mut preceding_backslashes = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if ch == '\\' {
+            preceding_backslashes += 1;
+            continue;
+        }
+        if ch == quote && preceding_backslashes % 2 == 1 && ends_a_dotenv_line(&value[idx + 1..]) {
+            last_at_eol = Some(idx);
+        }
+        preceding_backslashes = 0;
+    }
+    last_at_eol
 }
 
 #[cfg(test)]
@@ -5692,7 +6433,7 @@ KEY3=no-quotes"#;
 
     #[test]
     fn parse_env_multiline_double_quoted_value_round_trips_export_format() {
-        let content = "PRIVATE_KEY=\"line one\nline two \\\"quoted\\\" \\\\ path\"\nNEXT=value\n";
+        let content = "PRIVATE_KEY=\"line one\nline two \\\"quoted\\\" \\ path\"\nNEXT=value\n";
         let vars = parse_env_content(content);
 
         assert_eq!(vars["PRIVATE_KEY"], "line one\nline two \"quoted\" \\ path");
@@ -6039,8 +6780,9 @@ KEY3=no-quotes"#;
 
         assert_eq!(
             output,
-            "APOSTROPHE=\"it's\"\nMULTILINE=\"line one\nline \\\"two\\\" \\\\ path\"\nPLAIN=value\n"
+            "APOSTROPHE=\"it's\"\nMULTILINE=\"line one\\nline \\\"two\\\" \\ path\"\nPLAIN=value\n"
         );
+        assert_eq!(parse_env_content(&output), secrets);
     }
 
     #[test]
@@ -6056,7 +6798,7 @@ KEY3=no-quotes"#;
         assert_eq!(parse_env_content(&output), secrets);
         assert_eq!(
             output,
-            "CARRIAGE_RETURN=\"before\\rafter\\r\"\nEDGE_TABS=\"\\tTOKEN\\t\"\nTAB_ONLY=\"\\t\"\n"
+            "CARRIAGE_RETURN=\"before\\rafter\\r\"\nEDGE_TABS=\"\tTOKEN\t\"\nTAB_ONLY=\"\t\"\n"
         );
     }
 
@@ -6097,7 +6839,7 @@ KEY3=no-quotes"#;
             let env_file = dir.path().join(".env.multiline");
             std::fs::write(
                 &env_file,
-                "PRIVATE_KEY=\"line one\nline two \\\"quoted\\\" \\\\ path\"\nPLAIN=value\n",
+                "PRIVATE_KEY=\"line one\nline two \\\"quoted\\\" \\ path\"\nPLAIN=value\n",
             )
             .unwrap();
 
@@ -6149,6 +6891,214 @@ KEY3=no-quotes"#;
                 "expected validation error for {bad:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_env_preserves_backslashes_and_backslash_t_in_double_quotes() {
+        let content = "DIR=\"C:\\tools\\app\"\nPW=\"ab\\tcd9\"\nRX=\"^\\\\d+$\"\n";
+        let vars = parse_env_content(content);
+
+        assert_eq!(vars["DIR"], r"C:\tools\app");
+        assert_eq!(vars["PW"], r"ab\tcd9");
+        assert_eq!(vars["RX"], r"^\\d+$");
+    }
+
+    #[test]
+    fn parse_env_closes_double_quoted_values_with_trailing_backslashes() {
+        let content = concat!(
+            "DIR=\"C:\\\\tools\\\\\"\n",
+            "SLASH=\"\\\\\"\n",
+            "SINGLE_BS=\"C:\\tools\\\"\n",
+            "NEXT=kept\n",
+        );
+        let vars = parse_env_content(content);
+        assert_eq!(vars["DIR"], r"C:\\tools\\");
+        assert_eq!(vars["SLASH"], r"\\");
+        assert_eq!(vars["SINGLE_BS"], r"C:\tools\");
+        assert_eq!(vars["NEXT"], "kept");
+
+        let multiline = "MULTI=\"C:\\first\nC:\\second\\\"\nAFTER=yes\n";
+        let multi_vars = parse_env_content(multiline);
+        assert_eq!(multi_vars["MULTI"], "C:\\first\nC:\\second\\");
+        assert_eq!(multi_vars["AFTER"], "yes");
+
+        // Trailing backslash before a subsequent multiline assignment closes on line 1.
+        let followed_by_multiline = "DIR=\"C:\\tools\\\"\nNEXT=\"multi\nline\"\n";
+        let followed_vars = parse_env_content(followed_by_multiline);
+        assert_eq!(followed_vars["DIR"], r"C:\tools\");
+        assert_eq!(followed_vars["NEXT"], "multi\nline");
+
+        let followed_by_open_multiline = "DIR=\"C:\\tools\\\"\nNEXT=\"\nline2\"\n";
+        let open_multi_vars = parse_env_content(followed_by_open_multiline);
+        assert_eq!(open_multi_vars["DIR"], r"C:\tools\");
+        assert_eq!(open_multi_vars["NEXT"], "\nline2");
+
+        // Trailing backslash followed by an inline comment containing quotes closes on line 1.
+        let with_quoted_comment = "DIR=\"C:\\tools\\\" # \"comment\"\nNEXT=1\n";
+        let comment_vars = parse_env_content(with_quoted_comment);
+        assert_eq!(comment_vars["DIR"], r"C:\tools\");
+        assert_eq!(comment_vars["NEXT"], "1");
+
+        // Genuine multiline value with `\"` at EOL of line 1 still spans both lines.
+        let genuine_multiline = "QUOTE=\"hello \\\"\nworld\"\nAFTER=ok\n";
+        let genuine_vars = parse_env_content(genuine_multiline);
+        assert_eq!(genuine_vars["QUOTE"], "hello \"\nworld");
+        assert_eq!(genuine_vars["AFTER"], "ok");
+
+        // Legacy raw-newline multiline double-quoted values whose line 1 ends with `\"`
+        // (or contains paired `\"` before a `#` comment) must never truncate even when
+        // line 2 looks like an assignment.
+        for (raw, key, expected) in [
+            (
+                "SNIPPET=\"export A=\\\"1\\\"\nexport B=\\\"2\\\"\"\nAFTER=ok\n",
+                "SNIPPET",
+                "export A=\"1\"\nexport B=\"2\"",
+            ),
+            ("K=\"a\\\"\nEVIL=1\"\nAFTER=ok\n", "K", "a\"\nEVIL=1"),
+            (
+                "SCRIPT=\"echo \\\"hi\\\" # greet\necho done\"\nAFTER=ok\n",
+                "SCRIPT",
+                "echo \"hi\" # greet\necho done",
+            ),
+            (
+                "SCRIPT=\"echo \\\"hi\\\" # \\\"greet\\\"\necho done\"\nAFTER=ok\n",
+                "SCRIPT",
+                "echo \"hi\" # \"greet\"\necho done",
+            ),
+            (
+                "NOTE=\"first \\\"\nMODE=example\"\nAFTER=ok\n",
+                "NOTE",
+                "first \"\nMODE=example",
+            ),
+            (
+                "CONF=\"say \\\"hi\\\"\nNAME=x\n\"\nAFTER=ok\n",
+                "CONF",
+                "say \"hi\"\nNAME=x\n",
+            ),
+            (
+                "SCRIPT=\"echo \\\"hi\\\"\necho next\nMODE=prod\nNAME=\"\nAFTER=ok\n",
+                "SCRIPT",
+                "echo \"hi\"\necho next\nMODE=prod\nNAME=",
+            ),
+            ("K=\"a\\\"\nB=\"\nAFTER=ok\n", "K", "a\"\nB="),
+        ] {
+            let parsed = parse_env_content(raw);
+            assert_eq!(
+                parsed.get(key).map(String::as_str),
+                Some(expected),
+                "raw legacy input truncated {key}:\n{raw}"
+            );
+            assert_eq!(
+                parsed.get("AFTER").map(String::as_str),
+                Some("ok"),
+                "subsequent entry lost after {key}:\n{raw}"
+            );
+
+            // Round-trip through `try_format_env_file_content` followed by `AFTER=ok\n`.
+            let single = HashMap::from([(key.to_owned(), expected.to_owned())]);
+            let mut formatted =
+                try_format_env_file_content(&single).expect("multiline value must format cleanly");
+            formatted.push_str("AFTER=ok\n");
+            let reparsed: HashMap<String, String> =
+                parse_env_entries(&formatted).into_iter().collect();
+            assert_eq!(
+                reparsed.get(key).map(String::as_str),
+                Some(expected),
+                "formatted round-trip lost {key}:\n{formatted}"
+            );
+            assert_eq!(
+                reparsed.get("AFTER").map(String::as_str),
+                Some("ok"),
+                "formatted round-trip lost AFTER for {key}:\n{formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_and_parse_round_trip_backslash_hazards_and_reject_unquotable_values() {
+        let secrets = HashMap::from([
+            (
+                "JSON_DOC".to_owned(),
+                "{\n  \"msg\": \"line1\\nline2\"\n}".to_owned(),
+            ),
+            (
+                "WIN_QUOTE".to_owned(),
+                r"C:\Users\O'Brien\new\repo".to_owned(),
+            ),
+            ("TRAILING".to_owned(), r"it's\".to_owned()),
+            ("DBL_SLASH".to_owned(), r"C:\\tools\\".to_owned()),
+            ("SLASH".to_owned(), r"\\".to_owned()),
+            (
+                "MULTI_WIN".to_owned(),
+                "C:\\alpha\\new\nC:\\beta\\repo\\".to_owned(),
+            ),
+            ("AFTER".to_owned(), "preserved".to_owned()),
+        ]);
+
+        let exported =
+            try_format_env_file_content(&secrets).expect("all entries must serialize losslessly");
+        let reparsed = parse_env_content(&exported);
+        assert_eq!(reparsed, secrets, "exported dotenv:\n{exported}");
+
+        let impossible = HashMap::from([(
+            "UNQUOTABLE_KEY".to_owned(),
+            "it's `SECRET_99` and \\n literal".to_owned(),
+        )]);
+        let err = try_format_env_file_content(&impossible)
+            .expect_err("unquotable value must fail closed");
+        assert!(err.contains("UNQUOTABLE_KEY"), "{err}");
+        assert!(
+            !err.contains("SECRET_99"),
+            "error must not print value: {err}"
+        );
+    }
+
+    #[test]
+    fn invalid_key_rejection_does_not_leak_value_after_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = "DATABASE_URL: postgres://admin:SECRET_MARKER_99@db.example/app?sslmode";
+        let err = set(dir.path(), &[(bad, "require")]).expect_err("must reject colon-form key");
+        assert!(
+            !err.contains("SECRET_MARKER_99"),
+            "error must not print the password from the line: {err}"
+        );
+        assert!(
+            !err.contains("db.example"),
+            "error must not print the URL body from the line: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_env_diagnostics_tracks_multiline_line_numbers_in_linear_time() {
+        let content = "MULTI=\"line 1\nline 2\nline 3\"\nDB_HOST: localhost\n# comment\nSMTP_PASS: hunter\n=missing_key\n";
+        let (entries, skipped) = parse_env_entries_with_diagnostics(content);
+
+        assert_eq!(
+            entries,
+            vec![("MULTI".to_owned(), "line 1\nline 2\nline 3".to_owned())]
+        );
+        assert_eq!(skipped.len(), 3);
+        assert_eq!(skipped[0].line, 4);
+        assert!(skipped[0].reason.contains("':'"));
+        assert_eq!(skipped[1].line, 6);
+        assert_eq!(skipped[2].line, 7);
+        assert!(skipped[2].reason.contains("empty key"));
+
+        // Linear-time regression guard: 25,000 entries must parse well under a second.
+        let mut large = String::with_capacity(25_000 * 16);
+        for i in 0..25_000 {
+            use std::fmt::Write as _;
+            let _ = writeln!(large, "KEY_{i}=val_{i}");
+        }
+        let start = std::time::Instant::now();
+        let (parsed, large_skipped) = parse_env_entries_with_diagnostics(&large);
+        assert_eq!(parsed.len(), 25_000);
+        assert!(large_skipped.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "parsing 25k entries took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -8048,6 +8998,197 @@ KEY3=no-quotes"#;
                 matches!(&err, ValidatedWriteError::Storage(msg) if links::is_refusal(msg)),
                 "expected link refusal, got {err:?}"
             );
+        });
+    }
+
+    #[test]
+    fn initialize_environments_honors_digest_last_write_wins_and_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let schema: lpm_env::EnvSchema =
+                serde_json::from_str(r#"{"vars":{"PORT":{"format":"port"}}}"#).unwrap();
+
+            // Seed `default` with a key that a named env will stop inheriting.
+            set_env(dir.path(), "default", &[("SHARED_DEFAULT", "1")]).expect("seed default");
+
+            let env_first = dir.path().join(".env.staging.first");
+            let env_second = dir.path().join(".env.staging.second");
+            std::fs::write(&env_first, "PORT=not-a-port\n").unwrap();
+            std::fs::write(&env_second, "PORT=8080\n").unwrap();
+
+            let initializations = vec![
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_first,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_second,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+            ];
+
+            // Stale expected_payload_digest must fail with PayloadChanged.
+            let stale_check = SchemaWriteCheck {
+                schema: Some(&schema),
+                verify_snapshot: None,
+                expected_payload_digest: Some(Some([0xAA; 32])),
+            };
+            let stale_err = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                true,
+                None,
+                Some(&stale_check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect_err("stale payload digest must be rejected");
+            assert!(
+                matches!(stale_err.error, ValidatedWriteError::PayloadChanged(_)),
+                "expected PayloadChanged, got {stale_err:?}"
+            );
+
+            // Overlapping sources targeting `staging` with overwrite=true must
+            // validate last-write-wins (`8080`) and report `SHARED_DEFAULT` in
+            // `fallback_dropped_keys`.
+            let valid_check = SchemaWriteCheck {
+                schema: Some(&schema),
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let results = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                true,
+                None,
+                Some(&valid_check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect("last-write-wins overlapping init should succeed");
+            assert_eq!(
+                results
+                    .iter()
+                    .flat_map(|r| r.fallback_dropped_keys.iter().cloned())
+                    .collect::<Vec<_>>(),
+                vec!["SHARED_DEFAULT".to_owned()]
+            );
+            let all_envs = try_get_all_environments(dir.path()).expect("read all environments");
+            assert_eq!(
+                all_envs
+                    .get("staging")
+                    .and_then(|env| env.get("PORT"))
+                    .map(String::as_str),
+                Some("8080")
+            );
+            cleanup_vault(dir.path());
+        });
+    }
+
+    #[test]
+    fn copy_environment_honors_expected_payload_digest_and_reports_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            set_env(
+                dir.path(),
+                "default",
+                &[("SHARED_DEFAULT", "1"), ("OTHER_DEFAULT", "2")],
+            )
+            .expect("seed default");
+            set_env(dir.path(), "source", &[("COPIED_KEY", "ok")]).expect("seed source");
+
+            let stale_check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: Some(Some([0x55; 32])),
+            };
+            let err = copy_environment_with_schema(
+                dir.path(),
+                "source",
+                "target",
+                false,
+                &std::collections::HashSet::new(),
+                &stale_check,
+                &history::Source::new(history::Action::CopyEnvironment),
+            )
+            .expect_err("stale payload digest must reject copy");
+            assert!(
+                matches!(err, ValidatedWriteError::PayloadChanged(_)),
+                "expected PayloadChanged, got {err:?}"
+            );
+
+            let ok_check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let copy = copy_environment_with_schema(
+                dir.path(),
+                "source",
+                "target",
+                false,
+                &std::collections::HashSet::new(),
+                &ok_check,
+                &history::Source::new(history::Action::CopyEnvironment),
+            )
+            .expect("copy should succeed")
+            .expect("source env is non-empty");
+            assert_eq!(copy.copied, 1);
+            assert_eq!(
+                copy.fallback_dropped_keys,
+                vec!["OTHER_DEFAULT".to_owned(), "SHARED_DEFAULT".to_owned()]
+            );
+        });
+    }
+
+    #[test]
+    fn first_time_init_does_not_report_new_default_keys_as_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let env_default = dir.path().join(".env");
+            let env_staging = dir.path().join(".env.staging");
+            std::fs::write(&env_default, "APP_KEY=from-default\n").unwrap();
+            std::fs::write(&env_staging, "STAGING_KEY=from-staging\n").unwrap();
+
+            let initializations = vec![
+                EnvironmentFileInitialization {
+                    environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                    source_path: env_default,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_staging,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+            ];
+            let check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let results = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                false,
+                None,
+                Some(&check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect("first-time init should succeed");
+            let dropped: Vec<String> = results
+                .iter()
+                .flat_map(|r| r.fallback_dropped_keys.iter().cloned())
+                .collect();
+            assert!(
+                dropped.is_empty(),
+                "first-time init must not report newly imported default keys as fallback-dropped: {dropped:?}"
+            );
+            cleanup_vault(dir.path());
         });
     }
 }

@@ -159,19 +159,14 @@ impl PnpmPeerRulesPlan {
 /// / `allowed_versions_conflicts` / `allowed_versions_parse_errors`
 /// fields so the caller can render all problems together.
 pub fn build_plan(pkg: &PackageJson) -> Result<PnpmPeerRulesPlan, LpmError> {
-    let pnpm = match pkg.pnpm.as_ref() {
-        Some(p) => p,
-        None => return Ok(PnpmPeerRulesPlan::default()),
+    let Some(rules_val) = pkg.effective_pnpm_peer_dependency_rules_value() else {
+        return Ok(PnpmPeerRulesPlan::default());
     };
 
-    if pnpm.peer_dependency_rules.is_null() {
-        return Ok(PnpmPeerRulesPlan::default());
-    }
-
-    let block = pnpm.peer_dependency_rules.as_object().ok_or_else(|| {
+    let block = rules_val.as_object().ok_or_else(|| {
         LpmError::Migrate(format!(
             "package.json > pnpm.peerDependencyRules must be an object, got {}",
-            json_kind(&pnpm.peer_dependency_rules)
+            json_kind(&rules_val)
         ))
     })?;
 
@@ -704,5 +699,29 @@ mod tests {
         );
         let plan = build_plan(&pkg).unwrap();
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn build_plan_reads_pnpm_workspace_yaml_peer_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "peerDependencyRules:\n  ignoreMissing:\n    - react\n  allowedVersions:\n    react: '19'\n  allowAny:\n    - '@babel/*'\n",
+        )
+        .unwrap();
+        let mut pkg = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg)
+            .unwrap();
+        let plan = build_plan(&pkg).unwrap();
+        assert!(!plan.has_blocking_errors(), "{plan:?}");
+        assert_eq!(plan.ignore_missing_to_apply, vec!["react"]);
+        assert_eq!(plan.allow_any_to_apply, vec!["@babel/*"]);
+        assert_eq!(
+            plan.allowed_versions_to_apply
+                .get("react")
+                .map(String::as_str),
+            Some("19")
+        );
     }
 }

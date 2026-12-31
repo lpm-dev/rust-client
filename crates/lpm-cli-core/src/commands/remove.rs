@@ -515,6 +515,7 @@ struct RemovalTransaction {
 impl RemovalTransaction {
     fn new(project_dir: &Path) -> Result<Self, LpmError> {
         let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
+        lpm_common::ensure_project_state_dir(&canonical_project).map_err(LpmError::Io)?;
         let mut quarantine = tempfile::Builder::new()
             .prefix(".source-remove-")
             .tempdir_in(canonical_project.join(".lpm"))
@@ -4202,19 +4203,26 @@ fn plan_dependency_update(
                 candidate.spec == dependency.spec && candidate.section == dependency.section
             })
         }) {
-            replacements.push(((*replacement).to_string(), name.clone()));
+            replacements.push((
+                (*replacement).to_string(),
+                name.clone(),
+                dependency.created_section,
+            ));
         } else if candidates.is_none() {
             exclusive.push((name, dependency));
         }
     }
     drop(owners);
-    for (replacement, name) in replacements {
-        state
+    for (replacement, name, created_section) in replacements {
+        let dep = state
             .packages
             .get_mut(&replacement)
             .and_then(|record| record.dependencies.get_mut(&name))
-            .expect("replacement dependency was indexed above")
-            .inserted = true;
+            .expect("replacement dependency was indexed above");
+        dep.inserted = true;
+        if created_section {
+            dep.created_section = true;
+        }
     }
     if exclusive.is_empty() {
         return Ok(None);
@@ -4247,6 +4255,7 @@ fn plan_dependency_update(
         LpmError::PackageJson("package.json root must be a JSON object".to_string())
     })?;
     let mut removed = Vec::new();
+    let mut created_sections_touched: HashSet<String> = HashSet::new();
     for (name, dependency) in exclusive {
         let Some(section) = object
             .get_mut(&dependency.section)
@@ -4255,12 +4264,36 @@ fn plan_dependency_update(
             continue;
         };
         if section.get(name).and_then(serde_json::Value::as_str) == Some(dependency.spec.as_str()) {
-            section.remove(name);
+            section.shift_remove(name);
+            if dependency.created_section {
+                created_sections_touched.insert(dependency.section.clone());
+            }
             removed.push(name.clone());
         }
     }
     if removed.is_empty() {
         return Ok(None);
+    }
+    for section_name in created_sections_touched {
+        if object
+            .get(&section_name)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            object.shift_remove(&section_name);
+        } else {
+            // Section still has entries — transfer `created_section` ownership
+            // to a surviving tracked dependency in the same section so removing
+            // the final tracked source package also cleans up the empty section.
+            'transfer: for record in state.packages.values_mut() {
+                for dep in record.dependencies.values_mut() {
+                    if dep.inserted && dep.section == section_name {
+                        dep.created_section = true;
+                        break 'transfer;
+                    }
+                }
+            }
+        }
     }
     let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
@@ -4294,6 +4327,7 @@ fn string_slice_is_empty(values: &&[String]) -> bool {
 }
 
 struct LockedRemoveResult {
+    found: bool,
     removed: Vec<String>,
     preserved: Vec<String>,
     originals_elsewhere: Vec<String>,
@@ -4306,11 +4340,14 @@ struct LockedRemoveResult {
     /// agents see need reconciling, whether or not their set was still in
     /// `.lpm/skills`.
     removed_package_skills: bool,
+    /// Package keys whose `requiredBy` lock was released during this removal.
+    released_keys: Vec<String>,
 }
 
 impl LockedRemoveResult {
     fn empty() -> Self {
         Self {
+            found: false,
             removed: Vec::new(),
             preserved: Vec::new(),
             originals_elsewhere: Vec::new(),
@@ -4318,7 +4355,495 @@ impl LockedRemoveResult {
             cleaned_directories: 0,
             kept_skills: None,
             removed_package_skills: false,
+            released_keys: Vec::new(),
         }
+    }
+}
+
+fn ensure_no_selector_conflict(lookup: &ManifestLookupSpec, package: &str) -> Result<(), LpmError> {
+    match lookup.selector_conflict {
+        RemoveUrlConflict::MultipleQuerySelectors => Err(LpmError::SourcePackage(format!(
+            "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
+            lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+        ))),
+        RemoveUrlConflict::FragmentVsQuerySelector => Err(LpmError::SourcePackage(format!(
+            "conflicting '#fragment' and 'name=' / 'item=' query selector in '{}'; specify a single item with #<name>",
+            lpm_common::sanitize_terminal_inline(&display_remove_package(package))
+        ))),
+        RemoveUrlConflict::None => Ok(()),
+    }
+}
+
+enum MemberLookupMatch {
+    Exact(String),
+    Candidates(Vec<String>),
+    None,
+}
+
+fn is_shadcn_record(record: &AddedSourceRecord) -> bool {
+    record
+        .source
+        .as_ref()
+        .is_some_and(|origin| origin.kind == "shadcn")
+}
+
+/// Inspects `state` for `lookup` without prematurely erroring on
+/// `ListCandidatesOnly` or partial ambiguity, so multi-member operations can
+/// aggregate exact matches and candidates across the project and all routed
+/// sibling members before deciding.
+fn inspect_lookup_package_key(
+    state: &crate::added_sources_state::AddedSourcesState,
+    lookup: &ManifestLookupSpec,
+    require_shadcn_only: bool,
+) -> MemberLookupMatch {
+    let require_shadcn = require_shadcn_only || lookup.require_shadcn_origin;
+    let matches_origin = |record: &AddedSourceRecord| !require_shadcn || is_shadcn_record(record);
+    if let Some(key) = lookup
+        .keys
+        .iter()
+        .find(|key| state.package(key).is_some_and(matches_origin))
+    {
+        return MemberLookupMatch::Exact(key.clone());
+    }
+    if let Some((base, expected_name)) = &lookup.fragment_bare_fallback
+        && state.package(base).is_some_and(|record| {
+            matches_origin(record)
+                && record
+                    .source
+                    .as_ref()
+                    .and_then(|src| src.item_name.as_deref())
+                    == Some(expected_name.as_str())
+        })
+    {
+        return MemberLookupMatch::Exact(base.clone());
+    }
+    if let Some(prefix) = &lookup.fragment_prefix {
+        let mut candidates: Vec<String> = state
+            .packages
+            .iter()
+            .filter(|(k, record)| k.starts_with(prefix) && matches_origin(record))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if lookup.fragment_mode == FragmentLookupMode::UniqueAcrossBaseAndFragments
+            && let Some(base) = &lookup.fallback_base_key
+            && state.package(base).is_some_and(matches_origin)
+        {
+            candidates.push(base.clone());
+        }
+        candidates.sort();
+        candidates.dedup();
+        if !candidates.is_empty() {
+            return MemberLookupMatch::Candidates(candidates);
+        }
+    }
+    MemberLookupMatch::None
+}
+
+struct RoutedSiblingTarget {
+    member_root: PathBuf,
+    slot_dirs: Vec<PathBuf>,
+    routes_css: bool,
+    css_rel: Option<PathBuf>,
+}
+
+fn build_member_shadcn_routing_checked(
+    member_dir: &Path,
+    canonical_ws: &Path,
+) -> Result<Option<crate::commands::add::shadcn::workspace::WorkspaceRoutingTable>, LpmError> {
+    let (components_json, warning) =
+        crate::commands::add::slots::load_components_json_for_paths(member_dir);
+    if let Some(err_msg) = warning {
+        return Err(LpmError::SourcePackage(format!(
+            "failed to read components.json in '{}': {err_msg}",
+            member_dir.display()
+        )));
+    }
+    let Some(components_json) = components_json else {
+        return Ok(None);
+    };
+    let canonical_member = member_dir.canonicalize().map_err(LpmError::Io)?;
+    let tsconfig =
+        crate::commands::add::slots::load_tsconfig_paths(&canonical_member, Some(canonical_ws));
+    let routing = crate::commands::add::shadcn::workspace::WorkspaceRoutingTable::build(
+        &canonical_member,
+        Some(canonical_ws),
+        Some(&components_json),
+        tsconfig.as_ref(),
+    )?;
+    Ok(Some(routing))
+}
+
+/// Conservatively checks whether `member_dir` routes any shadcn slot or CSS
+/// into `target_member`. Fails closed (`true`) when `member_dir` has an
+/// unreadable, malformed, or broken `components.json` so shared sibling items
+/// are never deleted while another member's routing cannot be ruled out.
+fn member_routes_to_target_conservative(
+    member_dir: &Path,
+    canonical_ws: &Path,
+    target_member: &Path,
+) -> bool {
+    match build_member_shadcn_routing_checked(member_dir, canonical_ws) {
+        Ok(Some(routing)) => {
+            if !routing.slot_errors.is_empty() || routing.css_error.is_some() {
+                return true;
+            }
+            let routes_slot = routing
+                .slot_targets
+                .values()
+                .any(|t| t.member_root == target_member);
+            let routes_css = routing
+                .css_target
+                .as_ref()
+                .is_some_and(|c| c.member_root == target_member);
+            routes_slot || routes_css
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Returns `true` when `member_a` and `member_b` can share shadcn dependency
+/// edges: `member_a` routes to `member_b`, `member_b` routes to `member_a`, or
+/// a third workspace member routes to both `member_a` and `member_b`.
+fn members_are_shadcn_coupled(
+    member_a: &Path,
+    member_b: &Path,
+    canonical_ws: &Path,
+    all_members: &[PathBuf],
+) -> bool {
+    if member_routes_to_target_conservative(member_a, canonical_ws, member_b)
+        || member_routes_to_target_conservative(member_b, canonical_ws, member_a)
+    {
+        return true;
+    }
+    for third in all_members {
+        if third == member_a || third == member_b {
+            continue;
+        }
+        if member_routes_to_target_conservative(third, canonical_ws, member_a)
+            && member_routes_to_target_conservative(third, canonical_ws, member_b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(canonical_workspace_root, routed_sibling_targets)` containing ONLY
+/// the sibling workspace members that `project_dir`'s `components.json`
+/// (`WorkspaceRoutingTable`) actually routes shadcn aliases or CSS into, along
+/// with the exact routed slot directories and CSS target for each sibling.
+fn routed_shadcn_sibling_members(
+    project_dir: &Path,
+) -> Result<(Option<PathBuf>, Vec<RoutedSiblingTarget>), LpmError> {
+    let Some(ws_root) = lpm_workspace::find_workspace_root(project_dir)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
+    let canonical_ws = ws_root.canonicalize().map_err(LpmError::Io)?;
+
+    let Some(routing) = build_member_shadcn_routing_checked(&canonical_project, &canonical_ws)?
+    else {
+        return Ok((Some(canonical_ws), Vec::new()));
+    };
+
+    let mut siblings: std::collections::BTreeMap<PathBuf, RoutedSiblingTarget> =
+        std::collections::BTreeMap::new();
+    for target in routing.slot_targets.values() {
+        if target.member_root != canonical_project {
+            let entry = siblings
+                .entry(target.member_root.clone())
+                .or_insert_with(|| RoutedSiblingTarget {
+                    member_root: target.member_root.clone(),
+                    slot_dirs: Vec::new(),
+                    routes_css: false,
+                    css_rel: None,
+                });
+            if !entry.slot_dirs.contains(&target.abs_dir) {
+                entry.slot_dirs.push(target.abs_dir.clone());
+            }
+        }
+    }
+    if let Some(css) = &routing.css_target
+        && css.member_root != canonical_project
+    {
+        let entry =
+            siblings
+                .entry(css.member_root.clone())
+                .or_insert_with(|| RoutedSiblingTarget {
+                    member_root: css.member_root.clone(),
+                    slot_dirs: Vec::new(),
+                    routes_css: false,
+                    css_rel: None,
+                });
+        entry.routes_css = true;
+        entry.css_rel = Some(css.rel_in_member.clone());
+    }
+    Ok((Some(canonical_ws), siblings.into_values().collect()))
+}
+
+enum SiblingRemovalDecision {
+    Allow,
+    Refused(String),
+}
+
+fn format_member_label(canonical_ws: &Path, member_root: &Path) -> String {
+    member_root
+        .strip_prefix(canonical_ws)
+        .unwrap_or(member_root)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Checks whether the sibling's record can safely be removed on behalf of
+/// `project_dir`:
+/// 1. Every tracked file in `sib_record` falls inside a slot directory that
+///    `project_dir` routes to `sibling`.
+/// 2. Any tracked CSS injection targets the stylesheet routed from `project_dir`
+///    (and dep-only sibling records without routed CSS are never deleted).
+/// 3. No OTHER workspace member (besides `project_dir` and `sibling`) tracks
+///    the same shadcn key while routing (or failing closed on malformed config)
+///    to `sibling`.
+fn can_remove_routed_sibling_record(
+    canonical_ws: &Path,
+    canonical_project_dir: &Path,
+    sibling: &RoutedSiblingTarget,
+    sib_record: &AddedSourceRecord,
+    matched_key: &str,
+) -> Result<SiblingRemovalDecision, LpmError> {
+    let sibling_label = format_member_label(canonical_ws, &sibling.member_root);
+    if !sib_record.files.is_empty() {
+        for rel_file in sib_record.files.keys() {
+            let abs_file = sibling.member_root.join(rel_file);
+            if !sibling
+                .slot_dirs
+                .iter()
+                .any(|slot_dir| abs_file.starts_with(slot_dir))
+            {
+                let rel_display = rel_file.to_string_lossy().replace('\\', "/");
+                return Ok(SiblingRemovalDecision::Refused(format!(
+                    "'{sibling_label}/{rel_display}' is outside slots routed from this project; run `lpm remove` inside '{sibling_label}' instead"
+                )));
+            }
+        }
+    }
+    if let Some(css) = &sib_record.css_injection
+        && (!sibling.routes_css || sibling.css_rel.as_deref() != Some(css.file.as_path()))
+    {
+        let css_display = css.file.to_string_lossy().replace('\\', "/");
+        return Ok(SiblingRemovalDecision::Refused(format!(
+            "CSS injection in '{sibling_label}/{css_display}' is not routed from this project; run `lpm remove` inside '{sibling_label}' instead"
+        )));
+    }
+    if sib_record.files.is_empty() && sib_record.css_injection.is_none() {
+        return Ok(SiblingRemovalDecision::Refused(format!(
+            "record in '{sibling_label}' has no files or CSS routed from this project; run `lpm remove` inside '{sibling_label}' instead"
+        )));
+    }
+
+    if let Some(ws) = lpm_workspace::discover_workspace(canonical_ws)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+    {
+        for other_member in ws.members {
+            let other_canonical = other_member.path.canonicalize().map_err(LpmError::Io)?;
+            if other_canonical == canonical_project_dir || other_canonical == sibling.member_root {
+                continue;
+            }
+            let (other_state, other_snap) =
+                crate::added_sources_state::load_state_with_snapshot(&other_canonical)?;
+            if !other_snap.exists() {
+                continue;
+            }
+            if other_state
+                .package(matched_key)
+                .is_some_and(is_shadcn_record)
+                && member_routes_to_target_conservative(
+                    &other_canonical,
+                    canonical_ws,
+                    &sibling.member_root,
+                )
+            {
+                let other_label = format_member_label(canonical_ws, &other_canonical);
+                return Ok(SiblingRemovalDecision::Refused(format!(
+                    "shared record in '{sibling_label}' is still used by '{other_label}'"
+                )));
+            }
+        }
+    }
+    Ok(SiblingRemovalDecision::Allow)
+}
+
+/// Checks whether any entry in `required_by` is still actively tracked in
+/// `current_state` OR in any shadcn-coupled workspace member (bidirectional
+/// routing or coupled via a third app routing to both, excluding `(member, key)`
+/// pairs being removed in the same operation). Fails closed on workspace
+/// discovery or malformed routing config errors.
+fn find_active_required_by_dependents(
+    member_dir: &Path,
+    current_state: &crate::added_sources_state::AddedSourcesState,
+    root_package_key: &str,
+    removing_member_keys: &HashSet<(PathBuf, String)>,
+) -> Result<Vec<String>, LpmError> {
+    let Some(root_record) = current_state.package(root_package_key) else {
+        return Ok(Vec::new());
+    };
+    if root_record.required_by.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let canonical_member = member_dir.canonicalize().map_err(LpmError::Io)?;
+    let mut active: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for dep in &root_record.required_by {
+        if current_state.package(dep).is_some()
+            && !removing_member_keys.contains(&(canonical_member.clone(), dep.clone()))
+        {
+            active.insert(dep.clone());
+        }
+    }
+
+    // Also inspect sibling workspace members coupled via shadcn routing
+    // (either direction or via a shared app routing to both).
+    if let Some(ws_root) = lpm_workspace::find_workspace_root(member_dir)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+    {
+        let canonical_ws = ws_root.canonicalize().map_err(LpmError::Io)?;
+        if let Some(ws) = lpm_workspace::discover_workspace(&canonical_ws)
+            .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+        {
+            let all_members: Vec<PathBuf> = ws
+                .members
+                .iter()
+                .map(|m| m.path.canonicalize().map_err(LpmError::Io))
+                .collect::<Result<_, _>>()?;
+            for other_canonical in &all_members {
+                if other_canonical == &canonical_member {
+                    continue;
+                }
+                let (other_state, other_snap) =
+                    crate::added_sources_state::load_state_with_snapshot(other_canonical)?;
+                if !other_snap.exists() {
+                    continue;
+                }
+                let matching_deps: Vec<&String> = root_record
+                    .required_by
+                    .iter()
+                    .filter(|dep| {
+                        other_state.package(dep).is_some_and(is_shadcn_record)
+                            && !removing_member_keys
+                                .contains(&(other_canonical.clone(), (*dep).clone()))
+                    })
+                    .collect();
+                if !matching_deps.is_empty()
+                    && members_are_shadcn_coupled(
+                        other_canonical,
+                        &canonical_member,
+                        &canonical_ws,
+                        &all_members,
+                    )
+                {
+                    for dep in matching_deps {
+                        active.insert(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(active.into_iter().collect())
+}
+
+/// Removes stale `requiredBy` back-references to `released_keys` from routed
+/// sibling members once neither the sibling itself nor any coupled workspace
+/// member still tracks the released parent key.
+fn cleanup_stale_sibling_required_by(
+    canonical_ws: &Path,
+    routed_siblings: &[RoutedSiblingTarget],
+    released_keys: &[String],
+) -> Result<(), LpmError> {
+    if routed_siblings.is_empty() || released_keys.is_empty() {
+        return Ok(());
+    }
+    let Some(ws) = lpm_workspace::discover_workspace(canonical_ws)
+        .map_err(|e| LpmError::Workspace(format!("workspace discovery failed: {e}")))?
+    else {
+        return Ok(());
+    };
+    let all_members: Vec<PathBuf> = ws
+        .members
+        .iter()
+        .map(|m| m.path.canonicalize().map_err(LpmError::Io))
+        .collect::<Result<_, _>>()?;
+    let mut member_states_cache: Vec<(PathBuf, crate::added_sources_state::AddedSourcesState)> =
+        Vec::new();
+    for canonical in &all_members {
+        let (st, snap) = crate::added_sources_state::load_state_with_snapshot(canonical)?;
+        if snap.exists() {
+            member_states_cache.push((canonical.clone(), st));
+        }
+    }
+
+    for sibling in routed_siblings {
+        let (mut sib_state, sib_snap) =
+            crate::added_sources_state::load_state_with_snapshot(&sibling.member_root)?;
+        if !sib_snap.exists() {
+            continue;
+        }
+        let mut modified = false;
+        for key in released_keys {
+            // Keep `key` in `requiredBy` if `sibling` itself still owns a
+            // surviving shadcn record for `key`.
+            if sib_state.package(key).is_some_and(is_shadcn_record) {
+                continue;
+            }
+            let mut still_tracked_by_coupled_member = false;
+            for (other_root, other_state) in &member_states_cache {
+                if other_root == &sibling.member_root {
+                    continue;
+                }
+                if other_state.package(key).is_some_and(is_shadcn_record)
+                    && members_are_shadcn_coupled(
+                        other_root,
+                        &sibling.member_root,
+                        canonical_ws,
+                        &all_members,
+                    )
+                {
+                    still_tracked_by_coupled_member = true;
+                    break;
+                }
+            }
+            if still_tracked_by_coupled_member {
+                continue;
+            }
+            for rec in sib_state.packages.values_mut() {
+                if is_shadcn_record(rec) && rec.required_by.remove(key) {
+                    modified = true;
+                }
+            }
+        }
+        if modified {
+            let bytes = crate::added_sources_state::serialize_primary_state(&sib_state)?;
+            crate::added_sources_state::write_primary_state_bytes(
+                &sibling.member_root,
+                bytes.as_deref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn prefix_sibling_path(ws_root: Option<&Path>, member_root: &Path, rel: String) -> String {
+    let prefix = ws_root
+        .and_then(|ws| member_root.strip_prefix(ws).ok())
+        .unwrap_or(member_root)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if prefix.is_empty() || prefix == "." {
+        rel
+    } else {
+        format!("{prefix}/{rel}")
     }
 }
 
@@ -4335,19 +4860,374 @@ pub async fn run(project_dir: &Path, package: &str, json_output: bool) -> Result
             install_ui::yellow(&lpm_common::sanitize_terminal_inline(&display_package))
         ));
     }
-    let result = crate::commands::install::workspace_lockfile::scope_member_project_mutation(
-        project_dir,
-        run_locked(project_dir, package),
-    )
-    .await?;
-    let dependency_skills = result.removed_package_skills.then(|| {
-        crate::commands::install_host::reconcile_dependency_skills(
+    let (skill_dirs_to_reconcile, result) =
+        crate::commands::install::workspace_lockfile::scope_member_project_mutation(
             project_dir,
+            async {
+                let lookup = manifest_lookup_spec(package);
+                ensure_no_selector_conflict(&lookup, package)?;
+
+                let canonical_project_dir = project_dir.canonicalize().map_err(LpmError::Io)?;
+                let (direct_state, _) =
+                    crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+                let direct_match = inspect_lookup_package_key(&direct_state, &lookup, false);
+
+                let direct_exact_is_shadcn = match &direct_match {
+                    MemberLookupMatch::Exact(key) => {
+                        direct_state.package(key).is_some_and(is_shadcn_record)
+                    }
+                    _ => false,
+                };
+
+                // Only probe routed shadcn sibling targets (from `components.json`
+                // `WorkspaceRoutingTable`) when removing a shadcn item or when no
+                // exact local match exists.
+                let (canonical_ws, routed_siblings) = match &direct_match {
+                    MemberLookupMatch::Exact(_) if !direct_exact_is_shadcn => (None, Vec::new()),
+                    _ => routed_shadcn_sibling_members(project_dir)?,
+                };
+
+                let mut owning_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+                let mut refused_siblings: Vec<String> = Vec::new();
+                match direct_match {
+                    MemberLookupMatch::Exact(direct_key) => {
+                        owning_targets.push((canonical_project_dir.clone(), direct_key.clone(), true));
+                        if direct_exact_is_shadcn
+                            && let Some(ws_root) = canonical_ws.as_deref()
+                        {
+                            // Exact local match: probe routed siblings ONLY by that
+                            // exact key (never fuzzy re-matching per sibling).
+                            for sibling in &routed_siblings {
+                                let (sib_state, sib_snap) =
+                                    crate::added_sources_state::load_state_with_snapshot(
+                                        &sibling.member_root,
+                                    )?;
+                                if !sib_snap.exists() {
+                                    continue;
+                                }
+                                if let Some(sib_rec) = sib_state
+                                    .package(&direct_key)
+                                    .filter(|rec| is_shadcn_record(rec))
+                                {
+                                    match can_remove_routed_sibling_record(
+                                        ws_root,
+                                        &canonical_project_dir,
+                                        sibling,
+                                        sib_rec,
+                                        &direct_key,
+                                    )? {
+                                        SiblingRemovalDecision::Allow => {
+                                            owning_targets.push((
+                                                sibling.member_root.clone(),
+                                                direct_key.clone(),
+                                                false,
+                                            ));
+                                        }
+                                        SiblingRemovalDecision::Refused(reason) => {
+                                            refused_siblings.push(reason);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    local_non_exact => {
+                        // Aggregate exact matches and prefix/base candidates across
+                        // `project_dir` AND all routed siblings together before
+                        // resolving ambiguity or `ListCandidatesOnly`.
+                        let mut exact_matches: Vec<(Option<usize>, String)> = Vec::new();
+                        let mut candidate_keys: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        if let MemberLookupMatch::Candidates(local_cands) = local_non_exact {
+                            candidate_keys.extend(local_cands);
+                        }
+                        let mut loaded_siblings: Vec<
+                            Option<crate::added_sources_state::AddedSourcesState>,
+                        > = Vec::with_capacity(routed_siblings.len());
+                        for (sib_idx, sibling) in routed_siblings.iter().enumerate() {
+                            let (sib_state, sib_snap) =
+                                crate::added_sources_state::load_state_with_snapshot(
+                                    &sibling.member_root,
+                                )?;
+                            if !sib_snap.exists() {
+                                loaded_siblings.push(None);
+                                continue;
+                            }
+                            match inspect_lookup_package_key(&sib_state, &lookup, true) {
+                                MemberLookupMatch::Exact(k) => {
+                                    exact_matches.push((Some(sib_idx), k));
+                                }
+                                MemberLookupMatch::Candidates(cands) => {
+                                    candidate_keys.extend(cands);
+                                }
+                                MemberLookupMatch::None => {}
+                            }
+                            loaded_siblings.push(Some(sib_state));
+                        }
+
+                        if !exact_matches.is_empty() {
+                            let distinct_exact: std::collections::BTreeSet<&str> =
+                                exact_matches.iter().map(|(_, k)| k.as_str()).collect();
+                            if distinct_exact.len() > 1 {
+                                return Err(LpmError::SourcePackage(format!(
+                                    "multiple tracked shadcn items match '{}': {}; specify the exact item key",
+                                    lpm_common::sanitize_terminal_inline(&display_remove_package(
+                                        package
+                                    )),
+                                    distinct_exact
+                                        .iter()
+                                        .map(|c| {
+                                            lpm_common::sanitize_terminal_inline(c).into_owned()
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )));
+                            }
+                            let ws_root = canonical_ws
+                                .as_deref()
+                                .expect("routed siblings require workspace root");
+                            for (sib_idx_opt, exact_key) in exact_matches {
+                                if let Some(sib_idx) = sib_idx_opt
+                                    && let Some(sib_state) = loaded_siblings[sib_idx].as_ref()
+                                    && let Some(sib_rec) = sib_state.package(&exact_key)
+                                {
+                                    match can_remove_routed_sibling_record(
+                                        ws_root,
+                                        &canonical_project_dir,
+                                        &routed_siblings[sib_idx],
+                                        sib_rec,
+                                        &exact_key,
+                                    )? {
+                                        SiblingRemovalDecision::Allow => {
+                                            owning_targets.push((
+                                                routed_siblings[sib_idx].member_root.clone(),
+                                                exact_key,
+                                                false,
+                                            ));
+                                        }
+                                        SiblingRemovalDecision::Refused(reason) => {
+                                            refused_siblings.push(reason);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !candidate_keys.is_empty() {
+                            let candidates: Vec<String> = candidate_keys.into_iter().collect();
+                            match (lookup.fragment_mode, candidates.len()) {
+                                (FragmentLookupMode::UniqueAcrossBaseAndFragments, 1) => {
+                                    let matched_key = candidates.into_iter().next().unwrap();
+                                    let require_local_shadcn = lookup.require_shadcn_origin;
+                                    if direct_state
+                                        .package(&matched_key)
+                                        .is_some_and(|rec| !require_local_shadcn || is_shadcn_record(rec))
+                                    {
+                                        owning_targets.push((
+                                            canonical_project_dir.clone(),
+                                            matched_key.clone(),
+                                            true,
+                                        ));
+                                    }
+                                    if let Some(ws_root) = canonical_ws.as_deref() {
+                                        for (sib_idx, sib_state_opt) in
+                                            loaded_siblings.iter().enumerate()
+                                        {
+                                            let Some(sib_state) = sib_state_opt.as_ref() else {
+                                                continue;
+                                            };
+                                            if let Some(sib_rec) = sib_state
+                                                .package(&matched_key)
+                                                .filter(|rec| is_shadcn_record(rec))
+                                            {
+                                                match can_remove_routed_sibling_record(
+                                                    ws_root,
+                                                    &canonical_project_dir,
+                                                    &routed_siblings[sib_idx],
+                                                    sib_rec,
+                                                    &matched_key,
+                                                )? {
+                                                    SiblingRemovalDecision::Allow => {
+                                                        owning_targets.push((
+                                                            routed_siblings[sib_idx]
+                                                                .member_root
+                                                                .clone(),
+                                                            matched_key.clone(),
+                                                            false,
+                                                        ));
+                                                    }
+                                                    SiblingRemovalDecision::Refused(reason) => {
+                                                        refused_siblings.push(reason);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (FragmentLookupMode::UniqueAcrossBaseAndFragments, _) => {
+                                    let prefix = lookup
+                                        .fragment_prefix
+                                        .as_deref()
+                                        .unwrap_or(package)
+                                        .trim_end_matches('#');
+                                    return Err(LpmError::SourcePackage(format!(
+                                        "multiple tracked shadcn items match '{}': {}; specify the exact item key",
+                                        lpm_common::sanitize_terminal_inline(prefix),
+                                        candidates
+                                            .iter()
+                                            .map(|c| {
+                                                lpm_common::sanitize_terminal_inline(c).into_owned()
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )));
+                                }
+                                (FragmentLookupMode::ListCandidatesOnly, _) => {
+                                    return Err(LpmError::SourcePackage(format!(
+                                        "no exact tracked shadcn item matched '{}'; found: {}; specify the exact item with #<name>",
+                                        lpm_common::sanitize_terminal_inline(&display_remove_package(
+                                            package
+                                        )),
+                                        candidates
+                                            .iter()
+                                            .map(|c| {
+                                                lpm_common::sanitize_terminal_inline(c).into_owned()
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )));
+                                }
+                                (FragmentLookupMode::None, _) => {}
+                            }
+                        }
+                    }
+                }
+
+                if owning_targets.is_empty() {
+                    if !refused_siblings.is_empty() {
+                        let sanitized: Vec<String> = refused_siblings
+                            .iter()
+                            .map(|reason| {
+                                lpm_common::sanitize_terminal_inline(reason).into_owned()
+                            })
+                            .collect();
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot remove '{}': {}",
+                            lpm_common::sanitize_terminal_inline(&display_remove_package(package)),
+                            sanitized.join("; ")
+                        )));
+                    }
+                    return Ok::<_, LpmError>((Vec::new(), LockedRemoveResult::empty()));
+                }
+
+                let removing_member_keys: HashSet<(PathBuf, String)> = owning_targets
+                    .iter()
+                    .map(|(root, key, _)| (root.clone(), key.clone()))
+                    .collect();
+
+                // Preflight cross-member `requiredBy` across ALL owning targets
+                // before mutating any workspace member.
+                for (member_root, key, _) in &owning_targets {
+                    let (st, _) =
+                        crate::added_sources_state::load_state_with_snapshot(member_root)?;
+                    let active_dependents = find_active_required_by_dependents(
+                        member_root,
+                        &st,
+                        key,
+                        &removing_member_keys,
+                    )?;
+                    if !active_dependents.is_empty() {
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot remove '{}' because it is still required by: {}; remove those first",
+                            lpm_common::sanitize_terminal_inline(key),
+                            active_dependents
+                                .iter()
+                                .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                }
+
+                let mut combined = LockedRemoveResult::empty();
+                let mut skill_dirs: Vec<PathBuf> = Vec::new();
+                let mut all_released_keys: Vec<String> = Vec::new();
+                for (member_root, key, is_local) in owning_targets {
+                    let target_path: &Path = if is_local { project_dir } else { &member_root };
+                    let part =
+                        run_locked(target_path, &key, &removing_member_keys).await?;
+                    if !part.found {
+                        continue;
+                    }
+                    combined.found = true;
+                    all_released_keys.extend(part.released_keys);
+                    if part.removed_package_skills {
+                        combined.removed_package_skills = true;
+                        skill_dirs.push(member_root.clone());
+                    }
+                    if is_local {
+                        combined.removed.extend(part.removed);
+                        combined.preserved.extend(part.preserved);
+                        combined
+                            .originals_elsewhere
+                            .extend(part.originals_elsewhere);
+                        if combined.kept_skills.is_none() {
+                            combined.kept_skills = part.kept_skills;
+                        }
+                    } else {
+                        combined.removed.extend(part.removed.into_iter().map(|p| {
+                            prefix_sibling_path(canonical_ws.as_deref(), &member_root, p)
+                        }));
+                        combined
+                            .preserved
+                            .extend(part.preserved.into_iter().map(|p| {
+                                prefix_sibling_path(canonical_ws.as_deref(), &member_root, p)
+                            }));
+                        combined.originals_elsewhere.extend(
+                            part.originals_elsewhere.into_iter().map(|p| {
+                                prefix_sibling_path(canonical_ws.as_deref(), &member_root, p)
+                            }),
+                        );
+                        if combined.kept_skills.is_none() {
+                            combined.kept_skills = part.kept_skills.map(|p| {
+                                prefix_sibling_path(canonical_ws.as_deref(), &member_root, p)
+                            });
+                        }
+                    }
+                    for dep in part.dependencies_removed {
+                        if !combined.dependencies_removed.contains(&dep) {
+                            combined.dependencies_removed.push(dep);
+                        }
+                    }
+                    combined.cleaned_directories += part.cleaned_directories;
+                }
+
+                if let Some(ws_root) = canonical_ws.as_deref()
+                    && !all_released_keys.is_empty()
+                {
+                    all_released_keys.sort();
+                    all_released_keys.dedup();
+                    cleanup_stale_sibling_required_by(
+                        ws_root,
+                        &routed_siblings,
+                        &all_released_keys,
+                    )?;
+                }
+
+                Ok((skill_dirs, combined))
+            },
+        )
+        .await?;
+    let mut dependency_skills: Option<crate::dependency_skills::ReconcileReport> = None;
+    for skill_dir in &skill_dirs_to_reconcile {
+        let report = crate::commands::install_host::reconcile_dependency_skills(
+            skill_dir,
             crate::lpm_skills_config::LpmSkillsPreference::Config,
             crate::commands::install::InstallOmitPolicy::default(),
             false,
-        )
-    });
+        );
+        if dependency_skills.is_none() {
+            dependency_skills = Some(report);
+        }
+    }
     render_result(
         project_dir,
         start,
@@ -4368,124 +5248,42 @@ fn guarded_file_error(kind: std::io::ErrorKind, message: String) -> LpmError {
     }
 }
 
-async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveResult, LpmError> {
+async fn run_locked(
+    project_dir: &Path,
+    resolved_package_key: &str,
+    removing_member_keys: &HashSet<(PathBuf, String)>,
+) -> Result<LockedRemoveResult, LpmError> {
     crate::install_recovery::enable_source_recovery();
     let (mut state, state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-    let lookup = manifest_lookup_spec(package);
-    match lookup.selector_conflict {
-        RemoveUrlConflict::MultipleQuerySelectors => {
-            return Err(LpmError::SourcePackage(format!(
-                "conflicting 'name=' / 'item=' query selectors in '{}'; specify a single item with #<name>",
-                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
-            )));
-        }
-        RemoveUrlConflict::FragmentVsQuerySelector => {
-            return Err(LpmError::SourcePackage(format!(
-                "conflicting '#fragment' and 'name=' / 'item=' query selector in '{}'; specify a single item with #<name>",
-                lpm_common::sanitize_terminal_inline(&display_remove_package(package))
-            )));
-        }
-        RemoveUrlConflict::None => {}
-    }
-    let matches_origin = |record: &AddedSourceRecord| {
-        !lookup.require_shadcn_origin
-            || record
-                .source
-                .as_ref()
-                .is_some_and(|origin| origin.kind == "shadcn")
-    };
-    let mut package_key = lookup
-        .keys
-        .into_iter()
-        .find(|key| state.package(key).is_some_and(matches_origin));
-    if package_key.is_none()
-        && let Some((base, expected_name)) = &lookup.fragment_bare_fallback
-        && state.package(base).is_some_and(|record| {
-            matches_origin(record)
-                && record
-                    .source
-                    .as_ref()
-                    .and_then(|src| src.item_name.as_deref())
-                    == Some(expected_name.as_str())
-        })
-    {
-        package_key = Some(base.clone());
-    }
-    if package_key.is_none()
-        && let Some(prefix) = &lookup.fragment_prefix
-    {
-        let mut candidates: Vec<String> = state
-            .packages
-            .iter()
-            .filter(|(k, record)| k.starts_with(prefix) && matches_origin(record))
-            .map(|(k, _)| k.clone())
-            .collect();
-        if lookup.fragment_mode == FragmentLookupMode::UniqueAcrossBaseAndFragments
-            && let Some(base) = &lookup.fallback_base_key
-            && state.package(base).is_some_and(matches_origin)
-        {
-            candidates.push(base.clone());
-        }
-        candidates.sort();
-        match (lookup.fragment_mode, candidates.len()) {
-            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 0) => {}
-            (FragmentLookupMode::UniqueAcrossBaseAndFragments, 1) => {
-                package_key = candidates.into_iter().next();
-            }
-            (FragmentLookupMode::UniqueAcrossBaseAndFragments, _) => {
-                return Err(LpmError::SourcePackage(format!(
-                    "multiple tracked shadcn items match '{}': {}; specify the exact item key",
-                    lpm_common::sanitize_terminal_inline(prefix.trim_end_matches('#')),
-                    candidates
-                        .iter()
-                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-            (FragmentLookupMode::ListCandidatesOnly, 0) | (FragmentLookupMode::None, _) => {}
-            (FragmentLookupMode::ListCandidatesOnly, _) => {
-                return Err(LpmError::SourcePackage(format!(
-                    "no exact tracked shadcn item matched '{}'; found: {}; specify the exact item with #<name>",
-                    lpm_common::sanitize_terminal_inline(&display_remove_package(package)),
-                    candidates
-                        .iter()
-                        .map(|c| lpm_common::sanitize_terminal_inline(c).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-        }
-    }
-    let Some(root_package_key) = package_key else {
+    if state.package(resolved_package_key).is_none() {
         return Ok(LockedRemoveResult::empty());
-    };
+    }
+    let root_package_key = resolved_package_key.to_string();
     if !state_snapshot.exists() {
         return Err(LpmError::ProjectFile(format!(
             "the source package record disappeared while locating '{root_package_key}'"
         )));
     }
 
-    // Refuse removing an item while other tracked items still depend on it.
-    if let Some(root_record) = state.package(&root_package_key) {
-        let active_dependents: Vec<String> = root_record
-            .required_by
-            .iter()
-            .filter(|dep| state.package(dep).is_some())
-            .cloned()
-            .collect();
-        if !active_dependents.is_empty() {
-            return Err(LpmError::SourcePackage(format!(
-                "cannot remove '{}' because it is still required by: {}; remove those first",
-                lpm_common::sanitize_terminal_inline(&root_package_key),
-                active_dependents
-                    .iter()
-                    .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+    // Refuse removing an item while other tracked items (locally or across
+    // workspace members) still depend on it.
+    let active_dependents = find_active_required_by_dependents(
+        project_dir,
+        &state,
+        &root_package_key,
+        removing_member_keys,
+    )?;
+    if !active_dependents.is_empty() {
+        return Err(LpmError::SourcePackage(format!(
+            "cannot remove '{}' because it is still required by: {}; remove those first",
+            lpm_common::sanitize_terminal_inline(&root_package_key),
+            active_dependents
+                .iter()
+                .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
     }
 
     let mut manifest_transaction =
@@ -4548,6 +5346,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         Vec::new();
     let mut combined_removed_record = AddedSourceRecord::default();
     let mut skill_candidates: Vec<(String, String)> = Vec::new();
+    let mut released_keys: Vec<String> = Vec::new();
 
     while let Some(current_key) = queue.pop_front() {
         if !processed.insert(current_key.clone()) {
@@ -4626,12 +5425,14 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             // transitive cascade, keep the retained item's `requiredBy` edges
             // intact so shared dependencies it still imports are never deleted.
             if current_key == root_package_key {
+                released_keys.push(current_key.clone());
                 for other_record in state.packages.values_mut() {
                     other_record.required_by.remove(&current_key);
                 }
             }
             state.packages.insert(current_key, retained);
         } else {
+            released_keys.push(current_key.clone());
             for (other_key, other_record) in &mut state.packages {
                 if other_record.required_by.remove(&current_key)
                     && other_record.transitive
@@ -5076,6 +5877,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     removal_transaction.commit();
     directory_cleanup.commit();
     Ok(LockedRemoveResult {
+        found: true,
         removed,
         preserved: all_preserved,
         originals_elsewhere: all_originals_elsewhere,
@@ -5083,6 +5885,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         cleaned_directories,
         kept_skills,
         removed_package_skills,
+        released_keys,
     })
 }
 
@@ -5095,6 +5898,7 @@ fn render_result(
     dependency_skills: Option<&crate::dependency_skills::ReconcileReport>,
 ) -> Result<(), LpmError> {
     let LockedRemoveResult {
+        found: _,
         removed,
         preserved,
         originals_elsewhere,
@@ -5102,6 +5906,7 @@ fn render_result(
         cleaned_directories,
         kept_skills,
         removed_package_skills: _,
+        released_keys: _,
     } = result;
     if json_output {
         let mut output = serde_json::to_value(RemoveResult {

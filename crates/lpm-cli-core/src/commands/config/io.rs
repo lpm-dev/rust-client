@@ -102,6 +102,13 @@ pub(super) fn guard_generic_set_against_force_floor(
                 crate::security_floor::reject_looser_block_exotic_subdeps_write(global, requested)?;
             }
         }
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY => {
+            if let Some(requested) = lpm_common::PackageImportMethod::parse(value) {
+                crate::security_floor::reject_looser_package_import_method_write(
+                    global, requested,
+                )?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -165,6 +172,12 @@ pub(super) fn guard_generic_delete_against_force_floor(
             crate::security_floor::reject_looser_block_exotic_subdeps_write(
                 global,
                 crate::exotic_subdeps_config::DEFAULT_BLOCK_EXOTIC_SUBDEPS,
+            )?
+        }
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY => {
+            crate::security_floor::reject_looser_package_import_method_write(
+                global,
+                lpm_common::PackageImportMethod::Auto,
             )?
         }
         "force-security-floor" if crate::security_floor::force_security_floor_enabled(global) => {
@@ -298,5 +311,97 @@ mod tests {
             error.to_string(),
             LpmError::SecurityApprovalStore("approved posture write failed".into()).to_string()
         );
+    }
+
+    #[test]
+    fn force_security_floor_blocks_lowering_or_deleting_package_import_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = dir.path().join("missing-policy.toml");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+        ]);
+
+        let copy_floor = GlobalConfig::from_value(
+            toml::from_str("force-security-floor = true\npackage-import-method = \"copy\"\n")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let lower_err = guard_generic_set_against_force_floor(
+            &copy_floor,
+            lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+            "auto",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(lower_err, LpmError::SecurityFloor(_)),
+            "{lower_err}"
+        );
+
+        let delete_err = guard_generic_delete_against_force_floor(
+            &copy_floor,
+            lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(delete_err, LpmError::SecurityFloor(_)),
+            "{delete_err}"
+        );
+
+        let auto_floor =
+            GlobalConfig::from_value(toml::from_str("force-security-floor = true\n").unwrap())
+                .unwrap();
+        guard_generic_set_against_force_floor(
+            &auto_floor,
+            lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+            "copy",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            guard_generic_set_against_force_floor(
+                &auto_floor,
+                lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                "hardlink",
+            ),
+            Err(LpmError::SecurityFloor(_))
+        ));
+
+        // When `~/.lpm/config.toml` omits `package-import-method` but user
+        // `~/.npmrc` sets `copy`, `force-security-floor = true` still treats
+        // `copy` as the user floor and refuses lowering to `auto`.
+        let user_npmrc = dir.path().join("user.npmrc");
+        std::fs::write(&user_npmrc, "package-import-method=copy\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&user_npmrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        drop(_env);
+        let _npmrc_env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                Some(user_npmrc.as_os_str().to_os_string()),
+            ),
+        ]);
+        assert!(matches!(
+            guard_generic_set_against_force_floor(
+                &auto_floor,
+                lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                "auto",
+            ),
+            Err(LpmError::SecurityFloor(_))
+        ));
     }
 }

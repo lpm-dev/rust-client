@@ -174,6 +174,14 @@ case "$OS" in
     ;;
 esac
 
+# Require curl up front before any network request so missing curl produces
+# an actionable preflight error instead of a misleading manifest-missing error.
+if ! command -v curl >/dev/null 2>&1; then
+  echo "ERROR: 'curl' is required to install LPM CLI, but it is not available on PATH."
+  echo "Install curl (e.g. apk add curl / apt-get install curl / brew install curl) and retry."
+  exit 1
+fi
+
 # Resolve a SHA-256 hasher. macOS ships `shasum -a 256`, Linux ships
 # `sha256sum`. Both produce `<hex>  <name>`. Fail-closed when neither
 # is available; LPM_INSTALL_INSECURE=1 is the documented escape valve.
@@ -550,12 +558,21 @@ if [ "${LPM_INSTALL_INSECURE:-0}" = "1" ]; then
   echo "WARN: LPM_INSTALL_INSECURE=1 — skipping ALL integrity checks"
 elif [ -n "$SHA_TOOL" ]; then
   echo "Fetching signed checksums manifest..."
-  if ! curl -fsSL --max-time 30 "$MANIFEST_URL" -o "$MANIFEST_TMP"; then
-    echo "ERROR: release $VERSION does not ship a signed checksums manifest"
-    echo "       ($MANIFEST_URL is missing)."
-    echo "This release predates LPM's signed-install gate. Install manually:"
-    echo "  https://github.com/$REPO/releases/$VERSION"
-    echo "Or set LPM_INSTALL_INSECURE=1 to skip integrity verification (NOT recommended)."
+  manifest_status=$(curl -sSL --max-time 30 -o "$MANIFEST_TMP" -w '%{http_code}' "$MANIFEST_URL" 2>/dev/null) \
+    || manifest_status="no response"
+  if [ "$manifest_status" != "200" ]; then
+    rm -f "$MANIFEST_TMP"
+    if [ "$manifest_status" = "404" ]; then
+      echo "ERROR: release $VERSION does not ship a signed checksums manifest"
+      echo "       ($MANIFEST_URL is missing)."
+      echo "This release predates LPM's signed-install gate. Install manually:"
+      echo "  https://github.com/$REPO/releases/$VERSION"
+      echo "Or set LPM_INSTALL_INSECURE=1 to skip integrity verification (NOT recommended)."
+    else
+      echo "ERROR: failed to download the signed checksums manifest for release $VERSION ($manifest_status)."
+      echo "       URL: $MANIFEST_URL"
+      echo "Check your network connection and retry."
+    fi
     exit 1
   fi
   # Without cosign the SHA gate still runs, and the installer says that it

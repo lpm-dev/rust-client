@@ -219,3 +219,36 @@ fn login_npm_with_explicit_token_json_reports_file_backed_storage_backend() {
     );
     assert_eq!(json["storage_degraded"], serde_json::json!(true));
 }
+
+#[test]
+fn login_rejects_blank_and_control_character_tokens() {
+    let project = TempProject::empty(r#"{"name":"login-bad-tokens","version":"1.0.0"}"#);
+
+    let targets: &[&[&str]] = &[
+        &["--npm"],
+        &["--github"],
+        &["--gitlab"],
+        &["--login-registry", "https://registry.example.test/npm"],
+    ];
+
+    for bad_token in ["   ", "\t\n ", "tok_a\r\nX-Injected: yes", "tok with space"] {
+        for target in targets {
+            let output = lpm(&project)
+                .args(["--json", "login"])
+                .args(*target)
+                .args(["--token", bad_token])
+                .output()
+                .expect("failed to run lpm login with invalid token");
+
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "target={target:?} token={bad_token:?}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let envelope = parse_json_output(&output.stdout);
+            assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+        }
+    }
+}

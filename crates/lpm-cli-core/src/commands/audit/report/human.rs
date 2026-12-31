@@ -252,6 +252,32 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
             );
         }
     }
+
+    if should_print_incomplete_ignores(ignore_eval) {
+        audit_eprintln!();
+        audit_eprintln!(
+            "  {}",
+            install_ui::section(&format!(
+                "Incomplete audit ignores ({})",
+                ignore_eval.incomplete_ignores.len()
+            ))
+        );
+        for rule in &ignore_eval.incomplete_ignores {
+            let id_safe = lpm_common::sanitize_terminal_inline(&rule.id);
+            let missing = rule.missing.join(", ");
+            audit_eprintln!(
+                "  {} {}  {}",
+                "!".yellow(),
+                install_ui::cyan(&id_safe),
+                install_ui::dim(&format!("missing {missing}")),
+            );
+        }
+    }
+}
+
+fn should_print_incomplete_ignores(ignore_eval: &AuditIgnoreEvaluation) -> bool {
+    ignore_eval.policy_failures.contains(&"incomplete_ignores")
+        && !ignore_eval.incomplete_ignores.is_empty()
 }
 
 /// Print behavioral analysis findings grouped by severity tier.
@@ -411,6 +437,7 @@ pub(in crate::commands::audit) fn print_behavioral_results(
 }
 
 /// Print final summary line.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::commands::audit) fn print_summary(
     results: &[AuditResult],
     osv_vulns: &[OsvVulnerability],
@@ -419,6 +446,7 @@ pub(in crate::commands::audit) fn print_summary(
     checked_lpm: usize,
     osv_degraded: bool,
     ignore_eval: &AuditIgnoreEvaluation,
+    verdict: &crate::commands::audit::AuditPolicyVerdict,
 ) {
     audit_eprintln!();
 
@@ -487,7 +515,27 @@ pub(in crate::commands::audit) fn print_summary(
         if !ignore_eval.ignored.is_empty() {
             parts.push(format!("{} ignored", ignore_eval.ignored.len()));
         }
-        if !ignore_eval.policy_failures.is_empty() {
+        if verdict.behavior_failed {
+            let policy_label = verdict.fail_on_flag.unwrap_or("--fail-on behavior");
+            let mut failure_parts = Vec::new();
+            if verdict.high_capability_packages > 0 {
+                failure_parts.push(format!(
+                    "{} {} with high-severity capabilities",
+                    verdict.high_capability_packages,
+                    install_ui::packages_word(verdict.high_capability_packages),
+                ));
+            } else {
+                failure_parts.push("behavioral findings exceeded threshold".to_string());
+            }
+            if !ignore_eval.policy_failures.is_empty() {
+                failure_parts.push(ignore_eval.format_policy_failures());
+            }
+            install_ui::warn_untrusted(&format!(
+                "Audit policy failed ({policy_label}) · {} · {}",
+                failure_parts.join(" · "),
+                parts.join(" · ")
+            ));
+        } else if !ignore_eval.policy_failures.is_empty() {
             install_ui::warn_untrusted(&format!(
                 "Audit ignore policy failed · {} · {}",
                 ignore_eval.format_policy_failures(),
@@ -505,36 +553,111 @@ pub(in crate::commands::audit) fn print_summary(
             ));
         }
     } else {
-        let mut parts = Vec::new();
-        if vuln_count > 0 {
-            parts.push(count_phrase(vuln_count, "vulnerability", "vulnerabilities"));
-        }
-        if !ignore_eval.ignored.is_empty() {
-            parts.push(format!("{} ignored", ignore_eval.ignored.len()));
-        }
-        if behavioral.packages_with_actionable_findings > 0 {
-            parts.push(count_phrase(
-                behavioral.packages_with_actionable_findings,
-                "suspicious",
-                "suspicious",
-            ));
-        }
-        if lpm_actionable_issues > 0 {
-            parts.push(count_phrase(
-                lpm_actionable_issues,
-                "LPM issue",
-                "LPM issues",
-            ));
-        }
-        if !ignore_eval.policy_failures.is_empty() {
-            parts.push(format!(
-                "ignore policy failed ({})",
-                ignore_eval.format_policy_failures()
-            ));
-        }
-        parts.push(format!("{total_scanned} scanned"));
-        parts.extend(not_installed);
+        let line = format_actionable_summary_line(
+            vuln_count,
+            lpm_actionable_issues,
+            behavioral.packages_with_actionable_findings,
+            total_scanned,
+            not_installed.as_deref(),
+            ignore_eval,
+            verdict,
+        );
+        install_ui::warn_untrusted(&line);
+    }
+}
 
-        install_ui::warn_untrusted(&parts.join(" · "));
+fn format_actionable_summary_line(
+    vuln_count: usize,
+    lpm_actionable_issues: usize,
+    suspicious_packages: usize,
+    total_scanned: usize,
+    not_installed: Option<&str>,
+    ignore_eval: &AuditIgnoreEvaluation,
+    verdict: &crate::commands::audit::AuditPolicyVerdict,
+) -> String {
+    let mut parts = Vec::new();
+    if verdict.behavior_failed {
+        let policy_label = verdict.fail_on_flag.unwrap_or("--fail-on behavior");
+        parts.push(format!("Audit policy failed ({policy_label})"));
+    }
+    if vuln_count > 0 {
+        parts.push(count_phrase(vuln_count, "vulnerability", "vulnerabilities"));
+    }
+    if !ignore_eval.ignored.is_empty() {
+        parts.push(format!("{} ignored", ignore_eval.ignored.len()));
+    }
+    if suspicious_packages > 0 {
+        parts.push(count_phrase(
+            suspicious_packages,
+            "suspicious",
+            "suspicious",
+        ));
+    }
+    if lpm_actionable_issues > 0 {
+        parts.push(count_phrase(
+            lpm_actionable_issues,
+            "LPM issue",
+            "LPM issues",
+        ));
+    }
+    if !ignore_eval.policy_failures.is_empty() {
+        parts.push(format!(
+            "ignore policy failed ({})",
+            ignore_eval.format_policy_failures()
+        ));
+    }
+    parts.push(format!("{total_scanned} scanned"));
+    if let Some(not_installed) = not_installed {
+        parts.push(not_installed.to_string());
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::audit::AuditPolicyVerdict;
+    use crate::commands::audit::ignore::IncompleteAuditIgnoreRuleView;
+
+    #[test]
+    fn actionable_summary_names_failed_behavior_policy_alongside_vulns() {
+        let ignore_eval = AuditIgnoreEvaluation::default();
+        let verdict = AuditPolicyVerdict {
+            should_fail: true,
+            behavior_failed: true,
+            high_capability_packages: 1,
+            fail_on_flag: Some("--fail-on behavior"),
+            policy_failures: vec!["behavior"],
+        };
+        let line = format_actionable_summary_line(2, 0, 0, 10, None, &ignore_eval, &verdict);
+        assert!(
+            line.contains("Audit policy failed (--fail-on behavior)"),
+            "human summary must name failed behavior policy even when vulns exist: {line}"
+        );
+        assert!(line.contains("vulnerabilities"), "{line}");
+    }
+
+    #[test]
+    fn incomplete_ignores_human_section_only_prints_when_strict_ignores_is_active() {
+        let mut ignore_eval = AuditIgnoreEvaluation::default();
+        ignore_eval
+            .incomplete_ignores
+            .push(IncompleteAuditIgnoreRuleView {
+                id: "GHSA-test-1234".into(),
+                packages: vec![],
+                reason: None,
+                expires: None,
+                missing: vec!["reason", "expires"],
+            });
+        assert!(
+            !should_print_incomplete_ignores(&ignore_eval),
+            "plain audit without --strict-ignores must not emit incomplete ignores noise"
+        );
+
+        ignore_eval.policy_failures.push("incomplete_ignores");
+        assert!(
+            should_print_incomplete_ignores(&ignore_eval),
+            "--strict-ignores must emit the incomplete ignores section"
+        );
     }
 }

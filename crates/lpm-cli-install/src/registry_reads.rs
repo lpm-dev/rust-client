@@ -1,7 +1,8 @@
 use crate::install_ui;
 use lpm_common::{LpmError, PackageName};
 use lpm_registry::{
-    PackageMetadata, RegistryClient, RouteTable, TimedPackageMetadata, UpstreamRoute,
+    FullPackageMetadataOutcome, PackageMetadata, RegistryClient, RouteTable, TimedPackageMetadata,
+    UpstreamRoute,
 };
 use std::path::Path;
 
@@ -361,6 +362,75 @@ pub fn revalidate_routed_package_metadata<'fut>(
         error => error,
     })?;
         Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
+    })
+}
+
+/// Revalidate full package metadata (`Accept: application/json`) for display
+/// commands like `lpm info`. Install and resolution paths continue to use
+/// abbreviated metadata (`application/vnd.npm.install-v1+json`).
+pub fn revalidate_routed_full_package_metadata<'fut>(
+    context: &'fut RoutedReadContext,
+    package: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<(RoutedPackageRef, FullPackageMetadataOutcome), LpmError>> {
+    Box::pin(async move {
+        if package.starts_with("@lpm.dev/") {
+            let lpm_package = PackageName::parse(package)?;
+            validate_metadata_registry_base(context.client.base_url())?;
+            let metadata = context
+                .client
+                .revalidate_package_metadata_with_timings(&lpm_package)
+                .await?;
+            return Ok((
+                RoutedPackageRef::Lpm(lpm_package),
+                FullPackageMetadataOutcome::Full(Box::new(metadata)),
+            ));
+        }
+
+        let route = context.route_table.route_for_package(package);
+        let result = match route {
+            UpstreamRoute::NpmDirect | UpstreamRoute::LpmWorker => {
+                validate_metadata_registry_base(context.client.npm_registry_url())?;
+                context
+                    .client
+                    .revalidate_npm_metadata_direct_full_with_timings(package)
+                    .await
+            }
+            UpstreamRoute::Custom { target, auth } => {
+                validate_metadata_registry_base(&target.base_url)?;
+                context
+                    .client
+                    .revalidate_npm_metadata_from_full_with_timings(
+                        &target.base_url,
+                        package,
+                        auth.as_deref(),
+                    )
+                    .await
+            }
+        };
+        let metadata = result.map_err(|error| match error {
+            LpmError::AuthRequired => LpmError::CredentialRequired(
+                "info authentication failed. Configure credentials in .npmrc for the selected npm-compatible registry.".into(),
+            ),
+            error => error,
+        })?;
+        Ok((RoutedPackageRef::Registry(package.to_string()), metadata))
+    })
+}
+
+/// Fetch a single resolved version's full document (`GET /<pkg>/<version>`)
+/// over the package's configured route. Used as a lightweight fallback when
+/// a package's full packument exceeds the metadata response size cap.
+pub fn fetch_routed_single_version_metadata<'fut>(
+    context: &'fut RoutedReadContext,
+    package: &'fut str,
+    version: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+    Box::pin(async move {
+        let route = context.route_table.route_for_package(package);
+        context
+            .client
+            .get_npm_version_metadata_full_routed(package, version, route)
+            .await
     })
 }
 

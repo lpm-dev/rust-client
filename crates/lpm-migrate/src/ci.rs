@@ -145,8 +145,6 @@ jobs:
   build-and-test:
     docker:
       - image: cimg/node:22.0
-    environment:
-      LPM_TOKEN: ${LPM_TOKEN}
     steps:
       - checkout
       - run:
@@ -321,5 +319,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = template_output_path(dir.path(), CiPlatform::Bitbucket);
         assert_eq!(path, dir.path().join("bitbucket-pipelines.lpm.yml"));
+    }
+
+    #[test]
+    fn circleci_template_does_not_shadow_project_lpm_token_with_literal_placeholder() {
+        let template = generate_template(CiPlatform::CircleCi);
+        assert!(
+            !template.contains("${LPM_TOKEN}"),
+            "CircleCI does not interpolate ${{VAR}} in job environment blocks:\n{template}"
+        );
+        assert!(
+            !template.contains("environment:\n"),
+            "CircleCI template should inherit LPM_TOKEN from project settings without an environment block:\n{template}"
+        );
+        assert!(
+            template.contains("# Add LPM_TOKEN to your CircleCI project environment variables:")
+        );
     }
 }

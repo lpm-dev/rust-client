@@ -1,0 +1,49 @@
+---
+source: tests/workflows/tests/harnesses/../rebuild_sandbox.rs
+expression: normalized
+---
+{
+  "success": true,
+  "built": 1,
+  "failed": 0,
+  "failures": [],
+  "built_packages": [
+    {
+      "name": "approved-script-pkg",
+      "version": "1.0.0",
+      "instance_id": "[instance_id]"
+    }
+  ],
+  "skipped_count": 1,
+  "skipped": [
+    {
+      "name": "blocked-script-pkg",
+      "version": "1.0.0",
+      "instance_id": "[instance_id]",
+      "reason": "approval_required"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "lifecycle_env_filtered",
+      "message": "Withheld environment variable(s) from lifecycle scripts: HTTPS_PROXY, PUPPETEER_SKIP_DOWNLOAD",
+      "confidence": "verified_policy",
+      "names": [
+        "HTTPS_PROXY",
+        "PUPPETEER_SKIP_DOWNLOAD"
+      ],
+      "remediation": "Approve specific variables under `lpm.scripts.passEnv` in package.json and run `lpm security unlock capability-widen --project .`."
+    }
+  ],
+  "build_cache": {
+    "eligible": 0,
+    "hits": 0,
+    "misses": 0,
+    "bypassed": 0,
+    "local_state_hits": 0,
+    "scripts_avoided": 0,
+    "restored_bytes": 0,
+    "lifecycle_ms_avoided": 0,
+    "timings_ms": "[timings_ms]"
+  }
+}

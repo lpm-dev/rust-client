@@ -117,6 +117,7 @@ pub(crate) async fn run(
             command: "lpm init --from-shadcn",
             change: "create package.json and lpm.config.json".into(),
             help: "Run in an interactive terminal or pass `--yes` (with optional `--name` and `--owner`) when `package.json` does not exist yet.",
+            agent_command: None,
         });
     }
 

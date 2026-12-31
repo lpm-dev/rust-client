@@ -33,6 +33,8 @@ pub use greedy::WorkspaceResolveOutcome;
 pub use greedy::{
     ExperimentalMetadataFetchTimings, ExperimentalVersionSelection,
     ExperimentalVersionSelectionOutcome, SharedMetadataConcurrency,
+    dedupe_peer_dependents_across_importers,
+    dedupe_peer_dependents_across_importers_with_readonly_tail,
     experimental_fetch_cached_package_info_with_policy,
     experimental_fetch_cached_package_info_with_policy_and_timings,
     experimental_fetch_exact_cached_package_info_with_policy_and_timings,
@@ -49,13 +51,14 @@ pub use greedy::{
 pub use npm_version::NpmVersion;
 pub use overrides::{
     NpmRangeMatcher, OverrideEntry, OverrideError, OverrideHit, OverrideSelector, OverrideSet,
-    OverrideSource, OverrideTarget, normalized_override_selector_key,
+    OverrideSource, OverrideTarget, OverrideWarning, normalized_override_selector_key,
     override_selector_target_name, parse_override_selector,
 };
 pub use package::{CanonicalKey, ResolverPackage};
 pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};
 pub use policy::{
-    PackagePolicyExclusion, PreferredVersionMap, PreferredVersionSet, ReleaseAgeExclusion,
+    DirectPinMap, DirectPinSet, EdgePinMap, EdgePinSet, EdgePinTargetMap, PackagePolicyExclusion,
+    PreferredVersionMap, PreferredVersionSet, PublishTimeEvidence, ReleaseAgeExclusion,
     ReleaseTimeStatus, ResolutionMode, ResolverPolicy, TrustEvidence, TrustPolicyExclusion,
     TrustPolicyMode, format_before_cutoff_nanos_rfc3339, format_before_cutoff_rfc3339,
     parse_before_cutoff_nanos, parse_npm_time_nanos, parse_npm_time_unix,
@@ -80,6 +83,76 @@ pub use resolve::{
     validate_allowed_versions_selector,
 };
 pub use spec_redaction::{source_without_url_secrets, spec_without_url_secrets};
+
+/// Evaluates `trust-policy = "no-downgrade"` for one or more published versions
+/// against the full registry packument `metadata`, parsing the packument once.
+/// Fails closed if a non-excluded version is unparsable, missing from the
+/// packument, or lacks a publish timestamp while other versions carry trust
+/// evidence.
+pub fn check_package_metadata_versions_trust_downgrade<'a>(
+    metadata: &lpm_registry::PackageMetadata,
+    versions: &'a [String],
+    policy: &ResolverPolicy,
+) -> Option<(&'a str, String)> {
+    if !policy.trust_policy().is_no_downgrade() || versions.is_empty() {
+        return None;
+    }
+    let canonical = CanonicalKey::from_dep_name(&metadata.name);
+    if !policy.trust_policy_applies_to_package(&canonical) {
+        return None;
+    }
+    let info = provider::parse_full_metadata_to_cache_info(metadata);
+    for version in versions {
+        let Ok(parsed_version) = NpmVersion::parse(version) else {
+            return Some((
+                version.as_str(),
+                format!(
+                    "{version} is not a valid semver version and cannot be verified under trust-policy no-downgrade"
+                ),
+            ));
+        };
+        if policy.trust_policy_version_excluded(&canonical, &parsed_version) {
+            continue;
+        }
+        if !metadata.versions.contains_key(version) {
+            return Some((
+                version.as_str(),
+                format!(
+                    "{version} is missing from registry metadata and cannot be verified under trust-policy no-downgrade"
+                ),
+            ));
+        }
+        if !info.trust_is_empty() && info.published_at_unix_for(&parsed_version).is_none() {
+            return Some((
+                version.as_str(),
+                format!(
+                    "{version} has no publish timestamp in registry metadata while other versions carry trust evidence"
+                ),
+            ));
+        }
+        if let Some(reason) = provider::trust_downgrade_violation_unprofiled(
+            &canonical,
+            &info,
+            &parsed_version,
+            policy,
+        ) {
+            return Some((version.as_str(), reason));
+        }
+    }
+    None
+}
+
+/// Evaluates `trust-policy = "no-downgrade"` for a specific published `version`
+/// against the full registry packument `metadata`.
+pub fn check_package_metadata_trust_downgrade(
+    metadata: &lpm_registry::PackageMetadata,
+    version: &str,
+    policy: &ResolverPolicy,
+) -> Option<String> {
+    let single = [version.to_string()];
+    check_package_metadata_versions_trust_downgrade(metadata, &single, policy)
+        .map(|(_, reason)| reason)
+}
 pub use specifier::{Specifier, SpecifierParseError, exotic_subdep_kind, normalize_jsr_dependency};
 pub use speculation::SpeculativePackageMetadata;
 pub use walker::{

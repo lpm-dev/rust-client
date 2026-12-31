@@ -1909,10 +1909,17 @@ fn rotate_abort_after_staged_install(
     Err(LpmError::Cert(error))
 }
 
+fn normalize_project_dir(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn collect_project_dirs(extras: &[PathBuf]) -> Result<Vec<PathBuf>, LpmError> {
-    let mut set: std::collections::BTreeSet<PathBuf> = projects::list()?.into_iter().collect();
+    let mut set: std::collections::BTreeSet<PathBuf> = projects::list()?
+        .into_iter()
+        .map(|path| normalize_project_dir(&path))
+        .collect();
     for extra in extras {
-        set.insert(extra.clone());
+        set.insert(normalize_project_dir(extra));
     }
     Ok(set.into_iter().collect())
 }
@@ -2167,6 +2174,30 @@ mod tests {
             grace_file_path().unwrap(),
             root.path().join("cert-grace.json")
         );
+    }
+
+    #[test]
+    fn collect_project_dirs_deduplicates_relative_and_canonical_project_paths() {
+        let _serial = serial_lock();
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _lpm_home = EnvGuard::set("LPM_HOME", home.path());
+        projects::record(project.path()).unwrap();
+
+        let alias_dot = project.path().join(".");
+        let canonical = project.path().canonicalize().unwrap();
+        let alias_parent = canonical
+            .parent()
+            .unwrap()
+            .join(canonical.file_name().unwrap());
+
+        let dirs = collect_project_dirs(&[alias_dot, alias_parent]).unwrap();
+        assert_eq!(
+            dirs.len(),
+            1,
+            "duplicate aliases for the same project must collapse to one entry: {dirs:?}"
+        );
+        assert_eq!(dirs[0], canonical);
     }
 
     #[cfg(not(debug_assertions))]

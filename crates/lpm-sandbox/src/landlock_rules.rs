@@ -156,11 +156,22 @@ pub(crate) fn describe_rules_with_isolation(
             .cloned()
             .map(|path| (path, RuleAccess::Read)),
     );
-    // NVM-installed toolchain. Only added if the host has a matching
-    // dir — [`crate::linux::spawn`] filters missing paths at FD-open
-    // time; the description layer stays complete.
+    // NVM and Volta toolchains. Missing paths are filtered at FD-open time.
     let nvm = spec.home_dir.join(".nvm").join("versions");
     rules.push((nvm, RuleAccess::Read));
+    for rel in [
+        [".volta", "bin"].as_slice(),
+        [".volta", "tools", "user"].as_slice(),
+        [".volta", "tools", "image"].as_slice(),
+        [".volta", "tools", "inventory"].as_slice(),
+        [".volta", "hooks.json"].as_slice(),
+    ] {
+        let mut path = spec.home_dir.clone();
+        for part in rel {
+            path.push(part);
+        }
+        rules.push((path, RuleAccess::Read));
+    }
 
     // Read+write — the narrow write list.
     //
@@ -188,6 +199,10 @@ pub(crate) fn describe_rules_with_isolation(
     }
     if build_cache_isolation {
         rules.push((spec.home_dir.join(".node-gyp"), RuleAccess::Read));
+        rules.push((
+            spec.home_dir.join(".cache").join("node-gyp"),
+            RuleAccess::Read,
+        ));
     } else {
         if let Some(path) = crate::hoisted_prisma_client_dir(
             &spec.project_dir,
@@ -686,5 +701,48 @@ mod tests {
             RuleAccess::ReadWrite
         ));
         assert!(!contains_rule(&rules, "/tmp", RuleAccess::ReadWrite));
+    }
+
+    #[test]
+    fn build_cache_isolation_grants_cached_node_gyp_headers_without_entire_home_cache() {
+        let s = spec();
+        let rules = describe_rules_with_isolation(&s, true);
+        assert!(contains_rule(&rules, "/home/u/.node-gyp", RuleAccess::Read));
+        assert!(contains_rule(
+            &rules,
+            "/home/u/.cache/node-gyp",
+            RuleAccess::Read
+        ));
+        assert!(!contains_rule(&rules, "/home/u/.cache", RuleAccess::Read));
+        assert!(!contains_rule(
+            &rules,
+            "/home/u/.cache",
+            RuleAccess::ReadWrite
+        ));
+    }
+
+    #[test]
+    fn landlock_grants_volta_runtime_read_roots_without_home_directory() {
+        let s = spec();
+        for isolation in [false, true] {
+            let rules = describe_rules_with_isolation(&s, isolation);
+            for path in [
+                "/home/u/.volta/bin",
+                "/home/u/.volta/tools/user",
+                "/home/u/.volta/tools/image",
+                "/home/u/.volta/tools/inventory",
+            ] {
+                assert!(
+                    contains_rule(&rules, path, RuleAccess::Read),
+                    "isolation={isolation} missing {path}"
+                );
+            }
+            assert!(!contains_rule(&rules, "/home/u", RuleAccess::Read));
+            assert!(!contains_rule(
+                &rules,
+                "/home/u/.volta",
+                RuleAccess::ReadWrite
+            ));
+        }
     }
 }

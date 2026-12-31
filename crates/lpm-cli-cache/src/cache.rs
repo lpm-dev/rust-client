@@ -196,9 +196,11 @@ fn run_clean(
                 } else {
                     None
                 };
-                let Some(bytes_freed) =
+                let Some(bytes_freed) = (if *name == "tasks" {
+                    clean_tasks_entry_preserving_owned(&open_roots.cache, OsStr::new(name))?
+                } else {
                     remove_open_entry_with_size(&open_roots.cache, OsStr::new(name))?
-                else {
+                }) else {
                     continue;
                 };
                 drop(runtime_lock);
@@ -420,6 +422,125 @@ fn clear_open_directory(directory: &Dir) -> Result<u64, LpmError> {
         }
     }
     Ok(bytes)
+}
+
+const OWNED_OUTPUTS_DIR_NAME: &str = ".owned-outputs";
+const OWNED_OUTPUTS_PROJECT_ROOT_FILE: &str = ".project-root";
+
+fn clean_tasks_entry_preserving_owned(parent: &Dir, name: &OsStr) -> Result<Option<u64>, LpmError> {
+    let metadata = match parent.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || cap_metadata_is_link_or_reparse(&metadata) {
+        return remove_open_entry_with_size(parent, name);
+    }
+
+    let directory = parent.open_dir_nofollow(name)?;
+    let mut bytes = 0u64;
+    let mut removed_any = false;
+    let mut has_owned_outputs = false;
+
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        if entry_name == OsStr::new(OWNED_OUTPUTS_DIR_NAME) {
+            has_owned_outputs = true;
+            continue;
+        }
+        if let Some(removed) = remove_open_entry_with_size(&directory, &entry_name)? {
+            bytes = bytes.saturating_add(removed);
+            removed_any = true;
+        }
+    }
+
+    if has_owned_outputs {
+        prune_stale_owned_output_projects(&directory)?;
+        // If pruning removed every project subfolder, drop the empty `.owned-outputs` dir too.
+        if let Ok(owned_dir) = directory.open_dir_nofollow(OWNED_OUTPUTS_DIR_NAME)
+            && owned_dir.entries().is_ok_and(|mut it| it.next().is_none())
+        {
+            drop(owned_dir);
+            let _ = directory.remove_dir(OWNED_OUTPUTS_DIR_NAME);
+        }
+    }
+
+    #[cfg(test)]
+    written_after_clear_for_test(&directory);
+    drop(directory);
+
+    match parent.remove_dir(name) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    if removed_any {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+fn prune_stale_owned_output_projects(tasks_dir: &Dir) -> Result<(), LpmError> {
+    let owned_dir = match tasks_dir.open_dir_nofollow(OWNED_OUTPUTS_DIR_NAME) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    let Ok(meta) = owned_dir.dir_metadata() else {
+        return Ok(());
+    };
+    if !meta.is_dir() || cap_metadata_is_link_or_reparse(&meta) {
+        return Ok(());
+    }
+    for entry in owned_dir.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Ok(entry_meta) = owned_dir.symlink_metadata(&name) else {
+            continue;
+        };
+        if !entry_meta.is_dir() || cap_metadata_is_link_or_reparse(&entry_meta) {
+            continue;
+        }
+        let Ok(project_dir) = owned_dir.open_dir_nofollow(&name) else {
+            continue;
+        };
+        let root_path_missing = match project_dir.read(OWNED_OUTPUTS_PROJECT_ROOT_FILE) {
+            Ok(bytes) => decode_recorded_project_path(&bytes).is_some_and(|recorded| {
+                matches!(
+                    std::fs::symlink_metadata(&recorded),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            }),
+            Err(_) => false,
+        };
+        drop(project_dir);
+        if root_path_missing {
+            let _ = remove_open_entry_with_size(&owned_dir, &name);
+        }
+    }
+    Ok(())
+}
+
+fn decode_recorded_project_path(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
 }
 
 #[cfg(not(windows))]
@@ -978,5 +1099,55 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn clean_tasks_preserves_live_owned_outputs_prunes_missing_projects_and_excludes_from_bytes_freed()
+     {
+        let tmp = TempDir::new().unwrap();
+        let root = setup(&tmp);
+        let live_project = TempDir::new().unwrap();
+        let dead_project_path = tmp.path().join("deleted-project");
+
+        populate(&root.cache_tasks().join("entry-a"), &["meta.json"]);
+        let expected_freed = std::fs::metadata(root.cache_tasks().join("entry-a/meta.json"))
+            .unwrap()
+            .len();
+
+        let owned_root = root.cache_tasks().join(OWNED_OUTPUTS_DIR_NAME);
+        let live_dir = owned_root.join("aaaa1111bbbb2222cccc3333dddd4444");
+        let dead_dir = owned_root.join("eeee5555ffff66660000111122223333");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(
+            live_dir.join(OWNED_OUTPUTS_PROJECT_ROOT_FILE),
+            live_project.path().to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(live_dir.join("task1.bin"), vec![7u8; 4096]).unwrap();
+        std::fs::write(
+            dead_dir.join(OWNED_OUTPUTS_PROJECT_ROOT_FILE),
+            dead_project_path.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(dead_dir.join("task2.bin"), vec![9u8; 8192]).unwrap();
+
+        let open = open_cache_roots(&root).unwrap();
+        let freed = clean_tasks_entry_preserving_owned(&open.cache, OsStr::new("tasks"))
+            .unwrap()
+            .expect("task entry should have been removed");
+        assert_eq!(
+            freed, expected_freed,
+            "bytes_freed must exclude .owned-outputs manifests"
+        );
+        assert!(!root.cache_tasks().join("entry-a").exists());
+        assert!(
+            live_dir.join("task1.bin").is_file(),
+            "live project owned manifest must survive tasks cache clean"
+        );
+        assert!(
+            !dead_dir.exists(),
+            "stale project subfolder whose root no longer exists must be pruned"
+        );
     }
 }

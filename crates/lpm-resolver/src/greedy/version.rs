@@ -24,9 +24,145 @@ pub(super) enum VersionPick {
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
     /// Every matching candidate was refused by the registry firewall.
     BlockedByFirewall(Box<crate::RegistryFetchFailure>),
+    /// An enforced compatible locked version is absent from registry metadata
+    /// even after revalidation, so resolution must fail rather than downgrade.
+    MissingLockedVersion { version: NpmVersion },
 }
 
 const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
+
+/// Returns the highest compatible, non-firewall-refused locked version that is
+/// missing from `info` when `policy.enforces_locked_versions()` is enabled.
+pub(crate) fn missing_enforced_locked_version<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+) -> Option<&'a NpmVersion> {
+    missing_enforced_locked_version_for_direct(canonical, info, range, policy, false)
+}
+
+#[inline]
+pub(super) fn is_pure_dist_tag(range: &NpmRange) -> bool {
+    range.dist_tag().is_some() && !range.is_dist_tag_union_with_semver()
+}
+
+#[inline]
+fn direct_pin_matches_raw(range: &NpmRange, version: &NpmVersion, policy: &ResolverPolicy) -> bool {
+    if is_pure_dist_tag(range) {
+        policy.enforces_locked_versions()
+    } else {
+        range.satisfies(version)
+    }
+}
+
+#[inline]
+fn direct_pin_matches(
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    version: &NpmVersion,
+    policy: &ResolverPolicy,
+) -> bool {
+    if is_pure_dist_tag(range) {
+        policy.enforces_locked_versions()
+    } else {
+        info.range_satisfies(range, version)
+    }
+}
+
+/// Returns the preferred (highest, or lowest under `LowestDirect` for direct
+/// edges) compatible, non-firewall-refused locked version that is missing from
+/// `info` when `policy.enforces_locked_versions()` is enabled.
+pub(super) fn missing_enforced_locked_version_for_direct<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> Option<&'a NpmVersion> {
+    missing_enforced_locked_version_for_direct_named(
+        canonical, None, info, range, policy, is_direct,
+    )
+}
+
+pub(super) fn missing_enforced_locked_version_for_direct_named<'a>(
+    canonical: &CanonicalKey,
+    local_name: Option<&str>,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> Option<&'a NpmVersion> {
+    missing_enforced_locked_version_for_edge(
+        canonical, local_name, None, info, range, policy, is_direct,
+    )
+}
+
+fn missing_enforced_locked_version_for_edge<'a>(
+    canonical: &CanonicalKey,
+    local_name: Option<&str>,
+    parent: Option<(&CanonicalKey, &NpmVersion)>,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> Option<&'a NpmVersion> {
+    if !policy.enforces_locked_versions() || !info.workspace_versions.is_empty() {
+        return None;
+    }
+    if is_direct
+        && let Some(pin) = policy.direct_pin_for_edge(local_name, canonical)
+        && direct_pin_matches_raw(range, pin, policy)
+        && !info.is_version_refused(pin)
+    {
+        if info.contains_version(pin) {
+            return None;
+        }
+        return policy
+            .is_locked_version_enforced(canonical, pin)
+            .then_some(pin);
+    }
+    if range.dist_tag().is_some() {
+        return None;
+    }
+    let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
+    let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
+    let check = |version: &'a NpmVersion| -> Option<Option<&'a NpmVersion>> {
+        if !range.satisfies(version) || info.is_version_refused(version) {
+            return None;
+        }
+        if info.contains_version(version) {
+            let policy_allowed = (!check_time_cutoff
+                || matches!(
+                    release_age_status_for_version_unprofiled(canonical, info, version, policy),
+                    ReleaseTimeStatus::Allowed
+                ))
+                && (!check_trust
+                    || trust_downgrade_violation_unprofiled(canonical, info, version, policy)
+                        .is_none());
+            return policy_allowed.then_some(None);
+        }
+        policy
+            .is_locked_version_enforced(canonical, version)
+            .then_some(Some(version))
+    };
+    if !is_direct
+        && let Some((parent_canonical, parent_version)) = parent
+        && let Some(dep_name) = local_name
+        && let Some(edge_pins) = policy.edge_pins_for(parent_canonical, parent_version, dep_name)
+        && let Some(outcome) = edge_pins.iter().find_map(check)
+    {
+        return outcome;
+    }
+    let prefer_lowest =
+        is_direct && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect;
+    let preferred = policy.preferred_versions_for(canonical)?;
+    if prefer_lowest {
+        preferred.iter().rev().find_map(check).flatten()
+    } else {
+        preferred.iter().find_map(check).flatten()
+    }
+}
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets
 /// to it. The implementation lives in [`crate::ranges::is_workspace_specifier`]
@@ -52,7 +188,7 @@ pub(super) fn find_best_version_with_policy(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false, true)
+    find_best_version_with_policy_impl(canonical, None, None, info, range, policy, false, true)
 }
 
 pub(super) fn find_best_version_with_policy_for_edge(
@@ -62,7 +198,49 @@ pub(super) fn find_best_version_with_policy_for_edge(
     policy: &ResolverPolicy,
     is_direct: bool,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true)
+    find_best_version_with_policy_impl(canonical, None, None, info, range, policy, is_direct, true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn find_best_version_with_policy_for_direct_edge(
+    canonical: &CanonicalKey,
+    local_name: &str,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(
+        canonical,
+        Some(local_name),
+        None,
+        info,
+        range,
+        policy,
+        is_direct,
+        true,
+    )
+}
+
+pub(super) fn find_best_version_with_policy_for_parent_edge(
+    canonical: &CanonicalKey,
+    local_name: &str,
+    parent: Option<(&CanonicalKey, &NpmVersion)>,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> VersionPick {
+    find_best_version_with_policy_impl(
+        canonical,
+        Some(local_name),
+        parent,
+        info,
+        range,
+        policy,
+        is_direct,
+        true,
+    )
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled(
@@ -71,7 +249,7 @@ pub(super) fn find_best_version_with_policy_unprofiled(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false, false)
+    find_best_version_with_policy_impl(canonical, None, None, info, range, policy, false, false)
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
@@ -81,12 +259,15 @@ pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
     policy: &ResolverPolicy,
     is_direct: bool,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false)
+    find_best_version_with_policy_impl(canonical, None, None, info, range, policy, is_direct, false)
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn find_best_version_with_policy_impl(
     canonical: &CanonicalKey,
+    local_name: Option<&str>,
+    parent: Option<(&CanonicalKey, &NpmVersion)>,
     info: &CachedPackageInfo,
     range: &NpmRange,
     policy: &ResolverPolicy,
@@ -122,6 +303,13 @@ fn find_best_version_with_policy_impl(
             )
         };
     }
+    if let Some(missing) = missing_enforced_locked_version_for_edge(
+        canonical, local_name, parent, info, range, policy, is_direct,
+    ) {
+        return VersionPick::MissingLockedVersion {
+            version: missing.clone(),
+        };
+    }
     if prefer_lowest {
         select_version_from_candidates(
             canonical,
@@ -129,7 +317,9 @@ fn find_best_version_with_policy_impl(
             range,
             policy,
             record_policy_profile,
-            versions_by_policy_lowest_preference(canonical, info, range, policy),
+            versions_by_policy_lowest_preference_for_edge_named(
+                canonical, local_name, parent, info, range, policy, is_direct,
+            ),
         )
     } else {
         select_version_from_candidates(
@@ -138,7 +328,9 @@ fn find_best_version_with_policy_impl(
             range,
             policy,
             record_policy_profile,
-            versions_by_policy_preference(canonical, info, range, policy),
+            versions_by_policy_preference_for_edge_named(
+                canonical, local_name, parent, info, range, policy, is_direct,
+            ),
         )
     }
 }
@@ -268,21 +460,71 @@ pub(super) fn versions_by_policy_preference<'a>(
     range: &'a NpmRange,
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let preferred_locked = range
-        .dist_tag()
-        .is_none()
+    versions_by_policy_preference_for_edge(canonical, info, range, policy, false)
+}
+
+pub(super) fn versions_by_policy_preference_for_edge<'a>(
+    canonical: &CanonicalKey,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    versions_by_policy_preference_for_edge_named(
+        canonical, None, None, info, range, policy, is_direct,
+    )
+}
+
+fn versions_by_policy_preference_for_edge_named<'a>(
+    canonical: &CanonicalKey,
+    local_name: Option<&str>,
+    parent: Option<(&CanonicalKey, &NpmVersion)>,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    let direct_pin = is_direct
+        .then(|| policy.direct_pin_for_edge(local_name, canonical))
+        .flatten()
+        .filter(|version| {
+            info.contains_version(version) && direct_pin_matches(info, range, version, policy)
+        });
+    let edge_pins = (!is_direct && range.dist_tag().is_none())
+        .then(|| {
+            let (parent_canonical, parent_version) = parent?;
+            let dep_name = local_name?;
+            policy.edge_pins_for(parent_canonical, parent_version, dep_name)
+        })
+        .flatten();
+    let edge_pin_iter = edge_pins.into_iter().flatten().filter(move |version| {
+        direct_pin != Some(*version)
+            && info.contains_version(version)
+            && info.range_satisfies(range, version)
+    });
+    let preferred_locked = (range.dist_tag().is_none())
         .then(|| policy.preferred_versions_for(canonical))
         .flatten();
     let preferred_iter = preferred_locked
         .into_iter()
         .flatten()
         .filter(move |version| {
-            info.contains_version(version) && info.range_satisfies(range, version)
+            direct_pin != Some(*version)
+                && !edge_pins.is_some_and(|list| list.contains(*version))
+                && info.contains_version(version)
+                && info.range_satisfies(range, version)
         });
-    preferred_iter.chain(
-        versions_by_npm_preference(info, range)
-            .filter(move |version| !preferred_locked.is_some_and(|list| list.contains(*version))),
-    )
+    direct_pin
+        .into_iter()
+        .chain(edge_pin_iter)
+        .chain(preferred_iter)
+        .chain(
+            versions_by_npm_preference(info, range).filter(move |version| {
+                direct_pin != Some(*version)
+                    && !edge_pins.is_some_and(|list| list.contains(*version))
+                    && !preferred_locked.is_some_and(|list| list.contains(*version))
+            }),
+        )
 }
 
 pub(super) fn versions_by_policy_lowest_preference<'a>(
@@ -291,21 +533,61 @@ pub(super) fn versions_by_policy_lowest_preference<'a>(
     range: &'a NpmRange,
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    let preferred_locked = range
-        .dist_tag()
-        .is_none()
+    versions_by_policy_lowest_preference_for_edge_named(
+        canonical, None, None, info, range, policy, false,
+    )
+}
+
+fn versions_by_policy_lowest_preference_for_edge_named<'a>(
+    canonical: &CanonicalKey,
+    local_name: Option<&str>,
+    parent: Option<(&CanonicalKey, &NpmVersion)>,
+    info: &'a CachedPackageInfo,
+    range: &'a NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> impl Iterator<Item = &'a NpmVersion> {
+    let direct_pin = is_direct
+        .then(|| policy.direct_pin_for_edge(local_name, canonical))
+        .flatten()
+        .filter(|version| {
+            info.contains_version(version) && direct_pin_matches(info, range, version, policy)
+        });
+    let edge_pins = (!is_direct && range.dist_tag().is_none())
+        .then(|| {
+            let (parent_canonical, parent_version) = parent?;
+            let dep_name = local_name?;
+            policy.edge_pins_for(parent_canonical, parent_version, dep_name)
+        })
+        .flatten();
+    let edge_pin_iter = edge_pins.into_iter().flatten().filter(move |version| {
+        direct_pin != Some(*version)
+            && info.contains_version(version)
+            && info.range_satisfies(range, version)
+    });
+    let preferred_locked = (range.dist_tag().is_none())
         .then(|| policy.preferred_versions_for(canonical))
         .flatten();
     let preferred_iter = preferred_locked
         .into_iter()
         .flat_map(|list| list.iter().rev())
         .filter(move |version| {
-            info.contains_version(version) && info.range_satisfies(range, version)
+            direct_pin != Some(*version)
+                && !edge_pins.is_some_and(|list| list.contains(*version))
+                && info.contains_version(version)
+                && info.range_satisfies(range, version)
         });
-    preferred_iter.chain(
-        versions_by_lowest_preference(info, range)
-            .filter(move |version| !preferred_locked.is_some_and(|list| list.contains(*version))),
-    )
+    direct_pin
+        .into_iter()
+        .chain(edge_pin_iter)
+        .chain(preferred_iter)
+        .chain(
+            versions_by_lowest_preference(info, range).filter(move |version| {
+                direct_pin != Some(*version)
+                    && !edge_pins.is_some_and(|list| list.contains(*version))
+                    && !preferred_locked.is_some_and(|list| list.contains(*version))
+            }),
+        )
 }
 
 #[inline]

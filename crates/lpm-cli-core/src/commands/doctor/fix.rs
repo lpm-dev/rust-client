@@ -65,10 +65,15 @@ impl RuntimeInstallContext {
 
 pub(super) fn confirm_before_apply(
     checks: &[Check],
+    all: bool,
     json_output: bool,
     yes: bool,
 ) -> Result<bool, LpmError> {
-    let actions = planned_actions(checks)?;
+    let fixes = ordered_fixes(checks);
+    let actions: Vec<String> = fixes
+        .iter()
+        .map(|(action, check)| planned_action_label(*action, check))
+        .collect::<Result<_, _>>()?;
     if actions.is_empty() {
         return Ok(false);
     }
@@ -76,6 +81,11 @@ pub(super) fn confirm_before_apply(
         return Ok(true);
     }
     if json_output || !std::io::stdin().is_terminal() {
+        let help = if all {
+            "Review what it fixes with `lpm doctor --all`, then run it again with `--all --fix --yes`. It asks only in an interactive terminal, and never with `--json`."
+        } else {
+            "Review what it fixes with `lpm doctor`, then run it again with `--fix --yes`. It asks only in an interactive terminal, and never with `--json`."
+        };
         return Err(LpmError::ConfirmationRequired {
             command: "lpm doctor",
             change: format!(
@@ -83,7 +93,8 @@ pub(super) fn confirm_before_apply(
                 actions.len(),
                 if actions.len() == 1 { "fix" } else { "fixes" }
             ),
-            help: "Review what it fixes with `lpm doctor`, then run it again with `--fix --yes`. It asks only in an interactive terminal, and never with `--json`.",
+            help,
+            agent_command: None,
         });
     }
 
@@ -106,6 +117,7 @@ pub(super) fn confirm_before_apply(
     }
 }
 
+#[cfg(test)]
 fn planned_actions(checks: &[Check]) -> Result<Vec<String>, LpmError> {
     ordered_fixes(checks)
         .into_iter()
@@ -342,9 +354,15 @@ async fn install_bun(context: &mut RuntimeInstallContext, spec: &str) -> Result<
     lpm_runtime::bun::validate_version_spec(spec)?;
     let client = context.http_client()?;
     let platform = context.platform()?;
-    let releases = lpm_runtime::bun::fetch_releases(&client).await?;
-    let release = lpm_runtime::bun::resolve_version(&releases, spec)?
-        .ok_or_else(|| LpmError::NotFound(format!("no Bun release found matching '{spec}'")))?;
+    let release = if let Some(direct) =
+        lpm_runtime::bun::cached_or_exact_release_for_spec(spec, &platform)?
+    {
+        direct
+    } else {
+        let releases = lpm_runtime::bun::fetch_releases(&client).await?;
+        lpm_runtime::bun::resolve_version(&releases, spec)?
+            .ok_or_else(|| LpmError::NotFound(format!("no Bun release found matching '{spec}'")))?
+    };
     let asset = release.asset_for_platform(&platform).ok_or_else(|| {
         LpmError::Runtime(format!(
             "no Bun asset found for platform {platform} in {}",
@@ -487,7 +505,7 @@ mod tests {
             "offline",
         )];
 
-        assert!(!confirm_before_apply(&checks, true, false).unwrap());
+        assert!(!confirm_before_apply(&checks, false, true, false).unwrap());
     }
 
     #[test]
@@ -497,7 +515,54 @@ mod tests {
             "leftover",
         )];
 
-        assert!(confirm_before_apply(&checks, true, true).unwrap());
+        assert!(confirm_before_apply(&checks, false, true, true).unwrap());
+    }
+
+    #[test]
+    fn confirmation_preserves_all_flag_and_keeps_doctor_fix_human_gated() {
+        let gated_checks = [
+            Check::fail(&doctor_catalog::NODE_MODULES_MISSING, "missing"),
+            Check::warn(&doctor_catalog::LOCKFILE_BINARY_OBSOLETE, "leftover"),
+            Check::warn(&doctor_catalog::V2_STORE_ORPHANS, "orphans"),
+            Check::fail(&doctor_catalog::NODE_MODULES_SYMLINKED, "symlink"),
+            Check::warn(&doctor_catalog::FMT_UNFORMATTED, "format"),
+            Check::warn_with_fix_target(
+                &doctor_catalog::TUNNEL_NOT_CLAIMED,
+                "unclaimed",
+                FixTarget::TunnelDomain("demo.lpm.app".into()),
+            ),
+            Check::warn_with_fix_target(
+                &doctor_catalog::PLUGIN_UPDATE_AVAILABLE,
+                "update",
+                FixTarget::PluginName("oxfmt".into()),
+            ),
+            Check::fail_with_fix_target(
+                &doctor_catalog::NODE_MISSING_PINNED,
+                "missing node",
+                FixTarget::NodeSpec("22".into()),
+            ),
+        ];
+        for check in gated_checks {
+            for (all, expected_flag) in [(false, "--fix --yes"), (true, "--all --fix --yes")] {
+                match confirm_before_apply(std::slice::from_ref(&check), all, true, false)
+                    .unwrap_err()
+                {
+                    LpmError::ConfirmationRequired {
+                        help,
+                        agent_command,
+                        ..
+                    } => {
+                        assert!(help.contains(expected_flag), "{help}");
+                        assert!(
+                            agent_command.is_none(),
+                            "doctor fix {:?} must remain human-gated",
+                            check.entry.auto_fix
+                        );
+                    }
+                    other => panic!("expected ConfirmationRequired, got {other:?}"),
+                }
+            }
+        }
     }
 
     #[tokio::test]

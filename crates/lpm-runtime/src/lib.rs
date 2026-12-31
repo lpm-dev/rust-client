@@ -58,6 +58,21 @@ pub enum RuntimeStatus {
         spec: String,
         source: String,
     },
+    /// Managed downloads for this runtime are not published for the host
+    /// platform (for example, official Node.js builds on musl / Alpine Linux).
+    UnsupportedPlatform {
+        runtime: detect::RuntimeKind,
+        spec: String,
+        source: String,
+        reason: String,
+    },
+    /// The pinned version selector is invalid or matches no upstream release.
+    InvalidSpec {
+        runtime: detect::RuntimeKind,
+        spec: String,
+        source: String,
+        reason: String,
+    },
     /// Auto-download was required (`onFail: "download"`) or a checksum/integrity
     /// check failed.
     Failed {
@@ -282,10 +297,11 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                     is_security_error: false,
                 });
             } else {
-                statuses.push(RuntimeStatus::NotInstalled {
+                statuses.push(RuntimeStatus::InvalidSpec {
                     runtime,
                     spec: spec.to_string(),
                     source,
+                    reason: e.to_string(),
                 });
             }
             continue;
@@ -308,10 +324,11 @@ pub fn try_ensure_detected_runtimes_sync_with_options(
                         is_security_error: false,
                     });
                 } else {
-                    statuses.push(RuntimeStatus::NotInstalled {
+                    statuses.push(RuntimeStatus::UnsupportedPlatform {
                         runtime,
                         spec: clean_spec,
                         source,
+                        reason: reason.to_string(),
                     });
                 }
                 continue;
@@ -497,7 +514,22 @@ async fn ensure_one_runtime(
 
     if let Err(e) = validate_version_spec(runtime, spec) {
         tracing::warn!("invalid version spec from {source}: {e}");
-        return Some(not_installed_or_failed(spec.to_string(), e.to_string()));
+        return Some(if fail_closed {
+            RuntimeStatus::Failed {
+                runtime,
+                spec: spec.to_string(),
+                source,
+                reason: e.to_string(),
+                is_security_error: false,
+            }
+        } else {
+            RuntimeStatus::InvalidSpec {
+                runtime,
+                spec: spec.to_string(),
+                source,
+                reason: e.to_string(),
+            }
+        });
     }
 
     let clean_spec = clean_lookup_spec(runtime, spec);
@@ -508,7 +540,22 @@ async fn ensure_one_runtime(
             .and_then(platform::Platform::node_unavailable_reason)
     {
         tracing::warn!("not using a managed Node.js runtime: {reason}");
-        return Some(not_installed_or_failed(clean_spec, reason.to_string()));
+        return Some(if fail_closed {
+            RuntimeStatus::Failed {
+                runtime,
+                spec: clean_spec,
+                source,
+                reason: reason.to_string(),
+                is_security_error: false,
+            }
+        } else {
+            RuntimeStatus::UnsupportedPlatform {
+                runtime,
+                spec: clean_spec,
+                source,
+                reason: reason.to_string(),
+            }
+        });
     }
 
     let locked_pin = matching_locked_pin(runtime, spec, options);
@@ -649,7 +696,17 @@ async fn ensure_node_installed(
     let (release, effective_pin) = if let Some(pin) = locked_pin {
         let Some(release) = node::resolve_version(&releases, &clean_spec) else {
             tracing::warn!("no node.js release found matching spec '{clean_spec}'");
-            return err_status(format!("no Node.js release found matching '{clean_spec}'"));
+            let reason = format!("no Node.js release found matching '{clean_spec}'");
+            return if fail_closed {
+                err_status(reason)
+            } else {
+                RuntimeStatus::InvalidSpec {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                }
+            };
         };
         (release, Some(pin))
     } else if let Some((release, pin)) =
@@ -659,7 +716,17 @@ async fn ensure_node_installed(
     } else {
         let Some(release) = node::resolve_version(&releases, &clean_spec) else {
             tracing::warn!("no node.js release found matching spec '{clean_spec}'");
-            return err_status(format!("no Node.js release found matching '{clean_spec}'"));
+            let reason = format!("no Node.js release found matching '{clean_spec}'");
+            return if fail_closed {
+                err_status(reason)
+            } else {
+                RuntimeStatus::InvalidSpec {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                }
+            };
         };
         (release, None)
     };
@@ -753,23 +820,62 @@ async fn ensure_bun_installed(
             }
         }
     };
-    let releases = match bun::fetch_releases(http_client).await {
-        Ok(releases) => releases,
-        Err(e) => {
-            tracing::warn!("failed to fetch bun release index: {e}");
-            return err_status(format!("failed to fetch Bun release index: {e}"));
-        }
-    };
-
-    let release = match bun::resolve_version(&releases, &clean_spec) {
-        Ok(Some(release)) => release,
+    let release = match bun::cached_or_exact_release_for_spec(&clean_spec, platform) {
+        Ok(Some(direct)) => direct,
         Ok(None) => {
-            tracing::warn!("no Bun release found matching spec '{clean_spec}'");
-            return err_status(format!("no Bun release found matching '{clean_spec}'"));
+            let releases = match bun::fetch_releases(http_client).await {
+                Ok(releases) => releases,
+                Err(e) => {
+                    tracing::warn!("failed to fetch bun release index: {e}");
+                    return err_status(format!("failed to fetch Bun release index: {e}"));
+                }
+            };
+
+            match bun::resolve_version(&releases, &clean_spec) {
+                Ok(Some(release)) => release,
+                Ok(None) => {
+                    tracing::warn!("no Bun release found matching spec '{clean_spec}'");
+                    let reason = format!("no Bun release found matching '{clean_spec}'");
+                    return if fail_closed {
+                        err_status(reason)
+                    } else {
+                        RuntimeStatus::InvalidSpec {
+                            runtime,
+                            spec: clean_spec,
+                            source,
+                            reason,
+                        }
+                    };
+                }
+                Err(e) => {
+                    tracing::warn!("invalid Bun runtime spec '{clean_spec}': {e}");
+                    let reason = format!("invalid Bun runtime spec '{clean_spec}': {e}");
+                    return if fail_closed {
+                        err_status(reason)
+                    } else {
+                        RuntimeStatus::InvalidSpec {
+                            runtime,
+                            spec: clean_spec,
+                            source,
+                            reason,
+                        }
+                    };
+                }
+            }
         }
         Err(e) => {
             tracing::warn!("invalid Bun runtime spec '{clean_spec}': {e}");
-            return err_status(format!("invalid Bun runtime spec '{clean_spec}': {e}"));
+            let reason = format!("invalid Bun runtime spec '{clean_spec}': {e}");
+            return if fail_closed {
+                err_status(reason)
+            } else {
+                RuntimeStatus::InvalidSpec {
+                    runtime,
+                    spec: clean_spec,
+                    source,
+                    reason,
+                }
+            };
         }
     };
 

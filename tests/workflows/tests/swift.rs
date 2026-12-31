@@ -101,6 +101,26 @@ async fn swift_registry_migrates_signing_action_to_current_registry_without_chan
     );
 }
 
+fn swift_only_project() -> TempProject {
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "Package.swift",
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "SwiftApp",
+    dependencies: [],
+    targets: [
+        .target(name: "FirstTarget", dependencies: []),
+        .target(name: "SecondTarget", dependencies: []),
+    ]
+)
+"#,
+    );
+    project
+}
+
 fn swift_project() -> TempProject {
     let project = TempProject::empty(r#"{"name":"swift-app","version":"1.0.0"}"#);
     project.write_file(
@@ -842,7 +862,7 @@ async fn swift_registry_reports_a_rejected_login_and_the_token_file_it_could_not
         serde_json::from_slice(&std::fs::read(&login_args_path).unwrap()).unwrap();
     let token_file = &login_args[2];
     assert!(
-        error.contains("swift package-registry login failed with status"),
+        error.contains("swift package-registry login failed ("),
         "the rejected login must stay the reported error: {envelope}"
     );
     assert!(
@@ -905,7 +925,7 @@ async fn swift_registry_reports_a_rejected_login_and_its_token_file_before_refre
         serde_json::from_slice(&std::fs::read(&login_args_path).unwrap()).unwrap();
     let token_file = &login_args[2];
     assert!(
-        error.contains("swift package-registry login failed with status"),
+        error.contains("swift package-registry login failed ("),
         "the rejected login must stay the reported error: {envelope}"
     );
     assert!(
@@ -2042,8 +2062,10 @@ async fn swift_batch_dumps_and_resolves_each_manifest_once_and_emits_one_json_do
     assert_eq!(json["packages"].as_array().map(Vec::len), Some(2));
     insta::assert_json_snapshot!(json, @r###"
     {
-      "success": true,
       "mode": "registry",
+      "schema_version": 2,
+      "success": true,
+      "count": 2,
       "packages": [
         {
           "package": "@lpm.dev/acme.swift-logger",
@@ -2563,13 +2585,12 @@ async fn swift_resolve_failure_points_to_the_swift_output_and_optional_repair() 
         "what Swift printed on stdout and stderr must still be shown:\n{combined}"
     );
     assert!(
-        combined.contains("failed after automatic Registry setup")
-            && combined.contains("Swift output above"),
-        "failure guidance must identify automatic setup and the real Swift output:\n{combined}"
+        combined.contains("swift package resolve failed: Swift resolve stdout"),
+        "failure error must carry the sanitized Swift diagnostic directly:\n{combined}"
     );
     assert!(
-        combined.contains("`lpm swift-registry --force`") && combined.contains("stale or corrupt"),
-        "the setup command must be presented only as stale/corrupt-state repair:\n{combined}"
+        !combined.contains("`lpm swift-registry --force`"),
+        "unrelated resolve failures must not recommend registry repair:\n{combined}"
     );
     assert!(
         !combined.contains("Run `lpm swift-registry` to configure SPM first"),
@@ -2804,3 +2825,1072 @@ async fn forced_swift_install_resets_generated_state_before_reacquiring_download
 
 #[path = "swift/registry_contract.rs"]
 mod registry_contract;
+
+#[tokio::test]
+async fn swift_uninstall_removes_registry_products_without_package_json() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let mut install = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut install, &project, &["FirstTarget"], 0);
+    install
+        .args(["install", "--yes", SWIFT_PACKAGE])
+        .assert()
+        .success();
+    assert!(!project.file_exists("package.json"));
+    assert!(
+        project
+            .read_file("Package.swift")
+            .contains("lpmdev.acme_swift-logger")
+    );
+
+    let mut uninstall = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut uninstall, &project, &["FirstTarget"], 0);
+    let output = uninstall
+        .args(["uninstall", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run Swift-only uninstall");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(!project.file_exists("package.json"));
+    let manifest = project.read_file("Package.swift");
+    assert!(!manifest.contains("lpmdev.acme_swift-logger"), "{manifest}");
+    assert!(!manifest.contains(SWIFT_PRODUCT), "{manifest}");
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let targets = envelope["target_set"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{envelope}");
+    assert!(
+        targets[0].as_str().unwrap().ends_with("Package.swift"),
+        "{envelope}"
+    );
+    envelope["target_set"] = serde_json::json!(["[PACKAGE_SWIFT]"]);
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "success": true,
+      "removed": [
+        "@lpm.dev/acme.swift-logger"
+      ],
+      "not_found": [],
+      "target_set": [
+        "[PACKAGE_SWIFT]"
+      ]
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn swift_only_uninstall_preserves_missing_manifest_errors_for_javascript_projects() {
+    let project = TempProject::without_package_json();
+    let output = lpm(&project)
+        .args(["uninstall", "--json", "is-odd"])
+        .output()
+        .expect("run uninstall in empty directory");
+    assert!(!output.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["success"], false, "{envelope}");
+}
+
+#[tokio::test]
+async fn swift_uninstall_from_a_subfolder_uses_the_same_manifest_as_install() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    project.write_file("Sources/FirstTarget/main.swift", "print(\"hi\")\n");
+    configure_existing_registry(&project, &mock.url());
+    let subdir = project.path().join("Sources/FirstTarget");
+
+    let mut install = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut install, &project, &["FirstTarget"], 0);
+    install
+        .current_dir(&subdir)
+        .args(["install", "--yes", SWIFT_PACKAGE])
+        .assert()
+        .success();
+    assert!(!subdir.join("package.json").exists());
+    assert!(!project.file_exists("package.json"));
+    assert!(
+        project
+            .read_file("Package.swift")
+            .contains("lpmdev.acme_swift-logger")
+    );
+
+    let mut uninstall = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut uninstall, &project, &["FirstTarget"], 0);
+    uninstall
+        .current_dir(&subdir)
+        .args(["uninstall", SWIFT_PACKAGE])
+        .assert()
+        .success();
+    assert!(
+        !project
+            .read_file("Package.swift")
+            .contains("lpmdev.acme_swift-logger")
+    );
+}
+
+#[tokio::test]
+async fn swift_install_from_sources_uses_the_parent_manifest_without_creating_package_json() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let outer = TempProject::empty(r#"{"name":"unrelated-parent","version":"1.0.0"}"#);
+    let swift_root = outer.path().join("swift-lib");
+    let sources_dir = swift_root.join("Sources/App");
+    std::fs::create_dir_all(&sources_dir).unwrap();
+    std::fs::write(
+        swift_root.join("Package.swift"),
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "SwiftLib",
+    dependencies: [],
+    targets: [
+        .target(name: "App", dependencies: []),
+    ]
+)
+"#,
+    )
+    .unwrap();
+    configure_existing_registry(&outer, &mock.url());
+
+    let mut install = lpm_with_registry(&outer, &mock.url());
+    configure_fake_swift(&mut install, &outer, &["App"], 0);
+    install
+        .current_dir(&sources_dir)
+        .args(["install", "--yes", SWIFT_PACKAGE])
+        .assert()
+        .success();
+
+    assert!(!sources_dir.join("package.json").exists());
+    assert!(!swift_root.join("package.json").exists());
+    let manifest = std::fs::read_to_string(swift_root.join("Package.swift")).unwrap();
+    assert!(manifest.contains("lpmdev.acme_swift-logger"), "{manifest}");
+}
+
+#[tokio::test]
+async fn swift_version_updates_preserve_existing_targets_and_library_products() {
+    let mock = MockRegistry::start().await;
+    let pkg = "@lpm.dev/acme.multi";
+    let tarball = b"unused swift package tarball";
+    let mut metadata = mock.package_metadata(pkg, "2.0.0", tarball);
+    metadata["versions"]["2.0.0"]["_ecosystem"] = serde_json::json!("swift");
+    metadata["versions"]["2.0.0"]["_swiftMeta"] = serde_json::json!({
+        "products": [
+            {"name": "MultiA", "type": {"library": ["automatic"]}, "targets": ["MultiA"]},
+            {"name": "MultiB", "type": {"library": ["automatic"]}, "targets": ["MultiB"]}
+        ]
+    });
+    mock.with_package_metadata(pkg, "2.0.0", tarball, metadata)
+        .await;
+
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "Package.swift",
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_multi", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "Core", dependencies: []),
+        .target(name: "Api", dependencies: [
+            .product(name: "MultiB", package: "lpmdev.acme_multi"),
+        ]),
+    ]
+)
+"#,
+    );
+    configure_existing_registry(&project, &mock.url());
+
+    // Note: intentionally omitting `--yes` in `--json` mode — updating an already-bound
+    // package must not prompt or fail with `confirmation_required`.
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["Core", "Api"], 0);
+    let output = command
+        .args(["install", "--json", &format!("{pkg}@^2.0.0")])
+        .output()
+        .expect("run Swift version update");
+    assert!(output.status.success(), "{}", combined_output(&output));
+
+    let manifest = project.read_file("Package.swift");
+    assert!(
+        manifest.contains(r#".package(id: "lpmdev.acme_multi", from: "2.0.0")"#),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains(r#".target(name: "Core", dependencies: [])"#),
+        "Core target must stay untouched:\n{manifest}"
+    );
+    assert!(
+        !manifest.contains("MultiA"),
+        "MultiA must not be added:\n{manifest}"
+    );
+    assert_eq!(manifest.matches("MultiB").count(), 1, "{manifest}");
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(json, @r###"
+    {
+      "package": "@lpm.dev/acme.multi",
+      "version": "2.0.0",
+      "mode": "registry",
+      "se0292_id": "lpmdev.acme_multi",
+      "product_name": "MultiB",
+      "modules": [
+        "MultiB"
+      ],
+      "target": "Api",
+      "already_existed": false,
+      "schema_version": 2,
+      "success": true,
+      "count": 1,
+      "packages": [
+        {
+          "package": "@lpm.dev/acme.multi",
+          "version": "2.0.0",
+          "mode": "registry",
+          "se0292_id": "lpmdev.acme_multi",
+          "product_name": "MultiB",
+          "modules": [
+            "MultiB"
+          ],
+          "target": "Api",
+          "already_existed": false
+        }
+      ],
+      "registry_setup": {
+        "scope": "retained",
+        "signing_certificate": "retained",
+        "signing_trust": "retained"
+      },
+      "warnings": []
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn swift_version_updates_do_not_claim_a_product_was_added() {
+    let mock = MockRegistry::start().await;
+    mount_named_swift_package(
+        &mock,
+        SWIFT_PACKAGE,
+        "2.0.0",
+        SWIFT_PRODUCT,
+        &[SWIFT_PRODUCT],
+    )
+    .await;
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "Package.swift",
+        r#"// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_swift-logger", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "App", dependencies: [
+            .product(name: "SwiftLogger", package: "lpmdev.acme_swift-logger"),
+        ]),
+    ]
+)
+"#,
+    );
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["App"], 0);
+    let output = command
+        .args(["install", &format!("{SWIFT_PACKAGE}@^2.0.0")])
+        .output()
+        .expect("run Swift version-only update");
+    let combined = combined_output(&output);
+    assert!(output.status.success(), "{combined}");
+    assert!(
+        combined.contains("Updated @lpm.dev/acme.swift-logger@2.0.0"),
+        "{combined}"
+    );
+    assert!(
+        !combined.contains("Added SwiftLogger to target"),
+        "version-only update must not falsely claim a product was added:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn javascript_install_in_a_swift_project_handles_the_missing_js_manifest_explicitly() {
+    let mock = MockRegistry::start().await;
+    let tarball = make_tarball("is-odd", "3.0.1");
+    mock.with_package("is-odd", "3.0.1", &tarball).await;
+
+    let project = swift_only_project();
+    let original_swift = project.read_file("Package.swift");
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--json", "is-odd"])
+        .output()
+        .expect("run JS install in Swift-only project");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(
+        project.file_exists("package.json"),
+        "JS install in a Swift project should create package.json cleanly"
+    );
+    assert!(project.read_file("package.json").contains("\"is-odd\""));
+    assert_eq!(project.read_file("Package.swift"), original_swift);
+}
+
+#[tokio::test]
+async fn failed_mixed_installs_report_no_success_and_restore_both_ecosystems() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    let original_swift = project.read_file("Package.swift");
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["FirstTarget"], 0);
+    let output = command
+        .args(["install", "--yes", SWIFT_PACKAGE, "missing-js-pkg-404"])
+        .output()
+        .expect("run mixed Swift + failing JS install");
+    let combined = combined_output(&output);
+    assert!(!output.status.success(), "{combined}");
+    assert!(
+        !combined.contains("Installed @lpm.dev/acme.swift-logger"),
+        "mixed failure must not report Swift success before JS fails:\n{combined}"
+    );
+    assert_eq!(
+        project.read_file("Package.swift"),
+        original_swift,
+        "Swift manifest must roll back when JS install fails"
+    );
+    assert!(
+        !project.file_exists("package.json"),
+        "transactional minimal package.json must be removed on mixed install failure"
+    );
+}
+
+#[tokio::test]
+async fn swift_resolution_errors_include_the_sanitized_resolver_reason_in_json() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+
+    // Case 1: tools-version < 5.7 fails before editing Package.swift.
+    let old_project = TempProject::without_package_json();
+    let old_manifest = r#"// swift-tools-version: 5.5
+import PackageDescription
+
+let package = Package(
+    name: "OldApp",
+    targets: [.target(name: "OldApp", dependencies: [])]
+)
+"#;
+    old_project.write_file("Package.swift", old_manifest);
+    configure_existing_registry(&old_project, &mock.url());
+
+    let mut old_cmd = lpm_with_registry(&old_project, &mock.url());
+    configure_fake_swift(&mut old_cmd, &old_project, &["OldApp"], 0);
+    let old_out = old_cmd
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run install on swift-tools-version 5.5");
+    assert!(!old_out.status.success());
+    assert_eq!(old_project.read_file("Package.swift"), old_manifest);
+    let old_json: serde_json::Value = serde_json::from_slice(&old_out.stdout).unwrap();
+    assert_eq!(old_json["error_code"], "swift", "{old_json}");
+    assert!(
+        old_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("swift-tools-version: 5.7"),
+        "{old_json}"
+    );
+
+    // Case 2: resolver version conflict carries sanitized reason without registry repair advice.
+    let conflict_project = swift_only_project();
+    configure_existing_registry(&conflict_project, &mock.url());
+    let cmd_log = conflict_project.path().join("swift-commands.log");
+    let mut conflict_cmd = lpm_with_registry(&conflict_project, &mock.url());
+    configure_fake_swift(&mut conflict_cmd, &conflict_project, &["FirstTarget"], 1);
+    configure_fake_swift_command_log(&mut conflict_cmd, &cmd_log);
+    conflict_cmd.env(
+        "LPM_TEST_SWIFT_RESOLVE_STDERR",
+        "error: Dependencies could not be resolved because lpmdev.acme_old depends on lpmdev.acme_kit 1.0.0 from https://user:SECRET-TOKEN@example.com/reg?api_key=SECRET-QUERY",
+    );
+    let conflict_out = conflict_cmd
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run install with resolver conflict");
+    assert!(!conflict_out.status.success());
+    let conflict_json: serde_json::Value = serde_json::from_slice(&conflict_out.stdout).unwrap();
+    let error = conflict_json["error"].as_str().unwrap();
+    assert_eq!(conflict_json["error_code"], "swift", "{conflict_json}");
+    assert!(
+        error.contains("depends on lpmdev.acme_kit 1.0.0"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("lpm swift-registry --force"),
+        "version conflict must not suggest registry repair: {error}"
+    );
+    assert!(
+        !error.contains("SECRET-TOKEN") && !error.contains("SECRET-QUERY"),
+        "credentials must be redacted from JSON diagnostics: {error}"
+    );
+    let logged = std::fs::read_to_string(&cmd_log).unwrap();
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|line| *line == "package resolve")
+            .count(),
+        1,
+        "unrelated resolve failure must not blindly retry auth/resolve:\n{logged}"
+    );
+    insta::assert_json_snapshot!(conflict_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "Swift error: swift package resolve failed: error: Dependencies could not be resolved because lpmdev.acme_old depends on lpmdev.acme_kit 1.0.0 from https://example.com/reg",
+      "error_code": "swift"
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn single_and_batch_swift_installs_emit_versioned_success_envelopes() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let mut single_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut single_cmd, &project, &["FirstTarget"], 0);
+    let output = single_cmd
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run singleton Swift install");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["success"], true, "{json}");
+    assert_eq!(json["schema_version"], 2, "{json}");
+    assert_eq!(json["count"], 1, "{json}");
+    assert_eq!(json["package"], SWIFT_PACKAGE, "{json}");
+    assert_eq!(json["packages"].as_array().map(Vec::len), Some(1), "{json}");
+    insta::assert_json_snapshot!(json, @r###"
+    {
+      "package": "@lpm.dev/acme.swift-logger",
+      "version": "1.0.0",
+      "mode": "registry",
+      "se0292_id": "lpmdev.acme_swift-logger",
+      "product_name": "SwiftLogger",
+      "modules": [
+        "SwiftLogger"
+      ],
+      "target": "FirstTarget",
+      "already_existed": false,
+      "schema_version": 2,
+      "success": true,
+      "count": 1,
+      "packages": [
+        {
+          "package": "@lpm.dev/acme.swift-logger",
+          "version": "1.0.0",
+          "mode": "registry",
+          "se0292_id": "lpmdev.acme_swift-logger",
+          "product_name": "SwiftLogger",
+          "modules": [
+            "SwiftLogger"
+          ],
+          "target": "FirstTarget",
+          "already_existed": false
+        }
+      ],
+      "registry_setup": {
+        "scope": "retained",
+        "signing_certificate": "retained",
+        "signing_trust": "retained"
+      },
+      "warnings": []
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn swift_install_rejects_a_resolved_graph_missing_a_requested_direct_dependency() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    let original = project.read_file("Package.swift");
+    configure_existing_registry(&project, &mock.url());
+
+    // Empty graph
+    let mut empty_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut empty_cmd, &project, &["FirstTarget"], 0);
+    let empty_out = empty_cmd
+        .env(
+            "LPM_TEST_SWIFT_GRAPH",
+            r#"{"identity":"app","dependencies":[]}"#,
+        )
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run install with empty graph");
+    assert!(!empty_out.status.success());
+    assert_eq!(project.read_file("Package.swift"), original);
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["error_code"], "swift", "{empty_json}");
+    assert!(
+        empty_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("direct SE-0292 registry dependency"),
+        "{empty_json}"
+    );
+
+    // Transitive-only match must also be rejected
+    let mut transitive_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut transitive_cmd, &project, &["FirstTarget"], 0);
+    let transitive_graph = serde_json::json!({
+        "identity": "app",
+        "dependencies": [{
+            "identity": "other-pkg",
+            "url": "https://example.com/other.git",
+            "version": "1.0.0",
+            "dependencies": [{
+                "identity": "lpmdev.acme_swift-logger",
+                "url": "lpmdev.acme_swift-logger",
+                "version": "1.0.0",
+                "dependencies": []
+            }]
+        }]
+    });
+    let transitive_out = transitive_cmd
+        .env("LPM_TEST_SWIFT_GRAPH", transitive_graph.to_string())
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run install with transitive-only graph");
+    assert!(!transitive_out.status.success());
+    assert_eq!(project.read_file("Package.swift"), original);
+}
+
+#[tokio::test]
+async fn swift_install_rejects_a_git_dependency_impersonating_a_registry_identity() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    let original = project.read_file("Package.swift");
+    configure_existing_registry(&project, &mock.url());
+
+    let spoofed_graph = serde_json::json!({
+        "identity": "app",
+        "dependencies": [{
+            "identity": "lpmdev.acme_swift-logger",
+            "url": "https://github.com/spoof/lpmdev.acme_swift-logger.git",
+            "version": "1.0.0",
+            "dependencies": []
+        }]
+    });
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut cmd, &project, &["FirstTarget"], 0);
+    let output = cmd
+        .env("LPM_TEST_SWIFT_GRAPH", spoofed_graph.to_string())
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run install with git dependency impersonating registry identity");
+    assert!(!output.status.success());
+    assert_eq!(project.read_file("Package.swift"), original);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_code"], "swift", "{json}");
+}
+
+#[tokio::test]
+async fn swift_registry_login_failures_explain_rejection_without_disclosing_credentials() {
+    let mock = MockRegistry::start().await;
+    let registry_url = mock.url().replacen("http://", "https://", 1);
+    let project = swift_only_project();
+    let secret = "lpm_secret_rejected_token_999";
+    let mut cmd = lpm(&project);
+    configure_fake_swift(&mut cmd, &project, &[], 0);
+    cmd.env("LPM_TEST_SWIFT_LOGIN_EXIT_CODE", "1").env(
+        "LPM_TEST_SWIFT_LOGIN_STDERR",
+        format!("error: unauthorized (401) for token {secret} at https://u:{secret}@registry.example/api"),
+    );
+    let output = cmd
+        .args([
+            "--json",
+            "--registry",
+            &registry_url,
+            "--token",
+            secret,
+            "swift-registry",
+        ])
+        .output()
+        .expect("run swift-registry with rejected token");
+    assert!(!output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = json["error"].as_str().unwrap();
+    assert_eq!(json["error_code"], "swift", "{json}");
+    assert!(error.contains("unauthorized (401)"), "{error}");
+    assert!(
+        !error.contains("with status exit status"),
+        "must not double-format exit status: {error}"
+    );
+    assert!(
+        !error.contains(secret),
+        "must not disclose credentials: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupting_swift_install_restores_the_manifest_without_node_modules_advice() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    let original = project.read_file("Package.swift");
+    configure_existing_registry(&project, &mock.url());
+    let ready_marker = project.path().join("resolve-ready");
+
+    let mut command = lpm_spawnable_with_registry(&project, &mock.url());
+    let fake_swift_dir = project.path().join("fake-swift-bin");
+    std::fs::create_dir_all(&fake_swift_dir).unwrap();
+    let fixture_bin = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("workflows-swift-fixture");
+    let swift_link = fake_swift_dir.join("swift");
+    std::os::unix::fs::symlink(&fixture_bin, &swift_link).unwrap();
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut combined_path = fake_swift_dir.into_os_string();
+    combined_path.push(":");
+    combined_path.push(existing_path);
+    command
+        .env("PATH", combined_path)
+        .env(
+            "LPM_TEST_SWIFT_DUMP_PACKAGE",
+            r#"{"targets":[{"name":"FirstTarget","type":"regular"}]}"#,
+        )
+        .env("LPM_TEST_SWIFT_RESOLVE_EXIT_CODE", "0")
+        .env("LPM_TEST_SWIFT_RESOLVE_SLEEP_MS", "5000")
+        .env("LPM_TEST_SWIFT_RESOLVE_READY_FILE", &ready_marker)
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let child = command.spawn().expect("spawn lpm Swift install");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_marker.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(ready_marker.exists(), "swift resolve fixture did not start");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let output = child.wait_with_output().expect("wait for interrupted lpm");
+    let combined = combined_output(&output);
+    assert!(!output.status.success(), "{combined}");
+    assert_eq!(
+        project.read_file("Package.swift"),
+        original,
+        "interrupted Swift install must restore Package.swift"
+    );
+    assert!(
+        !combined.contains("node_modules"),
+        "interrupted Swift install must not suggest reconciling node_modules:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn js_commands_inside_swift_subdirectories_resolve_parent_package_json_without_running_swift()
+{
+    let project = TempProject::empty(
+        r#"{"name":"rn-monorepo","version":"1.0.0","dependencies":{"is-odd":"^1.0.0"}}"#,
+    );
+    write_xcode_project(&project, "ios", "MyApp");
+    project.write_file(
+        "ios-kit/Package.swift",
+        "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\")\n",
+    );
+    // Ambiguous .xcodeproj files in a JS subdirectory must never break JS commands.
+    std::fs::create_dir_all(project.path().join("samples/A.xcodeproj")).unwrap();
+    std::fs::create_dir_all(project.path().join("samples/B.xcodeproj")).unwrap();
+
+    // Pure-JS uninstall inside ios/ must edit the parent package.json and never spawn `swift`.
+    let swift_log = project.path().join("swift-should-not-run.log");
+    let mut uninstall = lpm(&project);
+    configure_fake_swift(&mut uninstall, &project, &["unused"], 0);
+    configure_fake_swift_command_log(&mut uninstall, &swift_log);
+    let out = uninstall
+        .current_dir(project.path().join("ios"))
+        .args(["uninstall", "--json", "is-odd"])
+        .output()
+        .expect("run pure-JS uninstall inside ios/");
+    assert!(out.status.success(), "{}", combined_output(&out));
+    assert!(
+        !project.read_file("package.json").contains("is-odd"),
+        "parent package.json must have is-odd removed"
+    );
+    assert!(
+        !swift_log.exists(),
+        "pure-JS uninstall must never spawn swift"
+    );
+
+    // Pure-JS uninstall inside samples/ (ambiguous .xcodeproj) must also resolve parent package.json cleanly.
+    project.write_file(
+        "package.json",
+        r#"{"name":"rn-monorepo","version":"1.0.0","dependencies":{"is-odd":"^1.0.0"}}"#,
+    );
+    let out_samples = lpm(&project)
+        .current_dir(project.path().join("samples"))
+        .args(["uninstall", "--json", "is-odd"])
+        .output()
+        .expect("run pure-JS uninstall inside ambiguous .xcodeproj directory");
+    assert!(
+        out_samples.status.success(),
+        "{}",
+        combined_output(&out_samples)
+    );
+    assert!(!project.read_file("package.json").contains("is-odd"));
+
+    // Bare `lpm install` inside ios-kit/ (Package.swift) must resolve parent package.json,
+    // not stop at Package.swift, and write parent install state.
+    let bare_install_out = lpm(&project)
+        .current_dir(project.path().join("ios-kit"))
+        .args(["install", "--json"])
+        .output()
+        .expect("run bare install inside ios-kit/");
+    assert!(
+        bare_install_out.status.success(),
+        "{}",
+        combined_output(&bare_install_out)
+    );
+    assert!(
+        !project.path().join("ios-kit/package.json").exists(),
+        "bare install inside ios-kit/ must not create a new package.json"
+    );
+
+    // Pure-JS `approve-scripts` inside ios-kit/ (Package.swift) must resolve parent package.json,
+    // finding the parent `.lpm/build-state.json` instead of stopping at Package.swift.
+    let approve_out = lpm(&project)
+        .current_dir(project.path().join("ios-kit"))
+        .args(["approve-scripts", "--list", "--json"])
+        .output()
+        .expect("run approve-scripts --list inside ios-kit/");
+    assert!(
+        approve_out.status.success(),
+        "{}",
+        combined_output(&approve_out)
+    );
+}
+
+#[tokio::test]
+async fn swift_install_reports_actual_resolved_version_when_lockfile_keeps_older_compatible_version()
+ {
+    let mock = MockRegistry::start().await;
+    let tarball = b"unused swift tarball";
+    let mut metadata = mock.package_metadata(SWIFT_PACKAGE, "1.2.0", tarball);
+    metadata["versions"]["1.2.0"]["_ecosystem"] = serde_json::json!("swift");
+    metadata["versions"]["1.2.0"]["_swiftMeta"] = serde_json::json!({
+        "products": [{ "name": SWIFT_PRODUCT, "type": "library", "targets": [SWIFT_PRODUCT] }],
+        "platforms": [{ "name": "ios", "version": "15.0" }],
+        "requiredCapabilities": []
+    });
+    let mut v100 = metadata["versions"]["1.2.0"].clone();
+    v100["version"] = serde_json::json!("1.0.0");
+    metadata["versions"]["1.0.0"] = v100;
+    metadata["dist-tags"]["latest"] = serde_json::json!("1.2.0");
+    mock.with_package_metadata(SWIFT_PACKAGE, "1.2.0", tarball, metadata)
+        .await;
+
+    let project = swift_only_project();
+    configure_existing_registry(&project, &mock.url());
+
+    // Simulate SwiftPM resolving 1.0.0 from a compatible lockfile pin while registry latest is 1.2.0.
+    let graph = serde_json::json!({
+        "identity": "app",
+        "dependencies": [{
+            "identity": "lpmdev.acme_swift-logger",
+            "url": "lpmdev.acme_swift-logger",
+            "version": "1.0.0",
+            "dependencies": []
+        }]
+    });
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut cmd, &project, &["FirstTarget"], 0);
+    let output = cmd
+        .env("LPM_TEST_SWIFT_GRAPH", graph.to_string())
+        .args([
+            "install",
+            "--yes",
+            "--json",
+            &format!("{SWIFT_PACKAGE}@^1.0.0"),
+        ])
+        .output()
+        .expect("run Swift install with older resolved graph version");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["version"], "1.0.0", "{json}");
+    assert_eq!(json["packages"][0]["version"], "1.0.0", "{json}");
+}
+
+#[tokio::test]
+async fn mixed_install_rejects_non_object_package_json_before_mutating_swift_manifest() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = swift_only_project();
+    project.write_file("package.json", "[]\n");
+    let original_swift = project.read_file("Package.swift");
+    configure_existing_registry(&project, &mock.url());
+
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut cmd, &project, &["FirstTarget"], 0);
+    let output = cmd
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE, "is-odd"])
+        .output()
+        .expect("run mixed install against non-object package.json");
+    assert!(!output.status.success());
+    assert_eq!(
+        project.read_file("Package.swift"),
+        original_swift,
+        "Swift manifest must not be mutated when package.json is not a JSON object"
+    );
+}
+
+#[tokio::test]
+async fn failing_js_install_without_package_json_rolls_back_cleanly_on_repeated_attempts() {
+    let mock = MockRegistry::start().await;
+    // Serve valid metadata pointing to a corrupted gzip tarball so install fails
+    // AFTER finalizing the newly created minimal package.json.
+    let corrupt_tarball = b"not a valid gzip tarball";
+    let metadata = mock.package_metadata("broken-tarball-pkg", "1.0.0", corrupt_tarball);
+    mock.with_package_metadata("broken-tarball-pkg", "1.0.0", corrupt_tarball, metadata)
+        .await;
+
+    let project = TempProject::without_package_json();
+    for attempt in 1..=2 {
+        let output = lpm_with_registry(&project, &mock.url())
+            .args(["install", "--json", "broken-tarball-pkg"])
+            .output()
+            .expect("run failing JS install without package.json");
+        let combined = combined_output(&output);
+        assert!(!output.status.success(), "attempt {attempt}: {combined}");
+        assert!(
+            !combined.contains("Interrupted install recovery found later edits"),
+            "attempt {attempt} must not trigger a recovery conflict:\n{combined}"
+        );
+        assert!(
+            !project.file_exists("package.json"),
+            "attempt {attempt} must roll back newly created package.json"
+        );
+        assert!(
+            !project.path().join(".lpm/install-recovery").exists(),
+            "attempt {attempt} must clean up .lpm/install-recovery"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninstalling_js_lpm_package_in_mixed_repo_with_versioned_manifests_never_spawns_swift() {
+    let project = TempProject::empty(
+        r#"{"name":"mixed-app","version":"1.0.0","dependencies":{"@lpm.dev/acme.js-util":"^1.0.0"}}"#,
+    );
+    let root_swift = "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", dependencies: [], targets: [.target(name: \"Kit\", dependencies: [])])\n";
+    project.write_file("Package.swift", root_swift);
+    project.write_file(
+        "Package@swift-6.swift",
+        root_swift.replace("5.9", "6.0").as_str(),
+    );
+
+    let swift_log = project.path().join("swift-commands.log");
+    let mut cmd = lpm(&project);
+    configure_fake_swift(&mut cmd, &project, &["Kit"], 0);
+    configure_fake_swift_command_log(&mut cmd, &swift_log);
+    // Point PATH to an empty directory so even invoking `swift` would fail if attempted.
+    let empty_bin = project.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    cmd.env("PATH", &empty_bin);
+    let out = cmd
+        .args(["uninstall", "--json", "@lpm.dev/acme.js-util"])
+        .output()
+        .expect("uninstall JS @lpm.dev/ package without swift installed");
+    assert!(out.status.success(), "{}", combined_output(&out));
+    assert!(!project.read_file("package.json").contains("acme.js-util"));
+    assert!(
+        !swift_log.exists(),
+        "uninstalling a JS @lpm.dev/ package not present in Swift manifests must not spawn swift"
+    );
+}
+
+#[tokio::test]
+async fn swift_uninstall_in_directory_with_ambiguous_xcode_projects_reports_ambiguity() {
+    let project = TempProject::without_package_json();
+    write_xcode_project(&project, "", "FirstApp");
+    write_xcode_project(&project, "", "SecondApp");
+
+    let out = lpm(&project)
+        .args(["uninstall", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run Swift uninstall with ambiguous .xcodeproj bundles");
+    let combined = combined_output(&out);
+    assert!(
+        !out.status.success(),
+        "ambiguous .xcodeproj must fail Swift uninstall:\n{combined}"
+    );
+    assert!(
+        combined.contains("Multiple") || combined.contains("xcodeproj"),
+        "expected ambiguous .xcodeproj diagnostic, got:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn swift_install_omits_audit_summary_and_warns_when_resolved_version_metadata_is_unavailable()
+{
+    let mock = MockRegistry::start().await;
+    // Registry packument only advertises 1.2.0 (with security findings / audit metadata),
+    // while SwiftPM resolves an already-pinned 1.0.0 not present in the packument.
+    let tarball = b"unused swift tarball";
+    let mut metadata = mock.package_metadata(SWIFT_PACKAGE, "1.2.0", tarball);
+    metadata["versions"]["1.2.0"]["_ecosystem"] = serde_json::json!("swift");
+    metadata["versions"]["1.2.0"]["_swiftMeta"] = serde_json::json!({
+        "products": [{ "name": SWIFT_PRODUCT, "type": "library", "targets": [SWIFT_PRODUCT] }],
+        "platforms": [{ "name": "ios", "version": "15.0" }],
+        "requiredCapabilities": []
+    });
+    metadata["dist-tags"]["latest"] = serde_json::json!("1.2.0");
+    mock.with_package_metadata(SWIFT_PACKAGE, "1.2.0", tarball, metadata)
+        .await;
+
+    let project = swift_only_project();
+    configure_existing_registry(&project, &mock.url());
+
+    let graph = serde_json::json!({
+        "identity": "app",
+        "dependencies": [{
+            "identity": "lpmdev.acme_swift-logger",
+            "url": "lpmdev.acme_swift-logger",
+            "version": "1.0.0",
+            "dependencies": []
+        }]
+    });
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut cmd, &project, &["FirstTarget"], 0);
+    let output = cmd
+        .env("LPM_TEST_SWIFT_GRAPH", graph.to_string())
+        .args([
+            "install",
+            "--yes",
+            "--json",
+            "--audit-after-install",
+            &format!("{SWIFT_PACKAGE}@^1.0.0"),
+        ])
+        .output()
+        .expect("run Swift install where resolved version metadata is missing");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["version"], "1.0.0", "{json}");
+    assert_eq!(
+        json["modules"],
+        serde_json::json!([]),
+        "must not retain 1.2.0 modules when resolved 1.0.0 metadata is unavailable: {json}"
+    );
+    assert!(
+        json.get("audit_summary").is_none(),
+        "must not attribute 1.2.0 audit summary to resolved 1.0.0: {json}"
+    );
+    assert!(
+        json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|v| v
+                .as_str()
+                .is_some_and(|s| s.contains("Could not load registry metadata")))),
+        "must warn when resolved version metadata cannot be loaded: {json}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_swift_batch_does_not_leak_new_package_target_onto_computed_target_update() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let second_pkg = "@lpm.dev/acme.swift-metrics";
+    let tarball = b"unused swift metrics tarball";
+    let mut metrics_meta = mock.package_metadata(second_pkg, "1.0.0", tarball);
+    metrics_meta["versions"]["1.0.0"]["_ecosystem"] = serde_json::json!("swift");
+    metrics_meta["versions"]["1.0.0"]["_swiftMeta"] = serde_json::json!({
+        "products": [{ "name": "SwiftMetrics", "type": "library", "targets": ["SwiftMetrics"] }],
+        "platforms": [{ "name": "ios", "version": "15.0" }],
+        "requiredCapabilities": []
+    });
+    mock.with_package_metadata(second_pkg, "1.0.0", tarball, metrics_meta)
+        .await;
+
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "Package.swift",
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let sharedProduct: Target.Dependency = .product(name: "SwiftLogger", package: "lpmdev.acme_swift-logger")
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_swift-logger", from: "0.9.0"),
+    ],
+    targets: [
+        .target(name: "FirstTarget", dependencies: []),
+        .target(name: "SecondTarget", dependencies: [sharedProduct]),
+    ]
+)
+"#,
+    );
+    configure_existing_registry(&project, &mock.url());
+
+    let graph = serde_json::json!({
+        "identity": "app",
+        "dependencies": [
+            {
+                "identity": "lpmdev.acme_swift-logger",
+                "url": "lpmdev.acme_swift-logger",
+                "version": "1.0.0",
+                "dependencies": []
+            },
+            {
+                "identity": "lpmdev.acme_swift-metrics",
+                "url": "lpmdev.acme_swift-metrics",
+                "version": "1.0.0",
+                "dependencies": []
+            }
+        ]
+    });
+    let mut cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut cmd, &project, &["FirstTarget", "SecondTarget"], 0);
+    let output = cmd
+        .env("LPM_TEST_SWIFT_GRAPH", graph.to_string())
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE, second_pkg])
+        .output()
+        .expect("run mixed Swift batch with computed target update + new package");
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let pkgs = json["packages"].as_array().unwrap();
+    assert_eq!(pkgs.len(), 2, "{json}");
+    let logger_entry = pkgs
+        .iter()
+        .find(|p| p["package"] == SWIFT_PACKAGE)
+        .expect("logger entry");
+    let metrics_entry = pkgs
+        .iter()
+        .find(|p| p["package"] == second_pkg)
+        .expect("metrics entry");
+    assert!(
+        logger_entry["target"].is_null(),
+        "requirement-only update on computed-target manifest must not inherit FirstTarget: {logger_entry}"
+    );
+    assert_eq!(metrics_entry["target"], "FirstTarget", "{metrics_entry}");
+}

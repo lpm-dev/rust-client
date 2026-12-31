@@ -83,9 +83,9 @@ pub fn target_has_install_scripts(meta: &VersionMetadata) -> bool {
 /// deferred to a future release.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PeerImpact {
-    /// True iff all target peers are satisfied in the lockfile.
+    /// True iff all target peers and dependent peers are satisfied.
     pub ok: bool,
-    /// Always `"current_lockfile"` in.
+    /// Always `"current_lockfile"`.
     pub basis: String,
     /// Peer dependencies not present in the lockfile at all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,6 +93,9 @@ pub struct PeerImpact {
     /// Peer dependencies present but at an unsatisfying version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub violations: Vec<PeerViolation>,
+    /// Installed dependents whose peer dependency range the target version breaks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<PeerDependentConflict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -100,6 +103,38 @@ pub struct PeerViolation {
     pub name: String,
     pub have: String,
     pub want: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PeerDependentConflict {
+    pub name: String,
+    pub version: String,
+    pub range: String,
+}
+
+/// Attach dependent peer conflicts to a [`PeerImpact`], sorting and
+/// deduplicating them and updating `ok`.
+pub fn apply_dependent_peer_conflicts(
+    impact: &mut PeerImpact,
+    mut dependents: Vec<PeerDependentConflict>,
+) {
+    dependents.sort_unstable_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.version.cmp(&right.version))
+            .then_with(|| left.range.cmp(&right.range))
+    });
+    dependents.dedup();
+    impact.dependents = dependents;
+    impact.ok =
+        impact.violations.is_empty() && impact.missing.is_empty() && impact.dependents.is_empty();
+}
+
+/// Parse `range_str` as a semver range and check whether `version_str`
+/// satisfies it. Returns `true` on parse failure (conservative: don't
+/// block upgrades on unparseable peer ranges).
+pub fn peer_range_satisfies(range_str: &str, version_str: &str) -> bool {
+    range_satisfies(range_str, version_str)
 }
 
 /// Walk the target version's `peer_dependencies` and check each
@@ -119,6 +154,7 @@ pub fn compute_peer_impact<'a>(
             basis: "current_lockfile".into(),
             missing: vec![],
             violations: vec![],
+            dependents: vec![],
         };
     }
     let mut violations = Vec::with_capacity(target_peer_deps.len());
@@ -148,6 +184,7 @@ pub fn compute_peer_impact<'a>(
         basis: "current_lockfile".into(),
         missing,
         violations,
+        dependents: vec![],
     }
 }
 
@@ -599,6 +636,7 @@ mod tests {
             basis: "current_lockfile".into(),
             missing: vec![],
             violations: vec![],
+            dependents: vec![],
         };
         assert!(default_pre_check(
             SemverClass::Patch,

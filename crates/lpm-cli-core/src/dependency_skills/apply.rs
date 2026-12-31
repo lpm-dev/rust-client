@@ -703,6 +703,7 @@ pub(crate) fn apply(
         record.links.clear();
         record.blocked.clear();
         let mut linked_targets = Vec::with_capacity(targets.len());
+        let mut restored_link = false;
         for target in &targets {
             let path = format!("{target}/{skill}");
             let recorded = earlier.and_then(|earlier| {
@@ -735,7 +736,8 @@ pub(crate) fn apply(
                         .map_err(|error| error.to_string())
                 });
             match outcome {
-                Ok(Some(kind)) => {
+                Ok(Some((kind, created))) => {
+                    restored_link |= created;
                     record.links.push(LinkRecord {
                         path,
                         kind,
@@ -773,6 +775,7 @@ pub(crate) fn apply(
             match change {
                 Some(ChangeKind::Linked) => report.linked.push(summary),
                 Some(ChangeKind::Updated) => report.updated.push(summary),
+                None if restored_link => report.linked.push(summary),
                 None => report.unchanged += 1,
             }
         }
@@ -878,13 +881,15 @@ fn link_entry(
     skill: &str,
     digest: &str,
     recorded: Option<Recorded<'_>>,
-) -> Result<Option<LinkKind>, LpmError> {
+) -> Result<Option<(LinkKind, bool)>, LpmError> {
     let recorded_kind = recorded.map(|recorded| recorded.kind);
     let replaceable = match directory.inspect(site, skill) {
-        TargetEntry::Missing => return directory.link(site, skill, digest).map(Some),
-        TargetEntry::Link => return Ok(Some(LinkKind::Link)),
+        TargetEntry::Missing => {
+            return directory.link(site, skill, digest).map(|k| Some((k, true)));
+        }
+        TargetEntry::Link => return Ok(Some((LinkKind::Link, false))),
         TargetEntry::Copy(found) if found == digest && recorded_kind == Some(LinkKind::Copy) => {
-            return Ok(Some(LinkKind::Copy));
+            return Ok(Some((LinkKind::Copy, false)));
         }
         TargetEntry::Placeholder => true,
         TargetEntry::Copy(_) => recorded_kind == Some(LinkKind::Copy),
@@ -893,7 +898,7 @@ fn link_entry(
         }
     };
     if replaceable && directory.remove(site, skill, recorded)? {
-        directory.link(site, skill, digest).map(Some)
+        directory.link(site, skill, digest).map(|k| Some((k, true)))
     } else {
         Ok(None)
     }
@@ -1402,7 +1407,10 @@ mod tests {
             Some(older),
         );
 
-        assert!(matches!(linked, Ok(Some(LinkKind::Copy))), "{linked:?}");
+        assert!(
+            matches!(linked, Ok(Some((LinkKind::Copy, false)))),
+            "{linked:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(entry.join("SKILL.md")).unwrap(),
             "new"

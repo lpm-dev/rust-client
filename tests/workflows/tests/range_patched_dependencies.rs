@@ -8,9 +8,14 @@ const INSTALL_ARGS: &[&str] = &["install", "--no-skills", "--no-audit-after-inst
 
 type VersionFixture<'a> = (&'a str, serde_json::Value, &'a [(&'a str, &'a [u8])]);
 
-async fn publish_custom_versions(mock: &MockRegistry, name: &str, versions: &[VersionFixture<'_>]) {
+async fn publish_custom_versions(
+    mock: &MockRegistry,
+    name: &str,
+    versions: &[VersionFixture<'_>],
+) -> std::collections::HashMap<String, String> {
     let mut versions_map = serde_json::Map::new();
     let mut tarballs = Vec::with_capacity(versions.len());
+    let mut integrities = std::collections::HashMap::with_capacity(versions.len());
     let mut latest = "";
     for (ver, mut manifest, extra_files) in versions.iter().cloned() {
         latest = ver;
@@ -21,6 +26,7 @@ async fn publish_custom_versions(mock: &MockRegistry, name: &str, versions: &[Ve
             .or_insert_with(|| serde_json::json!("lib.js"));
         let tgz = make_tarball_from_pkg_json(manifest.clone(), extra_files);
         let integrity = compute_integrity(&tgz);
+        integrities.insert(ver.to_string(), integrity.clone());
         let tarball_url = mock.tarball_url(name, ver);
         manifest.as_object_mut().unwrap().insert(
             "dist".to_string(),
@@ -39,6 +45,7 @@ async fn publish_custom_versions(mock: &MockRegistry, name: &str, versions: &[Ve
     });
     mock.with_package_metadata_and_tarballs(name, metadata, &tarballs)
         .await;
+    integrities
 }
 
 fn run_install(project: &TempProject, mock: &MockRegistry, extra: &[&str]) -> std::process::Output {
@@ -2163,5 +2170,752 @@ async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry(
     assert_eq!(
         std::fs::read_to_string(&shared_b).unwrap(),
         format!("module.exports = '{big_line}';\n")
+    );
+}
+
+#[tokio::test]
+async fn refused_upgrade_of_an_exact_patched_package_leaves_node_modules_unchanged() {
+    let mock = MockRegistry::start().await;
+    let integrities = publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({}),
+                &[("index.js", b"module.exports = 'v1-original';\n")],
+            ),
+            (
+                "2.0.0",
+                serde_json::json!({}),
+                &[("index.js", b"module.exports = 'v2-original';\n")],
+            ),
+        ],
+    )
+    .await;
+    let integrity_v1 = &integrities["1.0.0"];
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "exact-patch-upgrade-guard",
+            "version": "1.0.0",
+            "dependencies": {{ "demo-lib": "^1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "demo-lib@1.0.0": {{
+                        "path": "patches/demo-lib@1.0.0.patch",
+                        "originalIntegrity": "{integrity_v1}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/demo-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'v1-original';\n+module.exports = 'v1-patched';\n",
+    );
+    let initial = run_install(&project, &mock, &[]);
+    assert!(
+        initial.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/index.js")).unwrap(),
+        "module.exports = 'v1-patched';\n"
+    );
+
+    let upgrade = lpm_with_registry(&project, &mock.url())
+        .args(["install", "demo-lib@2.0.0"])
+        .output()
+        .expect("run refused upgrade");
+    assert!(
+        !upgrade.status.success(),
+        "upgrading past an exact-pin patch must refuse"
+    );
+    let stderr = String::from_utf8_lossy(&upgrade.stderr);
+    assert!(
+        stderr.contains("lpm patch demo-lib@2.0.0") && stderr.contains("lpm patch-remove"),
+        "error must suggest re-patching or patch-remove, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/index.js")).unwrap(),
+        "module.exports = 'v1-patched';\n",
+        "node_modules must remain untouched on refused upgrade"
+    );
+}
+
+#[tokio::test]
+async fn install_drops_a_patch_whose_entry_was_deleted_from_package_json() {
+    let mock = MockRegistry::start().await;
+    let integrities = publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+    let integrity = &integrities["1.0.0"];
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "hand-removed-patch",
+            "version": "1.0.0",
+            "dependencies": {{ "demo-lib": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "demo-lib@1.0.0": {{
+                        "path": "patches/demo-lib@1.0.0.patch",
+                        "originalIntegrity": "{integrity}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/demo-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/index.js")).unwrap(),
+        "module.exports = 'patched';\n"
+    );
+
+    // Delete the patch entry from package.json by hand.
+    project.write_file(
+        "package.json",
+        r#"{"name":"hand-removed-patch","version":"1.0.0","dependencies":{"demo-lib":"1.0.0"}}"#,
+    );
+    let reinstall = run_install(&project, &mock, &[]);
+    assert!(
+        reinstall.status.success(),
+        "mutable install must reconcile hand-deleted patch entry: {}",
+        String::from_utf8_lossy(&reinstall.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/index.js")).unwrap(),
+        "module.exports = 'original';\n",
+        "relink must restore unpatched package contents"
+    );
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert!(
+        lock.patches.is_empty(),
+        "lockfile patch record must be removed"
+    );
+}
+
+#[tokio::test]
+async fn install_records_a_patch_entry_added_by_hand() {
+    let mock = MockRegistry::start().await;
+    let integrities = publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+    let integrity = &integrities["1.0.0"];
+
+    let project = TempProject::empty(
+        r#"{"name":"hand-added-patch","version":"1.0.0","dependencies":{"demo-lib":"1.0.0"}}"#,
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+
+    // Add patch file and package.json entry by hand.
+    project.write_file(
+        "patches/demo-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'hand-patched';\n",
+    );
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{
+            "name": "hand-added-patch",
+            "version": "1.0.0",
+            "dependencies": {{ "demo-lib": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "demo-lib@1.0.0": {{
+                        "path": "patches/demo-lib@1.0.0.patch",
+                        "originalIntegrity": "{integrity}"
+                    }}
+                }}
+            }}
+        }}"#
+        ),
+    );
+
+    let reinstall = run_install(&project, &mock, &[]);
+    assert!(
+        reinstall.status.success(),
+        "mutable install must accept hand-added patch entry: {}",
+        String::from_utf8_lossy(&reinstall.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/demo-lib/index.js")).unwrap(),
+        "module.exports = 'hand-patched';\n"
+    );
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert!(lock.patches.contains_key("demo-lib@1.0.0"));
+}
+
+#[tokio::test]
+async fn frozen_install_still_refuses_a_patch_entry_missing_from_package_json() {
+    let mock = MockRegistry::start().await;
+    let integrities = publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+    let integrity = &integrities["1.0.0"];
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "frozen-removed-patch",
+            "version": "1.0.0",
+            "dependencies": {{ "demo-lib": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "demo-lib@1.0.0": {{
+                        "path": "patches/demo-lib@1.0.0.patch",
+                        "originalIntegrity": "{integrity}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/demo-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+
+    project.write_file(
+        "package.json",
+        r#"{"name":"frozen-removed-patch","version":"1.0.0","dependencies":{"demo-lib":"1.0.0"}}"#,
+    );
+    let frozen = run_install(&project, &mock, &["--frozen-lockfile"]);
+    assert!(
+        !frozen.status.success(),
+        "frozen install must refuse mismatch"
+    );
+    let stderr = String::from_utf8_lossy(&frozen.stderr);
+    assert!(
+        stderr.contains("lpm patch-remove demo-lib@1.0.0"),
+        "hint must suggest lpm patch-remove <selector>, got:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn patch_remove_cleans_a_patch_recorded_only_in_the_lockfile() {
+    let mock = MockRegistry::start().await;
+    let integrities = publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'original';\n")],
+        )],
+    )
+    .await;
+    let integrity = &integrities["1.0.0"];
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "lockfile-only-patch-remove",
+            "version": "1.0.0",
+            "dependencies": {{ "demo-lib": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "demo-lib@1.0.0": {{
+                        "path": "patches/demo-lib@1.0.0.patch",
+                        "originalIntegrity": "{integrity}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/demo-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'original';\n+module.exports = 'patched';\n",
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+
+    // Remove only from package.json, leaving lpm.lock and patches/ behind.
+    project.write_file(
+        "package.json",
+        r#"{"name":"lockfile-only-patch-remove","version":"1.0.0","dependencies":{"demo-lib":"1.0.0"}}"#,
+    );
+    let remove = lpm(&project)
+        .args(["patch-remove", "demo-lib@1.0.0"])
+        .output()
+        .expect("run patch-remove");
+    assert!(
+        remove.status.success(),
+        "patch-remove must clean lockfile-only patch:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove.stdout),
+        String::from_utf8_lossy(&remove.stderr),
+    );
+    assert!(!project.path().join("patches/demo-lib@1.0.0.patch").exists());
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert!(lock.patches.is_empty());
+}
+
+#[tokio::test]
+async fn patch_exact_version_without_a_lockfile_stages_the_installed_package() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "demo-lib",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'hello';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"exact-without-lock","version":"1.0.0","dependencies":{"demo-lib":"1.0.0"}}"#,
+    );
+    assert!(run_install(&project, &mock, &[]).status.success());
+    let _ = std::fs::remove_file(project.path().join("lpm.lock"));
+    let _ = std::fs::remove_file(project.path().join("lpm.lockb"));
+
+    let stage = lpm(&project)
+        .args(["--json", "patch", "demo-lib@1.0.0"])
+        .output()
+        .expect("stage exact patch without lockfile");
+    assert!(
+        stage.status.success(),
+        "exact patch without lockfile must stage installed package:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stage.stdout),
+        String::from_utf8_lossy(&stage.stderr),
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&stage.stdout).unwrap();
+    let staging_dir = std::path::PathBuf::from(payload["staging_dir"].as_str().unwrap());
+    assert!(staging_dir.join("node_modules/demo-lib/index.js").is_file());
+    let _ = std::fs::remove_dir_all(&staging_dir);
+}
+
+#[tokio::test]
+async fn patch_at_workspace_root_finds_a_members_dependency() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "member-only-dep",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'member-dep';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"member-only-dep":"1.0.0"}}"#,
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let install = lpm_with_registry(&project, &mock.url())
+        .env("LPM_HOME", home.path())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let stage = lpm(&project)
+        .env("LPM_HOME", home.path())
+        .args(["--json", "patch", "member-only-dep"])
+        .output()
+        .expect("stage member dependency from workspace root");
+    assert!(
+        stage.status.success(),
+        "lpm patch at workspace root must find a member's dependency:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stage.stdout),
+        String::from_utf8_lossy(&stage.stderr),
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&stage.stdout).unwrap();
+    let staging_dir = std::path::PathBuf::from(payload["staging_dir"].as_str().unwrap());
+    assert!(
+        staging_dir
+            .join("node_modules/member-only-dep/index.js")
+            .is_file()
+    );
+    let _ = std::fs::remove_dir_all(&staging_dir);
+}
+
+#[tokio::test]
+async fn offline_prod_install_honors_omitted_dev_dependency_patch() {
+    let mock = MockRegistry::start().await;
+    let sris = publish_custom_versions(
+        &mock,
+        "dev-patched",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await;
+    publish_custom_versions(
+        &mock,
+        "prod-plain",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'prod';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "offline-prod-omitted-patch",
+            "version": "1.0.0",
+            "dependencies": {{ "prod-plain": "1.0.0" }},
+            "devDependencies": {{ "dev-patched": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "dev-patched@1.0.0": {{
+                        "path": "patches/dev-patched@1.0.0.patch",
+                        "originalIntegrity": "{}"
+                    }}
+                }}
+            }}
+        }}"#,
+        sris["1.0.0"]
+    ));
+    project.write_file(
+        "patches/dev-patched@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+
+    let first = run_install(&project, &mock, &[]);
+    assert!(
+        first.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let offline_prod = run_install(
+        &project,
+        &mock,
+        &["--prod", "--offline", "--frozen-lockfile"],
+    );
+    assert!(
+        offline_prod.status.success(),
+        "offline --prod install must honor omitted devDependency patch:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&offline_prod.stdout),
+        String::from_utf8_lossy(&offline_prod.stderr),
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/prod-plain/index.js")
+            .is_file(),
+        "prod dependency must be installed"
+    );
+    assert!(
+        !project.path().join("node_modules/dev-patched").exists(),
+        "dev dependency must remain omitted under --prod"
+    );
+}
+
+#[tokio::test]
+async fn patch_remove_by_bare_name_prefers_registered_range_entry_without_false_ambiguity() {
+    let mock = MockRegistry::start().await;
+    publish_custom_versions(
+        &mock,
+        "range-leaf",
+        &[(
+            "1.2.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "bare-range-remove",
+            "version": "1.0.0",
+            "dependencies": { "range-leaf": "1.2.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "range-leaf@^1.0.0": { "path": "patches/range-leaf@^1.0.0-abc12345.patch" }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/range-leaf@^1.0.0-abc12345.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+
+    let first = run_install(&project, &mock, &[]);
+    assert!(
+        first.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let remove = lpm(&project)
+        .args(["patch-remove", "range-leaf"])
+        .output()
+        .expect("patch-remove by bare name");
+    assert!(
+        remove.status.success(),
+        "bare patch-remove must resolve registered range entry without false ambiguity:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove.stdout),
+        String::from_utf8_lossy(&remove.stderr),
+    );
+    assert!(
+        !project
+            .path()
+            .join("patches/range-leaf@^1.0.0-abc12345.patch")
+            .exists(),
+        "registered range patch file must be removed"
+    );
+}
+
+#[test]
+fn patch_remove_skips_pnpm_patched_dependencies_file() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "pnpm-owned-patch",
+            "version": "1.0.0",
+            "pnpm": {
+                "patchedDependencies": {
+                    "pnpm-lib@1.0.0": "patches/pnpm-lib@1.0.0.patch"
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/pnpm-lib@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-a\n+b\n",
+    );
+
+    let remove = lpm(&project)
+        .args(["patch-remove", "pnpm-lib@1.0.0"])
+        .output()
+        .expect("patch-remove on pnpm-managed patch");
+    assert!(
+        !remove.status.success(),
+        "patch-remove must not claim or delete pnpm-managed patch files"
+    );
+    assert!(
+        project
+            .path()
+            .join("patches/pnpm-lib@1.0.0.patch")
+            .is_file(),
+        "pnpm-managed patch file must remain untouched on disk"
+    );
+}
+
+#[tokio::test]
+async fn patch_remove_in_workspace_member_refuses_inherited_workspace_root_patch() {
+    let mock = MockRegistry::start().await;
+    let sris = publish_custom_versions(
+        &mock,
+        "root-patched",
+        &[(
+            "1.0.0",
+            serde_json::json!({}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": {{
+                "patchedDependencies": {{
+                    "root-patched@1.0.0": {{
+                        "path": "patches/root-patched@1.0.0.patch",
+                        "originalIntegrity": "{}"
+                    }}
+                }}
+            }}
+        }}"#,
+        sris["1.0.0"]
+    ));
+    project.write_file(
+        "patches/root-patched@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"root-patched":"1.0.0"}}"#,
+    );
+
+    let install = run_install(&project, &mock, &[]);
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let remove = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["patch-remove", "root-patched@1.0.0"])
+        .output()
+        .expect("patch-remove inherited root patch from member");
+    assert!(
+        !remove.status.success(),
+        "patch-remove in member must refuse inherited workspace-root patch instead of falsely succeeding"
+    );
+    let stderr = String::from_utf8_lossy(&remove.stderr);
+    assert!(
+        stderr.contains("workspace root"),
+        "refusal must point the user to the workspace root, got:\n{stderr}"
+    );
+    assert!(
+        project
+            .path()
+            .join("patches/root-patched@1.0.0.patch")
+            .is_file(),
+        "workspace root patch file must remain intact"
+    );
+}
+
+#[test]
+fn patch_remove_preserves_pnpm_workspace_yaml_patch_file() {
+    let project = TempProject::empty(r#"{"name":"pnpm-yaml-app","version":"1.0.0"}"#);
+    project.write_file(
+        "pnpm-workspace.yaml",
+        "patchedDependencies:\n  yaml-leaf@1.0.0: patches/yaml-leaf@1.0.0.patch\n",
+    );
+    project.write_file(
+        "patches/yaml-leaf@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-old\n+new\n",
+    );
+
+    let remove = lpm(&project)
+        .args(["patch-remove", "yaml-leaf"])
+        .output()
+        .expect("patch-remove against pnpm-workspace.yaml patch file");
+    assert!(
+        !remove.status.success(),
+        "patch-remove must not delete a file referenced by pnpm-workspace.yaml patchedDependencies"
+    );
+    assert!(
+        project
+            .path()
+            .join("patches/yaml-leaf@1.0.0.patch")
+            .is_file(),
+        "pnpm-workspace.yaml patch file must remain intact"
+    );
+}
+
+#[tokio::test]
+async fn patch_remove_in_workspace_member_refuses_ambiguous_inherited_root_patches() {
+    let mock = support::mock_registry::MockRegistry::start().await;
+    let sris = publish_custom_versions(
+        &mock,
+        "multi-root-leaf",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({}),
+                &[("index.js", b"module.exports = 'orig-1';\n")],
+            ),
+            (
+                "2.0.0",
+                serde_json::json!({}),
+                &[("index.js", b"module.exports = 'orig-2';\n")],
+            ),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": {{
+                "patchedDependencies": {{
+                    "multi-root-leaf@1.0.0": {{
+                        "path": "patches/multi-root-leaf@1.0.0.patch",
+                        "originalIntegrity": "{sri1}"
+                    }},
+                    "multi-root-leaf@2.0.0": {{
+                        "path": "patches/multi-root-leaf@2.0.0.patch",
+                        "originalIntegrity": "{sri2}"
+                    }}
+                }}
+            }}
+        }}"#,
+        sri1 = sris["1.0.0"],
+        sri2 = sris["2.0.0"],
+    ));
+    project.write_file(
+        "patches/multi-root-leaf@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig-1';\n+module.exports = 'patched-1';\n",
+    );
+    project.write_file(
+        "patches/multi-root-leaf@2.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig-2';\n+module.exports = 'patched-2';\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"multi-root-leaf":"1.0.0"}}"#,
+    );
+    // An untracked local file under the member's patches/ must NOT be targeted
+    // when multiple inherited root patches exist for the bare package name.
+    project.write_file(
+        "packages/app/patches/multi-root-leaf@1.0.0.patch",
+        "member-local-untracked\n",
+    );
+
+    let remove = lpm(&project)
+        .current_dir(project.path().join("packages/app"))
+        .args(["patch-remove", "multi-root-leaf"])
+        .output()
+        .expect("patch-remove bare name with multiple inherited root patches");
+    assert!(
+        !remove.status.success(),
+        "patch-remove in member must refuse ambiguous inherited workspace-root patches"
+    );
+    let stderr = String::from_utf8_lossy(&remove.stderr);
+    assert!(
+        stderr.contains("workspace root"),
+        "refusal must point the user to the workspace root, got:\n{stderr}"
+    );
+    assert!(
+        project
+            .path()
+            .join("packages/app/patches/multi-root-leaf@1.0.0.patch")
+            .is_file(),
+        "member-local untracked file must not be deleted when inherited root patches are ambiguous"
     );
 }

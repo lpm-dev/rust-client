@@ -240,19 +240,13 @@ fn collect_project_package_bin_names(
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
         return Some(());
     }
-    let (manifest_name, bin_config) = match lpm_workspace::parse_name_and_bin_field(&content) {
-        Ok((name, Some(bin_config))) => (name, bin_config),
-        Ok((_, None)) => return Some(()),
-        Err(_) => return None,
+    let Ok((_, entries)) =
+        lpm_workspace::parse_bin_entries_for_dir(package_dir, &content, fallback_package_name)
+    else {
+        return None;
     };
-    let package_name = manifest_name.unwrap_or_else(|| fallback_package_name.to_string());
-    if manifest_needs_bin_compatibility(&content) {
-        bin_names.extend(
-            bin_config
-                .entries(&package_name)
-                .into_iter()
-                .map(|(cmd_name, _)| cmd_name),
-        );
+    if !entries.is_empty() && manifest_needs_bin_compatibility(&content) {
+        bin_names.extend(entries.into_iter().map(|(cmd_name, _)| cmd_name));
     }
     Some(())
 }
@@ -1368,7 +1362,8 @@ fn collect_compatibility_roots_for_bins<'a>(
         let Some(key) = key_map.get_for(v2t) else {
             continue;
         };
-        let pkg_json_path = store.paths().link_package_dir(key).join("package.json");
+        let pkg_dir = store.paths().link_package_dir(key);
+        let pkg_json_path = pkg_dir.join("package.json");
         let content = match lpm_common::read_file_capped(
             &pkg_json_path,
             lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -1386,9 +1381,12 @@ fn collect_compatibility_roots_for_bins<'a>(
         if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
             continue;
         }
-        let bin_config = match lpm_workspace::parse_bin_field(&content) {
-            Ok(Some(bin_config)) => bin_config,
-            Ok(None) => continue,
+        let entries = match lpm_workspace::parse_bin_entries_for_dir(
+            &pkg_dir,
+            &content,
+            &v2t.target.name,
+        ) {
+            Ok((_, entries)) => entries,
             Err(error) => {
                 tracing::debug!(
                     "virtual-store linker: skipping compatibility bin scan for {}: failed to parse package.json: {error}",
@@ -1397,7 +1395,6 @@ fn collect_compatibility_roots_for_bins<'a>(
                 continue;
             }
         };
-        let entries = bin_config.entries(&v2t.target.name);
         if entries.is_empty() {
             continue;
         }
@@ -2068,6 +2065,7 @@ mod tests {
             dependency_targets: std::collections::HashMap::new(),
             peer_targets: std::collections::HashMap::new(),
             source_sri: sri.clone(),
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,

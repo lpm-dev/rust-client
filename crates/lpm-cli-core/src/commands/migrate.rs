@@ -33,6 +33,7 @@ pub async fn run(
     allow_registry_change: bool,
     force: bool,
     rollback: bool,
+    update: bool,
     json: bool,
 ) -> Result<(), LpmError> {
     if rollback {
@@ -55,6 +56,7 @@ pub async fn run(
             dry_run,
             allow_registry_change,
             force,
+            update,
             json,
             workspace_root: has_workspace,
             prediscovered_workspace,
@@ -66,15 +68,20 @@ pub async fn run(
     } else {
         super::install::workspace_lockfile::with_project_install_lock(cwd, migration).await?
     };
-    let Some((
+    let Some(MigrateInstallOutcome {
         result,
         mut migration_backup,
         registry_changes,
         completion,
         turbo_tasks_translated,
         turbo_warnings,
+        linker_warnings,
+        npmrc_warnings,
         locked_retention,
-    )) = migrated
+        pnp_files_removed,
+        removed_source_lockfile,
+        phantom_dependencies,
+    }) = migrated
     else {
         return Ok(());
     };
@@ -119,17 +126,46 @@ pub async fn run(
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     let pm_field_warnings = foreign_package_manager_field_warnings(cwd);
+    let mut all_warnings: Vec<String> = Vec::with_capacity(
+        result.warnings.len()
+            + turbo_warnings.len()
+            + linker_warnings.len()
+            + npmrc_warnings.len()
+            + pm_field_warnings.len(),
+    );
+    all_warnings.extend(result.warnings.iter().cloned());
+    all_warnings.extend(turbo_warnings.iter().cloned());
+    all_warnings.extend(linker_warnings.iter().cloned());
+    all_warnings.extend(npmrc_warnings.iter().cloned());
+    all_warnings.extend(pm_field_warnings.iter().cloned());
 
     // Summary
     if json {
+        let skipped_json: Vec<serde_json::Value> = result
+            .skipped
+            .iter()
+            .map(|skip| {
+                serde_json::json!({
+                    "name": skip.name,
+                    "reason": skip.reason,
+                })
+            })
+            .collect();
+        let phantoms_json: Vec<serde_json::Value> = phantom_dependencies
+            .iter()
+            .map(MigratePhantomDependency::to_json)
+            .collect();
         let mut output = serde_json::json!({
             "success": true,
             "source": format!("{}", result.source.kind),
             "source_version": result.source.version,
             "package_count": result.package_count,
             "integrity_count": result.integrity_count,
+            "skipped": skipped_json,
             "skipped_count": result.skipped.len(),
-            "warning_count": result.warnings.len() + turbo_warnings.len() + pm_field_warnings.len(),
+            "warnings": all_warnings,
+            "warning_count": all_warnings.len(),
+            "phantom_dependencies": phantoms_json,
             "workspace_members": result.workspace_members,
             "registry_changes": registry_changes_json(&registry_changes),
         });
@@ -142,8 +178,17 @@ pub async fn run(
         if !turbo_warnings.is_empty() {
             output["turbo_warnings"] = serde_json::json!(turbo_warnings);
         }
+        if !linker_warnings.is_empty() {
+            output["linker_warnings"] = serde_json::json!(linker_warnings);
+        }
         if !pm_field_warnings.is_empty() {
             output["package_manager_warnings"] = serde_json::json!(pm_field_warnings);
+        }
+        if !pnp_files_removed.is_empty() {
+            output["pnp_files_removed"] = serde_json::json!(pnp_files_removed);
+        }
+        if let Some(removed) = removed_source_lockfile {
+            output["removed_source_lockfile"] = serde_json::json!(removed);
         }
         if let Some((kept, changed)) = locked_retention {
             output["locked_versions_kept"] = serde_json::json!(kept);
@@ -166,6 +211,9 @@ pub async fn run(
         }
         for warning in &pm_field_warnings {
             install_ui::warn_untrusted(warning);
+        }
+        if !phantom_dependencies.is_empty() {
+            render_post_migrate_phantom_dependencies(&phantom_dependencies);
         }
         install_ui::done("Done · migration completed successfully");
     }
@@ -238,34 +286,65 @@ struct MigrationInstallOptions {
     dry_run: bool,
     allow_registry_change: bool,
     force: bool,
+    update: bool,
     json: bool,
     workspace_root: bool,
     prediscovered_workspace: Option<Option<lpm_workspace::Workspace>>,
     firewall_bypass_report: std::sync::Arc<super::install::FirewallBypassReport>,
 }
 
+struct MigrateInstallOutcome {
+    result: lpm_migrate::MigrateResult,
+    migration_backup: MigrationBackup,
+    registry_changes: Vec<RegistryChange>,
+    completion: super::install::InstallCompletion,
+    turbo_tasks_translated: usize,
+    turbo_warnings: Vec<String>,
+    linker_warnings: Vec<String>,
+    npmrc_warnings: Vec<String>,
+    locked_retention: Option<(usize, usize)>,
+    pnp_files_removed: Vec<String>,
+    removed_source_lockfile: Option<String>,
+    phantom_dependencies: Vec<MigratePhantomDependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MigratePhantomDependency {
+    package: String,
+    file: String,
+    line: usize,
+    dev_recommended: bool,
+    available_via: Option<String>,
+    member: Option<String>,
+}
+
+impl MigratePhantomDependency {
+    fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "package": self.package,
+            "file": self.file,
+            "line": self.line,
+            "dev_recommended": self.dev_recommended,
+        });
+        if let Some(member) = &self.member {
+            obj["member"] = serde_json::json!(member);
+        }
+        obj
+    }
+}
+
 async fn migrate_and_install(
     client: &RegistryClient,
     cwd: &Path,
     options: MigrationInstallOptions,
-) -> Result<
-    Option<(
-        lpm_migrate::MigrateResult,
-        MigrationBackup,
-        Vec<RegistryChange>,
-        super::install::InstallCompletion,
-        usize,
-        Vec<String>,
-        Option<(usize, usize)>,
-    )>,
-    LpmError,
-> {
+) -> Result<Option<MigrateInstallOutcome>, LpmError> {
     let MigrationInstallOptions {
         no_npmrc,
         no_install,
         dry_run,
         allow_registry_change,
         force,
+        update,
         json,
         workspace_root,
         prediscovered_workspace,
@@ -291,13 +370,109 @@ async fn migrate_and_install(
     };
     refuse_existing_lockfile(cwd, force, dry_run)?;
 
+    struct RestoredSourceLockfileGuard<'a> {
+        cwd: &'a Path,
+        restored: Option<backup::RestoredRetrySource>,
+        armed: bool,
+    }
+    impl Drop for RestoredSourceLockfileGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(restored) = &self.restored
+            {
+                let _ = backup::remove_output_if_sha256_matches(
+                    self.cwd,
+                    &restored.detected.path,
+                    &restored.sha256,
+                );
+            }
+        }
+    }
+    let mut restored_source_guard = RestoredSourceLockfileGuard {
+        cwd,
+        restored: None,
+        armed: false,
+    };
+    let mut dry_run_removed_source: Option<(
+        lpm_migrate::DetectedLockfile,
+        lpm_migrate::LockfileSnapshotOverride,
+    )> = None;
+    let mut source_selection_notice: Option<String> = None;
+
+    let on_disk_lockfile = lpm_migrate::detect::detect_lockfile_with_mtime(cwd)?;
+    let removed_source = backup::removed_source_info(cwd)?;
+    let on_disk_is_newer_than_backup = on_disk_lockfile
+        .as_ref()
+        .zip(removed_source.as_ref().and_then(|info| info.removed_at))
+        .is_some_and(|((_, disk_mtime), removed_at)| *disk_mtime > removed_at);
+
+    if on_disk_is_newer_than_backup {
+        if let Some((disk_lockfile, _)) = on_disk_lockfile.as_ref()
+            && let Some(info) = removed_source.as_ref()
+        {
+            let disk_name = disk_lockfile
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lockfile");
+            source_selection_notice = Some(format!(
+                "using newer on-disk `{disk_name}` instead of previously backed-up `{}`",
+                info.filename
+            ));
+        }
+    } else if dry_run && (force || on_disk_lockfile.is_none()) {
+        dry_run_removed_source = backup::read_removed_source_lockfile_for_dry_run(cwd)?;
+        if !force && let Some((selected, _)) = dry_run_removed_source.as_ref() {
+            let name = selected
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lockfile");
+            source_selection_notice = Some(format!(
+                "previewing previously backed-up `{name}` from `.lpm/migrate-backup/`; run `lpm migrate --force` to re-run migration from it"
+            ));
+        }
+    } else if force
+        && !dry_run
+        && let Some(lock) = migration_lock.as_ref()
+        && let Some(restored) = backup::restore_removed_source_lockfile_for_retry(cwd, lock)?
+    {
+        restored_source_guard.restored = Some(restored);
+        restored_source_guard.armed = true;
+    }
+
     if !json {
         install_ui::phase("Detecting current package manager");
     }
 
     let workspace_member_count = workspace.as_ref().map_or(0, |ws| ws.members.len());
-    let mut result =
-        lpm_migrate::migrate_with_workspace_members(cwd, Some(workspace_member_count))?;
+    let mut result = if let Some((selected, snapshot)) = dry_run_removed_source {
+        lpm_migrate::migrate_selected_lockfile_with_workspace_members(
+            cwd,
+            selected,
+            Some(snapshot),
+            Some(workspace_member_count),
+        )?
+    } else if let Some(restored) = restored_source_guard.restored.as_ref() {
+        lpm_migrate::migrate_selected_lockfile_with_workspace_members(
+            cwd,
+            restored.detected.clone(),
+            None,
+            Some(workspace_member_count),
+        )?
+    } else if let Some((selected, _)) = on_disk_lockfile {
+        lpm_migrate::migrate_selected_lockfile_with_workspace_members(
+            cwd,
+            selected,
+            None,
+            Some(workspace_member_count),
+        )?
+    } else {
+        lpm_migrate::migrate_with_workspace_members(cwd, Some(workspace_member_count))?
+    };
+    if let Some(notice) = source_selection_notice {
+        result.warnings.push(notice);
+    }
 
     if !json {
         render_detected_source(&result, dry_run);
@@ -314,14 +489,6 @@ async fn migrate_and_install(
                 skip.name,
                 install_ui::dim(&skip.reason)
             ));
-        }
-    }
-
-    // Print warnings
-    if !json && !result.warnings.is_empty() {
-        eprintln!();
-        for w in &result.warnings {
-            install_ui::warn_untrusted(w);
         }
     }
 
@@ -346,8 +513,10 @@ async fn migrate_and_install(
     // missing-integrity bindings surface up-front. Read package.json once
     // here; both plans + the install-time warning logic want it.
     let pkg_json_path = cwd.join("package.json");
-    let pkg = lpm_workspace::read_package_json(&pkg_json_path)
+    let mut pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("failed to read package.json: {e}")))?;
+    lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(cwd, &mut pkg)
+        .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
     let standalone_root_pkg = workspace
         .is_none()
         .then(|| lpm_workspace::read_workspace_root_package(cwd).ok())
@@ -356,16 +525,110 @@ async fn migrate_and_install(
         .as_ref()
         .map(|ws| &ws.root_package)
         .or(standalone_root_pkg.as_ref());
+    let nested_workspaces_plan = super::migrate_workspace::plan_nested_yarn_workspaces(
+        result.source.kind,
+        result.source.version,
+        cwd,
+        workspace.as_ref(),
+    );
     let overrides_plan = super::migrate_overrides::build_plan_with_root(
         &pkg,
         workspace_root_pkg,
         workspace.as_ref(),
     )?;
-    let patches_plan = super::migrate_patches::build_plan(&pkg, cwd, &result.lockfile)?;
+    let mut patches_plan = super::migrate_patches::build_plan_with_workspace_and_extra_members(
+        &pkg,
+        cwd,
+        &result.lockfile,
+        workspace.as_ref(),
+        &nested_workspaces_plan.nested_members,
+    )?;
+    if dry_run {
+        if !patches_plan.pending_registry_integrities.is_empty() {
+            let count = patches_plan.pending_registry_integrities.len();
+            patches_plan.warnings.push(format!(
+                "{count} Yarn `patch:` entr{} will resolve tarball integrity from the registry during migration (skipped in --dry-run)",
+                if count == 1 { "y" } else { "ies" }
+            ));
+        }
+    } else {
+        super::migrate_patches::resolve_pending_yarn_integrities(&mut patches_plan, client, cwd)
+            .await?;
+    }
+    result
+        .warnings
+        .extend(patches_plan.warnings.iter().cloned());
     let peer_rules_plan = super::migrate_peer_rules::build_plan(&pkg)?;
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
     let package_extensions_plan =
         super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
+    let linker_plan = super::migrate_linker::build_plan(&pkg, cwd);
+    let bun_platform_plan = super::migrate_workspace::plan_bun_platform_deps(
+        result.source.kind,
+        &result.lockfile,
+        &result.direct_pins,
+        cwd,
+        &pkg,
+        workspace.as_ref(),
+    );
+    result
+        .warnings
+        .extend(nested_workspaces_plan.warnings.iter().cloned());
+    result
+        .warnings
+        .extend(bun_platform_plan.warnings.iter().cloned());
+
+    // Collect Yarn unsupported resolution warnings up front so `--json` and
+    // `--dry-run --json` report them cleanly in `warnings`/`warning_count`
+    // without leaking stderr output during install.
+    let yarn_resolution_warnings = collect_unmigrated_yarn_resolution_warnings(
+        cwd,
+        &pkg,
+        workspace_root_pkg,
+        workspace.as_ref(),
+        &patches_plan,
+    );
+    for warning in yarn_resolution_warnings {
+        if !result.warnings.contains(&warning) {
+            result.warnings.push(warning);
+        }
+    }
+
+    // Detect Yarn PnP loader files that cause bundlers such as esbuild to
+    // keep resolving from Yarn's zip cache instead of `node_modules`.
+    let (pnp_files_to_remove, pnp_symlink_warnings) =
+        detect_yarn_pnp_files(cwd, result.source.kind);
+    let pnp_file_names: Vec<String> = pnp_files_to_remove
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    if dry_run && !pnp_file_names.is_empty() {
+        let joined = pnp_file_names.join(", ");
+        result.warnings.push(format!(
+            "detected Yarn PnP file(s) ({joined}); migration will back them up to `.lpm/migrate-backup/` and remove them so bundlers like esbuild resolve packages from `node_modules`"
+        ));
+    }
+    result.warnings.extend(pnp_symlink_warnings);
+
+    // Nx refuses to run when `pnpm-lock.yaml` is present without pnpm's own
+    // `node_modules/.modules.yaml`; move it into the rollback backup.
+    let nx_remove_pnpm_lock =
+        result.source.kind == lpm_migrate::SourceKind::Pnpm && cwd.join("nx.json").is_file();
+    if dry_run && nx_remove_pnpm_lock {
+        result.warnings.push(
+            "detected Nx workspace (`nx.json`) with `pnpm-lock.yaml`; migration will back up `pnpm-lock.yaml` to `.lpm/migrate-backup/` and remove it because Nx fails while `pnpm-lock.yaml` exists without `node_modules/.modules.yaml`"
+                .to_string(),
+        );
+    }
+
+    // Render all migration warnings (parser, patch, workspace, and platform plans)
+    // together so no manifest adjustment goes unreported to humans.
+    if !json && !result.warnings.is_empty() {
+        eprintln!();
+        for w in &result.warnings {
+            install_ui::warn_untrusted(w);
+        }
+    }
     let workspace_member_pairs: Vec<(String, std::path::PathBuf)> = workspace
         .as_ref()
         .map(|ws| {
@@ -446,16 +709,46 @@ async fn migrate_and_install(
         ));
     }
 
-    if !json && !turbo_plan.warnings.is_empty() {
+    if !json && (!turbo_plan.warnings.is_empty() || !linker_plan.warnings.is_empty()) {
         eprintln!();
         for warning in &turbo_plan.warnings {
+            install_ui::warn_untrusted(warning);
+        }
+        for warning in &linker_plan.warnings {
             install_ui::warn_untrusted(warning);
         }
     }
 
     // Dry-run: stop here
     if dry_run {
+        let mut dry_run_npmrc_warnings = Vec::new();
+        if !no_npmrc && let Some(warning) = inspect_symlink_npmrc_warning(cwd)? {
+            if !json {
+                install_ui::warn_untrusted(&warning);
+            }
+            dry_run_npmrc_warnings.push(warning);
+        }
         if json {
+            let mut all_warnings: Vec<String> = Vec::with_capacity(
+                result.warnings.len()
+                    + turbo_plan.warnings.len()
+                    + linker_plan.warnings.len()
+                    + dry_run_npmrc_warnings.len(),
+            );
+            all_warnings.extend(result.warnings.iter().cloned());
+            all_warnings.extend(turbo_plan.warnings.iter().cloned());
+            all_warnings.extend(linker_plan.warnings.iter().cloned());
+            all_warnings.extend(dry_run_npmrc_warnings);
+            let skipped_json: Vec<serde_json::Value> = result
+                .skipped
+                .iter()
+                .map(|skip| {
+                    serde_json::json!({
+                        "name": skip.name,
+                        "reason": skip.reason,
+                    })
+                })
+                .collect();
             let mut output = serde_json::json!({
                 "success": true,
                 "dry_run": true,
@@ -463,8 +756,10 @@ async fn migrate_and_install(
                 "source_version": result.source.version,
                 "package_count": result.package_count,
                 "integrity_count": result.integrity_count,
+                "skipped": skipped_json,
                 "skipped_count": result.skipped.len(),
-                "warning_count": result.warnings.len() + turbo_plan.warnings.len(),
+                "warnings": all_warnings,
+                "warning_count": all_warnings.len(),
                 "workspace_members": result.workspace_members,
                 "registry_changes": registry_changes_json(&registry_changes),
                 "pnpm_overrides_to_translate": overrides_plan.to_apply.len(),
@@ -475,6 +770,18 @@ async fn migrate_and_install(
                 "pnpm_audit_ignores_to_translate": audit_config_plan.ids_to_apply.len(),
                 "pnpm_package_extensions_to_translate": package_extensions_plan.to_apply.len(),
             });
+            if let Some(linker) = linker_plan.linker_to_apply {
+                output["pnpm_linker_to_translate"] = serde_json::json!(linker);
+            }
+            if !linker_plan.warnings.is_empty() {
+                output["linker_warnings"] = serde_json::json!(linker_plan.warnings);
+            }
+            if !pnp_file_names.is_empty() {
+                output["pnp_files_to_remove"] = serde_json::json!(pnp_file_names);
+            }
+            if nx_remove_pnpm_lock {
+                output["removed_source_lockfile_planned"] = serde_json::json!("pnpm-lock.yaml");
+            }
             if turbo_plan.has_entries() || !turbo_plan.warnings.is_empty() {
                 output["turbo_tasks_to_translate"] = serde_json::json!(turbo_plan.task_count());
                 if !turbo_plan.warnings.is_empty() {
@@ -545,6 +852,27 @@ async fn migrate_and_install(
                     if n == 1 { "y" } else { "ies" },
                 );
             }
+            if let Some(linker) = linker_plan.linker_to_apply {
+                eprintln!(
+                    "  {} `nodeLinker` from {} would be translated to `lpm.linker = \"{linker}\"`",
+                    "dry-run".cyan().bold(),
+                    linker_plan.source_label.unwrap_or("pnpm config"),
+                );
+            }
+            if nested_workspaces_plan.has_entries() {
+                eprintln!(
+                    "  {} Would flatten {} nested Yarn workspace glob(s) into package.json",
+                    "dry-run".cyan().bold(),
+                    nested_workspaces_plan.globs_to_add.len(),
+                );
+            }
+            if bun_platform_plan.has_entries() {
+                eprintln!(
+                    "  {} Would move platform-specific Bun dependencies to `optionalDependencies` in {} manifest(s)",
+                    "dry-run".cyan().bold(),
+                    bun_platform_plan.manifest_moves.len(),
+                );
+            }
             if turbo_plan.has_entries() {
                 let n = turbo_plan.task_count();
                 let files = turbo_plan.files_to_write.len();
@@ -557,13 +885,30 @@ async fn migrate_and_install(
                     if files == 1 { "" } else { "s" },
                 );
             }
+            if !pnp_file_names.is_empty() {
+                eprintln!(
+                    "  {} Would back up and remove Yarn PnP file(s): {}",
+                    "dry-run".cyan().bold(),
+                    pnp_file_names.join(", "),
+                );
+            }
+            if nx_remove_pnpm_lock {
+                eprintln!(
+                    "  {} Would back up and remove `pnpm-lock.yaml` for Nx compatibility",
+                    "dry-run".cyan().bold(),
+                );
+            }
             eprintln!("  {} No files written.", "dry-run".cyan().bold());
         }
         return Ok(None);
     }
 
     let mut migration_backup = match migration_lock {
-        Some(lock) => MigrationBackup::for_project_locked(cwd, lock)?,
+        Some(lock) => MigrationBackup::for_project_locked_with_retry_source(
+            cwd,
+            lock,
+            restored_source_guard.restored.as_ref(),
+        )?,
         None => MigrationBackup::for_project(cwd)?,
     };
 
@@ -573,12 +918,15 @@ async fn migrate_and_install(
         .filter(|_| !no_install)
         .into_iter()
         .flat_map(|workspace| &workspace.members)
-        .flat_map(|member| {
-            [
-                member.path.join(LOCKFILE_NAME),
-                member.path.join("lpm.lockb"),
-            ]
-        })
+        .map(|member| member.path.as_path())
+        .chain(
+            (!no_install)
+                .then_some(nested_workspaces_plan.nested_member_dirs.iter())
+                .into_iter()
+                .flatten()
+                .map(std::path::PathBuf::as_path),
+        )
+        .flat_map(|member_dir| [member_dir.join(LOCKFILE_NAME), member_dir.join("lpm.lockb")])
         .collect();
     let mut backup_paths =
         Vec::with_capacity(4 + patches_plan.to_apply.len() + member_lock_paths.len());
@@ -593,8 +941,19 @@ async fn migrate_and_install(
         || peer_rules_plan.has_entries()
         || audit_config_plan.has_entries()
         || package_extensions_plan.has_entries()
+        || linker_plan.has_entries()
+        || nested_workspaces_plan.has_entries()
     {
         backup_paths.push(&pkg_json_path);
+    }
+    for path in patches_plan.member_yarn_rewrites.keys() {
+        backup_paths.push(path.as_path());
+    }
+    for path in &nested_workspaces_plan.flattened_source_manifests {
+        backup_paths.push(path.as_path());
+    }
+    for path in bun_platform_plan.manifest_paths() {
+        backup_paths.push(path);
     }
     for translation in &patches_plan.to_apply {
         if !translation.is_self_copy {
@@ -604,11 +963,25 @@ async fn migrate_and_install(
     for write in &turbo_plan.files_to_write {
         backup_paths.push(write.path.as_path());
     }
+    for pnp_path in &pnp_files_to_remove {
+        backup_paths.push(pnp_path.as_path());
+    }
+    let restored_source_digest: Option<(std::path::PathBuf, String)> = restored_source_guard
+        .restored
+        .as_ref()
+        .map(|restored| (restored.detected.path.clone(), restored.sha256.clone()));
     migration_backup.backup_files(cwd, &backup_paths)?;
+    restored_source_guard.armed = false;
+    struct AppliedMigration {
+        completion: super::install::InstallCompletion,
+        locked_retention: Option<(usize, usize)>,
+        npmrc_warnings: Vec<String>,
+        post_action_warnings: Vec<String>,
+        phantom_dependencies: Vec<MigratePhantomDependency>,
+    }
     // Every exit that keeps the migration records what it wrote, so a later
     // `--rollback` can tell LPM's writes from the user's.
-    let applied: Result<(super::install::InstallCompletion, Option<(usize, usize)>), LpmError> =
-        async {
+    let applied: Result<AppliedMigration, LpmError> = async {
         // Copy patch files and record lockfile patch hashes before writing
         // lpm.lock once so patch migrations never write the lockfile twice.
         if patches_plan.has_entries()
@@ -616,14 +989,36 @@ async fn migrate_and_install(
                 record_migrated_patch_records(cwd, &mut result.lockfile, &patches_plan.to_apply)
             })
         {
-            render_migration_failure_with_rollback(&e, &mut migration_backup);
-            return Err(e);
+            return Err(rollback_migration_failure(e, &mut migration_backup, json));
         }
 
         if let Err(e) = result.lockfile.write_all(&lockfile_path) {
-            render_migration_failure_with_rollback(&e, &mut migration_backup);
-            return Err(lockfile_failure("failed to write lockfile", e));
+            lpm_migrate::remove_migrate_pins(cwd);
+            let err = lockfile_failure("failed to write lockfile", e);
+            return Err(rollback_migration_failure(
+                err,
+                &mut migration_backup,
+                json,
+            ));
         }
+
+        struct MigratePinsCleanupGuard<'a> {
+            cwd: &'a Path,
+            armed: bool,
+        }
+        impl Drop for MigratePinsCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    lpm_migrate::remove_migrate_pins(self.cwd);
+                }
+            }
+        }
+
+        if let Err(e) = lpm_migrate::write_migrate_pins(cwd, &result.direct_pins) {
+            lpm_migrate::remove_migrate_pins(cwd);
+            return Err(rollback_migration_failure(e, &mut migration_backup, json));
+        }
+        let mut migrate_pins_guard = MigratePinsCleanupGuard { cwd, armed: true };
 
         // Coalesce validated `pnpm.overrides`, `pnpm.patchedDependencies`, and
         // `pnpm.peerDependencyRules` updates into one atomic package.json write.
@@ -632,6 +1027,7 @@ async fn migrate_and_install(
             || peer_rules_plan.has_entries()
             || audit_config_plan.has_entries()
             || package_extensions_plan.has_entries()
+            || linker_plan.has_entries()
         {
             if let Err(e) = apply_package_json_translations(
                 &pkg_json_path,
@@ -640,9 +1036,11 @@ async fn migrate_and_install(
                 &peer_rules_plan,
                 &audit_config_plan,
                 &package_extensions_plan,
-            ) {
-                render_migration_failure_with_rollback(&e, &mut migration_backup);
-                return Err(e);
+                &linker_plan,
+            )
+            .and_then(|()| apply_member_yarn_patch_rewrites(&patches_plan.member_yarn_rewrites))
+            {
+                return Err(rollback_migration_failure(e, &mut migration_backup, json));
             }
             if !json {
                 if overrides_plan.has_entries() {
@@ -689,7 +1087,31 @@ async fn migrate_and_install(
                         if n == 1 { "y" } else { "ies" },
                     ));
                 }
+                if let Some(linker) = linker_plan.linker_to_apply {
+                    install_ui::done_untrusted(&format!(
+                        "Translated `nodeLinker` ({}) -> `lpm.linker = \"{linker}\"`",
+                        linker_plan.source_label.unwrap_or("pnpm config"),
+                    ));
+                }
             }
+        }
+
+        if nested_workspaces_plan.has_entries()
+            && let Err(e) = super::migrate_workspace::apply_nested_workspaces(
+                &pkg_json_path,
+                &nested_workspaces_plan,
+            )
+        {
+            lpm_migrate::remove_migrate_pins(cwd);
+            return Err(rollback_migration_failure(e, &mut migration_backup, json));
+        }
+
+        if bun_platform_plan.has_entries()
+            && let Err(e) =
+                super::migrate_workspace::apply_bun_platform_deps(&bun_platform_plan)
+        {
+            lpm_migrate::remove_migrate_pins(cwd);
+            return Err(rollback_migration_failure(e, &mut migration_backup, json));
         }
 
         if turbo_plan.has_entries() {
@@ -697,8 +1119,7 @@ async fn migrate_and_install(
                 if let Err(e) =
                     backup::write_output(cwd, &write.path, write.rendered_json.as_bytes())
                 {
-                    render_migration_failure_with_rollback(&e, &mut migration_backup);
-                    return Err(e);
+                    return Err(rollback_migration_failure(e, &mut migration_backup, json));
                 }
             }
             if !json {
@@ -712,9 +1133,136 @@ async fn migrate_and_install(
             }
         }
 
+        let mut npmrc_warnings = Vec::new();
         if !no_npmrc {
-            configure_npmrc(cwd, json, &mut migration_backup)?;
+            match configure_npmrc(cwd, json, &mut migration_backup) {
+                Ok(Some(warning)) => npmrc_warnings.push(warning),
+                Ok(None) => {}
+                Err(e) => {
+                    lpm_migrate::remove_migrate_pins(cwd);
+                    return Err(rollback_migration_failure(e, &mut migration_backup, json));
+                }
+            }
         }
+
+        // Ensure `.gitignore` ignores `.lpm/` so formatters like Prettier skip
+        // LPM's machine-local state files. Always target `<cwd>/.gitignore`
+        // (never mutating an unbacked-up parent repo `.gitignore` outside `cwd`)
+        // and back it up first so `lpm migrate --rollback` restores its prior
+        // state cleanly. Skip if an unanchored ancestor rule already covers
+        // `<cwd>/.lpm/`. Failures here are non-fatal warnings.
+        let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let gitignore_path = cwd.join(".gitignore");
+        if !lpm_cli_install::install::project_lpm_covered_by_gitignore(&abs_cwd) {
+            match migration_backup.backup_files(cwd, &[gitignore_path.as_path()]) {
+                Ok(()) => match lpm_cli_install::install::ensure_gitignore_ignores_lpm(cwd) {
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Created) => {
+                        if !json {
+                            install_ui::done_untrusted(&format!(
+                                "Created {} to ignore .lpm/",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Updated) => {
+                        if !json {
+                            install_ui::done_untrusted(&format!(
+                                "Updated {} to ignore .lpm/",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged) => {}
+                    Ok(
+                        lpm_cli_install::install::GitignoreUpdateStatus::SkippedSymlink
+                        | lpm_cli_install::install::GitignoreUpdateStatus::SkippedUnsafe,
+                    ) => {
+                        if !json {
+                            install_ui::warn_untrusted(&format!(
+                                "skipped updating {} because it is a symlink, hardlink, or not a regular file; add `.lpm/` manually",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if !json {
+                            install_ui::warn_untrusted(&format!(
+                                "could not update {} ({err}); add `.lpm/` manually",
+                                gitignore_path.display()
+                            ));
+                        }
+                    }
+                },
+                Err(err) => {
+                    if !json {
+                        install_ui::warn_untrusted(&format!(
+                            "could not back up {} ({err}); add `.lpm/` to .gitignore manually",
+                            gitignore_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Remove backed-up Yarn PnP files and Nx-blocking `pnpm-lock.yaml`
+        // before running `lpm install` and verification so bundlers and Nx
+        // immediately resolve from LPM's `node_modules`. Record and print
+        // removal notices only after each removal actually succeeds.
+        let mut post_action_warnings = Vec::new();
+        for pnp_path in &pnp_files_to_remove {
+            if let Err(e) = backup::remove_output(cwd, pnp_path) {
+                lpm_migrate::remove_migrate_pins(cwd);
+                return Err(rollback_migration_failure(e, &mut migration_backup, json));
+            }
+        }
+        if !pnp_file_names.is_empty() {
+            let joined = pnp_file_names.join(", ");
+            let notice = format!(
+                "backed up Yarn PnP file(s) ({joined}) to `.lpm/migrate-backup/` and removed them so bundlers like esbuild resolve packages from `node_modules` (run `lpm migrate --rollback` to restore them)"
+            );
+            if !json {
+                install_ui::warn_untrusted(&notice);
+            }
+            post_action_warnings.push(notice);
+        }
+        if nx_remove_pnpm_lock {
+            let remove_result = match restored_source_digest.as_ref() {
+                Some((restored_path, expected_sha256)) if restored_path == &result.source.path => {
+                    match backup::remove_output_if_sha256_matches(
+                        cwd,
+                        &result.source.path,
+                        expected_sha256,
+                    ) {
+                        Ok(
+                            backup::RemoveIfMatchesOutcome::Removed
+                            | backup::RemoveIfMatchesOutcome::AlreadyAbsent,
+                        ) => Ok(()),
+                        Ok(backup::RemoveIfMatchesOutcome::DigestMismatch) => {
+                            Err(LpmError::Migrate(format!(
+                                "refusing to remove {} because it was modified concurrently during migration retry",
+                                result.source.path.display()
+                            )))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => backup::remove_output(cwd, &result.source.path),
+            };
+            if let Err(e) = remove_result {
+                lpm_migrate::remove_migrate_pins(cwd);
+                return Err(rollback_migration_failure(e, &mut migration_backup, json));
+            }
+            let notice = "moved `pnpm-lock.yaml` to `.lpm/migrate-backup/` because `nx.json` is present and Nx fails while `pnpm-lock.yaml` exists without `node_modules/.modules.yaml` (run `lpm migrate --rollback` to restore it)"
+                .to_string();
+            if !json {
+                install_ui::warn_untrusted(&notice);
+            }
+            post_action_warnings.push(notice);
+        }
+
+        // All pre-install writes succeeded; hand off .lpm/migrate-pins.json so
+        // install (or a user retry under --no-install) can consume it.
+        migrate_pins_guard.armed = false;
 
         // Step N: Install (optional, default on)
         let mut locked_retention = None;
@@ -726,6 +1274,8 @@ async fn migrate_and_install(
                     install_ui::yellow("lpm install")
                 ));
             }
+            let dedupe_options =
+                update.then(super::install::DedupeInstallOptions::for_update);
 
             let install_result = if workspace.is_some() {
                 super::install::run_recursive_workspace_install(
@@ -769,9 +1319,10 @@ async fn migrate_and_install(
                             &firewall_bypass_report,
                         )),
                         skip_root_lifecycle: false,
-                        dedupe_options: None,
+                        dedupe_options,
                         before_cutoff_nanos: None,
                         respect_focus: false,
+                        suppress_phantom_warning: true,
                     },
                 )
                 .await
@@ -815,9 +1366,13 @@ async fn migrate_and_install(
                     &[],
                     !json,
                     json,
-                    Some(super::install::InstallCallerContext::reporting_firewall_bypasses(
-                        std::sync::Arc::clone(&firewall_bypass_report),
-                    )),
+                    Some(
+                        super::install::InstallCallerContext::reporting_firewall_bypasses(
+                            std::sync::Arc::clone(&firewall_bypass_report),
+                        )
+                        .with_dedupe_options(dedupe_options)
+                        .with_suppress_phantom_warning(true),
+                    ),
                     lpm_common::LpmRoot::from_env()?,
                 )
                 .await
@@ -841,14 +1396,40 @@ async fn migrate_and_install(
                                     .is_some_and(|versions| versions.contains(version))
                                 {
                                     kept += 1;
-                                } else if post.contains_key(name) {
+                                } else {
                                     changed += 1;
                                 }
                             }
                         }
                         locked_retention = Some((kept, changed));
                     }
-                    return Ok((completion, locked_retention));
+                    let refreshed_pkg = lpm_workspace::read_package_json(&pkg_json_path)
+                        .unwrap_or_else(|_| pkg.clone());
+                    let refreshed_workspace = if nested_workspaces_plan.has_entries() {
+                        lpm_workspace::discover_workspace(cwd).ok().flatten()
+                    } else {
+                        None
+                    };
+                    let effective_workspace = refreshed_workspace.as_ref().or(workspace.as_ref());
+                    let (phantom_dependencies, phantom_scan_warnings) = scan_post_migrate_phantoms(
+                        cwd,
+                        &refreshed_pkg,
+                        effective_workspace,
+                        &lockfile_path,
+                    );
+                    if !json {
+                        for warning in &phantom_scan_warnings {
+                            install_ui::warn_untrusted(warning);
+                        }
+                    }
+                    post_action_warnings.extend(phantom_scan_warnings);
+                    return Ok(AppliedMigration {
+                        completion,
+                        locked_retention,
+                        npmrc_warnings,
+                        post_action_warnings,
+                        phantom_dependencies,
+                    });
                 }
                 Err(e) => {
                     if !json {
@@ -866,23 +1447,44 @@ async fn migrate_and_install(
             }
         }
 
-        Ok((super::install::InstallCompletion::confirmed(), locked_retention))
+        Ok(AppliedMigration {
+            completion: super::install::InstallCompletion::confirmed(),
+            locked_retention,
+            npmrc_warnings,
+            post_action_warnings,
+            phantom_dependencies: Vec::new(),
+        })
     }
     .await;
+    if applied.is_ok() {
+        migration_backup.supersede_removed_retry_sources_except(&result.source.path)?;
+    }
     let sealed = migration_backup.seal();
-    let (completion, locked_retention) = applied?;
+    let AppliedMigration {
+        completion,
+        locked_retention,
+        npmrc_warnings,
+        post_action_warnings,
+        phantom_dependencies,
+    } = applied?;
     sealed?;
+    result.warnings.extend(post_action_warnings);
 
     let turbo_tasks_translated = turbo_plan.task_count();
-    Ok(Some((
+    Ok(Some(MigrateInstallOutcome {
         result,
         migration_backup,
         registry_changes,
         completion,
         turbo_tasks_translated,
-        turbo_plan.warnings,
+        turbo_warnings: turbo_plan.warnings,
+        linker_warnings: linker_plan.warnings,
+        npmrc_warnings,
         locked_retention,
-    )))
+        pnp_files_removed: pnp_file_names,
+        removed_source_lockfile: nx_remove_pnpm_lock.then(|| "pnpm-lock.yaml".to_string()),
+        phantom_dependencies,
+    }))
 }
 
 fn read_locked_version_map(
@@ -948,9 +1550,129 @@ fn render_migrate_detail<T: install_ui::TerminalValue>(label: &'static str, valu
     ));
 }
 
-/// Configure .npmrc with the LPM registry scope.
-fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Result<(), LpmError> {
+const SYMLINK_NPMRC_SKIP_WARNING: &str = ".npmrc is a symlink; skipped modifying it — add `@lpm.dev:registry=https://lpm.dev/api/registry/` to its target file manually or pass `--no-npmrc`";
+
+fn check_npmrc_has_lpm_registry(npmrc_path: &Path, content: &str) -> Result<bool, LpmError> {
+    let mut warnings = Vec::new();
+    let settings = lpm_common::parse_npmrc_ini_settings(
+        lpm_common::strip_utf8_bom_str(content),
+        &npmrc_path.display().to_string(),
+        &mut warnings,
+    );
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
+    let mut has_lpm_registry = false;
+    for setting in settings {
+        let key = lpm_common::interpolate_npmrc_env(&setting.key, &|name| std::env::var(name).ok())
+            .map_err(|error| {
+                LpmError::Migrate(format!(
+                    "failed to expand npm config key in {}: {error}",
+                    npmrc_path.display()
+                ))
+            })?;
+        if key != "@lpm.dev:registry" {
+            continue;
+        }
+        if setting.is_array {
+            return Err(LpmError::Migrate(format!(
+                "{} configures @lpm.dev:registry as an array; replace it with one scalar registry URL before migrating",
+                npmrc_path.display()
+            )));
+        }
+        let Some(raw_value) = setting.values.last() else {
+            continue;
+        };
+        let value = lpm_common::interpolate_npmrc_env(raw_value.value.as_ref(), &|name| {
+            std::env::var(name).ok()
+        })
+        .map_err(|error| {
+            LpmError::Migrate(format!(
+                "failed to expand @lpm.dev:registry in {}: {error}",
+                npmrc_path.display()
+            ))
+        })?;
+        if value.trim().is_empty() {
+            continue;
+        }
+        let parsed = reqwest::Url::parse(value.trim()).map_err(|error| {
+            LpmError::Migrate(format!(
+                "{} has an invalid @lpm.dev:registry URL: {error}",
+                npmrc_path.display()
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(LpmError::Migrate(format!(
+                "{} has an invalid @lpm.dev:registry URL; use an http:// or https:// URL with a host",
+                npmrc_path.display()
+            )));
+        }
+        has_lpm_registry = true;
+    }
+    Ok(has_lpm_registry)
+}
+
+fn inspect_symlink_npmrc_warning(cwd: &Path) -> Result<Option<String>, LpmError> {
     let npmrc_path = cwd.join(".npmrc");
+    let Ok(meta) = std::fs::symlink_metadata(&npmrc_path) else {
+        return Ok(None);
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+        &npmrc_path,
+        lpm_common::NPMRC_FILE_SIZE_CAP_BYTES,
+    )
+    .map_err(|error| lpm_migrate::bounded_read_error("failed to read symlinked .npmrc", error))?;
+    if check_npmrc_has_lpm_registry(&npmrc_path, &content)? {
+        Ok(None)
+    } else {
+        Ok(Some(SYMLINK_NPMRC_SKIP_WARNING.to_string()))
+    }
+}
+
+/// Configure .npmrc with the LPM registry scope.
+///
+/// Matches `lpm install` when `.npmrc` is a symlink (reading through the link
+/// to check whether `@lpm.dev:registry` is already configured), while refusing
+/// to write through an external symlink or clobber the link.
+fn configure_npmrc(
+    cwd: &Path,
+    json: bool,
+    backup: &mut MigrationBackup,
+) -> Result<Option<String>, LpmError> {
+    let npmrc_path = cwd.join(".npmrc");
+
+    match std::fs::symlink_metadata(&npmrc_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let (content, _) = lpm_common::read_text_regular_file_capped_with_metadata(
+                &npmrc_path,
+                lpm_common::NPMRC_FILE_SIZE_CAP_BYTES,
+            )
+            .map_err(|error| {
+                lpm_migrate::bounded_read_error("failed to read symlinked .npmrc", error)
+            })?;
+            if check_npmrc_has_lpm_registry(&npmrc_path, &content)? {
+                if !json {
+                    install_ui::skipped(".npmrc already has @lpm.dev:registry scope");
+                }
+                return Ok(None);
+            }
+            if !json {
+                install_ui::warn_untrusted(SYMLINK_NPMRC_SKIP_WARNING);
+            }
+            return Ok(Some(SYMLINK_NPMRC_SKIP_WARNING.to_string()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to inspect .npmrc: {error}"),
+            )));
+        }
+    }
 
     let existing = match lpm_common::read_text_file_capped_nofollow(
         &npmrc_path,
@@ -966,68 +1688,11 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
         }
     };
     if let Some(content) = existing {
-        let mut warnings = Vec::new();
-        let settings = lpm_common::parse_npmrc_ini_settings(
-            lpm_common::strip_utf8_bom_str(&content),
-            &npmrc_path.display().to_string(),
-            &mut warnings,
-        );
-        for warning in warnings {
-            tracing::warn!("{warning}");
-        }
-        let mut has_lpm_registry = false;
-        for setting in settings {
-            let key =
-                lpm_common::interpolate_npmrc_env(&setting.key, &|name| std::env::var(name).ok())
-                    .map_err(|error| {
-                    LpmError::Migrate(format!(
-                        "failed to expand npm config key in {}: {error}",
-                        npmrc_path.display()
-                    ))
-                })?;
-            if key != "@lpm.dev:registry" {
-                continue;
-            }
-            if setting.is_array {
-                return Err(LpmError::Migrate(format!(
-                    "{} configures @lpm.dev:registry as an array; replace it with one scalar registry URL before migrating",
-                    npmrc_path.display()
-                )));
-            }
-            let Some(raw_value) = setting.values.last() else {
-                continue;
-            };
-            let value = lpm_common::interpolate_npmrc_env(raw_value.value.as_ref(), &|name| {
-                std::env::var(name).ok()
-            })
-            .map_err(|error| {
-                LpmError::Migrate(format!(
-                    "failed to expand @lpm.dev:registry in {}: {error}",
-                    npmrc_path.display()
-                ))
-            })?;
-            if value.trim().is_empty() {
-                continue;
-            }
-            let parsed = reqwest::Url::parse(value.trim()).map_err(|error| {
-                LpmError::Migrate(format!(
-                    "{} has an invalid @lpm.dev:registry URL: {error}",
-                    npmrc_path.display()
-                ))
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return Err(LpmError::Migrate(format!(
-                    "{} has an invalid @lpm.dev:registry URL; use an http:// or https:// URL with a host",
-                    npmrc_path.display()
-                )));
-            }
-            has_lpm_registry = true;
-        }
-        if has_lpm_registry {
+        if check_npmrc_has_lpm_registry(&npmrc_path, &content)? {
             if !json {
                 install_ui::skipped(".npmrc already has @lpm.dev:registry scope");
             }
-            return Ok(());
+            return Ok(None);
         }
 
         if !json {
@@ -1049,10 +1714,6 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
                 .owner_only()
                 .sync_file(),
         ) {
-            install_ui::failed_untrusted(&format!("Failed to update .npmrc: {e}"));
-            if let Err(re) = backup.rollback() {
-                install_ui::failed_untrusted(&format!("Rollback also failed: {re}"));
-            }
             return Err(LpmError::Io(std::io::Error::new(
                 e.kind(),
                 format!("failed to write .npmrc: {e}"),
@@ -1077,10 +1738,6 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
                 .owner_only()
                 .sync_file(),
         ) {
-            install_ui::failed_untrusted(&format!("Failed to write .npmrc: {e}"));
-            if let Err(re) = backup.rollback() {
-                install_ui::failed_untrusted(&format!("Rollback also failed: {re}"));
-            }
             return Err(LpmError::Io(std::io::Error::new(
                 e.kind(),
                 format!("failed to write .npmrc: {e}"),
@@ -1092,7 +1749,7 @@ fn configure_npmrc(cwd: &Path, json: bool, backup: &mut MigrationBackup) -> Resu
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Reports an `lpm.lock` failure under `context`: a filesystem failure as
@@ -1129,18 +1786,31 @@ fn ci_template_write_error(path: &Path, error: LpmError) -> LpmError {
     }
 }
 
-fn render_migration_failure_with_rollback(
-    error: &impl std::fmt::Display,
+fn rollback_migration_failure(
+    error: LpmError,
     backup: &mut MigrationBackup,
-) {
-    install_ui::failed_untrusted(&format!("Migration failed: {error}"));
+    json: bool,
+) -> LpmError {
+    if !json {
+        install_ui::failed_untrusted(&format!("Migration failed: {error}"));
+    }
     match backup.rollback() {
-        Ok(()) => install_ui::done("Rolled back to original state."),
+        Ok(()) => {
+            if !json {
+                install_ui::done("Rolled back to original state.");
+            }
+            error
+        }
         Err(rollback_err) => {
-            install_ui::failed_untrusted(&format!("Rollback also failed: {rollback_err}"));
-            install_ui::warn(
-                "Manual cleanup may be needed. The original files are in .lpm/migrate-backup/.",
-            );
+            if !json {
+                install_ui::failed_untrusted(&format!("Rollback also failed: {rollback_err}"));
+                install_ui::warn(
+                    "Manual cleanup may be needed. The original files are in .lpm/migrate-backup/.",
+                );
+            }
+            LpmError::Migrate(format!(
+                "{error}; rollback also failed: {rollback_err}. Manual cleanup may be needed; original files are in .lpm/migrate-backup/."
+            ))
         }
     }
 }
@@ -1257,7 +1927,7 @@ async fn run_verification(
             eprintln!(
                 "    {} Skip verification: {}",
                 "2.".dimmed(),
-                "lpm migrate --skip-verify".bold()
+                "lpm migrate --force --skip-verify".bold()
             );
             eprintln!(
                 "    {} Undo the migration: {}",
@@ -1333,6 +2003,7 @@ fn run_rollback(cwd: &Path, force: bool, json: bool) -> Result<(), LpmError> {
     }
 
     let restored = backup::rollback_from_backups(&root, force)?.restored;
+    lpm_migrate::remove_migrate_pins(&root);
 
     if json {
         let output = serde_json::json!({
@@ -1500,6 +2171,7 @@ fn apply_package_json_translations(
     peer_rules_plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
     audit_config_plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
     package_extensions_plan: &super::migrate_package_extensions::PnpmPackageExtensionsPlan,
+    linker_plan: &super::migrate_linker::PnpmLinkerPlan,
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
@@ -1507,6 +2179,7 @@ fn apply_package_json_translations(
     })?;
     let mut value: serde_json::Value =
         serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))?;
+    let original_lpm = value.get("lpm").cloned();
 
     if overrides_plan.has_entries() {
         apply_overrides_into_value(&mut value, &overrides_plan.to_apply)?;
@@ -1523,14 +2196,145 @@ fn apply_package_json_translations(
     if package_extensions_plan.has_entries() {
         apply_package_extensions_into_value(&mut value, package_extensions_plan)?;
     }
-
-    let mut output = serde_json::to_string_pretty(&value)
-        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
-    if !output.ends_with('\n') {
-        output.push('\n');
+    if let Some(linker) = linker_plan.linker_to_apply {
+        let lpm_obj = value
+            .as_object_mut()
+            .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
+            .entry("lpm".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
+        lpm_obj.insert(
+            "linker".to_string(),
+            serde_json::Value::String(linker.to_string()),
+        );
     }
 
+    let output = render_package_json_preserving_format(&raw, &value, |doc| {
+        if let Some(lpm_val) = value.get("lpm") {
+            match (
+                original_lpm.as_ref().and_then(serde_json::Value::as_object),
+                lpm_val.as_object(),
+            ) {
+                (Some(orig_obj), Some(new_obj)) => {
+                    for (subkey, new_subval) in new_obj {
+                        if orig_obj.get(subkey) != Some(new_subval) {
+                            doc.set_value_at_path(&["lpm", subkey.as_str()], new_subval)?;
+                        }
+                    }
+                }
+                _ => {
+                    doc.set_value_at_path(&["lpm"], lpm_val)?;
+                }
+            }
+        }
+        for rewrite in &patches_plan.yarn_rewrites {
+            if value
+                .get(rewrite.section)
+                .and_then(|s| s.get(&rewrite.key))
+                .is_some()
+            {
+                doc.set_string_at_path(
+                    &[rewrite.section, rewrite.key.as_str()],
+                    &rewrite.replacement_spec,
+                )?;
+            }
+        }
+        for t in &patches_plan.to_apply {
+            if t.is_self_copy {
+                continue;
+            }
+            if value
+                .get("pnpm")
+                .and_then(|p| p.get("patchedDependencies"))
+                .and_then(|p| p.get(&t.pnpm_key))
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            {
+                doc.set_string_at_path(
+                    &["pnpm", "patchedDependencies", t.pnpm_key.as_str()],
+                    &t.dest_relative,
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+
     lpm_common::write_file_atomic(pkg_path, output.as_bytes()).map_err(LpmError::Io)
+}
+
+fn render_package_json_preserving_format<F>(
+    raw: &str,
+    fallback_value: &serde_json::Value,
+    apply_surgical: F,
+) -> Result<String, LpmError>
+where
+    F: FnOnce(
+        &mut lpm_common::json_edit::JsonDocument,
+    ) -> Result<(), lpm_common::json_edit::JsonEditError>,
+{
+    if let Ok(mut doc) = lpm_common::json_edit::JsonDocument::parse(raw)
+        && apply_surgical(&mut doc).is_ok()
+    {
+        return Ok(doc.into_string());
+    }
+    lpm_common::json_edit::format_json_like_original(raw, fallback_value)
+        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))
+}
+
+fn apply_member_yarn_patch_rewrites(
+    member_rewrites: &std::collections::BTreeMap<
+        std::path::PathBuf,
+        Vec<super::migrate_patches::YarnPatchRewrite>,
+    >,
+) -> Result<(), LpmError> {
+    for (manifest_path, rewrites) in member_rewrites {
+        if rewrites.is_empty() {
+            continue;
+        }
+        let raw = lpm_common::read_text_file_capped(
+            manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(|e| {
+            lpm_migrate::bounded_read_error(
+                format_args!("package.json at {manifest_path:?} unreadable"),
+                e,
+            )
+        })?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))?;
+        for rewrite in rewrites {
+            if let Some(section_obj) = value
+                .as_object_mut()
+                .and_then(|root| root.get_mut(rewrite.section))
+                .and_then(|v| v.as_object_mut())
+                && section_obj.contains_key(&rewrite.key)
+            {
+                section_obj.insert(
+                    rewrite.key.clone(),
+                    serde_json::Value::String(rewrite.replacement_spec.clone()),
+                );
+            }
+        }
+        let output = render_package_json_preserving_format(&raw, &value, |doc| {
+            for rewrite in rewrites {
+                if value
+                    .get(rewrite.section)
+                    .and_then(|s| s.get(&rewrite.key))
+                    .is_some()
+                {
+                    doc.set_string_at_path(
+                        &[rewrite.section, rewrite.key.as_str()],
+                        &rewrite.replacement_spec,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        lpm_common::write_file_atomic(manifest_path, output.as_bytes()).map_err(LpmError::Io)?;
+    }
+    Ok(())
 }
 
 fn apply_audit_config_into_value(
@@ -2006,6 +2810,20 @@ fn apply_patches_into_value(
         }
     }
 
+    for rewrite in &patches_plan.yarn_rewrites {
+        if let Some(section_obj) = value
+            .as_object_mut()
+            .and_then(|root| root.get_mut(rewrite.section))
+            .and_then(|v| v.as_object_mut())
+            && section_obj.contains_key(&rewrite.key)
+        {
+            section_obj.insert(
+                rewrite.key.clone(),
+                serde_json::Value::String(rewrite.replacement_spec.clone()),
+            );
+        }
+    }
+
     if to_apply.iter().any(|t| !t.is_self_copy) {
         let pnpm_section = value
             .as_object_mut()
@@ -2192,6 +3010,451 @@ fn registry_changes_json(changes: &[RegistryChange]) -> serde_json::Value {
         .collect()
 }
 
+const YARN_PNP_FILES: &[&str] = &[
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
+    ".pnp.js",
+    ".pnp.mjs",
+    ".pnp.data.json",
+];
+
+fn detect_yarn_pnp_files(
+    cwd: &Path,
+    source_kind: lpm_migrate::SourceKind,
+) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    if source_kind != lpm_migrate::SourceKind::Yarn {
+        return (Vec::new(), Vec::new());
+    }
+    let mut regular_files = Vec::new();
+    let mut symlink_warnings = Vec::new();
+    for name in YARN_PNP_FILES {
+        let path = cwd.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            symlink_warnings.push(format!(
+                "detected symlinked Yarn PnP file `{name}`; skipped removing it — remove it manually so bundlers resolve packages from `node_modules`"
+            ));
+        } else if meta.file_type().is_file() {
+            regular_files.push(path);
+        }
+    }
+    (regular_files, symlink_warnings)
+}
+
+fn collect_unmigrated_yarn_resolution_warnings(
+    cwd: &Path,
+    root_pkg: &lpm_workspace::PackageJson,
+    workspace_root_pkg: Option<&lpm_workspace::PackageJson>,
+    workspace: Option<&lpm_workspace::Workspace>,
+    patches_plan: &super::migrate_patches::PnpmPatchesPlan,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    let rewritten_root_keys: std::collections::HashSet<&str> = patches_plan
+        .yarn_rewrites
+        .iter()
+        .filter(|rewrite| rewrite.section == "resolutions")
+        .map(|rewrite| rewrite.key.as_str())
+        .collect();
+    if !root_pkg.resolutions.is_empty() {
+        let mut filtered_root = root_pkg.clone();
+        filtered_root
+            .resolutions
+            .retain(|key, _| !rewritten_root_keys.contains(key.as_str()));
+        warnings.extend(
+            super::install::collect_unsupported_yarn_resolution_warnings_for_manifest(
+                &filtered_root,
+                workspace_root_pkg,
+                workspace,
+                cwd,
+            ),
+        );
+    }
+
+    if let Some(ws) = workspace {
+        for member in &ws.members {
+            if member.package.resolutions.is_empty() {
+                continue;
+            }
+            let manifest_path = member.path.join("package.json");
+            let rewritten_member_keys: std::collections::HashSet<&str> = patches_plan
+                .member_yarn_rewrites
+                .get(&manifest_path)
+                .into_iter()
+                .flatten()
+                .filter(|rewrite| rewrite.section == "resolutions")
+                .map(|rewrite| rewrite.key.as_str())
+                .collect();
+            let mut filtered_member = member.package.clone();
+            filtered_member
+                .resolutions
+                .retain(|key, _| !rewritten_member_keys.contains(key.as_str()));
+            for warning in super::install::collect_unsupported_yarn_resolution_warnings_for_manifest(
+                &filtered_member,
+                Some(&ws.root_package),
+                Some(ws),
+                &member.path,
+            ) {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+
+    warnings
+}
+
+fn collect_manifest_entrypoints_from_disk(pkg_dir: &Path) -> Vec<String> {
+    fn collect_json_entrypoints(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(path) => {
+                out.push(path.strip_prefix("./").unwrap_or(path).to_owned());
+            }
+            serde_json::Value::Object(entries) => {
+                for entry in entries.values() {
+                    collect_json_entrypoints(entry, out);
+                }
+            }
+            serde_json::Value::Array(entries) => {
+                for entry in entries {
+                    collect_json_entrypoints(entry, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut entrypoints = Vec::new();
+    if let Ok(raw) = lpm_common::read_text_file_capped(
+        &pkg_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) && let Ok(manifest) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+    {
+        for field in ["main", "module", "types", "typings", "exports", "bin"] {
+            if let Some(value) = manifest.get(field) {
+                collect_json_entrypoints(value, &mut entrypoints);
+            }
+        }
+    }
+    entrypoints
+}
+
+fn runtime_to_types_package(package: &str) -> Option<String> {
+    if package.starts_with("@types/") {
+        return None;
+    }
+    if let Some(rest) = package.strip_prefix('@') {
+        let (scope, name) = rest.split_once('/')?;
+        return Some(format!("@types/{scope}__{name}"));
+    }
+    Some(format!("@types/{package}"))
+}
+
+fn is_dev_recommended_import_path(project_dir: &Path, file_path: &Path) -> bool {
+    let rel = file_path.strip_prefix(project_dir).unwrap_or(file_path);
+    let mut components = rel.components().filter_map(|component| match component {
+        std::path::Component::Normal(segment) => {
+            Some(segment.to_string_lossy().to_ascii_lowercase())
+        }
+        _ => None,
+    });
+    if let Some(first) = components.next()
+        && matches!(
+            first.as_str(),
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "__mocks__"
+                | "__fixtures__"
+                | "e2e"
+                | "cypress"
+                | "playwright"
+                | "build"
+                | "dev"
+                | "scripts"
+                | "tools"
+                | "bench"
+                | "benchmark"
+                | "benchmarks"
+                | "examples"
+                | "config"
+        )
+    {
+        return true;
+    }
+    for segment in components {
+        if matches!(segment.as_str(), "__tests__" | "__mocks__" | "__fixtures__") {
+            return true;
+        }
+    }
+    rel.file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|name| {
+            name.contains(".test.")
+                || name.contains(".spec.")
+                || name.contains(".e2e.")
+                || name.contains(".stories.")
+                || name.contains(".config.")
+                || name.starts_with("setup-tests.")
+                || name.starts_with("setuptests.")
+                || name.starts_with("vitest.setup.")
+                || name.starts_with("jest.setup.")
+                || name.starts_with("test-utils.")
+                || name.starts_with("testutils.")
+        })
+}
+
+fn scan_post_migrate_phantoms(
+    cwd: &Path,
+    root_pkg: &lpm_workspace::PackageJson,
+    workspace: Option<&lpm_workspace::Workspace>,
+    lockfile_path: &Path,
+) -> (Vec<MigratePhantomDependency>, Vec<String>) {
+    let global_config = crate::commands::config::GlobalConfig::load_checked()
+        .unwrap_or_else(|_| crate::commands::config::GlobalConfig::empty());
+    let effective_linker =
+        crate::linker_config::resolve_effective_linker(None, root_pkg, &global_config, cwd)
+            .unwrap_or_default();
+    if effective_linker == lpm_linker::LinkerMode::Hoisted {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut installed_names: std::collections::HashSet<String> =
+        if let Ok(lockfile) = lpm_lockfile::Lockfile::read_from_file(lockfile_path) {
+            lockfile
+                .packages
+                .iter()
+                .chain(lockfile.workspace_packages.values())
+                .map(|pkg| pkg.name.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+    if let Some(ws) = workspace {
+        for member in &ws.members {
+            if let Some(name) = &member.package.name {
+                installed_names.insert(name.clone());
+            }
+        }
+    }
+
+    let mut targets: Vec<(
+        std::path::PathBuf,
+        lpm_workspace::PackageJson,
+        Option<String>,
+    )> = vec![(cwd.to_path_buf(), root_pkg.clone(), None)];
+    if let Some(ws) = workspace {
+        for member in &ws.members {
+            let member_pkg = lpm_workspace::read_package_json(&member.path.join("package.json"))
+                .unwrap_or_else(|_| member.package.clone());
+            let rel_member = member
+                .path
+                .strip_prefix(cwd)
+                .unwrap_or(&member.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let label = match member_pkg.name.as_deref() {
+                Some(name) => format!("{name} ({rel_member})"),
+                None => rel_member,
+            };
+            targets.push((member.path.clone(), member_pkg, Some(label)));
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut scan_warnings = Vec::new();
+    for (dir, pkg, member_label) in targets {
+        if pkg.lpm.as_ref().and_then(|l| l.strict_deps.as_deref()) == Some("loose") {
+            continue;
+        }
+        let target_linker =
+            crate::linker_config::resolve_effective_linker(None, &pkg, &global_config, &dir)
+                .unwrap_or(effective_linker);
+        if target_linker == lpm_linker::LinkerMode::Hoisted {
+            continue;
+        }
+        let entrypoints = collect_manifest_entrypoints_from_disk(&dir);
+        let script_files =
+            lpm_ast::extract_script_entrypoints(pkg.scripts.values().map(String::as_str));
+        let unparsed = std::sync::Mutex::new(Vec::new());
+        let imports = match lpm_ast::scan_dependency_imports_checked_with_script_files(
+            &dir,
+            None,
+            &entrypoints,
+            &script_files,
+            Some(&unparsed),
+        ) {
+            Ok((imports, _)) => imports,
+            Err(err) => {
+                let scope = member_label.as_deref().unwrap_or("project");
+                scan_warnings.push(format!(
+                    "post-migration undeclared import scan skipped for {scope}: {err}"
+                ));
+                continue;
+            }
+        };
+        let declared: std::collections::HashSet<&str> = pkg
+            .dependencies
+            .keys()
+            .chain(pkg.dev_dependencies.keys())
+            .chain(pkg.optional_dependencies.keys())
+            .chain(pkg.peer_dependencies.keys())
+            .map(String::as_str)
+            .collect();
+        let mut excluded: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if let Some(self_name) = pkg.name.as_deref() {
+            excluded.insert(self_name);
+        }
+        if pkg.engines.contains_key("vscode") {
+            excluded.insert("vscode");
+        }
+
+        // Normalize imports with the same plugin-hint skipping and TypeScript
+        // `/// <reference types="..." />` -> `@types/*` mapping used by `lpm tidy`,
+        // and track all import sites per package so `dev_recommended` is true only
+        // when every site is in a dev/test/build/scripts path.
+        struct PackageSiteAggregate<'a> {
+            first_file: &'a Path,
+            first_line: usize,
+            count: usize,
+            all_dev: bool,
+        }
+        let mut per_pkg: std::collections::HashMap<String, PackageSiteAggregate<'_>> =
+            std::collections::HashMap::new();
+        for import in &imports {
+            if import.plugin_hint {
+                continue;
+            }
+            if !import.type_reference
+                && lpm_common::node_builtins::is_runtime_builtin(&import.specifier)
+            {
+                continue;
+            }
+            let Some(raw_pkg) = import.package_name.as_deref() else {
+                continue;
+            };
+            let resolved_pkg: std::borrow::Cow<'_, str> =
+                if import.type_reference && !declared.contains(raw_pkg) {
+                    match runtime_to_types_package(raw_pkg) {
+                        Some(types_pkg) if declared.contains(types_pkg.as_str()) => {
+                            std::borrow::Cow::Owned(types_pkg)
+                        }
+                        Some(types_pkg)
+                            if installed_names.contains(raw_pkg)
+                                && !installed_names.contains(types_pkg.as_str()) =>
+                        {
+                            std::borrow::Cow::Borrowed(raw_pkg)
+                        }
+                        Some(types_pkg) => std::borrow::Cow::Owned(types_pkg),
+                        None => std::borrow::Cow::Borrowed(raw_pkg),
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(raw_pkg)
+                };
+            if declared.contains(resolved_pkg.as_ref()) || excluded.contains(resolved_pkg.as_ref())
+            {
+                continue;
+            }
+            let is_dev_site = import.type_reference
+                || resolved_pkg.starts_with("@types/")
+                || is_dev_recommended_import_path(&dir, import.file.as_ref());
+            per_pkg
+                .entry(resolved_pkg.into_owned())
+                .and_modify(|agg| {
+                    agg.count += 1;
+                    agg.all_dev &= is_dev_site;
+                })
+                .or_insert(PackageSiteAggregate {
+                    first_file: import.file.as_ref(),
+                    first_line: import.line,
+                    count: 1,
+                    all_dev: is_dev_site,
+                });
+        }
+
+        let mut pkg_rows: Vec<(String, PackageSiteAggregate<'_>)> = per_pkg.into_iter().collect();
+        pkg_rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+
+        for (pkg_name, agg) in pkg_rows {
+            let rel_file = agg
+                .first_file
+                .strip_prefix(&dir)
+                .unwrap_or(agg.first_file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let available_via = installed_names
+                .contains(&pkg_name)
+                .then(|| "available as a transitive dependency".to_string());
+            findings.push(MigratePhantomDependency {
+                package: pkg_name,
+                file: rel_file,
+                line: agg.first_line,
+                dev_recommended: agg.all_dev,
+                available_via,
+                member: member_label.clone(),
+            });
+        }
+    }
+
+    (findings, scan_warnings)
+}
+
+const MIGRATE_PHANTOMS_SHOWN_CAP: usize = 20;
+
+fn render_post_migrate_phantom_dependencies(phantoms: &[MigratePhantomDependency]) {
+    eprintln!();
+    install_ui::warn_untrusted(&format!(
+        "{} phantom dependency import(s) detected:",
+        phantoms.len()
+    ));
+    for phantom in phantoms.iter().take(MIGRATE_PHANTOMS_SHOWN_CAP) {
+        let location = match &phantom.member {
+            Some(member) => format!("{member}: {}:{}", phantom.file, phantom.line),
+            None => format!("{}:{}", phantom.file, phantom.line),
+        };
+        eprintln!(
+            "{}",
+            crate::install_ui::terminal_line!(
+                "    {} ({})",
+                install_ui::bold(&phantom.package),
+                install_ui::dim(&location),
+            )
+        );
+        if let Some(via) = &phantom.available_via {
+            eprintln!(
+                "{}",
+                crate::install_ui::terminal_line!("      {}", install_ui::dim(via))
+            );
+        }
+        let fix_cmd = if phantom.dev_recommended {
+            format!("lpm install -D {}", phantom.package)
+        } else {
+            format!("lpm install {}", phantom.package)
+        };
+        eprintln!(
+            "{}",
+            crate::install_ui::terminal_line!("      Fix: {}", install_ui::dim(&fix_cmd))
+        );
+    }
+    if phantoms.len() > MIGRATE_PHANTOMS_SHOWN_CAP {
+        eprintln!(
+            "    ... and {} more",
+            phantoms.len() - MIGRATE_PHANTOMS_SHOWN_CAP
+        );
+    }
+    install_ui::detail_line(crate::install_ui::terminal_line!(
+        "  {} Run {} to inspect all undeclared imports, or use {} for flat node_modules.",
+        install_ui::dim("hint:"),
+        install_ui::yellow("lpm tidy"),
+        install_ui::yellow("lpm install --linker=hoisted"),
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2259,6 +3522,320 @@ mod tests {
                     if message == "failed to write CI template /app/.github/workflows/ci.lpm.yml: migration requires a bounded regular file: ci.lpm.yml"
             ),
             "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn apply_package_json_translations_preserves_tabs_crlf_bom_and_one_line_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("package.json");
+        let original = "\u{FEFF}{\r\n\t\"name\": \"tabbed-demo\",\r\n\t\"scripts\": { \"build\": \"tsc\", \"test\": \"vitest\" },\r\n\t\"pnpm\": {\r\n\t\t\"overrides\": { \"minimist\": \"1.2.8\" }\r\n\t}\r\n}\r\n";
+        std::fs::write(&pkg_path, original).unwrap();
+
+        let mut overrides = super::super::migrate_overrides::PnpmOverridesPlan::default();
+        overrides
+            .to_apply
+            .insert("minimist".to_string(), "1.2.8".to_string());
+        let patches = super::super::migrate_patches::PnpmPatchesPlan::default();
+        let peer_rules = super::super::migrate_peer_rules::PnpmPeerRulesPlan::default();
+        let audit_config = super::super::migrate_audit_config::PnpmAuditConfigPlan::default();
+        let pkg_exts =
+            super::super::migrate_package_extensions::PnpmPackageExtensionsPlan::default();
+        let linker = super::super::migrate_linker::PnpmLinkerPlan::default();
+
+        apply_package_json_translations(
+            &pkg_path,
+            &overrides,
+            &patches,
+            &peer_rules,
+            &audit_config,
+            &pkg_exts,
+            &linker,
+        )
+        .unwrap();
+
+        let updated = std::fs::read_to_string(&pkg_path).unwrap();
+        assert!(
+            updated.starts_with('\u{FEFF}'),
+            "UTF-8 BOM must be preserved"
+        );
+        assert!(
+            updated.contains("\t\"scripts\": { \"build\": \"tsc\", \"test\": \"vitest\" },\r\n"),
+            "untouched one-line objects must stay verbatim:\n{updated}"
+        );
+        assert!(
+            updated.contains("\t\"lpm\": {\r\n\t\t\"overrides\": {\r\n\t\t\t\"minimist\": \"1.2.8\"\r\n\t\t}\r\n\t}\r\n"),
+            "inserted lpm section must preserve tabs and CRLF:\n{updated}"
+        );
+        let stripped = lpm_common::strip_utf8_bom_str(&updated);
+        assert!(
+            !stripped.replace("\r\n", "").contains('\n'),
+            "must not introduce bare LF line endings"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configure_npmrc_reads_through_symlink_without_writing_or_clobbering_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("shared.npmrc");
+        std::fs::write(&target, "registry=https://registry.npmjs.org/\n").unwrap();
+        let npmrc_link = dir.path().join(".npmrc");
+        std::os::unix::fs::symlink(&target, &npmrc_link).unwrap();
+
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        let warning = configure_npmrc(dir.path(), true, &mut backup)
+            .unwrap()
+            .expect("symlinked .npmrc without @lpm.dev:registry should warn and skip");
+        assert!(warning.contains("symlink"), "warning: {warning}");
+        assert!(
+            std::fs::symlink_metadata(&npmrc_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            ".npmrc must remain a symlink"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "registry=https://registry.npmjs.org/\n",
+            "symlink target must never be mutated"
+        );
+
+        // When target already has @lpm.dev:registry, skip cleanly without warning.
+        std::fs::write(
+            &target,
+            "registry=https://registry.npmjs.org/\n@lpm.dev:registry=https://lpm.dev/api/registry/\n",
+        )
+        .unwrap();
+        let no_warning = configure_npmrc(dir.path(), true, &mut backup).unwrap();
+        assert!(
+            no_warning.is_none(),
+            "expected no warning when scope present"
+        );
+
+        // Broken symlink returns an error so migration rolls back cleanly.
+        std::fs::remove_file(&target).unwrap();
+        assert!(configure_npmrc(dir.path(), true, &mut backup).is_err());
+    }
+
+    #[test]
+    fn detect_yarn_pnp_files_finds_regular_pnp_files_only_for_yarn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".pnp.cjs"), "module.exports = {};\n").unwrap();
+        std::fs::write(dir.path().join(".pnp.loader.mjs"), "export {};\n").unwrap();
+        std::fs::write(dir.path().join(".pnp.data.json"), "{}\n").unwrap();
+
+        let (npm_files, npm_warnings) =
+            detect_yarn_pnp_files(dir.path(), lpm_migrate::SourceKind::Npm);
+        assert!(npm_files.is_empty());
+        assert!(npm_warnings.is_empty());
+
+        let (yarn_files, yarn_warnings) =
+            detect_yarn_pnp_files(dir.path(), lpm_migrate::SourceKind::Yarn);
+        let names: Vec<String> = yarn_files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![".pnp.cjs", ".pnp.loader.mjs", ".pnp.data.json"]);
+        assert!(yarn_warnings.is_empty());
+    }
+
+    #[test]
+    fn scan_post_migrate_phantoms_discovers_src_test_and_script_build_imports_and_respects_hoisted()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/config")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+        std::fs::create_dir_all(dir.path().join("test/fixtures")).unwrap();
+        std::fs::create_dir_all(dir.path().join("build")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "phantom-demo",
+                "version": "1.0.0",
+                "scripts": { "build": "node build/b.mjs" },
+                "dependencies": { "declared-pkg": "^1.0.0" },
+                "devDependencies": { "@types/node": "^22.0.0", "@types/jest": "^29.0.0" }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/index.js"),
+            "/// <reference types=\"node\" />\n/// <reference types=\"jest\" />\n/// <reference types=\"vite/client\" />\n/// <reference types=\"mocha\" />\nimport 'declared-pkg';\nimport 'ee-first';\nimport 'shared-runtime-and-build';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/config/db.js"),
+            "import 'pg-runtime';\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("dev/helper.js"), "import 'dev-only-dep';\n").unwrap();
+        std::fs::write(dir.path().join("test/t.js"), "import 'fresh';\n").unwrap();
+        std::fs::write(dir.path().join("test/fixtures/bad.js"), "import { from ;;;").unwrap();
+        std::fs::write(
+            dir.path().join("build/b.mjs"),
+            "import 'etag';\nimport 'shared-runtime-and-build';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("build/unreferenced-sibling.mjs"),
+            "import 'sibling-build-ignored';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dist/bundle.js"),
+            "import 'ignored-dist';\n",
+        )
+        .unwrap();
+
+        let pkg = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        let lockfile_path = dir.path().join(LOCKFILE_NAME);
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        let vite_id = lpm_common::PackageInstanceId::derive(
+            "vite",
+            "6.0.0",
+            "registry+https://registry.npmjs.org/",
+            "vite",
+        );
+        lockfile.packages.push(lpm_lockfile::LockedPackage {
+            name: "vite".to_string(),
+            version: "6.0.0".to_string(),
+            instance_id: Some(vite_id),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "vite".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(vite_id),
+                package: "vite".to_string(),
+                version: "6.0.0".to_string(),
+                source: None,
+            },
+        );
+        lockfile.write_to_file(&lockfile_path).unwrap();
+        let (phantoms, warnings) =
+            scan_post_migrate_phantoms(dir.path(), &pkg, None, &lockfile_path);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+
+        let by_pkg: std::collections::HashMap<&str, &MigratePhantomDependency> =
+            phantoms.iter().map(|p| (p.package.as_str(), p)).collect();
+        assert_eq!(by_pkg.len(), 8, "phantoms: {phantoms:?}");
+        assert!(!by_pkg["ee-first"].dev_recommended);
+        assert!(
+            !by_pkg["pg-runtime"].dev_recommended,
+            "src/config/db.js is runtime source, not a top-level config/ dev path"
+        );
+        assert!(
+            !by_pkg["shared-runtime-and-build"].dev_recommended,
+            "package imported by both build/b.mjs and src/index.js must not recommend -D"
+        );
+        assert!(
+            by_pkg["dev-only-dep"].dev_recommended,
+            "top-level dev/ helper should recommend -D"
+        );
+        assert!(
+            by_pkg["@types/mocha"].dev_recommended,
+            "@types/* packages should always recommend -D even when referenced from src/"
+        );
+        assert!(
+            by_pkg.contains_key("vite") && !by_pkg.contains_key("@types/vite"),
+            "vite/client type reference should resolve to installed `vite` instead of nonexistent `@types/vite`: {by_pkg:?}"
+        );
+        assert!(
+            by_pkg["vite"].dev_recommended,
+            "type-only /// <reference types=\"vite/client\" /> phantom should recommend -D even when mapped to `vite`"
+        );
+        assert!(by_pkg["fresh"].dev_recommended);
+        assert!(by_pkg["etag"].dev_recommended);
+        assert!(!by_pkg.contains_key("node"));
+        assert!(!by_pkg.contains_key("jest"));
+        assert!(!by_pkg.contains_key("sibling-build-ignored"));
+        assert!(!by_pkg.contains_key("ignored-dist"));
+
+        // Hoisted linker skips post-migrate phantom warnings.
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "phantom-demo",
+                "version": "1.0.0",
+                "scripts": { "build": "node build/b.mjs" },
+                "lpm": { "linker": "hoisted" }
+            }"#,
+        )
+        .unwrap();
+        let hoisted_pkg =
+            lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        assert!(
+            scan_post_migrate_phantoms(dir.path(), &hoisted_pkg, None, &lockfile_path)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn apply_package_json_translations_surgically_updates_only_changed_lpm_subkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("package.json");
+        let original = "{\n\t\"name\": \"existing-lpm-subkeys\",\n\t\"lpm\": {\n\t\t\"strictDeps\": \"warn\",\n\t\t\"custom\": { \"keep\": true, \"inline\": 1 }\n\t},\n\t\"pnpm\": {\n\t\t\"overrides\": { \"minimist\": \"1.2.8\" }\n\t}\n}\n";
+        std::fs::write(&pkg_path, original).unwrap();
+
+        let mut overrides = super::super::migrate_overrides::PnpmOverridesPlan::default();
+        overrides
+            .to_apply
+            .insert("minimist".to_string(), "1.2.8".to_string());
+        apply_package_json_translations(
+            &pkg_path,
+            &overrides,
+            &super::super::migrate_patches::PnpmPatchesPlan::default(),
+            &super::super::migrate_peer_rules::PnpmPeerRulesPlan::default(),
+            &super::super::migrate_audit_config::PnpmAuditConfigPlan::default(),
+            &super::super::migrate_package_extensions::PnpmPackageExtensionsPlan::default(),
+            &super::super::migrate_linker::PnpmLinkerPlan::default(),
+        )
+        .unwrap();
+
+        let updated = std::fs::read_to_string(&pkg_path).unwrap();
+        assert!(
+            updated.contains("\t\t\"custom\": { \"keep\": true, \"inline\": 1 },"),
+            "untouched compact setting inside existing `lpm` object must remain verbatim:\n{updated}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(parsed["lpm"]["overrides"]["minimist"], "1.2.8");
+        assert_eq!(parsed["lpm"]["strictDeps"], "warn");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_migration_failure_folds_rollback_error_into_returned_error_in_json_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("package.json");
+        std::fs::write(&pkg_path, r#"{"name":"rollback-err","version":"1.0.0"}"#).unwrap();
+
+        let mut backup = MigrationBackup::for_project(dir.path()).unwrap();
+        backup
+            .backup_files(dir.path(), &[pkg_path.as_path()])
+            .unwrap();
+
+        // Replace backed-up package.json with a symlink to make rollback fail safely.
+        std::fs::remove_file(&pkg_path).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("target.json");
+        std::fs::write(&outside_file, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside_file, &pkg_path).unwrap();
+
+        let err = rollback_migration_failure(
+            LpmError::Migrate("simulated write failure".into()),
+            &mut backup,
+            true,
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("simulated write failure")
+                && msg.contains("rollback also failed")
+                && msg.contains(".lpm/migrate-backup/"),
+            "JSON error must fold rollback failure and recovery path, got: {msg}"
         );
     }
 }

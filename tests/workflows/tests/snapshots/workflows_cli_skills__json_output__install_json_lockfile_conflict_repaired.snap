@@ -1,0 +1,17 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: snapshot_payload
+---
+{
+  "warnings": [
+    "Detected 1 git merge conflict hunk(s) in [LOCKFILE_PATH]; repaired (kept theirs side for standalone lockfile) and continuing."
+  ],
+  "warning_details": [
+    {
+      "code": "lockfile_conflict_repaired",
+      "hunk_count": 1,
+      "lockfile": "[LOCKFILE_PATH]",
+      "message": "Detected 1 git merge conflict hunk(s) in [LOCKFILE_PATH]; repaired (kept theirs side for standalone lockfile) and continuing."
+    }
+  ]
+}

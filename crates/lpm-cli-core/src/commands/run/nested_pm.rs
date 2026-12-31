@@ -37,6 +37,195 @@ const SHIM_MARKER: &str = ".lpm-nested-pm-shims";
 /// to. A Windows launcher is that binary under a package manager's name,
 /// so the launcher's own path would start the launcher again.
 const LPM_BINARY_RECORD: &str = ".lpm-binary";
+/// CommonJS preload script stored inside the shim directory so Node tools
+/// (such as `tinyexec`, `npm-run-path`, and `execa`) that prepend local
+/// `.bin` or the Node directory ahead of `PATH` keep the shim directory first.
+const PRELOAD_SCRIPT_NAME: &str = "preload.cjs";
+const PRELOAD_SCRIPT: &[u8] = br#""use strict";
+(() => {
+  try {
+    const fs = require("fs");
+    const path = require("path");
+    const Module = require("module");
+    const cp = require("child_process");
+
+    const isWin = process.platform === "win32";
+    const sep = path.delimiter;
+    const shimDir = __dirname;
+    const norm = (p) => {
+      if (!p) return "";
+      let s = p.trim();
+      if (isWin && s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+        s = s.slice(1, -1);
+      }
+      s = path.resolve(s);
+      return isWin ? s.toLowerCase() : s;
+    };
+
+    const DIRS_SYM = Symbol.for("lpm.nestedPmShimDirs");
+    const PATCHED_SYM = Symbol.for("lpm.nestedPmHooksInstalled");
+    let targets = globalThis[DIRS_SYM];
+    if (!(targets instanceof Set)) {
+      targets = new Set();
+      globalThis[DIRS_SYM] = targets;
+    }
+    try {
+      targets.add(norm(shimDir));
+      try {
+        targets.add(norm(fs.realpathSync(shimDir)));
+      } catch {}
+    } catch {
+      return;
+    }
+
+    if (globalThis[PATCHED_SYM]) {
+      return;
+    }
+    globalThis[PATCHED_SYM] = true;
+
+    const isShimEntry = (entry) => {
+      if (!entry) return false;
+      try {
+        if (targets.has(norm(entry))) return true;
+        if (entry.includes("nested-pm")) {
+          try {
+            if (targets.has(norm(fs.realpathSync(entry)))) return true;
+          } catch {}
+        }
+      } catch {}
+      return false;
+    };
+
+    const promoteShimInPath = (val) => {
+      if (typeof val !== "string" || val.length === 0) return null;
+      const parts = val.split(sep);
+      const shims = [];
+      const rest = [];
+      let seenNonShim = false;
+      let needsMove = false;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (isShimEntry(part)) {
+          shims.push(part);
+          if (seenNonShim) {
+            needsMove = true;
+          }
+        } else {
+          seenNonShim = true;
+          rest.push(part);
+        }
+      }
+      if (!needsMove || shims.length === 0) return null;
+      return shims.concat(rest).join(sep);
+    };
+
+    const isPathKey = (key) => (isWin ? key.toLowerCase() === "path" : key === "PATH");
+
+    const fixEnvPairs = (envPairs) => {
+      if (!Array.isArray(envPairs)) return;
+      for (let i = 0; i < envPairs.length; i++) {
+        const entry = envPairs[i];
+        if (typeof entry !== "string") continue;
+        const eq = entry.indexOf("=");
+        if (eq <= 0) continue;
+        const key = entry.slice(0, eq);
+        if (isPathKey(key)) {
+          const updated = promoteShimInPath(entry.slice(eq + 1));
+          if (updated !== null) {
+            envPairs[i] = `${key}=${updated}`;
+          }
+        }
+      }
+    };
+
+    const fixEnvObject = (env) => {
+      const source = env || process.env;
+      let changed = false;
+      let copy = null;
+      for (const key in source) {
+        if (isPathKey(key)) {
+          const updated = promoteShimInPath(source[key]);
+          if (updated !== null) {
+            if (!copy) {
+              copy = Object.create(null);
+              for (const k in source) {
+                copy[k] = source[k];
+              }
+            }
+            copy[key] = updated;
+            changed = true;
+          }
+        }
+      }
+      return changed ? copy : null;
+    };
+
+    const wrapSyncWithOptionalArgs = (orig) => {
+      if (typeof orig !== "function") return orig;
+      return function patchedSync(command, args, options) {
+        if (args && !Array.isArray(args) && typeof args === "object") {
+          const fixed = fixEnvObject(args.env);
+          if (fixed) {
+            args = Object.assign({}, args, { env: fixed });
+          }
+          return orig.call(this, command, args);
+        }
+        if (options && typeof options === "object") {
+          const fixed = fixEnvObject(options.env);
+          if (fixed) {
+            options = Object.assign({}, options, { env: fixed });
+          }
+          return orig.call(this, command, args, options);
+        }
+        const fixed = fixEnvObject(undefined);
+        if (fixed) {
+          return Array.isArray(args)
+            ? orig.call(this, command, args, { env: fixed })
+            : orig.call(this, command, { env: fixed });
+        }
+        return orig.apply(this, arguments);
+      };
+    };
+
+    const wrapExecSync = (orig) => {
+      if (typeof orig !== "function") return orig;
+      return function patchedExecSync(command, options) {
+        if (options && typeof options === "object") {
+          const fixed = fixEnvObject(options.env);
+          if (fixed) {
+            options = Object.assign({}, options, { env: fixed });
+          }
+          return orig.call(this, command, options);
+        }
+        const fixed = fixEnvObject(undefined);
+        if (fixed) {
+          return orig.call(this, command, { env: fixed });
+        }
+        return orig.apply(this, arguments);
+      };
+    };
+
+    const origProtoSpawn =
+      cp.ChildProcess && cp.ChildProcess.prototype && cp.ChildProcess.prototype.spawn;
+    if (typeof origProtoSpawn === "function") {
+      cp.ChildProcess.prototype.spawn = function patchedSpawn(options) {
+        if (options && Array.isArray(options.envPairs)) {
+          fixEnvPairs(options.envPairs);
+        }
+        return origProtoSpawn.call(this, options);
+      };
+    }
+    cp.spawnSync = wrapSyncWithOptionalArgs(cp.spawnSync);
+    cp.execFileSync = wrapSyncWithOptionalArgs(cp.execFileSync);
+    cp.execSync = wrapExecSync(cp.execSync);
+    if (typeof Module.syncBuiltinESMExports === "function") {
+      try {
+        Module.syncBuiltinESMExports();
+      } catch {}
+    }
+  } catch {}
+})();
+"#;
 /// File the shims append one [`LogEntry`] line to per command.
 pub(crate) const LOG_ENV: &str = "LPM_NESTED_PM_LOG";
 /// When the tool started, in nanoseconds since the Unix epoch.
@@ -417,7 +606,8 @@ impl NestedPmSession {
         }))
     }
 
-    /// Put the shims first on `command`'s PATH and point them at the log.
+    /// Put the shims first on `command`'s PATH, attach the Node preload to
+    /// `NODE_OPTIONS`, and point them at the log.
     pub(crate) fn apply(&self, command: &mut Command) -> Result<(), LpmError> {
         let inherited = command
             .get_envs()
@@ -433,11 +623,23 @@ impl NestedPmSession {
                 "could not add package-manager shims to PATH: {error}"
             ))
         })?;
+        let preload_path = self.shim_dir.join(PRELOAD_SCRIPT_NAME);
+        let existing_node_options = match command
+            .get_envs()
+            .find(|(name, _)| name.eq_ignore_ascii_case("NODE_OPTIONS"))
+        {
+            Some((_, Some(val))) => Some(val.to_string_lossy().into_owned()),
+            Some((_, None)) => None,
+            None => std::env::var_os("NODE_OPTIONS").map(|v| v.to_string_lossy().into_owned()),
+        };
+        let node_options =
+            append_preload_to_node_options(existing_node_options.as_deref(), &preload_path);
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         command
             .env("PATH", path)
+            .env("NODE_OPTIONS", node_options)
             .env(LOG_ENV, self.log.path())
             .env(STARTED_ENV, started.to_string());
         Ok(())
@@ -459,6 +661,8 @@ fn ensure_shim_dir(lpm: &Path, managers: &[&str]) -> Result<PathBuf, LpmError> {
     identity.update(lpm.as_os_str().as_encoded_bytes());
     identity.update([0]);
     identity.update(env!("CARGO_PKG_VERSION").as_bytes());
+    identity.update([0]);
+    identity.update(PRELOAD_SCRIPT);
     for manager in managers {
         identity.update([0]);
         identity.update(manager.as_bytes());
@@ -486,6 +690,14 @@ fn ensure_shim_dir(lpm: &Path, managers: &[&str]) -> Result<PathBuf, LpmError> {
             lpm_common::AtomicWriteOptions::default().unix_mode(0o755),
         )?;
     }
+    let preload_target = dir.join(PRELOAD_SCRIPT_NAME);
+    if !preload_file_is_valid(&preload_target, PRELOAD_SCRIPT) {
+        lpm_common::write_file_atomic_with_options(
+            &preload_target,
+            PRELOAD_SCRIPT,
+            lpm_common::AtomicWriteOptions::default().unix_mode(0o644),
+        )?;
+    }
     #[cfg(windows)]
     {
         record_lpm_binary(&dir, lpm)?;
@@ -497,6 +709,121 @@ fn ensure_shim_dir(lpm: &Path, managers: &[&str]) -> Result<PathBuf, LpmError> {
         lpm_common::write_file_atomic(&marker, b"LPM package-manager shims\n")?;
     }
     Ok(dir)
+}
+
+fn node_options_require_flag(preload_path: &Path) -> String {
+    let path_str = preload_path.to_string_lossy();
+    let escaped = path_str.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("--require \"{escaped}\"")
+}
+
+fn append_preload_to_node_options(existing: Option<&str>, preload_path: &Path) -> String {
+    let flag = node_options_require_flag(preload_path);
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(current) if current.contains(&flag) => current.to_owned(),
+        Some(current) => format!("{current} {flag}"),
+        None => flag,
+    }
+}
+
+fn dirs_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if a == b {
+            return true;
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => {
+            #[cfg(windows)]
+            {
+                ca.to_string_lossy()
+                    .eq_ignore_ascii_case(&cb.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                ca == cb
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_nested_pm_preload_spec(spec: &str, own_shim_dir: Option<&Path>) -> bool {
+    let path = Path::new(spec);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name_matches = if cfg!(windows) {
+        file_name.eq_ignore_ascii_case(PRELOAD_SCRIPT_NAME)
+    } else {
+        file_name == PRELOAD_SCRIPT_NAME
+    };
+    if !name_matches {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if is_shim_dir(parent) {
+        return true;
+    }
+    own_shim_dir.is_some_and(|own| dirs_match(parent, own))
+}
+
+fn strip_preload_from_node_options(existing: &str, own_shim_dir: Option<&Path>) -> Option<String> {
+    let tokens = lpm_common::child_env::tokenize_node_options(existing);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut remove = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some(spec) = tokens[i]
+            .unquoted
+            .strip_prefix("--require=")
+            .or_else(|| tokens[i].unquoted.strip_prefix("-r="))
+            && is_nested_pm_preload_spec(spec, own_shim_dir)
+        {
+            remove[i] = true;
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].unquoted.as_str(), "--require" | "-r")
+            && i + 1 < tokens.len()
+            && is_nested_pm_preload_spec(&tokens[i + 1].unquoted, own_shim_dir)
+        {
+            remove[i] = true;
+            remove[i + 1] = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let kept: Vec<&str> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, token)| (!remove[idx]).then_some(token.raw))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(" "))
+}
+
+fn preload_file_is_valid(target: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    lpm_common::read_file_capped(target, MAX_SHIM_BYTES).is_ok_and(|existing| existing == expected)
 }
 
 fn shim_file_is_valid(target: &Path, expected: &[u8]) -> bool {
@@ -517,6 +844,9 @@ fn shim_file_is_valid(target: &Path, expected: &[u8]) -> bool {
 }
 
 fn shim_dir_is_warm(dir: &Path, lpm: &Path, managers: &[&str]) -> bool {
+    if !preload_file_is_valid(&dir.join(PRELOAD_SCRIPT_NAME), PRELOAD_SCRIPT) {
+        return false;
+    }
     for manager in managers {
         let target = dir.join(shim_file_name(manager));
         let expected = shim_script(lpm, manager);
@@ -1430,6 +1760,24 @@ fn prepare_shim_command(manager: &str, args: Vec<OsString>) -> Result<Command, L
                 .env_remove(LOG_ENV)
                 .env_remove(STARTED_ENV)
                 .env_remove(USER_AGENT_ENV);
+            if let Some(node_options) = std::env::var_os("NODE_OPTIONS") {
+                let own_shim_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                    .filter(|dir| is_shim_dir(dir))
+                    .or_else(|| std::env::split_paths(&path).find(|dir| is_shim_dir(dir)));
+                match strip_preload_from_node_options(
+                    &node_options.to_string_lossy(),
+                    own_shim_dir.as_deref(),
+                ) {
+                    Some(cleaned) => {
+                        command.env("NODE_OPTIONS", cleaned);
+                    }
+                    None => {
+                        command.env_remove("NODE_OPTIONS");
+                    }
+                }
+            }
             command
         }
         Plan::Real => {
@@ -1720,6 +2068,24 @@ pub(crate) fn run_local_tool(
         no_env_check,
         bin_hint,
     )?;
+    if crate::commands::tool_runtime::executable_requires_node_runtime(Path::new(
+        command.get_program(),
+    )) {
+        let effective_path = command
+            .get_envs()
+            .find_map(|(k, v)| {
+                k.eq_ignore_ascii_case("PATH")
+                    .then(|| v.map(|val| val.to_string_lossy().into_owned()))
+                    .flatten()
+            })
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        crate::commands::tool_runtime::ensure_node_available_on_path(
+            &effective_path,
+            None,
+            &format!("lpm exec {command_name}"),
+        )?;
+    }
     let compat_project =
         tool_command_needs_ephemeral_npm_lock(command_name, extra_args).then_some(project_dir);
     let tool = ToolRun::attach_in_project(&mut command, compat_project);
@@ -2675,6 +3041,73 @@ mod tests {
         assert!(
             prune_stale_claims_and_count_live(&missing, &self_claim).is_err(),
             "claim directory read errors must not be collapsed into zero live claims"
+        );
+    }
+
+    #[test]
+    fn append_and_strip_preload_node_options_preserves_existing_flags_and_handles_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("shim dir with spaces");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join(SHIM_MARKER), b"LPM\n").unwrap();
+        let preload = shim_dir.join(PRELOAD_SCRIPT_NAME);
+
+        let appended = append_preload_to_node_options(Some("--max-old-space-size=4096"), &preload);
+        assert!(appended.starts_with("--max-old-space-size=4096 --require \""));
+        assert!(appended.ends_with("preload.cjs\""));
+
+        // Appending again does not duplicate the flag.
+        assert_eq!(
+            append_preload_to_node_options(Some(&appended), &preload),
+            appended
+        );
+
+        assert_eq!(
+            strip_preload_from_node_options(&appended, Some(&shim_dir)),
+            Some("--max-old-space-size=4096".to_string())
+        );
+        let only_preload = append_preload_to_node_options(None, &preload);
+        assert_eq!(
+            strip_preload_from_node_options(&only_preload, Some(&shim_dir)),
+            None
+        );
+    }
+
+    #[test]
+    fn strip_preload_from_node_options_preserves_quoted_multispace_user_tokens_and_handles_stripped_path()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("nested-pm-shim");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join(SHIM_MARKER), b"LPM\n").unwrap();
+        let preload = shim_dir.join(PRELOAD_SCRIPT_NAME);
+
+        let user_flags = r#"--require "/path/with   multiple   spaces/user-preload.cjs" --max-old-space-size=4096"#;
+        let combined = append_preload_to_node_options(Some(user_flags), &preload);
+
+        // Even with `own_shim_dir = None` (simulating a stripped PATH where
+        // the shim dir is no longer on PATH), the preload token is detected
+        // via its shim marker and removed without disturbing quoted multi-space
+        // user tokens.
+        assert_eq!(
+            strip_preload_from_node_options(&combined, None),
+            Some(user_flags.to_string())
+        );
+
+        // Also handle `-r=<preload>` and canonicalized alias paths (e.g. `/var` vs `/private/var`)
+        // when the shim marker is no longer present.
+        let unmark_dir = dir.path().join("unmarked-shim");
+        std::fs::create_dir_all(&unmark_dir).unwrap();
+        let canonical = std::fs::canonicalize(&unmark_dir).unwrap();
+        let escaped_preload = canonical
+            .join(PRELOAD_SCRIPT_NAME)
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let eq_flag = format!("-r=\"{escaped_preload}\" --title=\"my   app\"");
+        assert_eq!(
+            strip_preload_from_node_options(&eq_flag, Some(&unmark_dir)),
+            Some("--title=\"my   app\"".to_string())
         );
     }
 }

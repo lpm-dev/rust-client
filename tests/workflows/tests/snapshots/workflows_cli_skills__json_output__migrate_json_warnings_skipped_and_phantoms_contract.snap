@@ -1,0 +1,85 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+assertion_line: 616
+expression: "serde_json::json!({ \"dry_run\": dry_json, \"full\": full_json, })"
+---
+{
+  "dry_run": {
+    "success": true,
+    "dry_run": true,
+    "source": "yarn",
+    "source_version": 8,
+    "package_count": 1,
+    "integrity_count": 0,
+    "skipped": [
+      {
+        "name": "migrate-json-contract",
+        "reason": "unsupported dependency type: workspace:"
+      },
+      {
+        "name": "unsupported-portal",
+        "reason": "unsupported dependency type: portal:"
+      }
+    ],
+    "skipped_count": 2,
+    "warnings": [
+      "skipped Yarn builtin patch for `unused-patched` (`builtin<compat/typescript>`): Yarn builtin compat patches are not portable patch files",
+      "ignoring unsupported Yarn `portal:` resolution for 'portal-res'"
+    ],
+    "warning_count": 2,
+    "workspace_members": 0,
+    "registry_changes": [],
+    "pnpm_overrides_to_translate": 0,
+    "pnpm_patches_to_translate": 0,
+    "pnpm_peer_rules_to_translate": 0,
+    "pnpm_audit_ignores_to_translate": 0,
+    "pnpm_package_extensions_to_translate": 0
+  },
+  "full": {
+    "success": true,
+    "source": "yarn",
+    "source_version": 8,
+    "package_count": 1,
+    "integrity_count": 0,
+    "skipped": [
+      {
+        "name": "migrate-json-contract",
+        "reason": "unsupported dependency type: workspace:"
+      },
+      {
+        "name": "unsupported-portal",
+        "reason": "unsupported dependency type: portal:"
+      }
+    ],
+    "skipped_count": 2,
+    "warnings": [
+      "skipped Yarn builtin patch for `unused-patched` (`builtin<compat/typescript>`): Yarn builtin compat patches are not portable patch files",
+      "ignoring unsupported Yarn `portal:` resolution for 'portal-res'"
+    ],
+    "warning_count": 2,
+    "phantom_dependencies": [
+      {
+        "package": "ee-first",
+        "file": "src/index.js",
+        "line": 2,
+        "dev_recommended": false
+      },
+      {
+        "package": "etag",
+        "file": "build/b.mjs",
+        "line": 1,
+        "dev_recommended": true
+      },
+      {
+        "package": "fresh",
+        "file": "test/t.js",
+        "line": 1,
+        "dev_recommended": true
+      }
+    ],
+    "workspace_members": 0,
+    "registry_changes": [],
+    "locked_versions_kept": 1,
+    "locked_versions_changed": 0
+  }
+}

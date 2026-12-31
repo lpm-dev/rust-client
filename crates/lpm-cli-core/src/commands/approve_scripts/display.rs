@@ -366,15 +366,17 @@ pub(super) fn print_full_script(
     println!();
 }
 
-pub(super) fn print_listing(
+pub(super) fn print_listing<'a>(
     state: &BuildState,
-    trusted: &TrustedDependencies,
+    trusted_for: impl Fn(&BlockedPackage) -> &'a TrustedDependencies,
     // The list path is structurally read-only, so dry-run is
     // semantically a no-op here, but the envelope still surfaces the
     // flag for uniform agent parsing.
     dry_run: bool,
     json_output: bool,
-    baseline_index: Option<&crate::commands::audit::inventory::ProjectV2BaselineIndex>,
+    baseline_for: impl Fn(
+        &BlockedPackage,
+    ) -> Option<&'a crate::commands::audit::inventory::ProjectV2BaselineIndex>,
     lpm_root: &lpm_common::LpmRoot,
 ) {
     if json_output {
@@ -387,7 +389,7 @@ pub(super) fn print_listing(
             "blocked_count": state.blocked_packages.len(),
             "approved_count": 0,
             "skipped_count": 0,
-            "blocked": state.blocked_packages.iter().map(|b| blocked_to_json(b, trusted)).collect::<Vec<_>>(),
+            "blocked": state.blocked_packages.iter().map(|b| blocked_to_json(b, trusted_for(b))).collect::<Vec<_>>(),
             "warnings": [],
             "errors": [],
         });
@@ -405,7 +407,12 @@ pub(super) fn print_listing(
         // alongside each entry's regular card. No-op for entries
         // without a prior binding under the same name (first-time
         // review — nothing to diff against).
-        print_version_diff_card_for_blocked(blocked, trusted, baseline_index, lpm_root);
+        print_version_diff_card_for_blocked(
+            blocked,
+            trusted_for(blocked),
+            baseline_for(blocked),
+            lpm_root,
+        );
     }
     println!();
     output::info(
@@ -432,27 +439,15 @@ pub(super) fn blocked_to_json(
 // there's no reuse across commands. Fold into a struct only if a second
 // command-level surface starts consuming the same shape.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn print_summary(
+pub(super) fn print_summary<'a>(
     state: &BuildState,
     approved: &[&BlockedPackage],
     skipped: &[&BlockedPackage],
-    trusted: &TrustedDependencies,
+    trusted_for: impl Fn(&BlockedPackage) -> &'a TrustedDependencies,
     initial_was_legacy: bool,
     yes_flag: bool,
-    // When true, the JSON envelope carries `"dry_run": true` so agents
-    // can distinguish preview from live runs at parse time; human output
-    // reframes "X approved" as "would approve X — no changes written"
-    // and drops the `lpm rebuild` next-step pointer since there are no
-    // new approvals to run.
     dry_run: bool,
     json_output: bool,
-    // Live `ProvenanceStatus` map from the batch fetch,
-    // threaded through so each blocked entry's JSON envelope can
-    // surface `provenance.verified` per package. `None` for callers
-    // that have no map in scope (the read-only `--list` path bypasses
-    // it entirely; the per-package named approval path uses the
-    // single-entry helper directly). When `Some(_)`, the map's keys
-    // are the same `(name, version, integrity)` tuples as the blocked set.
     provenance_by_pkg: Option<
         &HashMap<crate::provenance_fetch::ProvenanceArtifactKey, ProvenanceStatus>,
     >,
@@ -511,8 +506,8 @@ pub(super) fn print_summary(
             // (`verified: true | "skipped" | false | null |
             // "verification_rejected"`). Additive — older agents
             // that don't expect the key remain readable.
-            "approved": approved.iter().map(|b| crate::version_diff::blocked_to_json_with_artifact_provenance(b, trusted, provenance_by_pkg)).collect::<Vec<_>>(),
-            "skipped": skipped.iter().map(|b| crate::version_diff::blocked_to_json_with_artifact_provenance(b, trusted, provenance_by_pkg)).collect::<Vec<_>>(),
+            "approved": approved.iter().map(|b| crate::version_diff::blocked_to_json_with_artifact_provenance(b, trusted_for(b), provenance_by_pkg)).collect::<Vec<_>>(),
+            "skipped": skipped.iter().map(|b| crate::version_diff::blocked_to_json_with_artifact_provenance(b, trusted_for(b), provenance_by_pkg)).collect::<Vec<_>>(),
             "warnings": warnings,
             "errors": [],
         });

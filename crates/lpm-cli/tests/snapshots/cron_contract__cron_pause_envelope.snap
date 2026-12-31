@@ -24,5 +24,6 @@ expression: paused
     "enabled": false,
     "created_at": "[ts]",
     "updated_at": "[ts]"
-  }
+  },
+  "warnings": []
 }

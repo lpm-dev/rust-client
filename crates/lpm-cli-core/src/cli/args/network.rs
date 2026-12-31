@@ -10,12 +10,19 @@ pub(crate) struct EnvArgs {
 }
 
 #[derive(Args)]
-#[command(group(
-    clap::ArgGroup::new("workspace_selection")
-        .args(["all", "filter", "filter_prod", "affected"])
-        .multiple(true)
-        .requires("scripts")
-))]
+#[command(
+    group(
+        clap::ArgGroup::new("run_target")
+            .args(["scripts", "args"])
+            .multiple(true)
+    ),
+    group(
+        clap::ArgGroup::new("workspace_selection")
+            .args(["all", "filter", "filter_prod", "affected"])
+            .multiple(true)
+            .requires("run_target")
+    )
+)]
 pub(crate) struct RunArgs {
     /// Script name(s) to run. Multiple scripts separated by spaces. Without
     /// one, lists the names `lpm run` accepts.
@@ -23,15 +30,15 @@ pub(crate) struct RunArgs {
     pub(crate) scripts: Vec<String>,
 
     /// Load a specific .env file by mode (e.g., --env=staging loads .env.staging).
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) env: Option<String>,
 
     /// Run scripts in parallel (respects task dependencies from lpm.json).
-    #[arg(long, short = 'p', requires = "scripts")]
+    #[arg(long, short = 'p', requires = "run_target")]
     pub(crate) parallel: bool,
 
     /// Do not bail after a task or selected workspace package fails.
-    #[arg(long = "no-bail", requires = "scripts")]
+    #[arg(long = "no-bail", requires = "run_target")]
     pub(crate) continue_on_error: bool,
 
     /// Limit concurrently running workspace packages.
@@ -44,7 +51,7 @@ pub(crate) struct RunArgs {
     pub(crate) workspace_concurrency: Option<std::num::NonZeroUsize>,
 
     /// Stream output with task prefixes instead of buffering.
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) stream: bool,
 
     /// Run in all workspace packages (topological order). Mutually
@@ -73,7 +80,7 @@ pub(crate) struct RunArgs {
 
     /// Exit with a non-zero status if no workspace package matches the
     /// filter set. Recommended in CI to catch typo'd filters early.
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) fail_if_no_match: bool,
 
     /// Run only in packages affected by git changes (vs base branch).
@@ -81,43 +88,58 @@ pub(crate) struct RunArgs {
     pub(crate) affected: bool,
 
     /// Git base ref for --affected (default: main).
-    #[arg(long, default_value = "main", requires = "scripts")]
+    #[arg(long, default_value = "main", requires = "run_target")]
     pub(crate) base: String,
 
     /// Ignore changed files matching this git-diff glob when evaluating
     /// `--affected` or `[git-ref]` filters. Can be passed multiple times.
-    #[arg(long = "changed-files-ignore-pattern", requires = "scripts")]
+    #[arg(long = "changed-files-ignore-pattern", requires = "run_target")]
     pub(crate) changed_files_ignore_pattern: Vec<String>,
 
     /// Treat changed files matching this git-diff glob as tests, so
     /// `--affected` and reverse git-ref closures do not fan out to
     /// dependents from them.
-    #[arg(long = "test-pattern", requires = "scripts")]
+    #[arg(long = "test-pattern", requires = "run_target")]
     pub(crate) test_pattern: Vec<String>,
 
     /// Disable task caching (force re-execution).
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) no_cache: bool,
 
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) no_env_check: bool,
 
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env", requires = "run_target")]
+    pub(crate) allow_missing_env: bool,
+
     /// Skip checking whether installed dependencies are up to date before running.
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) no_verify_deps: bool,
 
     /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
-    #[arg(long, requires = "scripts")]
+    #[arg(long, requires = "run_target")]
     pub(crate) scrub_env: bool,
 
     /// Re-run on file changes.
-    #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
+    #[arg(long, conflicts_with = "workspace_selection", requires = "run_target")]
     pub(crate) watch: bool,
 
     /// Extra arguments passed to scripts (after --).
-    #[arg(last = true, allow_hyphen_values = true, requires = "scripts")]
+    #[arg(last = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
+}
+
+impl RunArgs {
+    /// When `lpm run -- -dash ...` is invoked with no script before `--`,
+    /// promote the first token after `--` as the script name so leading-dash
+    /// scripts in `package.json` can be invoked unambiguously.
+    pub(crate) fn promote_leading_dash_script(&mut self) {
+        if self.scripts.is_empty() && !self.args.is_empty() {
+            self.scripts.push(self.args.remove(0));
+        }
+    }
 }
 
 #[derive(Args)]
@@ -129,6 +151,10 @@ pub(crate) struct ExecArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
 
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
@@ -159,6 +185,10 @@ pub(crate) struct RunFileArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
 
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
@@ -272,9 +302,12 @@ pub(crate) enum SessionsAction {
     },
     /// Wait until a matching `lpm dev` session is ready and listening.
     Wait {
-        /// Only match sessions belonging to the current checkout or git worktree.
-        #[arg(long)]
+        /// Only match sessions belonging to the current checkout or git worktree (default when `--all` and `--session` are not set).
+        #[arg(long, conflicts_with = "all")]
         worktree: bool,
+        /// Match sessions across all projects and checkouts instead of only the current checkout.
+        #[arg(long, conflicts_with = "worktree")]
+        all: bool,
         /// Wait until a specific service name is ready.
         #[arg(long)]
         service: Option<String>,

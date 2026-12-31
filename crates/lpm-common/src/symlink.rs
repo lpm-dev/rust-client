@@ -1315,24 +1315,57 @@ const WINDOWS_NODE_CMD_SHIM_RUN: &str = "@\"%_prog%\" \"";
 /// around Node instead, as after `ENDLOCAL` the `NODE_PATH` would reach what
 /// runs after the shim.
 pub fn windows_node_cmd_shim_body(target: &str, node_path: Option<&str>) -> String {
-    match node_path {
-        None => format!(
+    windows_node_cmd_shim_body_with_node_paths(target, node_path, None)
+}
+
+/// Like [`windows_node_cmd_shim_body`], allowing both a prepended `NODE_PATH`
+/// entry (checked before any existing `NODE_PATH`) and an appended fallback
+/// entry (checked after any existing `NODE_PATH`).
+pub fn windows_node_cmd_shim_body_with_node_paths(
+    target: &str,
+    prepend_node_path: Option<&str>,
+    append_node_path: Option<&str>,
+) -> String {
+    match (prepend_node_path, append_node_path) {
+        (None, None) => format!(
             "{WINDOWS_NODE_CMD_SHIM_PROGRAM}{WINDOWS_NODE_CMD_SHIM_RUN_ENDING_BATCH}{target}\" %*\r\n"
         ),
-        Some(node_path) => format!(
-            "@SET \"NODE_PATH={node_path};%NODE_PATH%\"\r\n\
+        (Some(prepend), None) => format!(
+            "@SET \"NODE_PATH={prepend};%NODE_PATH%\"\r\n\
+             {WINDOWS_NODE_CMD_SHIM_PROGRAM}{WINDOWS_NODE_CMD_SHIM_RUN}{target}\" %*\r\n"
+        ),
+        (Some(prepend), Some(append)) => format!(
+            "@SET \"NODE_PATH={prepend};%NODE_PATH%;{append}\"\r\n\
+             {WINDOWS_NODE_CMD_SHIM_PROGRAM}{WINDOWS_NODE_CMD_SHIM_RUN}{target}\" %*\r\n"
+        ),
+        (None, Some(append)) => format!(
+            "@SET \"NODE_PATH=%NODE_PATH%;{append}\"\r\n\
              {WINDOWS_NODE_CMD_SHIM_PROGRAM}{WINDOWS_NODE_CMD_SHIM_RUN}{target}\" %*\r\n"
         ),
     }
 }
 
-/// The target a shim body [`windows_node_cmd_shim_body`] wrote runs, or
-/// `None` for anything else.
+/// The target a shim body [`windows_node_cmd_shim_body`] or
+/// [`windows_node_cmd_shim_body_with_node_paths`] wrote runs, or `None` for
+/// anything else.
 pub fn windows_node_cmd_shim_target(body: &str) -> Option<&str> {
     let (rest, run) = match body.strip_prefix("@SET \"NODE_PATH=") {
         Some(node_path) => {
             let (line, rest) = node_path.split_once("\r\n")?;
-            if !line.ends_with(";%NODE_PATH%\"") {
+            let value = line.strip_suffix('"')?;
+            if value.contains(['"', '\r', '\n']) {
+                return None;
+            }
+            let valid_node_path = if let Some(prefix) = value.strip_suffix(";%NODE_PATH%") {
+                !prefix.is_empty()
+            } else if let Some((prefix, suffix)) = value.split_once(";%NODE_PATH%;") {
+                !prefix.is_empty() && !suffix.is_empty()
+            } else if let Some(suffix) = value.strip_prefix("%NODE_PATH%;") {
+                !suffix.is_empty()
+            } else {
+                false
+            };
+            if !valid_node_path {
                 return None;
             }
             (rest, WINDOWS_NODE_CMD_SHIM_RUN)
@@ -2216,5 +2249,41 @@ mod cmd_shim_tests {
             windows_block_cmd_shim_target(earlier, "%~dp0\\node.exe"),
             Some(r"C:\t.js")
         );
+    }
+
+    #[test]
+    fn windows_cmd_shim_recognizer_accepts_old_and_new_node_path_lines() {
+        let target = r"%dp0%..\tool\bin\tool.js";
+        let old_body = windows_node_cmd_shim_body(target, Some("%dp0%.."));
+        assert_eq!(windows_node_cmd_shim_target(&old_body), Some(target));
+
+        let with_both = windows_node_cmd_shim_body_with_node_paths(
+            target,
+            Some("%dp0%.."),
+            Some(r"%dp0%..\..\..\node_modules\.lpm\node_modules"),
+        );
+        assert!(with_both.starts_with(
+            "@SET \"NODE_PATH=%dp0%..;%NODE_PATH%;%dp0%..\\..\\..\\node_modules\\.lpm\\node_modules\"\r\n"
+        ));
+        assert_eq!(windows_node_cmd_shim_target(&with_both), Some(target));
+
+        let with_append_only = windows_node_cmd_shim_body_with_node_paths(
+            target,
+            None,
+            Some(r"%dp0%..\.lpm\node_modules"),
+        );
+        assert!(
+            with_append_only
+                .starts_with("@SET \"NODE_PATH=%NODE_PATH%;%dp0%..\\.lpm\\node_modules\"\r\n")
+        );
+        assert_eq!(
+            windows_node_cmd_shim_target(&with_append_only),
+            Some(target)
+        );
+
+        let malformed = format!(
+            "@SET \"NODE_PATH=%dp0%..\"\r\n{WINDOWS_NODE_CMD_SHIM_PROGRAM}{WINDOWS_NODE_CMD_SHIM_RUN}{target}\" %*\r\n"
+        );
+        assert_eq!(windows_node_cmd_shim_target(&malformed), None);
     }
 }

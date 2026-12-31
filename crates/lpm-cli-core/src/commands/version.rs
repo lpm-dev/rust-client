@@ -20,6 +20,56 @@ enum VersionOperation {
     },
 }
 
+pub(crate) fn abort(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
+    let project = PublishSource::open(project_dir)?;
+    let project_dir = project.project_dir();
+    ensure_version_manifest_exists(project_dir)?;
+    let (root, _allowed_manifests) = version_transaction_scope(&project)?;
+    let transaction_root = root.project_dir();
+    let lock_directory = lpm_common::ProjectLockDirectory::open_or_create(
+        &root.try_clone_directory()?,
+        transaction_root,
+    )?;
+    let scope = release_plan::VersionTransactionScope::new(
+        transaction_root,
+        root.try_clone_directory()?,
+        &lock_directory,
+        project_dir,
+        project.try_clone_directory()?,
+    )?;
+    let aborted = lpm_common::with_project_exclusive_lock(
+        lock_directory,
+        lpm_common::ProjectLockKind::Install,
+        || {
+            scope.validate()?;
+            scope.abort_pending()
+        },
+    )?;
+    if json_output {
+        let json = serde_json::json!({
+            "success": true,
+            "aborted": aborted,
+        });
+        println!("{}", output::format_json_answer(&json)?);
+    } else if aborted {
+        install_ui::done("Cleared pending version transaction journal (current files kept)");
+    } else {
+        install_ui::done("No pending version transaction to abort");
+    }
+    Ok(())
+}
+
+fn ensure_version_manifest_exists(project_dir: &Path) -> Result<(), LpmError> {
+    let manifest_path = project_dir.join("package.json");
+    if !manifest_path.is_file() {
+        return Err(LpmError::NotFound(format!(
+            "package.json not found at {} — run `lpm version` from a directory with a package.json",
+            manifest_path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     project_dir: &Path,
     bump: &VersionBump,
@@ -31,6 +81,7 @@ pub(crate) fn run(
 ) -> Result<(), LpmError> {
     let project = PublishSource::open(project_dir)?;
     let project_dir = project.project_dir();
+    ensure_version_manifest_exists(project_dir)?;
     let (root, allowed_manifests) = version_transaction_scope(&project)?;
     let transaction_root = root.project_dir();
     let transaction_operation =
@@ -48,6 +99,12 @@ pub(crate) fn run(
     )?;
     let operation = || {
         scope.validate()?;
+        if !dry_run {
+            lpm_cli_install::install_recovery::recover_pending_sync(
+                transaction_root,
+                root.try_clone_directory()?,
+            )?;
+        }
         ensure_version_transaction_scope_unchanged(&project, transaction_root, &allowed_manifests)?;
         if dry_run {
             scope.ensure_no_pending()?;
@@ -75,6 +132,8 @@ pub(crate) fn run(
         }
 
         if !dry_run {
+            let cancel_guard =
+                lpm_common::termination::InterruptCancelGuard::enter().map_err(LpmError::Io)?;
             if git_tag_version {
                 let old_head = git_stdout(project_dir, ["rev-parse", "--verify", "HEAD^{commit}"])?;
                 let manifest = planned.first().ok_or_else(|| {
@@ -95,11 +154,20 @@ pub(crate) fn run(
                             &old_head,
                             &tag,
                             &commit_message,
+                            Some(cancel_guard.flag()),
                         )
                     },
                 )?;
             } else {
-                scope.write(&planned, transaction_operation.clone(), None, || Ok(()))?;
+                scope.write(&planned, transaction_operation.clone(), None, || {
+                    if cancel_guard
+                        .flag()
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Err(LpmError::ExitCode(130));
+                    }
+                    Ok(())
+                })?;
             }
         }
 
@@ -292,7 +360,7 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .arg(&tag_ref)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::ValueValidation,
@@ -307,7 +375,7 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .arg(&tag_ref)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     match output.status.code() {
         Some(0) => Err(LpmError::Release(format!(
             "git tag `{tag}` already exists; refusing to create a partial version commit"
@@ -330,7 +398,14 @@ fn format_message(template: &str, version: &str) -> String {
 }
 
 fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
-    git(project_dir, ["rev-parse", "--is-inside-work-tree"])?;
+    git(project_dir, ["rev-parse", "--is-inside-work-tree"]).map_err(|error| match error {
+        LpmError::Release(message) if !message.contains("--no-git-tag-version") => {
+            LpmError::Release(format!(
+                "{message}. Run inside a git repository or pass --no-git-tag-version to only edit package.json"
+            ))
+        }
+        other => other,
+    })?;
     let output = Command::new("git")
         .arg("status")
         .arg("--porcelain")
@@ -344,7 +419,7 @@ fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
         .arg(":(top,exclude,glob)**/.lpm/.publish.lock.writer-queue")
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(git_error("status --porcelain", output));
     }
@@ -356,13 +431,23 @@ fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+fn map_git_spawn_error(error: std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        LpmError::Release(
+            "git is required for `lpm version` unless --no-git-tag-version is passed (git was not found on PATH)".into(),
+        )
+    } else {
+        LpmError::Io(error)
+    }
+}
+
 fn git<'a>(project_dir: &Path, args: impl IntoIterator<Item = &'a str>) -> Result<(), LpmError> {
     let args: Vec<&str> = args.into_iter().collect();
     let output = Command::new("git")
         .args(&args)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -379,7 +464,7 @@ fn git_stdout<'a>(
         .args(&args)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(git_error(&args.join(" "), output));
     }
@@ -393,4 +478,23 @@ fn git_error(command: &str, output: std::process::Output) -> LpmError {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
     LpmError::Release(format!("git {command} failed: {detail}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_missing_git_error_names_git_and_no_git_tag_version() {
+        let missing = map_git_spawn_error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No such file or directory",
+        ));
+        assert_eq!(missing.error_code(), "release");
+        let msg = missing.to_string();
+        assert!(
+            msg.contains("git") && msg.contains("--no-git-tag-version"),
+            "{msg}"
+        );
+    }
 }

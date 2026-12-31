@@ -804,6 +804,30 @@ pub static PROJECT_STATE_TRACKED: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static ROOT_GITIGNORE_IGNORES_LPM: CheckEntry = CheckEntry {
+    code: "root_gitignore_ignores_lpm",
+    name: "Project .gitignore",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A regular `.gitignore` covering the project (local or unanchored ancestor up to the Git repository root) ignores `.lpm/`, keeping tools such as Prettier from formatting or linting LPM's local state files.",
+    when_fires: "The project is in a Git repository and its `.gitignore` hierarchy includes an effective rule ignoring `.lpm/`.",
+    remediation: "No action — informational pass.",
+    possible_severities: &[Severity::Pass],
+    auto_fix: None,
+};
+
+pub static ROOT_GITIGNORE_MISSING_LPM: CheckEntry = CheckEntry {
+    code: "root_gitignore_missing_lpm",
+    name: "Project .gitignore",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "No effective regular `.gitignore` rule covers this project's `.lpm/` directory (or `.gitignore` is a symlink, which Git ignores). Although `.lpm/.gitignore` keeps LPM state out of Git, tools such as Prettier may still inspect `.lpm/*.json`.",
+    when_fires: "The project is in a Git repository (not a deploy output) and its `.gitignore` hierarchy does not cover `.lpm/`, or relies on a symlinked `.gitignore`.",
+    remediation: "Add `.lpm/` to a regular `.gitignore` covering the project.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static DEPLOY_OUTPUT_DEPENDENCIES_COMMITTABLE: CheckEntry = CheckEntry {
     code: "deploy_output_dependencies_committable",
     name: "Deploy output",
@@ -850,6 +874,18 @@ pub static DEPS_SYNC_DRIFT: CheckEntry = CheckEntry {
     remediation: "Run `lpm install` to reconcile.",
     possible_severities: &[Severity::Warn],
     auto_fix: Some(DoctorFix::InstallProject),
+};
+
+pub static WORKSPACE_MEMBER_SYMLINK_SKIPPED: CheckEntry = CheckEntry {
+    code: "workspace_member_symlink_skipped",
+    name: "Workspace members",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "A symlinked directory matching workspace globs was skipped during discovery.",
+    when_fires: "A workspace member path is a symlink rather than a real directory inside the workspace root.",
+    remediation: "Move the package into the workspace at a real directory path or reference it with a `link:` dependency.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
 };
 
 pub static LOCAL_SOURCE_DIR_OK: CheckEntry = CheckEntry {
@@ -969,10 +1005,10 @@ pub static LPM_JSON_SCHEMA_WARNINGS: CheckEntry = CheckEntry {
     name: "lpm.json",
     category: Category::LpmJson,
     tier: Tier::Fast,
-    description: "`lpm.json` parsed but contained unknown or off-schema fields.",
-    when_fires: "Validator surfaced warnings — typo, removed field, or undocumented key.",
+    description: "`lpm.json` contained unknown keys or off-schema fields.",
+    when_fires: "Validator surfaced unknown keys (error) or off-schema warnings.",
     remediation: "Inspect the listed fields and align with the documented schema.",
-    possible_severities: &[Severity::Warn],
+    possible_severities: &[Severity::Warn, Severity::Fail],
     auto_fix: None,
 };
 
@@ -1890,6 +1926,18 @@ pub static SANDBOX_KERNEL_TOO_OLD: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static SANDBOX_LANDLOCK_UNAVAILABLE: CheckEntry = CheckEntry {
+    code: "sandbox_landlock_unavailable",
+    name: "Sandbox",
+    category: Category::Sandbox,
+    tier: Tier::Extended,
+    description: "Linux kernel meets the version floor, but the Landlock LSM is unavailable to this process.",
+    when_fires: "The running Linux kernel version is at or above the required floor, yet the Landlock syscall probe failed (for example, CONFIG_SECURITY_LANDLOCK is disabled, Landlock is unavailable under emulation, or a container/LSM restricts it).",
+    remediation: "Run on a native host with Landlock enabled (`CONFIG_SECURITY_LANDLOCK=y`), switch to `lpm config sandbox --set default` if strict mode requires ABI V4, or pass `--no-sandbox` for a one-shot escape.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 pub static SANDBOX_UNSUPPORTED_PLATFORM: CheckEntry = CheckEntry {
     code: "sandbox_unsupported_platform",
     name: "Sandbox",
@@ -1997,6 +2045,18 @@ pub static POLICY_FORCE_SECURITY_FLOOR: CheckEntry = CheckEntry {
     description: "The force-security-floor setting suspends approvals and keeps the security floor active.",
     when_fires: "The global force-security-floor configuration is true.",
     remediation: "Review why the security floor was forced before running `lpm security unlock floor-edit --global`, then `lpm config unset force-security-floor`.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
+pub static MANAGED_POLICY_UNKNOWN_KEY: CheckEntry = CheckEntry {
+    code: "managed_policy_unknown_key",
+    name: "Managed security policy",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "The managed security policy contains an unrecognized key or section that LPM ignores.",
+    when_fires: "A managed security policy file contains an unknown top-level key or section key.",
+    remediation: "Fix the misspelled key or remove the unsupported setting from the managed security policy file, then verify with `lpm security status`.",
     possible_severities: &[Severity::Warn],
     auto_fix: None,
 };
@@ -2266,6 +2326,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &PACKAGE_JSON_PRESENT,
     &PACKAGE_JSON_MISSING,
     &PACKAGE_JSON_INVALID,
+    &LPM_TOML_INVALID,
     &LINKER_CONFIG_INVALID,
     &LINKER_MODE_RESOLVED,
     &NODE_CONFIG_INVALID,
@@ -2286,10 +2347,13 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &LOCKFILE_BINARY_OBSOLETE,
     &PROJECT_STATE_UNTRACKED,
     &PROJECT_STATE_TRACKED,
+    &ROOT_GITIGNORE_IGNORES_LPM,
+    &ROOT_GITIGNORE_MISSING_LPM,
     &DEPLOY_OUTPUT_DEPENDENCIES_COMMITTABLE,
     &DEPLOY_OUTPUT_DEPENDENCIES_IGNORED,
     &DEPS_SYNC_CLEAN,
     &DEPS_SYNC_DRIFT,
+    &WORKSPACE_MEMBER_SYMLINK_SKIPPED,
     &LOCAL_SOURCE_DIR_OK,
     &LOCAL_SOURCE_TARBALL_OK,
     &LOCAL_SOURCE_DIR_NO_PKG,
@@ -2381,10 +2445,12 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &SANDBOX_DISABLED_BY_USER,
     &SANDBOX_CONFIG_APPROVAL_REQUIRED,
     &SANDBOX_KERNEL_TOO_OLD,
+    &SANDBOX_LANDLOCK_UNAVAILABLE,
     &SANDBOX_UNSUPPORTED_PLATFORM,
     &SANDBOX_LPM_HOME_REACHABLE,
     &SANDBOX_PROBE_FAILED,
     &POLICY_FORCE_SECURITY_FLOOR,
+    &MANAGED_POLICY_UNKNOWN_KEY,
     // Sigstore provenance posture
     &SIGSTORE_CONFIG_APPROVAL_REQUIRED,
     &SIGSTORE_VERIFY_ENFORCED,
@@ -2465,6 +2531,18 @@ pub fn all_entries() -> Vec<InventoryRow> {
     rows.shrink_to_fit();
     rows
 }
+
+pub static LPM_TOML_INVALID: CheckEntry = CheckEntry {
+    code: "lpm_toml_invalid",
+    name: "lpm.toml",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "The project `lpm.toml` file has invalid syntax or an unsupported key.",
+    when_fires: "A project `lpm.toml` file fails strict TOML or schema validation.",
+    remediation: "Fix the reported syntax or configuration error in `lpm.toml`.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
 
 pub static LINKER_CONFIG_INVALID: CheckEntry = CheckEntry {
     code: "linker_config_invalid",

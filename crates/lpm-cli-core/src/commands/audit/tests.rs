@@ -738,7 +738,9 @@ async fn query_osv_batch_splits_requests_at_osv_query_limit() {
         .map(|index| (format!("package-{index}"), "1.0.0".to_string()))
         .collect();
 
-    for batch in packages.chunks(OSV_QUERY_LIMIT) {
+    let chunk_size = packages.len().div_ceil(4).clamp(1, OSV_QUERY_LIMIT);
+    let expected_requests = packages.len().div_ceil(chunk_size);
+    for batch in packages.chunks(chunk_size) {
         let queries: Vec<serde_json::Value> = batch
             .iter()
             .map(|(name, version)| {
@@ -799,7 +801,7 @@ async fn query_osv_batch_splits_requests_at_osv_query_limit() {
                 ("package-999", "GHSA-package-999"),
                 ("package-1000", "GHSA-package-1000"),
             ],
-            2,
+            expected_requests,
         )
     );
 }

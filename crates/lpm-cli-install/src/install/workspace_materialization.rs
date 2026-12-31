@@ -84,6 +84,10 @@ enum SharedMaterializationError {
         actual: Arc<str>,
     },
     ExitCode(i32),
+    Interrupted {
+        message: Arc<str>,
+        exit_code: i32,
+    },
 }
 
 macro_rules! shared_materialization_error {
@@ -108,6 +112,10 @@ macro_rules! shared_materialization_error {
                 actual: Arc::from(actual),
             },
             LpmError::ExitCode(code) => SharedMaterializationError::ExitCode(code),
+            LpmError::Interrupted { message, exit_code } => SharedMaterializationError::Interrupted {
+                message: Arc::from(message),
+                exit_code,
+            },
             // Materialization raises none of the structured errors; one that
             // gets here is a variant this mirror is missing.
             error => SharedMaterializationError::Message {
@@ -212,6 +220,12 @@ impl From<SharedMaterializationError> for LpmError {
                 actual: actual.to_string(),
             },
             SharedMaterializationError::ExitCode(code) => LpmError::ExitCode(code),
+            SharedMaterializationError::Interrupted { message, exit_code } => {
+                LpmError::Interrupted {
+                    message: message.to_string(),
+                    exit_code,
+                }
+            }
         }
     }
 }
@@ -251,9 +265,42 @@ impl ObjectValidationSnapshot {
 pub(super) struct LinkMaterialization {
     pub(super) materialized: lpm_linker::MaterializedPackage,
     pub(super) freshly_populated: bool,
+    pub(super) materialized_import_method: lpm_common::PackageImportMethod,
+    pub(super) copy_verified: bool,
+    pub(super) full_detach_verified: bool,
     pub(super) ms: u128,
     pub(super) timings: lpm_store::v2::LinkEntryTimings,
     pub(super) waits: super::timing::LinkTaskWaits,
+}
+
+/// Compute `(materialized_import_method, copy_verified, full_detach_verified)`
+/// after `link_v2_one_with_timings` completes.
+///
+/// Preserves `plan.package_import_method` so steady-state warm `Copy + Copy`
+/// and `Clone + Clone` workspaces stay on the O(1) fast path without rewriting
+/// files, while keeping `copy_verified` / `full_detach_verified` false on
+/// unverified O(1) warm reuses so tightened or `force_full_detach` waiters
+/// still upgrade/detach in place once.
+pub(super) fn effective_materialized_import_method(
+    plan: &lpm_linker::v2::LinkPlanV2,
+    target: &lpm_linker::v2::V2Target,
+    freshly_populated: bool,
+) -> (lpm_common::PackageImportMethod, bool, bool) {
+    let is_cas = target.target.materialization == lpm_linker::Materialization::CasBacked;
+    if freshly_populated || !is_cas {
+        return (
+            plan.package_import_method,
+            !is_cas || !plan.package_import_method.allows_reflink(),
+            !is_cas || !plan.package_import_method.allows_hardlinks(),
+        );
+    }
+    if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
+        return (plan.package_import_method, true, true);
+    }
+    if plan.requires_reuse_detach(target) && plan.requires_full_reuse_detach_walk(target) {
+        return (plan.package_import_method, false, true);
+    }
+    (plan.package_import_method, false, false)
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -292,6 +339,7 @@ struct LocalSourcePopulationKey {
 struct RetainedOperation<T> {
     result: StdMutex<Option<Result<T, SharedMaterializationError>>>,
     ready: Notify,
+    upgrade_lock: StdMutex<()>,
 }
 
 impl<T> Default for RetainedOperation<T> {
@@ -299,6 +347,7 @@ impl<T> Default for RetainedOperation<T> {
         Self {
             result: StdMutex::new(None),
             ready: Notify::new(),
+            upgrade_lock: StdMutex::new(()),
         }
     }
 }
@@ -384,16 +433,133 @@ impl Drop for InlineLinkClaim {
     }
 }
 
+impl RetainedOperation<LinkMaterialization> {
+    #[cfg(test)]
+    fn current_import_method(&self) -> Option<lpm_common::PackageImportMethod> {
+        let guard = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(Ok(mat)) => Some(mat.materialized_import_method),
+            _ => None,
+        }
+    }
+
+    fn current_materialization_state(
+        &self,
+    ) -> Option<(lpm_common::PackageImportMethod, bool, bool)> {
+        let guard = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(Ok(mat)) => Some((
+                mat.materialized_import_method,
+                mat.copy_verified,
+                mat.full_detach_verified,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Upgrade an already-materialized package directory in place when a
+    /// waiting workspace member requires a stricter import method (e.g. `Copy`
+    /// after `Auto`/`Clone`, a tightened `Copy` waiter after an unverified O(1)
+    /// warm reuse, or hardlink detachment after `Auto` or an unverified warm
+    /// reuse), serializing across concurrent waiters so the in-place upgrade
+    /// runs at most once per single-flight operation and upgrades the recorded
+    /// method and verification flags.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_upgraded_in_place(
+        &self,
+        pkg_dir: &std::path::Path,
+        waiter_method: lpm_common::PackageImportMethod,
+        waiter_tightened: bool,
+        is_cas_backed: bool,
+        project_scope_detach: bool,
+        force_full_detach: bool,
+        links_cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, LpmError> {
+        let needs_copy = |current: lpm_common::PackageImportMethod, copy_verified: bool| {
+            is_cas_backed
+                && !waiter_method.allows_reflink()
+                && (lpm_common::PackageImportMethod::tightens_materialization(
+                    current,
+                    waiter_method,
+                ) || (waiter_tightened && !copy_verified))
+        };
+        let needs_detach = |current: lpm_common::PackageImportMethod,
+                            full_detach_verified: bool| {
+            let waiter_requires_detach =
+                project_scope_detach || (is_cas_backed && !waiter_method.allows_hardlinks());
+            waiter_requires_detach
+                && (current.allows_hardlinks() || (force_full_detach && !full_detach_verified))
+        };
+
+        let Some((initial, initial_copy_verified, initial_detach_verified)) =
+            self.current_materialization_state()
+        else {
+            return Ok(false);
+        };
+        if !needs_copy(initial, initial_copy_verified)
+            && !needs_detach(initial, initial_detach_verified)
+        {
+            return Ok(false);
+        }
+
+        let _upgrade_guard = self
+            .upgrade_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((current, current_copy_verified, current_detach_verified)) =
+            self.current_materialization_state()
+        else {
+            return Ok(false);
+        };
+        let do_copy = needs_copy(current, current_copy_verified);
+        let do_detach = !do_copy && needs_detach(current, current_detach_verified);
+        if !do_copy && !do_detach {
+            return Ok(false);
+        }
+        if links_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(LpmError::Internal("workspace link cancelled".to_string()));
+        }
+        let (upgraded_method, upgraded_copy_verified) = if do_copy {
+            lpm_linker::upgrade_package_to_independent_copies(pkg_dir)?;
+            (lpm_common::PackageImportMethod::Copy, true)
+        } else {
+            lpm_linker::detach_package_hardlinks(pkg_dir)?;
+            (lpm_common::PackageImportMethod::Clone, false)
+        };
+        let mut guard = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Ok(mat)) = guard.as_mut() {
+            mat.materialized_import_method =
+                mat.materialized_import_method.stricter(upgraded_method);
+            mat.copy_verified |= upgraded_copy_verified;
+            mat.full_detach_verified = true;
+        }
+        Ok(true)
+    }
+}
+
 pub(super) struct WorkspaceLinkHandle {
     operation: Arc<RetainedOperation<LinkMaterialization>>,
     performed: bool,
     target_instance_id: lpm_common::PackageInstanceId,
     /// Set when a workspace member waiting on another member's single-flight
-    /// materialization requires independent writable copies for a
-    /// project-scoped package (e.g. member B set `lpm.unsharedPackages:
-    /// ["@prisma/client"]` or enabled `--policy=allow` / trusted dependencies
-    /// while member A materialized it with hardlinks).
+    /// materialization requires independent writable copies (e.g. member B set
+    /// `lpm.unsharedPackages`, `--policy=allow`, or `package-import-method =
+    /// clone|copy` while member A materialized under a looser method).
     detach_if_reused: bool,
+    waiter_tightened: bool,
+    force_full_detach: bool,
+    project_scope_detach: bool,
+    is_cas_backed: bool,
+    waiter_import_method: lpm_common::PackageImportMethod,
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -404,7 +570,7 @@ impl WorkspaceLinkHandle {
 
     pub(super) async fn wait(self) -> Result<Coordinated<LinkMaterialization>, LpmError> {
         let target_instance_id = self.target_instance_id;
-        let coordinated = self
+        let mut coordinated = self
             .operation
             .wait()
             .await
@@ -417,27 +583,40 @@ impl WorkspaceLinkHandle {
             })
             .map_err(LpmError::from)?;
         if self.detach_if_reused {
-            if self
-                .links_cancelled
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(LpmError::Internal("workspace link cancelled".to_string()));
-            }
-            // Run detach inline via `block_in_place` (on multi-thread runtimes)
-            // instead of an untracked `spawn_blocking`, matching `link_v2_finalize`,
-            // so `in_flight.abort_all()` / workspace rollback can never race a
-            // detached background thread mutating `.lpm/`.
+            // Run in-place upgrade/detach inline via `block_in_place` (on
+            // multi-thread runtimes) instead of an untracked `spawn_blocking`,
+            // matching `link_v2_finalize`, so `in_flight.abort_all()` /
+            // workspace rollback can never race a background thread mutating
+            // `.lpm/`. Synchronized on `self.operation` so multiple `copy`
+            // waiters perform the in-place upgrade at most once.
             let pkg_dir = &coordinated.value.materialized.destination;
-            let run_detach = || lpm_linker::detach_package_hardlinks(pkg_dir);
+            let run_upgrade = || {
+                self.operation.ensure_upgraded_in_place(
+                    pkg_dir,
+                    self.waiter_import_method,
+                    self.waiter_tightened,
+                    self.is_cas_backed,
+                    self.project_scope_detach,
+                    self.force_full_detach,
+                    &self.links_cancelled,
+                )
+            };
             match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
                 {
-                    let _ = tokio::task::block_in_place(run_detach)?;
+                    let _ = tokio::task::block_in_place(run_upgrade)?;
                 }
                 _ => {
-                    let _ = run_detach()?;
+                    let _ = run_upgrade()?;
                 }
+            }
+            if let Some((updated_method, updated_copy_verified, updated_detach_verified)) =
+                self.operation.current_materialization_state()
+            {
+                coordinated.value.materialized_import_method = updated_method;
+                coordinated.value.copy_verified = updated_copy_verified;
+                coordinated.value.full_detach_verified = updated_detach_verified;
             }
         }
         Ok(coordinated)
@@ -461,7 +640,13 @@ type SharedBlockedSetMeta = Option<Arc<lpm_registry::types::BlockedSetPackageMet
 type BlockedSetCacheMap =
     StdMutex<HashMap<BlockedSetVersionKey, Arc<RetainedOperation<BlockedSetCacheOutcome>>>>;
 
-type SharedV2StoreKey = (std::path::PathBuf, lpm_store::StoreVersion, bool, bool);
+type SharedV2StoreKey = (
+    std::path::PathBuf,
+    lpm_store::StoreVersion,
+    bool,
+    bool,
+    lpm_common::PackageImportMethod,
+);
 
 type PolicyObjectValidationMap = Arc<dashmap::DashMap<String, ObjectValidation>>;
 
@@ -534,6 +719,13 @@ fn canonicalize_store_root_key(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct DeferredSharedOptionalPrune {
+    pub nm_dir: std::path::PathBuf,
+    pub slot: String,
+    pub provider_store_key: Option<String>,
+}
+
 pub struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     shared_v2_stores: StdMutex<HashMap<SharedV2StoreKey, Arc<lpm_store::v2::Store>>>,
@@ -565,6 +757,8 @@ pub struct WorkspaceMaterializationCoordinator {
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
     allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
     dependency_script_ran: std::sync::atomic::AtomicBool,
+    had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool,
+    deferred_shared_optional_prunes: StdMutex<HashSet<DeferredSharedOptionalPrune>>,
     shared_virtual_stores_created_fresh: StdMutex<HashSet<std::path::PathBuf>>,
     shared_store_index_entries: StdMutex<HashMap<std::path::PathBuf, SharedStoreIndexPending>>,
     shared_fallback_entries: dashmap::DashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>,
@@ -626,6 +820,8 @@ impl WorkspaceMaterializationCoordinator {
             links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
             dependency_script_ran: std::sync::atomic::AtomicBool::new(false),
+            had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool::new(false),
+            deferred_shared_optional_prunes: StdMutex::new(HashSet::new()),
             shared_virtual_stores_created_fresh: StdMutex::new(HashSet::new()),
             shared_store_index_entries: StdMutex::new(HashMap::new()),
             shared_fallback_entries: dashmap::DashMap::new(),
@@ -660,11 +856,84 @@ impl WorkspaceMaterializationCoordinator {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(super) fn note_deferred_shared_optional_prune(&self) {
+        self.had_deferred_shared_optional_prunes
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn record_deferred_shared_optional_prune(
+        &self,
+        nm_dir: std::path::PathBuf,
+        slot: String,
+        provider_store_key: Option<String>,
+    ) {
+        self.note_deferred_shared_optional_prune();
+        let mut guard = self
+            .deferred_shared_optional_prunes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(DeferredSharedOptionalPrune {
+            nm_dir,
+            slot,
+            provider_store_key,
+        });
+    }
+
+    pub(super) fn had_deferred_shared_optional_prunes(&self) -> bool {
+        self.had_deferred_shared_optional_prunes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn take_deferred_shared_optional_prunes(&self) -> Vec<DeferredSharedOptionalPrune> {
+        let mut guard = self
+            .deferred_shared_optional_prunes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries: Vec<DeferredSharedOptionalPrune> = guard.drain().collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    /// Applies deferred shared-store optional dependency link removals after
+    /// workspace validation and lockfile commit succeed. A consumer's link to a
+    /// provider store key is removed only when no surviving importer in the
+    /// workspace still owns that provider store key.
+    pub(super) fn apply_deferred_shared_optional_prunes(
+        &self,
+        workspace_root: &std::path::Path,
+        importer_dirs: &[std::path::PathBuf],
+        shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
+    ) -> Result<(), lpm_common::LpmError> {
+        let prunes = self.take_deferred_shared_optional_prunes();
+        if prunes.is_empty() {
+            return Ok(());
+        }
+        let owned_scan;
+        let scan = match shared_scan {
+            Some(scan) => scan,
+            None => {
+                owned_scan =
+                    lpm_linker::v2::scan_shared_workspace_ownership(workspace_root, importer_dirs);
+                &owned_scan
+            }
+        };
+        for prune in prunes {
+            let Some(provider_key) = prune.provider_store_key.as_deref() else {
+                continue;
+            };
+            if !scan.key_is_unreferenced(provider_key) {
+                continue;
+            }
+            super::linking::remove_scoped_node_modules_entry(&prune.nm_dir, &prune.slot)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn set_workspace_root(&self, root: std::path::PathBuf) {
         let _ = self.workspace_root.set(root);
     }
 
-    pub(super) fn workspace_root(&self) -> Option<&std::path::Path> {
+    pub(crate) fn workspace_root(&self) -> Option<&std::path::Path> {
         self.workspace_root.get().map(std::path::PathBuf::as_path)
     }
 
@@ -994,7 +1263,13 @@ impl WorkspaceMaterializationCoordinator {
         &self,
         source_sris: impl IntoIterator<Item = String>,
     ) {
-        let source_sris: HashSet<String> = source_sris.into_iter().collect();
+        let mut scratch = [0u8; 64];
+        let source_sris: HashSet<String> = source_sris
+            .into_iter()
+            .filter(|sri| {
+                lpm_common::integrity::Integrity::decode_into(sri, &mut scratch).is_some()
+            })
+            .collect();
         if !source_sris.is_empty() {
             let _ = self.union_object_candidates.set(Arc::new(source_sris));
         }
@@ -1087,18 +1362,20 @@ impl WorkspaceMaterializationCoordinator {
         result
     }
 
-    pub(super) fn shared_v2_store(
+    pub(super) fn shared_v2_store_with_import_method(
         &self,
         lpm_root: &lpm_common::LpmRoot,
         store_version: lpm_store::StoreVersion,
         object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
         security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
+        package_import_method: lpm_common::PackageImportMethod,
     ) -> Arc<lpm_store::v2::Store> {
         let key = (
             lpm_root.root().to_path_buf(),
             store_version,
             object_integrity_policy == lpm_store::v2::ObjectIntegrityPolicy::Source,
             security_analysis_policy.is_enabled(),
+            package_import_method,
         );
         let mut stores = self
             .shared_v2_stores
@@ -1112,7 +1389,7 @@ impl WorkspaceMaterializationCoordinator {
                     object_integrity_policy,
                     security_analysis_policy,
                 )
-                .with_readonly_hardlink_objects(true),
+                .with_package_import_method(package_import_method),
             )
         }))
     }
@@ -1635,6 +1912,12 @@ impl WorkspaceMaterializationCoordinator {
             }
         };
         let detach_if_reused = !performed && plan.requires_reuse_detach(&target);
+        let waiter_tightened = detach_if_reused && plan.import_method_tightened;
+        let force_full_detach = detach_if_reused && plan.requires_full_reuse_detach_walk(&target);
+        let project_scope_detach =
+            detach_if_reused && plan.requires_project_scope_reuse_detach(&target);
+        let is_cas_backed = target.target.materialization == lpm_linker::Materialization::CasBacked;
+        let waiter_import_method = plan.package_import_method;
         if performed {
             let task_operation = Arc::clone(&operation);
             let semaphore = Arc::clone(&self.v2_link_task_semaphore);
@@ -1677,12 +1960,26 @@ impl WorkspaceMaterializationCoordinator {
                             batch_queue_ns: 0,
                         };
                         let result = lpm_linker::v2::link_v2_one_with_timings(&plan, &target, &store).map(
-                            |(materialized, freshly_populated, timings)| LinkMaterialization {
-                                materialized,
-                                freshly_populated,
-                                ms: work_start.elapsed().as_millis(),
-                                timings,
-                                waits,
+                            |(materialized, freshly_populated, timings)| {
+                                let (
+                                    materialized_import_method,
+                                    copy_verified,
+                                    full_detach_verified,
+                                ) = effective_materialized_import_method(
+                                    &plan,
+                                    &target,
+                                    freshly_populated,
+                                );
+                                LinkMaterialization {
+                                    materialized,
+                                    freshly_populated,
+                                    materialized_import_method,
+                                    copy_verified,
+                                    full_detach_verified,
+                                    ms: work_start.elapsed().as_millis(),
+                                    timings,
+                                    waits,
+                                }
                             },
                         );
                         tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
@@ -1705,6 +2002,11 @@ impl WorkspaceMaterializationCoordinator {
             performed,
             target_instance_id,
             detach_if_reused,
+            waiter_tightened,
+            force_full_detach,
+            project_scope_detach,
+            is_cas_backed,
+            waiter_import_method,
             links_cancelled: Arc::clone(&self.links_cancelled),
         })
     }
@@ -1750,6 +2052,14 @@ impl WorkspaceMaterializationCoordinator {
                     }
                 };
                 let detach_if_reused = !performed && plan.requires_reuse_detach(&target);
+                let waiter_tightened = detach_if_reused && plan.import_method_tightened;
+                let force_full_detach =
+                    detach_if_reused && plan.requires_full_reuse_detach_walk(&target);
+                let project_scope_detach =
+                    detach_if_reused && plan.requires_project_scope_reuse_detach(&target);
+                let is_cas_backed =
+                    target.target.materialization == lpm_linker::Materialization::CasBacked;
+                let waiter_import_method = plan.package_import_method;
                 if performed {
                     work_items.push((unpacked_size, target, Arc::clone(&operation)));
                 }
@@ -1758,6 +2068,11 @@ impl WorkspaceMaterializationCoordinator {
                     performed,
                     target_instance_id,
                     detach_if_reused,
+                    waiter_tightened,
+                    force_full_detach,
+                    project_scope_detach,
+                    is_cas_backed,
+                    waiter_import_method,
                     links_cancelled: Arc::clone(&self.links_cancelled),
                 });
             }
@@ -1966,9 +2281,21 @@ impl WorkspaceMaterializationCoordinator {
                                     &item.store,
                                 )
                                 .map(|(materialized, freshly_populated, timings)| {
+                                    let (
+                                        materialized_import_method,
+                                        copy_verified,
+                                        full_detach_verified,
+                                    ) = effective_materialized_import_method(
+                                        &item.plan,
+                                        &item.target,
+                                        freshly_populated,
+                                    );
                                     LinkMaterialization {
                                         materialized,
                                         freshly_populated,
+                                        materialized_import_method,
+                                        copy_verified,
+                                        full_detach_verified,
                                         ms: started.elapsed().as_millis(),
                                         timings,
                                         waits,
@@ -2006,6 +2333,124 @@ impl WorkspaceMaterializationCoordinator {
         }
         Ok(handles)
     }
+
+    /// Materialize a deduplicated union of virtual-store link entries across
+    /// all selected workspace targets in a single LPT-ordered parallel pass.
+    pub(super) async fn materialize_union_warm_links(
+        &self,
+        mut items: Vec<UnionWarmLinkWorkItem>,
+        store: Arc<lpm_store::v2::Store>,
+    ) -> Result<
+        HashMap<(std::path::PathBuf, Arc<lpm_store::v2::GraphKey>), LinkMaterialization>,
+        LpmError,
+    > {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Largest-first (LPT) scheduling so heavy packages start at t=0.
+        items.sort_by(|left, right| {
+            right
+                .unpacked_size
+                .cmp(&left.unpacked_size)
+                .then_with(|| left.graph_key.dir_name().cmp(right.graph_key.dir_name()))
+        });
+        for item in &items {
+            if item.plan.is_shared_workspace_store {
+                self.record_shared_fallback_entry(item.graph_key.dir_name(), &item.target);
+            }
+        }
+        let worker_count = super::concurrency::v2_cached_link_task_concurrency(items.len())
+            .min(items.len())
+            .max(1);
+        let work_queue = Arc::new(StdMutex::new(items.into_iter()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let links_cancelled = Arc::clone(&self.links_cancelled);
+        let semaphore = Arc::clone(&self.v2_link_task_semaphore);
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work_queue = Arc::clone(&work_queue);
+            let cancel = Arc::clone(&cancel);
+            let links_cancelled = Arc::clone(&links_cancelled);
+            let semaphore = Arc::clone(&semaphore);
+            let store = Arc::clone(&store);
+            workers.push(async move {
+                let _permit = semaphore.acquire_owned().await.map_err(|_| {
+                    LpmError::Internal("virtual-store link semaphore closed".into())
+                })?;
+                tokio::task::spawn_blocking(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) || links_cancelled.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let next = work_queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next();
+                        let Some(item) = next else {
+                            break;
+                        };
+                        let started = std::time::Instant::now();
+                        match lpm_linker::v2::link_v2_one_with_timings(
+                            &item.plan,
+                            &item.target,
+                            &store,
+                        ) {
+                            Ok((materialized, freshly_populated, timings)) => {
+                                let (
+                                    materialized_import_method,
+                                    copy_verified,
+                                    full_detach_verified,
+                                ) = effective_materialized_import_method(
+                                    &item.plan,
+                                    &item.target,
+                                    freshly_populated,
+                                );
+                                local.push((
+                                    (item.plan.virtual_store_root.clone(), item.graph_key),
+                                    LinkMaterialization {
+                                        materialized,
+                                        freshly_populated,
+                                        materialized_import_method,
+                                        copy_verified,
+                                        full_detach_verified,
+                                        ms: started.elapsed().as_millis(),
+                                        timings,
+                                        waits: super::timing::LinkTaskWaits::default(),
+                                    },
+                                ));
+                            }
+                            Err(error) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok::<_, LpmError>(local)
+                })
+                .await
+                .map_err(|error| {
+                    LpmError::Internal(format!("virtual-store union link task panicked: {error}"))
+                })?
+            });
+        }
+        let batches = futures::future::join_all(workers).await;
+        let mut results = HashMap::new();
+        for batch in batches {
+            for (key, mat) in batch? {
+                results.insert(key, mat);
+            }
+        }
+        Ok(results)
+    }
+}
+
+pub(super) struct UnionWarmLinkWorkItem {
+    pub(super) unpacked_size: u64,
+    pub(super) plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    pub(super) target: Arc<lpm_linker::v2::V2Target>,
+    pub(super) graph_key: Arc<lpm_store::v2::GraphKey>,
 }
 
 fn shared_link_waits(
@@ -2475,6 +2920,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: first_sri,
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -2555,6 +3001,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: sri,
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -2640,6 +3087,7 @@ mod tests {
                 dependency_targets: HashMap::new(),
                 peer_targets: HashMap::new(),
                 source_sri: sri,
+                runtime_abi: None,
                 project_scope: None,
                 project_scope_writes_beside_only: false,
                 verified_object_integrity: None,
@@ -2820,6 +3268,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri,
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -2908,6 +3357,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: first_sri,
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -3038,6 +3488,7 @@ mod tests {
             dependency_targets: HashMap::new(),
             peer_targets: HashMap::new(),
             source_sri: sri.clone(),
+            runtime_abi: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -3191,6 +3642,316 @@ mod tests {
         assert_eq!(
             c.time.get("2.0.0").map(String::as_str),
             Some("2026-01-01T00:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn single_flight_copy_waiters_upgrade_in_place_at_most_once_without_swapping_final_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_file = tmp.path().join("store-index.js");
+        std::fs::write(&store_file, b"module.exports = 'from-store';\n").unwrap();
+
+        let final_dir = tmp.path().join("vstore/pkg@1.0.0+abc");
+        let pkg_dir = final_dir.join("node_modules/pkg");
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        let live_index = pkg_dir.join("index.js");
+        // Seed as a hardlink to `store_file` so we verify hardlink/reflink detachment.
+        std::fs::hard_link(&store_file, &live_index).unwrap();
+        std::fs::write(pkg_dir.join(".lpm-built"), b"built\n").unwrap();
+        std::fs::write(pkg_dir.join("dist/generated.js"), b"export const ok = 1;\n").unwrap();
+
+        #[cfg(unix)]
+        let final_dir_ino_before = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(&final_dir).unwrap().ino()
+        };
+        #[cfg(unix)]
+        let store_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(&store_file).unwrap().ino()
+        };
+
+        let op = Arc::new(RetainedOperation::<LinkMaterialization>::default());
+        op.complete(Ok(LinkMaterialization {
+            materialized: lpm_linker::MaterializedPackage {
+                instance_id: None,
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                analysis_source: None,
+                destination: pkg_dir.clone(),
+            },
+            freshly_populated: true,
+            materialized_import_method: lpm_common::PackageImportMethod::Auto,
+            copy_verified: false,
+            full_detach_verified: false,
+            ms: 0,
+            timings: lpm_store::v2::LinkEntryTimings::default(),
+            waits: crate::install::LinkTaskWaits::default(),
+        }));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upgraded_count = Arc::new(AtomicUsize::new(0));
+
+        // 5 concurrent `Copy` waiters share the single-flight operation; the
+        // in-place copy upgrade must execute at most once.
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let op = Arc::clone(&op);
+            let pkg_dir = pkg_dir.clone();
+            let cancelled = Arc::clone(&cancelled);
+            let upgraded_count = Arc::clone(&upgraded_count);
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let did_upgrade = op
+                    .ensure_upgraded_in_place(
+                        &pkg_dir,
+                        lpm_common::PackageImportMethod::Copy,
+                        true,
+                        true,
+                        false,
+                        true,
+                        &cancelled,
+                    )
+                    .unwrap();
+                if did_upgrade {
+                    upgraded_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            upgraded_count.load(Ordering::SeqCst),
+            1,
+            "multiple concurrent Copy waiters must upgrade the package in place at most once"
+        );
+        assert_eq!(
+            op.current_import_method(),
+            Some(lpm_common::PackageImportMethod::Copy),
+            "operation method must be upgraded to Copy for subsequent waiters"
+        );
+        // Build markers and generated outputs survive intact.
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join(".lpm-built")).unwrap(),
+            "built\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("dist/generated.js")).unwrap(),
+            "export const ok = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_index).unwrap(),
+            "module.exports = 'from-store';\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            assert_eq!(
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                final_dir_ino_before,
+                "final_dir must never be removed or directory-swapped during Copy upgrade"
+            );
+            let live_meta = std::fs::symlink_metadata(&live_index).unwrap();
+            assert_eq!(live_meta.nlink(), 1);
+            assert_ne!(live_meta.ino(), store_ino);
+            assert_ne!(live_meta.permissions().mode() & 0o200, 0);
+        }
+
+        // Also verify `Clone` winner -> `Copy` waiter upgrades once and never swaps `final_dir`.
+        let op_clone = Arc::new(RetainedOperation::<LinkMaterialization>::default());
+        op_clone.complete(Ok(LinkMaterialization {
+            materialized: lpm_linker::MaterializedPackage {
+                instance_id: None,
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                analysis_source: None,
+                destination: pkg_dir.clone(),
+            },
+            freshly_populated: true,
+            materialized_import_method: lpm_common::PackageImportMethod::Clone,
+            copy_verified: false,
+            full_detach_verified: true,
+            ms: 0,
+            timings: lpm_store::v2::LinkEntryTimings::default(),
+            waits: crate::install::LinkTaskWaits::default(),
+        }));
+        assert!(
+            op_clone
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Copy,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &cancelled,
+                )
+                .unwrap()
+        );
+        assert!(
+            !op_clone
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Copy,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &cancelled,
+                )
+                .unwrap(),
+            "second Copy waiter after Clone->Copy upgrade must be a no-op"
+        );
+        assert_eq!(
+            op_clone.current_import_method(),
+            Some(lpm_common::PackageImportMethod::Copy)
+        );
+
+        // Verify steady-state warm `Copy + Copy` (neither tightened) performs
+        // zero rewrites (inode stays unchanged), while a tightened `Copy` waiter
+        // after that unverified warm reuse still upgrades in place once.
+        #[cfg(unix)]
+        let live_index_ino_before_steady = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(&live_index).unwrap().ino()
+        };
+        let op_steady_copy = Arc::new(RetainedOperation::<LinkMaterialization>::default());
+        op_steady_copy.complete(Ok(LinkMaterialization {
+            materialized: lpm_linker::MaterializedPackage {
+                instance_id: None,
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                analysis_source: None,
+                destination: pkg_dir.clone(),
+            },
+            freshly_populated: false,
+            materialized_import_method: lpm_common::PackageImportMethod::Copy,
+            copy_verified: false,
+            full_detach_verified: false,
+            ms: 0,
+            timings: lpm_store::v2::LinkEntryTimings::default(),
+            waits: crate::install::LinkTaskWaits::default(),
+        }));
+        assert!(
+            !op_steady_copy
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Copy,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &cancelled,
+                )
+                .unwrap(),
+            "non-tightened steady-state Copy waiter after warm Copy reuse must skip rewriting files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(&live_index).unwrap().ino(),
+                live_index_ino_before_steady,
+                "steady-state Copy + Copy warm reuse must leave file inodes untouched"
+            );
+        }
+        assert!(
+            op_steady_copy
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Copy,
+                    true,
+                    true,
+                    false,
+                    true,
+                    &cancelled,
+                )
+                .unwrap(),
+            "tightened Copy waiter after unverified warm Copy reuse must upgrade in place once"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(
+                std::fs::symlink_metadata(&live_index).unwrap().ino(),
+                live_index_ino_before_steady,
+                "tightened Copy waiter must replace file inode via independent copy"
+            );
+        }
+        assert!(
+            !op_steady_copy
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Copy,
+                    true,
+                    true,
+                    false,
+                    true,
+                    &cancelled,
+                )
+                .unwrap(),
+            "second tightened Copy waiter after copy_verified becomes true must be a no-op"
+        );
+
+        // Verify a reused entry with `full_detach_verified == false` still runs a
+        // full detach walk once for a `force_full_detach` waiter (then marks verified).
+        let op_unverified = Arc::new(RetainedOperation::<LinkMaterialization>::default());
+        op_unverified.complete(Ok(LinkMaterialization {
+            materialized: lpm_linker::MaterializedPackage {
+                instance_id: None,
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                analysis_source: None,
+                destination: pkg_dir.clone(),
+            },
+            freshly_populated: false,
+            materialized_import_method: lpm_common::PackageImportMethod::Clone,
+            copy_verified: false,
+            full_detach_verified: false,
+            ms: 0,
+            timings: lpm_store::v2::LinkEntryTimings::default(),
+            waits: crate::install::LinkTaskWaits::default(),
+        }));
+        assert!(
+            !op_unverified
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Clone,
+                    false,
+                    true,
+                    false,
+                    false,
+                    &cancelled,
+                )
+                .unwrap(),
+            "steady-state non-tightened Clone waiter after warm Clone reuse must stay O(1)"
+        );
+        assert!(
+            op_unverified
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Clone,
+                    true,
+                    true,
+                    false,
+                    true,
+                    &cancelled,
+                )
+                .unwrap(),
+            "force_full_detach waiter on an unverified reuse must run full detach walk once"
+        );
+        assert!(
+            !op_unverified
+                .ensure_upgraded_in_place(
+                    &pkg_dir,
+                    lpm_common::PackageImportMethod::Clone,
+                    true,
+                    true,
+                    false,
+                    true,
+                    &cancelled,
+                )
+                .unwrap(),
+            "subsequent force_full_detach waiter after verification must be a no-op"
         );
     }
 }

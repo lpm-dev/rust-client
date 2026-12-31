@@ -8,5 +8,5 @@ expression: envelope
   "error_code": "usage",
   "kind": "argument_conflict",
   "error": "`--oidc` does not apply to `lpm setup ci github-actions`. Use it only with npmrc.",
-  "hint": "Run `lpm setup --help` for command usage."
+  "hint": "Run `lpm setup ci --help` for command usage."
 }

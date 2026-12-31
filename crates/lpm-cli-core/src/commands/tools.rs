@@ -399,11 +399,15 @@ pub fn try_fmt_sync(
     project_dir: &Path,
     args: &[String],
     check: bool,
+    use_oxfmt_defaults: bool,
     json_output: bool,
 ) -> Result<Option<()>, LpmError> {
-    check_fmt_targets_within_focus(project_dir, args)?;
-    let effective_check = check || oxfmt_args_specify_check_mode(args);
-    validate_fmt_args(args, effective_check)?;
+    let (filtered_args, args_use_defaults) = strip_use_oxfmt_defaults_arg(args);
+    let use_oxfmt_defaults = use_oxfmt_defaults || args_use_defaults;
+    check_fmt_targets_within_focus(project_dir, &filtered_args)?;
+    let effective_check = check || oxfmt_args_specify_check_mode(&filtered_args);
+    validate_fmt_args(&filtered_args, effective_check)?;
+    check_prettier_config_conflict(project_dir, &filtered_args, use_oxfmt_defaults)?;
     if !json_output {
         warn_legacy_biome_or_js_oxfmt_config(project_dir);
     }
@@ -418,7 +422,7 @@ pub fn try_fmt_sync(
         tools_ui::using_tool("Oxfmt", &version_label);
     }
 
-    let oxfmt_args = build_oxfmt_args(args, check);
+    let oxfmt_args = build_oxfmt_args(&filtered_args, check);
     let signals = lpm_runner::execution::ExecutionSignals::new()?;
     let stdio = if json_output {
         StdioMode::Capture
@@ -450,11 +454,15 @@ pub async fn fmt(
     project_dir: &Path,
     args: &[String],
     check: bool,
+    use_oxfmt_defaults: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    check_fmt_targets_within_focus(project_dir, args)?;
-    let effective_check = check || oxfmt_args_specify_check_mode(args);
-    validate_fmt_args(args, effective_check)?;
+    let (filtered_args, args_use_defaults) = strip_use_oxfmt_defaults_arg(args);
+    let use_oxfmt_defaults = use_oxfmt_defaults || args_use_defaults;
+    check_fmt_targets_within_focus(project_dir, &filtered_args)?;
+    let effective_check = check || oxfmt_args_specify_check_mode(&filtered_args);
+    validate_fmt_args(&filtered_args, effective_check)?;
+    check_prettier_config_conflict(project_dir, &filtered_args, use_oxfmt_defaults)?;
     if !json_output {
         warn_legacy_biome_or_js_oxfmt_config(project_dir);
     }
@@ -467,7 +475,7 @@ pub async fn fmt(
         tools_ui::using_tool("Oxfmt", &version_label);
     }
 
-    let oxfmt_args = build_oxfmt_args(args, check);
+    let oxfmt_args = build_oxfmt_args(&filtered_args, check);
     let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
     let stdio = if json_output {
         StdioMode::Capture
@@ -499,6 +507,7 @@ pub async fn fmt(
 /// Apply project formatting for doctor without writing a nested command
 /// response or forwarding the formatter's stdout into doctor's JSON.
 pub(crate) async fn fmt_for_doctor(project_dir: &Path) -> Result<(), LpmError> {
+    check_prettier_config_conflict(project_dir, &[], false)?;
     let version = effective_tool_version(project_dir, "oxfmt")?;
     let bin = lpm_plugin::ensure_plugin("oxfmt", version.as_deref(), true).await?;
     let args = ["--no-error-on-unmatched-pattern", "."];
@@ -552,22 +561,313 @@ fn oxfmt_args_have_positional_paths(args: &[String]) -> bool {
     false
 }
 
-fn warn_legacy_biome_or_js_oxfmt_config(project_dir: &Path) {
+const OXFMT_CONFIG_FILES: &[&str] = &[".oxfmtrc.json", ".oxfmtrc.jsonc"];
+
+const PRETTIER_CONFIG_FILES: &[&str] = &[
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.json5",
+    ".prettierrc.yml",
+    ".prettierrc.yaml",
+    ".prettierrc.js",
+    ".prettierrc.cjs",
+    ".prettierrc.mjs",
+    ".prettierrc.toml",
+    ".prettierrc.ts",
+    ".prettierrc.cts",
+    ".prettierrc.mts",
+    "prettier.config.js",
+    "prettier.config.cjs",
+    "prettier.config.mjs",
+    "prettier.config.ts",
+    "prettier.config.cts",
+    "prettier.config.mts",
+];
+
+fn has_oxfmt_config(dir: &Path) -> bool {
+    OXFMT_CONFIG_FILES
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+fn oxfmt_args_specify_info_flag(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+}
+
+fn oxfmt_positional_path_args(args: &[String]) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let mut iter = args.iter();
+    let mut after_sep = false;
+    while let Some(arg) = iter.next() {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if !after_sep {
+            if matches!(
+                arg.as_str(),
+                "-c" | "--config" | "--ignore-path" | "--threads"
+            ) {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+        }
+        paths.push(arg.as_str());
+    }
+    paths
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir) | None | Some(Component::CurDir) => {
+                    normalized.push(component.as_os_str());
+                }
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn canonical_or_normalized_dir(dir: &Path) -> PathBuf {
+    dir.canonicalize()
+        .unwrap_or_else(|_| lexically_normalize_path(dir))
+}
+
+fn component_has_glob_meta(component: &std::ffi::OsStr) -> bool {
+    component
+        .to_string_lossy()
+        .contains(['*', '?', '[', ']', '{', '}'])
+}
+
+fn resolve_fmt_target_dir(project_dir: &Path, raw_arg: &str) -> Option<PathBuf> {
+    let raw_path = Path::new(raw_arg);
+    let literal = project_dir.join(raw_path);
+    // Check whether the literal target exists on disk BEFORE glob detection or
+    // lexical `..` normalization, so literal paths with bracket/brace segments
+    // (e.g. `[id]/page.js`) and symlinks (`link/../page.js`) resolve to their
+    // true canonical directory.
+    if let Ok(canonical) = literal.canonicalize() {
+        return if canonical.is_dir() {
+            Some(canonical)
+        } else {
+            literal
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .or_else(|| canonical.parent().map(Path::to_path_buf))
+        };
+    }
+
+    let mut non_glob_prefix = PathBuf::new();
+    let mut saw_glob = false;
+    for component in raw_path.components() {
+        if component_has_glob_meta(component.as_os_str()) {
+            saw_glob = true;
+            break;
+        }
+        non_glob_prefix.push(component.as_os_str());
+    }
+
+    if !saw_glob
+        && let Some(parent) = literal.parent()
+        && let Ok(canonical_parent) = parent.canonicalize()
+        && canonical_parent.is_dir()
+    {
+        return Some(canonical_parent);
+    }
+
+    let joined = if saw_glob {
+        if non_glob_prefix.as_os_str().is_empty() {
+            project_dir.to_path_buf()
+        } else {
+            project_dir.join(&non_glob_prefix)
+        }
+    } else {
+        literal
+    };
+    let normalized = lexically_normalize_path(&joined);
+    if normalized.is_dir() {
+        return Some(canonical_or_normalized_dir(&normalized));
+    }
+    if normalized.exists() {
+        return normalized.parent().map(canonical_or_normalized_dir);
+    }
+    // Non-existent file path inside an existing directory (e.g. a file glob or pending file):
+    // inspect the nearest existing ancestor directory.
+    let mut cursor = normalized.parent();
+    while let Some(parent) = cursor {
+        if parent.is_dir() {
+            return Some(canonical_or_normalized_dir(parent));
+        }
+        cursor = parent.parent();
+    }
+    None
+}
+
+fn fmt_config_search_root(start_dir: &Path, floor_dir: &Path) -> PathBuf {
+    let mut stop = lpm_workspace::find_workspace_root(start_dir)
+        .ok()
+        .flatten()
+        .map(|root| canonical_or_normalized_dir(&root))
+        .or_else(|| {
+            start_dir
+                .ancestors()
+                .find(|dir| dir.join(".git").exists())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            start_dir
+                .ancestors()
+                .find(|dir| dir.join("package.json").is_file())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| start_dir.to_path_buf());
+    if start_dir.starts_with(floor_dir) && stop.starts_with(floor_dir) {
+        stop = floor_dir.to_path_buf();
+    }
+    stop
+}
+
+fn detect_prettier_conflict_up_to_root(
+    start_dir: &Path,
+    display_base: &Path,
+    stop_root: &Path,
+) -> Option<String> {
+    let mut found_prettier: Option<(PathBuf, String)> = None;
+    for dir in start_dir.ancestors() {
+        if has_oxfmt_config(dir) {
+            return None;
+        }
+        if found_prettier.is_none()
+            && let Some(prettier) = detect_prettier_config(dir)
+        {
+            found_prettier = Some((dir.to_path_buf(), prettier));
+        }
+        if dir == stop_root {
+            break;
+        }
+    }
+    found_prettier.map(|(dir, name)| {
+        if let Ok(rel) = dir.strip_prefix(display_base)
+            && !rel.as_os_str().is_empty()
+        {
+            format!("{}/{name}", rel.display())
+        } else {
+            name
+        }
+    })
+}
+
+fn detect_prettier_config(dir: &Path) -> Option<String> {
+    for name in PRETTIER_CONFIG_FILES {
+        if dir.join(name).is_file() {
+            return Some((*name).to_owned());
+        }
+    }
+    let pkg_path = dir.join("package.json");
+    if let Ok(content) =
+        lpm_common::read_text_file_capped(&pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
+        && parsed
+            .as_object()
+            .and_then(|obj| obj.get("prettier"))
+            .is_some_and(|value| !value.is_null())
+    {
+        return Some("package.json#prettier".to_owned());
+    }
+    None
+}
+
+fn strip_use_oxfmt_defaults_arg(args: &[String]) -> (Vec<String>, bool) {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut saw_flag = false;
+    let mut after_sep = false;
+    for arg in args {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            filtered.push(arg.clone());
+            continue;
+        }
+        if !after_sep && arg == "--use-oxfmt-defaults" {
+            saw_flag = true;
+            continue;
+        }
+        filtered.push(arg.clone());
+    }
+    (filtered, saw_flag)
+}
+
+pub(crate) fn check_prettier_config_conflict(
+    project_dir: &Path,
+    args: &[String],
+    use_oxfmt_defaults: bool,
+) -> Result<(), LpmError> {
+    if use_oxfmt_defaults
+        || oxfmt_args_specify_option(args, "--config", Some("-c"))
+        || oxfmt_args_specify_info_flag(args)
+    {
+        return Ok(());
+    }
+    let normalized_project_dir = canonical_or_normalized_dir(project_dir);
+    let stop_root = fmt_config_search_root(&normalized_project_dir, &normalized_project_dir);
+    if let Some(prettier_config) = detect_prettier_conflict_up_to_root(
+        &normalized_project_dir,
+        &normalized_project_dir,
+        &stop_root,
+    ) {
+        return Err(LpmError::FmtPrettierConfigConflict(Box::new(
+            lpm_common::FmtPrettierConfigConflictContext {
+                message: format!(
+                    "found Prettier configuration `{prettier_config}` and no Oxfmt configuration; `lpm fmt` uses Oxfmt and does not read Prettier config files. Create `.oxfmtrc.json` with your formatting rules or pass `--use-oxfmt-defaults` to format with Oxfmt defaults."
+                ),
+                prettier_config,
+            },
+        )));
+    }
+    for rel_path in oxfmt_positional_path_args(args) {
+        let Some(target_dir) = resolve_fmt_target_dir(&normalized_project_dir, rel_path) else {
+            continue;
+        };
+        let target_stop = fmt_config_search_root(&target_dir, &stop_root);
+        if let Some(prettier_config) =
+            detect_prettier_conflict_up_to_root(&target_dir, &normalized_project_dir, &target_stop)
+        {
+            return Err(LpmError::FmtPrettierConfigConflict(Box::new(
+                lpm_common::FmtPrettierConfigConflictContext {
+                    message: format!(
+                        "found Prettier configuration `{prettier_config}` and no Oxfmt configuration; `lpm fmt` uses Oxfmt and does not read Prettier config files. Create `.oxfmtrc.json` with your formatting rules or pass `--use-oxfmt-defaults` to format with Oxfmt defaults."
+                    ),
+                    prettier_config,
+                },
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn should_warn_legacy_biome_config(project_dir: &Path) -> bool {
     let has_biome =
         project_dir.join("biome.json").is_file() || project_dir.join("biome.jsonc").is_file();
-    let has_oxfmt_or_prettier = [
-        ".oxfmtrc.json",
-        ".oxfmtrc.jsonc",
-        ".prettierrc",
-        ".prettierrc.json",
-        ".prettierrc.json5",
-        ".prettierrc.yaml",
-        ".prettierrc.yml",
-        "prettier.config.json",
-    ]
-    .iter()
-    .any(|name| project_dir.join(name).is_file());
-    if has_biome && !has_oxfmt_or_prettier {
+    has_biome && !has_oxfmt_config(project_dir)
+}
+
+fn warn_legacy_biome_or_js_oxfmt_config(project_dir: &Path) {
+    if should_warn_legacy_biome_config(project_dir) {
         install_ui::warn_line(install_ui::terminal_line!(
             "{}: `lpm fmt` now uses Oxfmt instead of Biome; migrate to {}",
             install_ui::cyan("biome.json"),
@@ -716,13 +1016,9 @@ pub fn try_single_test_or_bench_sync(
             "--watch cannot be combined with --json for lpm {}",
             tool.label()
         );
-        return Err(if enabled_watch_option(args, &["--watch"]) {
-            LpmError::Usage {
-                kind: UsageKind::ArgumentConflict,
-                message,
-            }
-        } else {
-            LpmError::Plugin(message)
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message,
         });
     }
 
@@ -833,16 +1129,9 @@ async fn run_single_runner(
             "--watch cannot be combined with --json for lpm {}",
             tool.label()
         );
-        return Err(if enabled_watch_option(args, &["--watch"]) {
-            LpmError::Usage {
-                kind: UsageKind::ArgumentConflict,
-                message,
-            }
-        } else {
-            // `-w` and `--watchAll` mean watch only to the runner package.json
-            // picks: jest reads `-w` as `--maxWorkers`, and only jest has
-            // `--watchAll`.
-            LpmError::Plugin(message)
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message,
         });
     }
 
@@ -1852,6 +2141,49 @@ pub async fn tool_workspace(
         tool,
         args,
         check,
+        false,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        affected_base,
+        fail_if_no_match,
+        workspace_concurrency,
+        json_output,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn tool_workspace_with_fmt_defaults(
+    project_dir: &Path,
+    tool_name: &str,
+    args: &[String],
+    check: bool,
+    use_oxfmt_defaults: bool,
+    _engine: Option<&str>,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    affected_base: Option<&str>,
+    fail_if_no_match: bool,
+    workspace_concurrency: WorkspaceConcurrency,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let tool = match tool_name {
+        "lint" => MemberTool::Lint,
+        "fmt" => MemberTool::Fmt,
+        "test" => MemberTool::Runner(RunnerTool::Test),
+        "bench" => MemberTool::Runner(RunnerTool::Bench),
+        other => return Err(LpmError::Internal(format!("unknown tool: {other}"))),
+    };
+    member_tool_workspace(
+        project_dir,
+        tool,
+        args,
+        check,
+        use_oxfmt_defaults,
         filters,
         filter_prod,
         changed_files_ignore_pattern,
@@ -1870,6 +2202,7 @@ async fn member_tool_workspace(
     tool: MemberTool,
     args: &[String],
     check: bool,
+    use_oxfmt_defaults: bool,
     filters: &[String],
     filter_prod: &[String],
     changed_files_ignore_pattern: &[String],
@@ -1879,6 +2212,13 @@ async fn member_tool_workspace(
     workspace_concurrency: WorkspaceConcurrency,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let (filtered_args, args_use_defaults) = if tool == MemberTool::Fmt {
+        strip_use_oxfmt_defaults_arg(args)
+    } else {
+        (args.to_vec(), false)
+    };
+    let args = filtered_args.as_slice();
+    let use_oxfmt_defaults = use_oxfmt_defaults || args_use_defaults;
     if tool == MemberTool::Fmt {
         validate_fmt_args(args, check || oxfmt_args_specify_check_mode(args))?;
     }
@@ -1889,6 +2229,9 @@ async fn member_tool_workspace(
                 "no workspace found. --all/--filter/--affected require a monorepo".into(),
             )
         })?;
+    if tool == MemberTool::Fmt {
+        check_prettier_config_conflict(&workspace.root, args, use_oxfmt_defaults)?;
+    }
 
     let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
     let workspace_concurrency = workspace_concurrency.resolve(&workspace.root)?;
@@ -1915,6 +2258,15 @@ async fn member_tool_workspace(
         seeds.as_ref(),
         filters.is_empty() && filter_prod.is_empty() && affected_base.is_none(),
     )?;
+    if tool == MemberTool::Fmt && !has_oxfmt_config(&workspace.root) {
+        let mut member_indices: Vec<usize> = target_set.iter().copied().collect();
+        member_indices.sort_unstable();
+        for member_idx in member_indices {
+            if let Some(member) = workspace.members.get(member_idx) {
+                check_prettier_config_conflict(&member.path, args, use_oxfmt_defaults)?;
+            }
+        }
+    }
     if focus.active && !args.is_empty() {
         let positional = match tool {
             MemberTool::Fmt => {
@@ -1955,8 +2307,11 @@ async fn member_tool_workspace(
                     affected_base.unwrap_or("main"),
                 )
             } else {
-                let hint =
-                    crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+                let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                    filters,
+                    filter_prod,
+                    workspace.root_package.name.as_deref(),
+                );
                 let base = "no workspace packages matched the filter (--fail-if-no-match)";
                 match hint {
                     Some(h) => format!("{base}\n\n{h}"),
@@ -1979,7 +2334,11 @@ async fn member_tool_workspace(
         } else if affected_only {
             tools_ui::done_no_packages_affected(tool.label(), affected_base.unwrap_or("main"));
         } else {
-            let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+            let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                filters,
+                filter_prod,
+                workspace.root_package.name.as_deref(),
+            );
             tools_ui::warn_no_packages_matched();
             if let Some(h) = hint {
                 eprintln!();
@@ -2758,6 +3117,7 @@ pub async fn dispatch_test_or_bench(
             project_dir,
             MemberTool::Runner(tool),
             args,
+            false,
             false,
             filters,
             filter_prod,
@@ -3909,5 +4269,286 @@ mod tests {
             &disjoint,
             true,
         ));
+    }
+
+    #[test]
+    fn fmt_refuses_to_rewrite_when_prettier_config_present() {
+        for filename in [
+            ".prettierrc",
+            ".prettierrc.json",
+            ".prettierrc.json5",
+            ".prettierrc.yml",
+            ".prettierrc.yaml",
+            ".prettierrc.js",
+            ".prettierrc.cjs",
+            ".prettierrc.mjs",
+            ".prettierrc.toml",
+            "prettier.config.js",
+            "prettier.config.cjs",
+            "prettier.config.mjs",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(filename), "semi: false\n").unwrap();
+            std::fs::write(dir.path().join("index.js"), "const a = 'x'\n").unwrap();
+
+            let err = try_fmt_sync(dir.path(), &[], false, false, true)
+                .expect_err(&format!("lpm fmt must refuse when {filename} is present"));
+            assert_eq!(err.error_code(), "fmt_prettier_config_conflict");
+            let json = crate::cli::json_error_value(&err);
+            assert_eq!(json["error_code"], "fmt_prettier_config_conflict");
+            assert_eq!(json["prettier_config"], filename);
+            assert!(err.to_string().contains(".oxfmtrc.json"));
+            assert!(err.to_string().contains("--use-oxfmt-defaults"));
+
+            let check_err = try_fmt_sync(dir.path(), &[], true, false, true).expect_err(&format!(
+                "lpm fmt --check must refuse when {filename} is present"
+            ));
+            assert_eq!(check_err.error_code(), "fmt_prettier_config_conflict");
+        }
+
+        let pkg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pkg_dir.path().join("package.json"),
+            r#"{"name":"app","prettier":{"semi":false}}"#,
+        )
+        .unwrap();
+        let pkg_err = try_fmt_sync(pkg_dir.path(), &[], false, false, true)
+            .expect_err("lpm fmt must refuse when package.json has a prettier field");
+        assert_eq!(pkg_err.error_code(), "fmt_prettier_config_conflict");
+        assert_eq!(
+            crate::cli::json_error_value(&pkg_err)["prettier_config"],
+            "package.json#prettier"
+        );
+    }
+
+    #[test]
+    fn fmt_allows_formatting_when_oxfmt_config_or_explicit_override_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+
+        assert!(check_prettier_config_conflict(dir.path(), &[], true).is_ok());
+        assert!(
+            check_prettier_config_conflict(dir.path(), &["--config=.oxfmtrc.json".into()], false)
+                .is_ok()
+        );
+        assert!(
+            check_prettier_config_conflict(dir.path(), &["-c".into(), "fmt.json".into()], false)
+                .is_ok()
+        );
+
+        let (stripped, saw_flag) = strip_use_oxfmt_defaults_arg(&[
+            "src/".into(),
+            "--use-oxfmt-defaults".into(),
+            "--".into(),
+            "--use-oxfmt-defaults".into(),
+        ]);
+        assert!(saw_flag);
+        assert_eq!(stripped, vec!["src/", "--", "--use-oxfmt-defaults"]);
+
+        std::fs::write(dir.path().join(".oxfmtrc.json"), "{}").unwrap();
+        assert!(check_prettier_config_conflict(dir.path(), &[], false).is_ok());
+    }
+
+    #[test]
+    fn biome_warning_still_emits_when_only_prettierrc_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("biome.json"), "{}").unwrap();
+        std::fs::write(dir.path().join(".prettierrc"), "{}").unwrap();
+        assert!(
+            should_warn_legacy_biome_config(dir.path()),
+            ".prettierrc must not be treated as an Oxfmt config"
+        );
+
+        std::fs::write(dir.path().join(".oxfmtrc.json"), "{}").unwrap();
+        assert!(!should_warn_legacy_biome_config(dir.path()));
+    }
+
+    #[test]
+    fn fmt_prettier_guard_walks_ancestors_path_args_bare_oxfmtrc_and_help() {
+        // 1. Subfolder/member with root `.prettierrc` refuses.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.path().join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+        let member = ws.path().join("packages/web");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"web"}"#).unwrap();
+        let member_err = check_prettier_config_conflict(&member, &[], false)
+            .expect_err("member under root .prettierrc must refuse");
+        assert_eq!(member_err.error_code(), "fmt_prettier_config_conflict");
+
+        // 2. Bare `.oxfmtrc` (not `.oxfmtrc.json` / `.oxfmtrc.jsonc`) does NOT bypass guard.
+        std::fs::write(ws.path().join(".oxfmtrc"), "{}").unwrap();
+        assert_eq!(
+            check_prettier_config_conflict(ws.path(), &[], false)
+                .expect_err("bare .oxfmtrc must not bypass Prettier guard")
+                .error_code(),
+            "fmt_prettier_config_conflict"
+        );
+        std::fs::remove_file(ws.path().join(".oxfmtrc")).unwrap();
+
+        // 3. `lpm fmt -- --help` (clap strips the first `--`) and `--version` pass through,
+        // while `lpm fmt -- sub -- --help` does NOT bypass the Prettier guard.
+        assert!(check_prettier_config_conflict(ws.path(), &["--help".into()], false).is_ok());
+        assert!(check_prettier_config_conflict(ws.path(), &["--version".into()], false).is_ok());
+        assert_eq!(
+            check_prettier_config_conflict(
+                ws.path(),
+                &["sub".into(), "--".into(), "--help".into()],
+                false,
+            )
+            .expect_err("`--help` after `--` must not bypass Prettier guard")
+            .error_code(),
+            "fmt_prettier_config_conflict"
+        );
+
+        // 4. Root with member `.prettierrc` via path argument or glob prefix refuses.
+        let root_with_member_prettier = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root_with_member_prettier.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let sub = root_with_member_prettier.path().join("packages/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+        std::fs::write(sub.join("index.js"), "const a = 'x'\n").unwrap();
+        let path_arg_err = check_prettier_config_conflict(
+            root_with_member_prettier.path(),
+            &["packages/app/index.js".into()],
+            false,
+        )
+        .expect_err("explicit path inside member with .prettierrc must refuse");
+        assert_eq!(path_arg_err.error_code(), "fmt_prettier_config_conflict");
+
+        let glob_arg_err = check_prettier_config_conflict(
+            root_with_member_prettier.path(),
+            &["packages/app/**/*.js".into()],
+            false,
+        )
+        .expect_err("glob prefix inside member with .prettierrc must refuse");
+        assert_eq!(glob_arg_err.error_code(), "fmt_prettier_config_conflict");
+
+        // 5. Relative `..` path pointing into a sibling package with `.prettierrc` refuses.
+        let sibling_a = root_with_member_prettier.path().join("packages/clean");
+        std::fs::create_dir_all(&sibling_a).unwrap();
+        std::fs::write(sibling_a.join("package.json"), r#"{"name":"clean"}"#).unwrap();
+        let rel_err =
+            check_prettier_config_conflict(&sibling_a, &["../app/index.js".into()], false)
+                .expect_err("relative `..` path targeting sibling with .prettierrc must refuse");
+        assert_eq!(rel_err.error_code(), "fmt_prettier_config_conflict");
+
+        // 5b. Existing literal path containing bracket segments (`[id]/page.js`) checks
+        //     its own directory BEFORE glob detection.
+        let dynamic_route = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dynamic_route.path().join("package.json"),
+            r#"{"name":"next-app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let bracket_dir = dynamic_route.path().join("app/[id]");
+        std::fs::create_dir_all(&bracket_dir).unwrap();
+        std::fs::write(bracket_dir.join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+        std::fs::write(bracket_dir.join("page.js"), "export default 1\n").unwrap();
+        let bracket_err = check_prettier_config_conflict(
+            dynamic_route.path(),
+            &["app/[id]/page.js".into()],
+            false,
+        )
+        .expect_err("existing literal `[id]/page.js` must inspect app/[id]/.prettierrc");
+        assert_eq!(bracket_err.error_code(), "fmt_prettier_config_conflict");
+
+        // 5c. Symlinked path (`link/../page.js`) canonicalizes before `..` normalization
+        //     so it checks the symlink target's parent `.prettierrc`.
+        #[cfg(unix)]
+        {
+            let sym_root = tempfile::tempdir().unwrap();
+            std::fs::write(
+                sym_root.path().join("package.json"),
+                r#"{"name":"sym-root","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            let real_dir = sym_root.path().join("real/sub/nested");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(
+                sym_root.path().join("real/sub/.prettierrc"),
+                r#"{"semi":false}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                sym_root.path().join("real/sub/page.js"),
+                "export default 1\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&real_dir, sym_root.path().join("link")).unwrap();
+            let sym_err =
+                check_prettier_config_conflict(sym_root.path(), &["link/../page.js".into()], false)
+                    .expect_err("symlinked `link/../page.js` must inspect real/sub/.prettierrc");
+            assert_eq!(sym_err.error_code(), "fmt_prettier_config_conflict");
+
+            // 5d. Symlinked file (`src/sym.js -> ../shared/real.js`) must still check
+            //     the symlink's own parent directory (`src/.prettierrc`).
+            let sym_file_root = tempfile::tempdir().unwrap();
+            std::fs::write(
+                sym_file_root.path().join("package.json"),
+                r#"{"name":"sym-file-root","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            let shared_dir = sym_file_root.path().join("shared");
+            let src_dir = sym_file_root.path().join("src");
+            std::fs::create_dir_all(&shared_dir).unwrap();
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::write(shared_dir.join("real.js"), "export const x = 1\n").unwrap();
+            std::fs::write(src_dir.join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+            std::os::unix::fs::symlink(shared_dir.join("real.js"), src_dir.join("sym.js")).unwrap();
+            let sym_file_err =
+                check_prettier_config_conflict(sym_file_root.path(), &["src/sym.js".into()], false)
+                    .expect_err("symlinked file `src/sym.js` must inspect src/.prettierrc");
+            assert_eq!(sym_file_err.error_code(), "fmt_prettier_config_conflict");
+        }
+
+        // 6. Root `.oxfmtrc.json` overrides member `package.json#prettier`.
+        let root_oxfmt = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root_oxfmt.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root_oxfmt.path().join(".oxfmtrc.json"), "{}").unwrap();
+        let m = root_oxfmt.path().join("packages/ui");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(
+            m.join("package.json"),
+            r#"{"name":"ui","prettier":{"semi":false}}"#,
+        )
+        .unwrap();
+        assert!(
+            check_prettier_config_conflict(&m, &[], false).is_ok(),
+            "root .oxfmtrc.json must allow formatting member with legacy package.json#prettier"
+        );
+        assert!(
+            check_prettier_config_conflict(root_oxfmt.path(), &["packages/ui".into()], false)
+                .is_ok(),
+            "root .oxfmtrc.json must allow formatting member path argument"
+        );
+    }
+
+    #[tokio::test]
+    async fn fmt_for_doctor_refuses_when_prettier_config_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".prettierrc"), r#"{"semi":false}"#).unwrap();
+        std::fs::write(dir.path().join("index.js"), "const a = 'x'\n").unwrap();
+
+        let err = fmt_for_doctor(dir.path())
+            .await
+            .expect_err("fmt_for_doctor must refuse Prettier project");
+        assert_eq!(err.error_code(), "fmt_prettier_config_conflict");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("index.js")).unwrap(),
+            "const a = 'x'\n"
+        );
     }
 }

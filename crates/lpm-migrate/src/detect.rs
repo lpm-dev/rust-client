@@ -14,6 +14,7 @@ const LOCKFILE_CANDIDATES: &[(&str, SourceKind)] = &[
     ("bun.lock", SourceKind::Bun),
     ("pnpm-lock.yaml", SourceKind::Pnpm),
     ("yarn.lock", SourceKind::Yarn),
+    ("npm-shrinkwrap.json", SourceKind::Npm),
     ("package-lock.json", SourceKind::Npm),
 ];
 
@@ -38,6 +39,13 @@ pub fn detect_source(project_dir: &Path) -> Result<DetectedSource, LpmError> {
 /// Returns `Ok(None)` when the directory contains no candidate. Metadata
 /// failures for a present candidate are returned to the caller.
 pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, LpmError> {
+    Ok(detect_lockfile_with_mtime(project_dir)?.map(|(detected, _)| detected))
+}
+
+/// Select a foreign lockfile along with its effective modification timestamp.
+pub fn detect_lockfile_with_mtime(
+    project_dir: &Path,
+) -> Result<Option<(DetectedLockfile, std::time::SystemTime)>, LpmError> {
     let mut found: Vec<(PathBuf, SourceKind, std::time::SystemTime)> = Vec::new();
 
     for &(filename, kind) in LOCKFILE_CANDIDATES {
@@ -57,12 +65,28 @@ pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, L
         return Ok(None);
     }
 
+    // npm always prefers `npm-shrinkwrap.json` over `package-lock.json`
+    // regardless of timestamps; lift shrinkwrap's effective mtime to at least
+    // `package-lock.json`'s so `sort_by_key` keeps a strict total order.
+    let package_lock_mtime = found
+        .iter()
+        .find(|(path, _, _)| path.file_name().and_then(|n| n.to_str()) == Some("package-lock.json"))
+        .map(|(_, _, mtime)| *mtime);
+    if let Some(pkg_mtime) = package_lock_mtime
+        && let Some((_, _, shrinkwrap_mtime)) = found.iter_mut().find(|(path, _, _)| {
+            path.file_name().and_then(|n| n.to_str()) == Some("npm-shrinkwrap.json")
+        })
+        && pkg_mtime > *shrinkwrap_mtime
+    {
+        *shrinkwrap_mtime = pkg_mtime;
+    }
+
     // Sort by mtime descending (most recent first). On ties, the earlier
     // position in LOCKFILE_CANDIDATES wins because sort is stable and we
     // iterate candidates in priority order.
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.2));
 
-    let (chosen_path, chosen_kind, _) = &found[0];
+    let (chosen_path, chosen_kind, chosen_mtime) = &found[0];
 
     // Warn about other lockfiles
     for (path, kind, _) in &found[1..] {
@@ -74,15 +98,18 @@ pub fn detect_lockfile(project_dir: &Path) -> Result<Option<DetectedLockfile>, L
         );
     }
 
-    Ok(Some(DetectedLockfile {
-        kind: *chosen_kind,
-        path: chosen_path.clone(),
-    }))
+    Ok(Some((
+        DetectedLockfile {
+            kind: *chosen_kind,
+            path: chosen_path.clone(),
+        },
+        *chosen_mtime,
+    )))
 }
 
 fn no_lockfile_error() -> LpmError {
     LpmError::NotFound(
-        "no lockfile found. Expected one of: package-lock.json, yarn.lock, \
+        "no lockfile found. Expected one of: npm-shrinkwrap.json, package-lock.json, yarn.lock, \
          pnpm-lock.yaml, bun.lockb, bun.lock"
             .to_string(),
     )
@@ -166,27 +193,58 @@ fn detect_pnpm_version(path: &Path) -> Result<u32, LpmError> {
     Ok(pnpm_version_from_snapshot(&content))
 }
 
+fn parse_pnpm_major_version(ver_str: &str) -> Option<u32> {
+    let ver_str = ver_str.trim().trim_matches('\'').trim_matches('"');
+    if let Some(dot_pos) = ver_str.find('.')
+        && let Ok(major) = ver_str[..dot_pos].parse::<u32>()
+    {
+        return Some(major);
+    }
+    if let Ok(v) = ver_str.parse::<u32>() {
+        return Some(v);
+    }
+    if let Ok(v) = ver_str.parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return Some(v as u32);
+    }
+    None
+}
+
 fn pnpm_version_from_snapshot(content: &str) -> u32 {
+    if content.trim_start().starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct PnpmJsonHeader {
+            #[serde(rename = "lockfileVersion")]
+            lockfile_version: Option<serde_json::Value>,
+        }
+        if let Ok(header) = serde_json::from_str::<PnpmJsonHeader>(content)
+            && let Some(value) = header.lockfile_version
+        {
+            let parsed = match value {
+                serde_json::Value::String(s) => parse_pnpm_major_version(&s),
+                serde_json::Value::Number(n) => {
+                    n.as_u64().and_then(|v| u32::try_from(v).ok()).or_else(|| {
+                        n.as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(|v| v as u32)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(major) = parsed {
+                return major;
+            }
+        }
+    }
+
     let mut found = None;
     for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("lockfileVersion:") {
-            let ver_str = rest.trim().trim_matches('\'').trim_matches('"');
-            // Handle formats like "9.0", "5.4", "6.0"
-            if let Some(dot_pos) = ver_str.find('.')
-                && let Ok(major) = ver_str[..dot_pos].parse::<u32>()
-            {
-                found = Some(major);
-                continue;
-            }
-            // Try parsing as plain integer
-            if let Ok(v) = ver_str.parse::<u32>() {
-                found = Some(v);
-                continue;
-            }
-            // Try parsing as float and take the integer part
-            if let Ok(v) = ver_str.parse::<f64>() {
-                found = Some(v as u32);
-            }
+        if let Some(rest) = line.strip_prefix("lockfileVersion:")
+            && let Some(major) = parse_pnpm_major_version(rest)
+        {
+            found = Some(major);
         }
     }
     if let Some(major) = found {
@@ -344,5 +402,69 @@ mod tests {
 
         let error = detect_source(dir.path()).unwrap_err();
         assert!(error.to_string().contains("missing lockfileVersion"));
+    }
+
+    #[test]
+    fn detect_pnpm_v13_yaml_and_json() {
+        let yaml_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            yaml_dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '13.0'\n",
+        )
+        .unwrap();
+        let yaml_res = detect_source(yaml_dir.path()).unwrap();
+        assert_eq!(yaml_res.kind, SourceKind::Pnpm);
+        assert_eq!(yaml_res.version, 13);
+
+        let json_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            json_dir.path().join("pnpm-lock.yaml"),
+            r#"{"lockfileVersion": "13.0", "projects": {}}"#,
+        )
+        .unwrap();
+        let json_res = detect_source(json_dir.path()).unwrap();
+        assert_eq!(json_res.kind, SourceKind::Pnpm);
+        assert_eq!(json_res.version, 13);
+    }
+
+    #[test]
+    fn detect_npm_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package-lock.json"),
+            r#"{"lockfileVersion": 4}"#,
+        )
+        .unwrap();
+
+        let result = detect_source(dir.path()).unwrap();
+        assert_eq!(result.kind, SourceKind::Npm);
+        assert_eq!(result.version, 4);
+    }
+
+    #[test]
+    fn detect_npm_shrinkwrap_ahead_of_package_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("npm-shrinkwrap.json"),
+            r#"{"lockfileVersion": 3}"#,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(
+            dir.path().join("package-lock.json"),
+            r#"{"lockfileVersion": 3}"#,
+        )
+        .unwrap();
+
+        let result = detect_source(dir.path()).unwrap();
+        assert_eq!(result.kind, SourceKind::Npm);
+        assert_eq!(
+            result.path.file_name().and_then(|n| n.to_str()),
+            Some("npm-shrinkwrap.json")
+        );
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let msg = detect_source(empty_dir.path()).unwrap_err().to_string();
+        assert!(msg.contains("npm-shrinkwrap.json"), "{msg}");
     }
 }

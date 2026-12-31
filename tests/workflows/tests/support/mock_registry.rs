@@ -3434,6 +3434,14 @@ impl MockRegistry {
         })
     }
 
+    fn npm_packument_path(name: &str) -> String {
+        if name.starts_with('@') {
+            format!("/{}", name.replacen('/', "%2f", 1))
+        } else {
+            format!("/{name}")
+        }
+    }
+
     /// Serve `metadata` the way registry.npmjs.org does: the abbreviated
     /// document carries no `time`, the full document does.
     pub async fn with_npm_documents(&self, metadata: &serde_json::Value) -> &Self {
@@ -3445,14 +3453,15 @@ impl MockRegistry {
             .as_object_mut()
             .expect("with_npm_documents: metadata must be an object")
             .remove("time");
+        let npm_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
+            .and(path(&npm_path))
             .and(header("accept", "application/vnd.npm.install-v1+json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(abbreviated))
             .mount(self.server())
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
+            .and(path(&npm_path))
             .and(header("accept", "application/json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
             .mount(self.server())
@@ -3487,8 +3496,9 @@ impl MockRegistry {
 
         let abbreviated =
             json_object_with_trailing_members(&members, &format!(",\"modified\":{modified_json}"));
+        let npm_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
+            .and(path(&npm_path))
             .and(header("accept", ABBREVIATED))
             .respond_with(ResponseTemplate::new(200).set_body_raw(abbreviated, ABBREVIATED))
             .mount(self.server())
@@ -3509,7 +3519,7 @@ impl MockRegistry {
             ),
         );
         let full_mock = Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
+            .and(path(&npm_path))
             .and(header("accept", "application/json"));
         match ranges {
             PackumentRanges::Suffix => {
@@ -3534,7 +3544,7 @@ impl MockRegistry {
             .expect("with_npm_package_documents: metadata must list versions")
         {
             Mock::given(method("GET"))
-                .and(path(format!("/{name}/{version}")))
+                .and(path(format!("{npm_path}/{version}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(document))
                 .mount(self.server())
                 .await;
@@ -3566,7 +3576,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
@@ -3700,7 +3710,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(&name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -3785,7 +3795,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -3833,7 +3843,10 @@ impl MockRegistry {
             },
             "time": { version: "2025-01-01T00:00:00.000Z" }
         });
-        for metadata_path in [format!("/api/registry/{name}"), format!("/{name}")] {
+        for metadata_path in [
+            format!("/api/registry/{name}"),
+            Self::npm_packument_path(name),
+        ] {
             Mock::given(method("GET"))
                 .and(path(metadata_path))
                 .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -3898,7 +3911,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -4052,7 +4065,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -4079,7 +4092,7 @@ impl MockRegistry {
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
             .mount(self.server())
             .await;
-        let npm_direct_path = format!("/{name}");
+        let npm_direct_path = Self::npm_packument_path(name);
         Mock::given(method("GET"))
             .and(path(&npm_direct_path))
             .respond_with(ResponseTemplate::new(200).set_body_json(metadata.clone()))
@@ -4111,7 +4124,7 @@ impl MockRegistry {
         body: serde_json::Value,
     ) -> &Self {
         Mock::given(method("GET"))
-            .and(path(format!("/{name}")))
+            .and(path(Self::npm_packument_path(name)))
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
             .mount(self.server())
             .await;

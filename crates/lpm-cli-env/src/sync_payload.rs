@@ -20,9 +20,14 @@ impl CloudManifestSnapshot {
         };
         let config = content
             .as_deref()
-            .map(|content| lpm_runner::lpm_json::parse_lpm_json_in(project_dir, content))
-            .transpose()
-            .map_err(LpmError::Env)?;
+            .map(|content| {
+                lpm_runner::lpm_json::parse_lpm_json_in_preserving_typed_errors(
+                    project_dir,
+                    content,
+                    LpmError::Env,
+                )
+            })
+            .transpose()?;
         let sources = match (&content, &config) {
             (Some(content), Some(config)) => Some(match &config.env_schema_resolution {
                 Some(snapshot) => std::sync::Arc::clone(snapshot),

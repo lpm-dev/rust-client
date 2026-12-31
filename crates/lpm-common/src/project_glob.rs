@@ -1,5 +1,58 @@
 use std::path::Path;
 
+/// Token produced when folding a literal path/glob run for case- and
+/// normalization-insensitive filesystems (macOS APFS, Windows NTFS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldedGlobChar {
+    Literal(char),
+    Wildcard,
+}
+
+/// Folds a literal path or glob run with NFKC input normalization, full Unicode
+/// case folding (`to_lowercase` -> `to_uppercase` -> `to_lowercase`), and NFKD
+/// output normalization, widening only Turkish dotted/dotless `İ`/`ı` to
+/// [`FoldedGlobChar::Wildcard`] so unrelated non-Latin scripts remain disjoint
+/// while APFS/NTFS aliases (`Σ`/`ς`, `ß`/`ss`, `ſ`/`s`, `µ`/`μ`, `ﬁ`/`fi`,
+/// NFC/NFD, and prefix globs like `re*` vs `résumé`) match consistently.
+pub fn fold_case_insensitive_literal(text: &str) -> Vec<FoldedGlobChar> {
+    if text.is_ascii() {
+        return text
+            .chars()
+            .map(|c| FoldedGlobChar::Literal(c.to_ascii_lowercase()))
+            .collect();
+    }
+    use unicode_normalization::UnicodeNormalization as _;
+    let mut out = Vec::with_capacity(text.len());
+    let mut buf = String::with_capacity(text.len());
+    let flush_buf = |buf: &mut String, out: &mut Vec<FoldedGlobChar>| {
+        if buf.is_empty() {
+            return;
+        }
+        for c in buf.nfkd() {
+            out.push(FoldedGlobChar::Literal(c));
+        }
+        buf.clear();
+    };
+    for c in text.nfkc() {
+        if matches!(c, '\u{0130}' | '\u{0131}') {
+            flush_buf(&mut buf, &mut out);
+            if !matches!(out.last(), Some(FoldedGlobChar::Wildcard)) {
+                out.push(FoldedGlobChar::Wildcard);
+            }
+            continue;
+        }
+        for lower in c.to_lowercase() {
+            for upper in lower.to_uppercase() {
+                for folded in upper.to_lowercase() {
+                    buf.push(folded);
+                }
+            }
+        }
+    }
+    flush_buf(&mut buf, &mut out);
+    out
+}
+
 /// Validate a project-relative glob used for task cache inputs or outputs.
 pub fn validate_project_glob(pattern: &str) -> Result<(), String> {
     if pattern.is_empty() {
@@ -151,6 +204,30 @@ mod tests {
             assert!(
                 validate_project_glob(pattern).is_ok(),
                 "valid project glob was rejected: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn backslash_tree_globs_follow_platform_separator_validation_and_reject_unsafe_paths() {
+        for unsafe_pat in [r"\**", r"..\dist\**", r"C:\dist\**"] {
+            assert!(
+                validate_project_glob(unsafe_pat).is_err(),
+                "unsafe backslash glob was accepted: {unsafe_pat:?}"
+            );
+        }
+        #[cfg(unix)]
+        for win_pat in [r"dist\**", r"src\lib\**", r".\**", r".\**\*"] {
+            assert!(
+                validate_project_glob(win_pat).is_err(),
+                "Unix validate_project_glob must reject backslash tree glob: {win_pat:?}"
+            );
+        }
+        #[cfg(windows)]
+        for win_pat in [r"dist\**", r"src\lib\**", r".\**", r".\**\*"] {
+            assert!(
+                validate_project_glob(win_pat).is_ok(),
+                "Windows validate_project_glob must accept native backslash tree glob: {win_pat:?}"
             );
         }
     }

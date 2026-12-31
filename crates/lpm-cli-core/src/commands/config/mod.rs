@@ -60,6 +60,7 @@ use wizards::{
 enum GenericSetTarget {
     Scalar,
     ReleaseAgeExcludeList,
+    AllowUnverifiableRegistries,
     TrustPolicyExcludeList,
     Sandbox,
     Sigstore,
@@ -104,6 +105,9 @@ fn remove_lpm_dev_skills_setting(table: &mut toml::value::Table) -> bool {
 fn generic_set_target(key: &str) -> GenericSetTarget {
     match key {
         crate::commands::release_age_exclude::USER_KEY => GenericSetTarget::ReleaseAgeExcludeList,
+        crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY => {
+            GenericSetTarget::AllowUnverifiableRegistries
+        }
         crate::commands::trust_policy_exclude::USER_KEY => GenericSetTarget::TrustPolicyExcludeList,
         "sandbox" => GenericSetTarget::Sandbox,
         "sigstore" => GenericSetTarget::Sigstore,
@@ -434,6 +438,58 @@ pub async fn run(
                         "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config release-age-exclude add {value}` instead"
                     )));
                 }
+                GenericSetTarget::AllowUnverifiableRegistries => {
+                    let raw_entries: Vec<String> = value
+                        .split(',')
+                        .map(|part| part.trim().to_string())
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    if raw_entries.is_empty() {
+                        return Err(LpmError::Config(format!(
+                            "`{key}` requires at least one private registry host or origin URL (use `lpm config delete {key}` to clear)"
+                        )));
+                    }
+                    let normalized =
+                        crate::release_age_config::validate_allow_unverifiable_registries(
+                            key,
+                            &raw_entries,
+                        )?;
+                    let merged = update_config(&config_path, |config| {
+                        let existing: Vec<String> = config
+                            .get_value(key)
+                            .and_then(toml::Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut combined =
+                            crate::release_age_config::validate_allow_unverifiable_registries(
+                                key, &existing,
+                            )?;
+                        lpm_cli_config::release_age_config::extend_unique_excludes(
+                            &mut combined,
+                            normalized.clone(),
+                        );
+                        crate::security_approval::authorize_persistent_unverifiable_registries(
+                            &combined,
+                            json_output,
+                            &format!("lpm config set {key} {value}"),
+                        )?;
+                        config.table_mut().insert(
+                            key.to_string(),
+                            toml::Value::Array(
+                                combined.iter().cloned().map(toml::Value::String).collect(),
+                            ),
+                        );
+                        Ok((combined, true))
+                    })
+                    .await?;
+                    announce_generic_set(key, value, serde_json::json!(merged), json_output);
+                    return Ok(());
+                }
                 GenericSetTarget::TrustPolicyExcludeList => {
                     return Err(LpmError::Config(format!(
                         "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config trust-policy-exclude add {value}` instead"
@@ -628,6 +684,15 @@ pub async fn run(
                     INTEGRITY_KEY => {
                         parse_integrity_policy_selection(value)?;
                     }
+                    lpm_common::PACKAGE_IMPORT_METHOD_KEY => {
+                        let requested = lpm_cli_config::parse_package_import_method(
+                            value,
+                            "lpm config set",
+                        )?;
+                        crate::security_approval::enforce_managed_package_import_method_for_config_set(
+                            requested,
+                        )?;
+                    }
                     TYPOSQUAT_GUARD_KEY => {
                         let requested = parse_typosquat_guard_selection(value)?;
                         crate::security_approval::authorize_persistent_typosquat_guard(
@@ -755,6 +820,15 @@ pub async fn run(
                                     .as_str()
                                     .to_string(),
                             )
+                        } else if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+                            toml::Value::String(
+                                lpm_cli_config::parse_package_import_method(
+                                    value,
+                                    "lpm config set",
+                                )?
+                                .as_str()
+                                .to_string(),
+                            )
                         } else if key == TYPOSQUAT_GUARD_KEY {
                             toml::Value::String(
                                 parse_typosquat_guard_selection(value)?.as_str().to_string(),
@@ -828,6 +902,12 @@ pub async fn run(
                             .as_str()
                             .to_string(),
                     )
+                } else if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+                    serde_json::Value::String(
+                        lpm_cli_config::parse_package_import_method(value, "lpm config set")?
+                            .as_str()
+                            .to_string(),
+                    )
                 } else if key == TYPOSQUAT_GUARD_KEY {
                     serde_json::Value::String(
                         parse_typosquat_guard_selection(value)?.as_str().to_string(),
@@ -870,17 +950,15 @@ pub async fn run(
         }
         ConfigAction::Delete => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
-            let (existed, floor_weakened) = if matches!(
-                key,
-                AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING
-            ) {
-                update_config(&config_path, |config| {
-                    let existed = remove_lpm_dev_skills_setting(config.table_mut());
-                    Ok(((existed, false), existed))
-                })
-                .await?
-            } else {
-                update_config(&config_path, |config| {
+            let (existed, floor_weakened) =
+                if matches!(key, AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING) {
+                    update_config(&config_path, |config| {
+                        let existed = remove_lpm_dev_skills_setting(config.table_mut());
+                        Ok(((existed, false), existed))
+                    })
+                    .await?
+                } else {
+                    update_config(&config_path, |config| {
                 if config_value_at_path(config.table(), key).is_none() {
                     return Ok(((false, false), false));
                 }
@@ -903,6 +981,13 @@ pub async fn run(
                     RELEASE_AGE_POLICY_KEY => {
                         crate::security_approval::authorize_persistent_release_age_policy(
                             crate::release_age_config::ReleaseAgePolicy::Direct,
+                            json_output,
+                            &format!("lpm config delete {key}"),
+                        )?;
+                    }
+                    crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY => {
+                        crate::security_approval::authorize_persistent_unverifiable_registries(
+                            &[],
                             json_output,
                             &format!("lpm config delete {key}"),
                         )?;
@@ -983,7 +1068,9 @@ pub async fn run(
                         )?;
                     }
                     crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY => {
-                        crate::security_approval::authorize_persistent_trust_policy_exclude_clear()?;
+                        crate::security_approval::authorize_persistent_trust_policy_exclude_clear(
+                            json_output,
+                        )?;
                     }
                     crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
                         crate::security_approval::authorize_persistent_block_exotic_subdeps(
@@ -997,27 +1084,30 @@ pub async fn run(
                 if let Some(after) =
                     firewall_policy_profile_after_delete(config, key, local_policy_table_base)?
                 {
-                    crate::security_approval::tighten_persistent_npm_firewall_policies(&after)?;
+                    crate::security_approval::tighten_persistent_npm_firewall_policies(
+                        &after,
+                        json_output,
+                    )?;
                 }
                 let existed = remove_config_value_at_path(config.table_mut(), key);
                 Ok(((existed, floor_weakened), existed))
             })
             .await?
-            };
+                };
             if floor_weakened {
                 crate::security_approval::record_force_floor_removed();
             }
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "success": true,
-                        "action": "delete",
-                        "key": key,
-                        "existed": existed,
-                    })
-                );
+                let mut payload = serde_json::json!({
+                    "success": true,
+                    "action": "delete",
+                    "key": key,
+                    "existed": existed,
+                });
+                attach_pending_security_warnings(&mut payload);
+                println!("{payload}");
             } else {
+                let _ = crate::security_approval::take_security_warnings();
                 if existed {
                     install_ui::done_line(crate::install_ui::terminal_line!(
                         "Deleted {}",
@@ -1059,6 +1149,15 @@ fn unknown_action_error(action: &str) -> LpmError {
     LpmError::Config(format!("unknown config action: {action}. Use: {accepted}"))
 }
 
+pub(in crate::commands::config) fn attach_pending_security_warnings(
+    payload: &mut serde_json::Value,
+) {
+    let warnings = crate::security_approval::take_security_warnings();
+    if !warnings.is_empty() {
+        payload["warnings"] = serde_json::json!(warnings);
+    }
+}
+
 fn announce_generic_set(
     key: &str,
     display_value: &str,
@@ -1071,14 +1170,16 @@ fn announce_generic_set(
         _ => display_value,
     };
     if json_output {
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "success": true,
             "action": "set",
             "key": key,
             "value": json_value,
         });
+        attach_pending_security_warnings(&mut envelope);
         println!("{envelope}");
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         let key = lpm_common::sanitize_terminal_inline(key);
         let display_value = lpm_common::sanitize_terminal_inline(display_value);
         install_ui::done_line(crate::install_ui::terminal_line!(
@@ -1096,6 +1197,29 @@ fn validate_action_arguments(
     set: Option<&str>,
     custom: bool,
 ) -> Result<(), LpmError> {
+    match action.map(ConfigAction::parse) {
+        Some(Some(ConfigAction::Get)) if key.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message:
+                    "missing configuration key for `lpm config get`; expected `lpm config get <key>`"
+                        .into(),
+            });
+        }
+        Some(Some(ConfigAction::Delete)) if key.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "missing configuration key for `lpm config delete`; expected `lpm config delete <key>`".into(),
+            });
+        }
+        Some(Some(ConfigAction::Set)) if key.is_none() || value.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "missing key or value for `lpm config set`; expected `lpm config set <key> <value>`".into(),
+            });
+        }
+        _ => {}
+    }
     let invalid = match action.map(ConfigAction::parse) {
         None => key.is_some() || value.is_some() || set.is_some() || custom,
         Some(Some(ConfigAction::Get | ConfigAction::Delete)) => {

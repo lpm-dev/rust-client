@@ -14,7 +14,7 @@ use clap::ValueEnum;
 use futures::stream::{self, StreamExt as _};
 use lpm_common::provenance::{ProvenanceSnapshot, ProvenanceStatus};
 use lpm_common::{LpmError, LpmRoot};
-use lpm_lockfile::{LockedPackage, Lockfile};
+use lpm_lockfile::{ImporterScope, ImporterSet, LockedPackage, Lockfile};
 use lpm_registry::RegistryClient;
 use serde::ser::{SerializeMap as _, SerializeSeq as _};
 use serde::{Serialize, Serializer};
@@ -78,7 +78,7 @@ struct SbomComponent {
     package: LockedPackage,
     bom_ref: String,
     spdx_id: String,
-    purl: String,
+    purl: Option<String>,
     scope: ComponentScope,
     metadata: ManifestMetadata,
     patch: Option<PatchMetadata>,
@@ -110,14 +110,15 @@ pub async fn run(
         install_ui::yellow(sbom_format_title(format)),
     ));
 
-    let selected = Lockfile::read_project_view_with_path(project_dir).map_err(|e| {
-        LpmError::NotFound(format!(
-            "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
-        ))
-    })?;
-    let mut selected_dir = selected.path.parent().unwrap_or(project_dir).to_path_buf();
-    if selected.importer != "." {
-        selected_dir.push(&selected.importer);
+    let mut importer_set = ImporterSet::read(project_dir, ImporterScope::SelectedOrAllAtRoot)
+        .map_err(|e| {
+            LpmError::NotFound(format!(
+                "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
+            ))
+        })?;
+    let selected_dir = importer_set.selected_dir();
+    if importer_set.selected_importer() == "." {
+        crate::commands::licenses::apply_workspace_focus_and_verify_installed(&mut importer_set)?;
     }
     let query_match_set = match query {
         Some(selector) => {
@@ -128,7 +129,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
-                    include_workspace_members: false,
+                    include_workspace_members: importer_set.covers_workspace(),
                 },
             )
             .await?;
@@ -138,16 +139,35 @@ pub async fn run(
         None => None,
     };
     let root_json = read_json_file(&selected_dir.join("package.json"))?;
-    let document = build_document(
-        client,
-        &selected_dir,
-        root_json,
-        selected.lockfile,
-        format,
-        registry,
-        query_match_set.as_ref(),
-    )
-    .await?;
+    let document = if importer_set.covers_workspace() {
+        build_workspace_document(
+            client,
+            &importer_set,
+            root_json,
+            format,
+            registry,
+            query_match_set.as_ref(),
+        )
+        .await?
+    } else {
+        let lockfile = importer_set
+            .project(importer_set.selected_importer())
+            .map_err(|e| {
+                LpmError::NotFound(format!(
+                    "no usable lpm.lock found. Run `lpm install` before generating an SBOM: {e}"
+                ))
+            })?;
+        build_document(
+            client,
+            &selected_dir,
+            root_json,
+            lockfile,
+            format,
+            registry,
+            query_match_set.as_ref(),
+        )
+        .await?
+    };
     print_sbom_summary(project_dir, &document, format, output);
     emit_sbom(project_dir, &document, format, output)?;
 
@@ -222,6 +242,294 @@ fn metadata_inclusion_line(document: &SbomDocument) -> &'static str {
         (false, true) => "Included provenance metadata",
         (false, false) => "Included lockfile metadata",
     }
+}
+
+async fn build_workspace_document(
+    client: &RegistryClient,
+    importer_set: &ImporterSet,
+    root_json: Value,
+    format: SbomFormat,
+    registry: bool,
+    query_filter: Option<&crate::commands::query::QueryMatchSet>,
+) -> Result<SbomDocument, LpmError> {
+    let project_dir = importer_set.root_dir();
+    let root_name = root_json
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            project_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "project".to_string());
+    let root_version = root_json
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("0.0.0")
+        .to_string();
+    let root_metadata = extract_manifest_metadata(&root_json);
+    let generated_at = lpm_common::Timestamp::now().to_rfc3339_seconds();
+
+    if query_filter.is_some_and(|set| set.matched.is_empty()) {
+        return Ok(SbomDocument {
+            root_name,
+            root_version,
+            root_metadata,
+            root_dependency_indices: Vec::new(),
+            components: Vec::new(),
+            dependencies: Vec::new(),
+            generated_at,
+        });
+    }
+
+    let merged = importer_set.merge().map_err(|e| {
+        LpmError::Lockfile(format!(
+            "failed to merge workspace lockfile {}: {e}",
+            importer_set.lockfile_path().display()
+        ))
+    })?;
+
+    let pkg_count = merged.lockfile.packages.len();
+    let mut per_package_meta: Vec<ManifestMetadata> = vec![ManifestMetadata::default(); pkg_count];
+    let mut per_package_scope: Vec<Option<ComponentScope>> = vec![None; pkg_count];
+    let mut per_package_seen_active: Vec<bool> = vec![false; pkg_count];
+    let mut per_package_seen_skipped: Vec<bool> = vec![false; pkg_count];
+    let mut combined_roots: Vec<(String, usize, ComponentScope)> = Vec::new();
+
+    for member in &merged.members {
+        if member.lockfile.packages.is_empty() {
+            continue;
+        }
+        let member_dir = importer_set.importer_dir(&member.importer);
+        let member_json = if member.importer == "." {
+            root_json.clone()
+        } else {
+            read_json_file(&member_dir.join("package.json"))?
+        };
+        let member_indexes = PackageIndexes::new(&member.lockfile.packages);
+        let member_roots = selected_roots(&member_json, &member.lockfile, &member_indexes);
+        let member_adjacency = package_adjacency(&member.lockfile.packages, &member_indexes);
+        let local_metadata = match query_filter {
+            Some(match_set) => {
+                let include = |package: &LockedPackage| {
+                    match_set.matches_locked_package_for_importer(
+                        package,
+                        member.remapped_optional_instance_id(package.instance_id),
+                        &member.importer,
+                    )
+                };
+                crate::commands::manifest_metadata::read_installed_manifest_metadata_with_graph_filtered(
+                    &member_dir,
+                    &member.lockfile,
+                    &member_indexes,
+                    &member_roots,
+                    &member_adjacency,
+                    Some(&include),
+                )
+            }
+            None => read_installed_manifest_metadata_with_graph(
+                &member_dir,
+                &member.lockfile,
+                &member_indexes,
+                &member_roots,
+                &member_adjacency,
+            ),
+        }
+        .map_err(|err| {
+            if member.importer == "." {
+                err
+            } else {
+                LpmError::NotFound(format!(
+                    "workspace member `{}` is not installed: {err}",
+                    member.importer
+                ))
+            }
+        })?;
+        let member_scopes =
+            package_scopes_from_graph(&member.lockfile, &member_roots, &member_adjacency);
+        for (local_name, member_idx, scope) in member_roots {
+            let merged_idx = member.package_index_map[member_idx];
+            combined_roots.push((local_name, merged_idx, scope));
+        }
+        for (member_idx, package) in member.lockfile.packages.iter().enumerate() {
+            let merged_idx = member.package_index_map[member_idx];
+            if local_metadata.is_platform_skipped(package) {
+                per_package_seen_skipped[merged_idx] = true;
+                continue;
+            }
+            per_package_seen_active[merged_idx] = true;
+            if let Some(meta) = local_metadata.get(package) {
+                per_package_meta[merged_idx].merge_missing_from(meta);
+            }
+            if let Some(scope) = member_scopes.get(member_idx).copied().flatten()
+                && per_package_scope[merged_idx].is_none_or(|existing| scope > existing)
+            {
+                per_package_scope[merged_idx] = Some(scope);
+            }
+        }
+    }
+
+    // Release member projections before unwrapping so single-importer merges
+    // move `lockfile` without deep-cloning.
+    drop(merged.members);
+    let mut lockfile = std::sync::Arc::unwrap_or_clone(merged.lockfile);
+    let lockfile_patches = std::mem::take(&mut lockfile.patches);
+
+    let mut old_to_retained: Vec<Option<usize>> = vec![None; pkg_count];
+    let mut retained_packages = Vec::with_capacity(pkg_count);
+    let mut retained_meta = Vec::with_capacity(pkg_count);
+    let mut retained_scopes = Vec::with_capacity(pkg_count);
+
+    for (idx, package) in lockfile.packages.into_iter().enumerate() {
+        let is_platform_skipped = per_package_seen_skipped[idx] && !per_package_seen_active[idx];
+        if is_platform_skipped {
+            continue;
+        }
+        if query_filter.is_some_and(|set| !set.matches_locked_package(&package)) {
+            continue;
+        }
+        let new_idx = retained_packages.len();
+        old_to_retained[idx] = Some(new_idx);
+        retained_packages.push(package);
+        retained_meta.push(std::mem::take(&mut per_package_meta[idx]));
+        retained_scopes.push(per_package_scope[idx]);
+    }
+    lockfile.packages = retained_packages;
+    let roots: Vec<_> = combined_roots
+        .into_iter()
+        .filter_map(|(name, idx, scope)| old_to_retained[idx].map(|new_idx| (name, new_idx, scope)))
+        .collect();
+    let indexes = PackageIndexes::new(&lockfile.packages);
+    let adjacency = package_adjacency(&lockfile.packages, &indexes);
+
+    let (mut registry_metadata, mut provenance_metadata) = if registry {
+        fetch_registry_and_provenance(client, project_dir, &lockfile.packages).await?
+    } else {
+        (
+            BTreeMap::new(),
+            collect_offline_provenance_metadata(&lockfile.packages, &lockfile.provenance)?,
+        )
+    };
+
+    let include_spdx_id = format == SbomFormat::Spdx;
+    let mut bom_refs = Vec::with_capacity(lockfile.packages.len());
+    let mut spdx_ids = Vec::with_capacity(if include_spdx_id {
+        lockfile.packages.len()
+    } else {
+        0
+    });
+    for package in &lockfile.packages {
+        let (bom_ref, spdx_id) = package_refs_for_sbom(package, include_spdx_id);
+        bom_refs.push(bom_ref);
+        if include_spdx_id {
+            spdx_ids.push(spdx_id);
+        }
+    }
+
+    let mut indexed_components = Vec::with_capacity(lockfile.packages.len());
+    let mut spdx_iter = spdx_ids.into_iter();
+    let need_artifact_key = !registry_metadata.is_empty() || !provenance_metadata.is_empty();
+    let parsed_patches: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile_patches
+        .iter()
+        .map(|(k, v)| {
+            let parsed = crate::patch_engine::parse_persisted_patch_key(k)?;
+            Ok((k.clone(), parsed, v))
+        })
+        .collect::<Result<Vec<_>, LpmError>>()?;
+    let patch_index = crate::patch_engine::PatchIndex::build(&parsed_patches);
+
+    for (index, ((package, bom_ref), mut metadata)) in lockfile
+        .packages
+        .into_iter()
+        .zip(bom_refs)
+        .zip(retained_meta)
+        .enumerate()
+    {
+        let key = need_artifact_key.then(|| package_artifact_key(&package));
+        if let Some(key) = key.as_deref()
+            && let Some(registry_meta) = registry_metadata.get(key)
+        {
+            metadata.merge_missing_from(registry_meta);
+        }
+
+        let patch = if !patch_index.is_empty() {
+            patch_index
+                .resolve(&package.name, &package.version)?
+                .map(|(_, _, record)| PatchMetadata {
+                    path: record.path.clone(),
+                    original_integrity: record.original_integrity.clone().or_else(|| {
+                        record
+                            .applied
+                            .get(&package.version)
+                            .map(|applied| applied.original_integrity.clone())
+                    }),
+                    patch_sha256: record.sha256.clone(),
+                })
+        } else {
+            None
+        };
+        let provenance = key
+            .as_deref()
+            .and_then(|k| provenance_metadata.get(k).cloned());
+
+        indexed_components.push((
+            index,
+            SbomComponent {
+                spdx_id: spdx_iter.next().unwrap_or_default(),
+                purl: purl_for_locked_package(&package),
+                provenance,
+                package,
+                bom_ref,
+                scope: retained_scopes[index].unwrap_or(ComponentScope::Required),
+                metadata,
+                patch,
+            },
+        ));
+    }
+    registry_metadata.clear();
+    provenance_metadata.clear();
+    indexed_components.sort_by(|left, right| left.1.bom_ref.cmp(&right.1.bom_ref));
+
+    let mut old_to_new = vec![0usize; indexed_components.len()];
+    let mut orig_index_by_sorted = Vec::with_capacity(indexed_components.len());
+    let mut components = Vec::with_capacity(indexed_components.len());
+    for (new_idx, (orig_idx, component)) in indexed_components.into_iter().enumerate() {
+        old_to_new[orig_idx] = new_idx;
+        orig_index_by_sorted.push(orig_idx);
+        components.push(component);
+    }
+
+    let mut root_dependency_indices: Vec<usize> = roots
+        .iter()
+        .map(|(_, index, _)| old_to_new[*index])
+        .collect();
+    root_dependency_indices.sort_unstable();
+    root_dependency_indices.dedup_by(|a, b| components[*a].bom_ref == components[*b].bom_ref);
+
+    let dependencies = dependency_graph_from_sorted_components(
+        &components,
+        &orig_index_by_sorted,
+        &old_to_new,
+        &adjacency,
+    );
+
+    Ok(SbomDocument {
+        root_name,
+        root_version,
+        root_metadata,
+        root_dependency_indices,
+        components,
+        dependencies,
+        generated_at,
+    })
 }
 
 async fn build_document(
@@ -421,7 +729,7 @@ async fn build_document(
             index,
             SbomComponent {
                 spdx_id: spdx_iter.next().unwrap_or_default(),
-                purl: purl_for_package(&package.name, &package.version),
+                purl: purl_for_locked_package(&package),
                 provenance,
                 package,
                 bom_ref,
@@ -962,7 +1270,8 @@ struct CyclonedxComponent<'a> {
     bom_ref: &'a str,
     name: &'a str,
     version: &'a str,
-    purl: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purl: Option<&'a str>,
     scope: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
@@ -1237,7 +1546,7 @@ fn cyclonedx_component(component: &SbomComponent) -> CyclonedxComponent<'_> {
         name: &component.package.name,
         pedigree,
         properties,
-        purl: &component.purl,
+        purl: component.purl.as_deref(),
         scope: component.scope.as_str(),
         kind: "library",
         version: &component.package.version,
@@ -1268,7 +1577,7 @@ struct SpdxPackage<'a> {
     #[serde(rename = "versionInfo")]
     version_info: &'a str,
     #[serde(rename = "downloadLocation")]
-    download_location: &'a str,
+    download_location: Cow<'a, str>,
     #[serde(rename = "filesAnalyzed")]
     files_analyzed: bool,
     #[serde(rename = "licenseConcluded")]
@@ -1277,8 +1586,8 @@ struct SpdxPackage<'a> {
     license_declared: &'a str,
     #[serde(rename = "copyrightText")]
     copyright_text: &'static str,
-    #[serde(rename = "externalRefs")]
-    external_refs: [SpdxExternalRef<'a>; 1],
+    #[serde(rename = "externalRefs", skip_serializing_if = "Vec::is_empty")]
+    external_refs: Vec<SpdxExternalRef<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
     #[serde(rename = "licenseComments", skip_serializing_if = "Option::is_none")]
@@ -1342,8 +1651,8 @@ impl Serialize for SpdxPackages<'_> {
             attribution_texts: Vec::new(),
             copyright_text: "NOASSERTION",
             description: None,
-            download_location: "NOASSERTION",
-            external_refs: [SpdxExternalRef {
+            download_location: Cow::Borrowed("NOASSERTION"),
+            external_refs: vec![SpdxExternalRef {
                 reference_category: "PACKAGE-MANAGER",
                 reference_locator: Cow::Borrowed(&root_purl),
                 reference_type: "purl",
@@ -1360,18 +1669,24 @@ impl Serialize for SpdxPackages<'_> {
             let declared = license_declared_cached(&component.metadata, &mut spdx_expr_cache);
             let license_comments = spdx_license_comments(&component.metadata, &declared);
             let attribution_texts = spdx_attribution(component);
+            let external_refs = component
+                .purl
+                .as_deref()
+                .map(|purl| {
+                    vec![SpdxExternalRef {
+                        reference_category: "PACKAGE-MANAGER",
+                        reference_locator: Cow::Borrowed(purl),
+                        reference_type: "purl",
+                    }]
+                })
+                .unwrap_or_default();
             sequence.serialize_element(&SpdxPackage {
                 spdx_id: &component.spdx_id,
                 attribution_texts,
                 copyright_text: "NOASSERTION",
                 description: component.metadata.description.as_deref(),
-                download_location: recorded_tarball_url(&component.package)
-                    .unwrap_or("NOASSERTION"),
-                external_refs: [SpdxExternalRef {
-                    reference_category: "PACKAGE-MANAGER",
-                    reference_locator: Cow::Borrowed(&component.purl),
-                    reference_type: "purl",
-                }],
+                download_location: spdx_download_location(&component.package),
+                external_refs,
                 files_analyzed: false,
                 license_comments,
                 license_concluded: &declared,
@@ -1553,6 +1868,190 @@ fn purl_for_package(name: &str, version: &str) -> String {
     lpm_common::npm_package_purl(name, version)
 }
 
+fn generic_purl_with_qualifier(
+    name: &str,
+    version: &str,
+    qualifier_key: &str,
+    qualifier_value: &str,
+) -> String {
+    let encoded_version = urlencoding::encode(version);
+    let encoded_qualifier = urlencoding::encode(qualifier_value);
+    if let Some((scope, pkg)) = name.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
+        format!(
+            "pkg:generic/%40{}/{}@{}?{qualifier_key}={encoded_qualifier}",
+            urlencoding::encode(scope),
+            urlencoding::encode(pkg),
+            encoded_version,
+        )
+    } else {
+        format!(
+            "pkg:generic/{}@{}?{qualifier_key}={encoded_qualifier}",
+            urlencoding::encode(name),
+            encoded_version,
+        )
+    }
+}
+
+/// Sanitize a `git+...` lockfile source into `(base_url, optional_revision)`
+/// for remote git schemes only, stripping credentials and query strings.
+fn sanitized_remote_git_parts(source: &str) -> Option<(String, Option<String>)> {
+    let raw_after_prefix = source.strip_prefix("git+")?;
+    if raw_after_prefix.contains('?') {
+        // Check if query appears before any `#` fragment.
+        let before_frag = raw_after_prefix
+            .split_once('#')
+            .map_or(raw_after_prefix, |(before, _)| before);
+        if before_frag.contains('?') {
+            return None;
+        }
+    }
+    let sanitized = sanitize_sbom_source(source);
+    let rest = sanitized.strip_prefix("git+")?;
+    let (base_raw, rev) = match rest.split_once('#') {
+        Some((base, fragment)) => (
+            base,
+            (!fragment.is_empty() && !fragment.bytes().any(|b| b <= 0x20 || b == 0x7f))
+                .then(|| fragment.to_string()),
+        ),
+        None => (rest, None),
+    };
+    if base_raw.bytes().any(|b| b < 0x20 || b == 0x7f) || base_raw.contains(['?', '#']) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(base_raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ssh" | "git")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some((parsed.into(), rev))
+}
+
+fn github_owner_repo(base_url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(base_url).ok()?;
+    let host = parsed.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let trimmed = parsed.path().trim_matches('/');
+    let mut segments = trimmed.split('/');
+    let owner = segments.next()?;
+    let repo_raw = segments.next()?;
+    if segments.next().is_some() || owner.is_empty() {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_ascii_lowercase(), repo.to_ascii_lowercase()))
+}
+
+fn sanitized_remote_tarball_url(source: &str) -> Option<String> {
+    let raw_url = source.strip_prefix("tarball+")?;
+    if raw_url.contains('?') {
+        return None;
+    }
+    let sanitized = sanitize_sbom_source(source);
+    let url = sanitized.strip_prefix("tarball+")?;
+    lpm_lockfile::is_recordable_tarball_hint(url).then(|| url.to_string())
+}
+
+fn purl_for_locked_package(package: &LockedPackage) -> Option<String> {
+    let Some(source) = package.source.as_deref() else {
+        return Some(purl_for_package(&package.name, &package.version));
+    };
+    if source.starts_with("registry+") {
+        return Some(purl_for_package(&package.name, &package.version));
+    }
+    if source.starts_with("directory+")
+        || source.starts_with("link+")
+        || source.starts_with("file:")
+        || source.starts_with("link:")
+        || source.starts_with("workspace+")
+    {
+        return None;
+    }
+    if source.starts_with("git+") {
+        let (base_url, rev) = sanitized_remote_git_parts(source)?;
+        if let Some((owner, repo)) = github_owner_repo(&base_url) {
+            return Some(match rev {
+                Some(rev) => format!(
+                    "pkg:github/{}/{}@{}",
+                    urlencoding::encode(&owner),
+                    urlencoding::encode(&repo),
+                    urlencoding::encode(&rev),
+                ),
+                None => format!(
+                    "pkg:github/{}/{}",
+                    urlencoding::encode(&owner),
+                    urlencoding::encode(&repo),
+                ),
+            });
+        }
+        let vcs_url = match rev {
+            Some(rev) => format!("git+{base_url}@{rev}"),
+            None => format!("git+{base_url}"),
+        };
+        return Some(generic_purl_with_qualifier(
+            &package.name,
+            &package.version,
+            "vcs_url",
+            &vcs_url,
+        ));
+    }
+    if source.starts_with("tarball+") {
+        let url = sanitized_remote_tarball_url(source)?;
+        return match crate::npm_public_source::public_npm_tarball(&url) {
+            crate::npm_public_source::PublicNpmTarball::Release { name, version } => {
+                Some(purl_for_package(&name, &version))
+            }
+            crate::npm_public_source::PublicNpmTarball::Elsewhere
+            | crate::npm_public_source::PublicNpmTarball::Unrecognized => Some(
+                generic_purl_with_qualifier(&package.name, &package.version, "download_url", &url),
+            ),
+        };
+    }
+    Some(purl_for_package(&package.name, &package.version))
+}
+
+fn spdx_download_location(package: &LockedPackage) -> Cow<'_, str> {
+    let Some(source) = package.source.as_deref() else {
+        return Cow::Borrowed(recorded_tarball_url(package).unwrap_or("NOASSERTION"));
+    };
+    if source.starts_with("registry+") {
+        return Cow::Borrowed(recorded_tarball_url(package).unwrap_or("NOASSERTION"));
+    }
+    if source.starts_with("git+") {
+        if let Some((base_url, rev)) = sanitized_remote_git_parts(source) {
+            return Cow::Owned(match rev {
+                Some(rev) => format!("git+{base_url}@{rev}"),
+                None => format!("git+{base_url}"),
+            });
+        }
+        return Cow::Borrowed("NOASSERTION");
+    }
+    if source.starts_with("tarball+") {
+        if let Some(url) = sanitized_remote_tarball_url(source) {
+            return Cow::Owned(url);
+        }
+        return Cow::Borrowed("NOASSERTION");
+    }
+    if source.starts_with("directory+")
+        || source.starts_with("link+")
+        || source.starts_with("file:")
+        || source.starts_with("link:")
+        || source.starts_with("workspace+")
+    {
+        return Cow::Borrowed("NOASSERTION");
+    }
+    Cow::Borrowed(recorded_tarball_url(package).unwrap_or("NOASSERTION"))
+}
+
 fn package_refs_for_sbom(package: &LockedPackage, include_spdx_id: bool) -> (String, String) {
     let mut hasher = Sha256::new();
     hasher.update(package.name.as_bytes());
@@ -1608,6 +2107,12 @@ fn sanitize_ref_fragment(input: &str) -> String {
     out
 }
 
+const SPDX_23_PARSE_MODE: spdx::ParseMode = spdx::ParseMode {
+    allow_postfix_plus_on_gpl: true,
+    allow_deprecated: true,
+    ..spdx::ParseMode::STRICT
+};
+
 fn license_declared_cached(
     metadata: &ManifestMetadata,
     spdx_valid_cache: &mut HashMap<String, bool>,
@@ -1619,11 +2124,12 @@ fn license_declared_cached(
     let is_valid = if let Some(&valid) = spdx_valid_cache.get(&expression) {
         valid
     } else {
-        let valid = spdx::Expression::parse(&expression).is_ok_and(|parsed| {
-            parsed
-                .requirements()
-                .all(|requirement| requirement.req.license.id().is_some())
-        });
+        let valid =
+            spdx::Expression::parse_mode(&expression, SPDX_23_PARSE_MODE).is_ok_and(|parsed| {
+                parsed
+                    .requirements()
+                    .all(|requirement| requirement.req.license.id().is_some())
+            });
         spdx_valid_cache.insert(expression.clone(), valid);
         valid
     };
@@ -1998,7 +2504,7 @@ mod tests {
                 package: pkg,
                 bom_ref: bom_ref.clone(),
                 spdx_id: spdx_id.clone(),
-                purl: purl_for_package("@scope/demo", "1.2.3"),
+                purl: Some(purl_for_package("@scope/demo", "1.2.3")),
                 scope: ComponentScope::Required,
                 metadata: ManifestMetadata {
                     description: Some("dep desc".into()),
@@ -2267,5 +2773,126 @@ mod tests {
             attestation_peak.load(Ordering::SeqCst) > 1,
             "attestation fetches should run concurrently"
         );
+    }
+
+    #[test]
+    fn spdx_keeps_deprecated_and_or_later_license_ids() {
+        let mut cache = HashMap::new();
+        for expr in [
+            "LGPL-2.1+",
+            "GPL-2.0",
+            "GPL-3.0",
+            "(BSD-3-Clause OR GPL-2.0)",
+        ] {
+            let meta = ManifestMetadata {
+                licenses: vec![expr.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(license_declared_cached(&meta, &mut cache), expr);
+        }
+    }
+
+    #[test]
+    fn spdx_rejects_slash_separated_licenses() {
+        let mut cache = HashMap::new();
+        for expr in ["MIT/Apache-2.0", "MIT / GPL-3.0", "Custom-Loose-Name"] {
+            let meta = ManifestMetadata {
+                licenses: vec![expr.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                license_declared_cached(&meta, &mut cache),
+                "NOASSERTION",
+                "{expr} must not be accepted as valid SPDX"
+            );
+        }
+    }
+
+    #[test]
+    fn sbom_gives_local_folders_no_npm_purl() {
+        for source in ["directory+../libs/local-a", "link+../libs/linked-b"] {
+            let pkg = LockedPackage {
+                name: "local-a".into(),
+                version: "1.0.0".into(),
+                source: Some(source.into()),
+                ..Default::default()
+            };
+            assert_eq!(purl_for_locked_package(&pkg), None);
+            assert_eq!(spdx_download_location(&pkg), "NOASSERTION");
+        }
+    }
+
+    #[test]
+    fn spdx_git_download_location_puts_the_commit_after_an_at_sign() {
+        let github_pkg = LockedPackage {
+            name: "ms".into(),
+            version: "2.1.2".into(),
+            source: Some("git+https://user:pass@github.com/vercel/ms.git#7920885eb232".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            purl_for_locked_package(&github_pkg).as_deref(),
+            Some("pkg:github/vercel/ms@7920885eb232")
+        );
+        assert_eq!(
+            spdx_download_location(&github_pkg),
+            "git+https://github.com/vercel/ms.git@7920885eb232"
+        );
+
+        let gitlab_pkg = LockedPackage {
+            name: "custom".into(),
+            version: "1.0.0".into(),
+            source: Some("git+https://gitlab.example.com/team/custom.git#abcdef12".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            spdx_download_location(&gitlab_pkg),
+            "git+https://gitlab.example.com/team/custom.git@abcdef12"
+        );
+        let gitlab_purl = purl_for_locked_package(&gitlab_pkg).unwrap();
+        assert!(
+            gitlab_purl.starts_with("pkg:generic/custom@1.0.0?vcs_url="),
+            "{gitlab_purl}"
+        );
+
+        let npm_tgz = LockedPackage {
+            name: "is-odd-tgz".into(),
+            version: "3.0.1".into(),
+            source: Some("tarball+https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            purl_for_locked_package(&npm_tgz).as_deref(),
+            Some("pkg:npm/is-odd@3.0.1")
+        );
+        assert_eq!(
+            spdx_download_location(&npm_tgz),
+            "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz"
+        );
+
+        let other_tgz = LockedPackage {
+            name: "ext".into(),
+            version: "2.0.0".into(),
+            source: Some("tarball+https://downloads.example.com/ext-2.0.0.tgz".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            spdx_download_location(&other_tgz),
+            "https://downloads.example.com/ext-2.0.0.tgz"
+        );
+        let other_purl = purl_for_locked_package(&other_tgz).unwrap();
+        assert!(
+            other_purl.starts_with("pkg:generic/ext@2.0.0?download_url="),
+            "{other_purl}"
+        );
+
+        let signed_tgz = LockedPackage {
+            name: "signed".into(),
+            version: "1.0.0".into(),
+            source: Some("tarball+https://cdn.example.com/signed.tgz?sig=secret".into()),
+            ..Default::default()
+        };
+        assert_eq!(purl_for_locked_package(&signed_tgz), None);
+        assert_eq!(spdx_download_location(&signed_tgz), "NOASSERTION");
     }
 }

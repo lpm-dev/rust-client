@@ -120,9 +120,6 @@ pub(super) fn parse_secret_scan_allowlist(
 }
 
 fn is_downgraded_doc_or_test_match(secret_match: &SecretMatch) -> bool {
-    if secret_match.pattern_name != "generic_password" {
-        return false;
-    }
     let Some(path) = secret_match
         .file_path
         .as_deref()
@@ -130,7 +127,11 @@ fn is_downgraded_doc_or_test_match(secret_match: &SecretMatch) -> bool {
     else {
         return false;
     };
-    is_documentation_path(path) || is_test_path(path)
+    match secret_match.pattern_name.as_str() {
+        "generic_password" => is_documentation_path(path) || is_test_path(path),
+        "google_api_key" | "database_url_credentials" => is_documentation_path(path),
+        _ => false,
+    }
 }
 
 fn is_allowlisted_match(secret_match: &SecretMatch, allowlist: &[SecretScanAllowRule]) -> bool {
@@ -291,7 +292,7 @@ pub(super) fn secret_scan_json_with_details(
         "success": false,
         "error": "secret_scan_failed",
         "matches": matches_json,
-        "hint": "Add a scoped entry under `lpm.secretScanAllow` in package.json or use --allow-secrets to bypass (not recommended)",
+        "hint": "Add a scoped entry in package.json under `lpm.secretScanAllow`: `{\"lpm\":{\"secretScanAllow\":[{\"path\":\"<file>\",\"pattern\":\"<pattern>\"}]}}`, or use --allow-secrets to bypass (not recommended)",
     });
     if !warnings.is_empty() {
         payload["warnings"] =
@@ -334,9 +335,10 @@ pub(super) fn format_secret_scan_human(scan: &SecretScanResult) -> Vec<SecretSca
         "Publish blocked. Remove secrets before publishing.",
     )));
     lines.push(SecretScanLine::Detail(crate::install_ui::terminal_line!(
-        "  {} If these are false positives, add them to {} in package.json or use {}.",
+        "  {} If these are false positives, add them to {} in package.json (e.g. {}) or use {}.",
         install_ui::dim("hint"),
         install_ui::cyan("lpm.secretScanAllow"),
+        install_ui::dim(r#"{"lpm":{"secretScanAllow":[{"path":"<file>","pattern":"<pattern>"}]}}"#),
         install_ui::yellow("--allow-secrets")
     )));
     lines

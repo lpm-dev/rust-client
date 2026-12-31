@@ -789,12 +789,24 @@ impl QueryMatchSet {
         if self.matched.is_empty() {
             return false;
         }
+        let sources_match = |matched_source: Option<&str>, candidate_source: Option<&str>| {
+            if matched_source == candidate_source {
+                return true;
+            }
+            match (matched_source, candidate_source) {
+                (Some(a), Some(b)) => {
+                    lpm_lockfile::normalize_source_for_importer(".", a)
+                        == lpm_lockfile::normalize_source_for_importer(".", b)
+                }
+                _ => false,
+            }
+        };
         if let Some(id) = instance_id {
             return self.instance_to_index.get(&id).is_some_and(|&idx| {
                 let m = &self.matched[idx];
                 m.name == name
                     && m.version == version
-                    && m.source.as_deref() == source
+                    && sources_match(m.source.as_deref(), source)
                     && m.integrity.as_deref() == integrity
             });
         }
@@ -803,18 +815,39 @@ impl QueryMatchSet {
                 let m = &self.matched[idx];
                 m.instance_id.is_none()
                     && m.version == version
-                    && m.source.as_deref() == source
+                    && sources_match(m.source.as_deref(), source)
                     && m.integrity.as_deref() == integrity
             })
         })
     }
 
     pub(crate) fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool {
+        self.matches_locked_package_with_instance_id(lp, lp.instance_id)
+    }
+
+    pub(crate) fn matches_locked_package_with_instance_id(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+    ) -> bool {
+        self.matches_locked_package_for_importer(lp, instance_id, ".")
+    }
+
+    pub(crate) fn matches_locked_package_for_importer(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+        importer: &str,
+    ) -> bool {
+        let normalized_source = lp
+            .source
+            .as_deref()
+            .map(|src| lpm_lockfile::normalize_source_for_importer(importer, src));
         self.matches_node_identity(
             &lp.name,
             &lp.version,
-            lp.instance_id,
-            lp.source.as_deref(),
+            instance_id,
+            normalized_source.as_deref(),
             lp.integrity.as_deref(),
         )
     }
@@ -831,6 +864,23 @@ impl crate::commands::rebuild::RebuildQueryMatcher for QueryMatchSet {
 
     fn matches_locked_package(&self, lp: &lpm_lockfile::LockedPackage) -> bool {
         QueryMatchSet::matches_locked_package(self, lp)
+    }
+
+    fn matches_locked_package_with_instance_id(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+    ) -> bool {
+        QueryMatchSet::matches_locked_package_with_instance_id(self, lp, instance_id)
+    }
+
+    fn matches_locked_package_for_importer(
+        &self,
+        lp: &lpm_lockfile::LockedPackage,
+        instance_id: Option<lpm_common::PackageInstanceId>,
+        importer: &str,
+    ) -> bool {
+        QueryMatchSet::matches_locked_package_for_importer(self, lp, instance_id, importer)
     }
 }
 
@@ -942,7 +992,10 @@ pub(crate) async fn evaluate_project_query(
         client,
         project_dir,
         selector,
-        QueryEvalOptions::default(),
+        QueryEvalOptions {
+            include_workspace_members: true,
+            ..QueryEvalOptions::default()
+        },
     )
     .await?;
     Ok(evaluation.match_set)
@@ -1049,7 +1102,9 @@ async fn evaluate_selector_bucket(
     }
 
     let populate_lpm_dependencies = combined.vulnerabilities || extra_populate_lpm_dependencies;
-    let needs_network = combined.vulnerabilities || combined.deprecations;
+    let needs_network = combined.vulnerabilities
+        || combined.deprecations
+        || (!bucket.from_lockfile && combined.lockfile_fields.age);
 
     // Offload synchronous discovery, store locking, virtual-store indexing,
     // behavioral analysis, and local metadata loading onto Tokio's blocking
@@ -1237,7 +1292,9 @@ async fn evaluate_selector_bucket(
                             Ok(inv)
                         };
                     if let Some(root) = lpm_root.as_ref() {
-                        lpm_common::with_shared_lock(root.store_lock(), || load_local(Some(root)))?
+                        lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
+                            load_local(Some(root))
+                        })?
                     } else {
                         load_local(None)?
                     }
@@ -1258,7 +1315,7 @@ async fn evaluate_selector_bucket(
 
     let external_state =
         if !bucket.from_lockfile && needs_network && !inv.discovery.packages.is_empty() {
-            load_external_package_state(
+            let mut state = load_external_package_state(
                 client,
                 &inv.discovery.project_root,
                 &inv.discovery.packages,
@@ -1266,7 +1323,12 @@ async fn evaluate_selector_bucket(
                 combined,
                 json_output,
             )
-            .await?
+            .await?;
+            if combined.lockfile_fields.age && is_lpm_project {
+                state.hydrated_publish_times =
+                    hydrate_query_publish_times(client, &inv.discovery, json_output).await?;
+            }
+            state
         } else {
             ExternalPackageState::default()
         };
@@ -1300,11 +1362,12 @@ async fn evaluate_selector_bucket(
     };
 
     let lockfile_facts = if combined.lockfile_fields.any() {
-        build_lockfile_facts(
+        build_lockfile_facts_with_publish_times(
             &inv,
             is_lpm_project,
             combined.lockfile_fields,
             bucket.from_lockfile,
+            Some(&external_state.hydrated_publish_times),
         )
     } else {
         Vec::new()
@@ -1560,7 +1623,7 @@ pub(crate) async fn evaluate_named_checks(
             from_lockfile,
             keep_inventory_absent: requirements.inventory_fields.any() && !from_lockfile,
             include_workspace_root: parsed.parsed.uses_workspace_root(),
-            include_workspace_members: false,
+            include_workspace_members: true,
         };
         prepared.push(PreparedCheck {
             output_index,
@@ -1832,9 +1895,10 @@ pub(crate) async fn run(
         "clap requires a selector unless --count, and rejects both"
     );
     if explain && format != QueryFormat::List {
-        return Err(LpmError::Query(
-            "`--explain` is only supported with `--format list`.".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--explain` is only supported with `--format list`.".into(),
+        });
     }
     let store_version = lpm_store::StoreVersion::from_env();
     let (selector_raw, selector) = selector.map(QuerySelector::into_parts).unzip();
@@ -1850,14 +1914,17 @@ pub(crate) async fn run(
     }
     let filter_requirements = QueryDataRequirements::for_filter(selector.as_ref(), count_mode);
     if filter_requirements.diff_fields.any() && against.is_none() {
-        return Err(LpmError::Query(
-            "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`.".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::MissingRequiredArgument,
+            message: "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`."
+                .into(),
+        });
     }
     if against.is_some() && !filter_requirements.diff_fields.any() {
-        return Err(LpmError::Query(
-            "`--against` requires a diff selector (`:added` or `:changed`).".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--against` requires a diff selector (`:added` or `:changed`).".into(),
+        });
     }
     let display_requirements = if from_lockfile {
         QueryDataRequirements::default()
@@ -1937,8 +2004,9 @@ pub(crate) async fn run(
     };
 
     let extra_display = display_requirements.without(filter_requirements);
-    let needs_network_filter =
-        filter_requirements.vulnerabilities || filter_requirements.deprecations;
+    let needs_network_filter = filter_requirements.vulnerabilities
+        || filter_requirements.deprecations
+        || (!from_lockfile && filter_requirements.lockfile_fields.age);
     let selector_uses_root = selector.as_ref().is_some_and(|selector| {
         let caps = selector.capabilities();
         caps.contains(QueryCapabilities::ROOT) || caps.contains(QueryCapabilities::WORKSPACE_ROOT)
@@ -2087,13 +2155,15 @@ pub(crate) async fn run(
             };
 
         if let Some(ref root) = lpm_root {
-            lpm_common::with_shared_lock(root.store_lock(), || load_and_eval(Some(root)))?
+            lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
+                load_and_eval(Some(root))
+            })?
         } else {
             load_and_eval(None)?
         }
     } else if let Some(ref root) = lpm_root {
         let lock_path = root.store_lock();
-        lpm_common::with_shared_lock(lock_path, || {
+        lpm_common::with_shared_lock_readonly_fallback(lock_path, || {
             let mut inv = PackageInventory::from_discovery_with_options(
                 pre_discovery,
                 store_version,
@@ -2212,6 +2282,10 @@ pub(crate) async fn run(
                 json_output,
             )
             .await?;
+            if !from_lockfile && filter_requirements.lockfile_fields.age && is_lpm_project {
+                external_state.hydrated_publish_times =
+                    hydrate_query_publish_times(client, &inv.discovery, json_output).await?;
+            }
         }
     }
 
@@ -2348,7 +2422,7 @@ pub(crate) async fn run(
         let needs_paths = !needs_enrich && !filter_requirements.analysis;
         if needs_enrich || needs_paths {
             if let Some(ref root) = lpm_root {
-                lpm_common::with_shared_lock(root.store_lock(), || {
+                lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
                     if needs_enrich {
                         enrich_local_display(
                             &mut inv,
@@ -2852,11 +2926,12 @@ fn evaluate_selector_matches(
     from_lockfile: bool,
 ) -> Result<QueryEvaluation, LpmError> {
     let lockfile_facts = if filter_requirements.lockfile_fields.any() {
-        build_lockfile_facts(
+        build_lockfile_facts_with_publish_times(
             inv,
             is_lpm_project,
             filter_requirements.lockfile_fields,
             from_lockfile,
+            Some(&external_state.hydrated_publish_times),
         )
     } else {
         Vec::new()
@@ -3739,12 +3814,19 @@ fn collect_active_tags(analysis: &PackageAnalysis) -> Vec<String> {
 }
 
 #[derive(Default)]
+struct HydratedPublishTimes {
+    published_at_secs: HashMap<(String, String, String), i64>,
+    unavailable_reasons: HashMap<(String, String, String), String>,
+}
+
+#[derive(Default)]
 struct ExternalPackageState {
     vulnerable_versions: HashMap<String, HashSet<String>>,
     /// For each discovered package, whether it is an LPM package that OSV
     /// flags through its own direct npm dependencies.
     vulnerable_through_dependencies: Vec<bool>,
     deprecated_versions: HashMap<String, HashSet<String>>,
+    hydrated_publish_times: HydratedPublishTimes,
 }
 
 impl ExternalPackageState {
@@ -3825,6 +3907,173 @@ fn collect_external_lookup_pairs(
         registry: registry_pairs,
         osv: osv_pairs,
     }
+}
+
+async fn hydrate_query_publish_times(
+    client: &RegistryClient,
+    discovery: &crate::commands::audit::discovery::DiscoveryResult,
+    json_output: bool,
+) -> Result<HydratedPublishTimes, LpmError> {
+    let Some(lockfile) = discovery.retained_lpm_lockfile() else {
+        return Ok(HydratedPublishTimes::default());
+    };
+    hydrate_lockfile_publish_times(client, &discovery.project_root, lockfile, json_output).await
+}
+
+async fn hydrate_lockfile_publish_times(
+    client: &RegistryClient,
+    project_root: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    json_output: bool,
+) -> Result<HydratedPublishTimes, LpmError> {
+    use crate::npm_public_source::{
+        NpmMetadataSource, is_lpm_registry_origin, locked_package_npm_metadata_source,
+    };
+    use futures::StreamExt as _;
+
+    let mut npm_targets: HashMap<(String, NpmMetadataSource), Vec<(String, String)>> =
+        HashMap::new();
+    let mut lpm_targets: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut reads = crate::commands::registry_reads::RegistryReads::NONE;
+
+    for lp in &lockfile.packages {
+        if lp.registry_published_at.is_some() {
+            continue;
+        }
+        let source_key = lp.source.clone().unwrap_or_default();
+        if lp.name.starts_with("@lpm.dev/") {
+            if lp
+                .source
+                .as_deref()
+                .and_then(|s| s.strip_prefix("registry+"))
+                .is_some_and(|origin| is_lpm_registry_origin(origin, client))
+            {
+                reads.lpm = true;
+                lpm_targets
+                    .entry(lp.name.clone())
+                    .or_default()
+                    .push((source_key, lp.version.clone()));
+            }
+            continue;
+        }
+        // Only query endpoints explicitly allowed by `locked_package_npm_metadata_source`
+        // so private or custom-registry package names are never disclosed to public npm.
+        if let Some(source) = locked_package_npm_metadata_source(lp, client) {
+            match source {
+                NpmMetadataSource::PublicNpm => reads.npm = true,
+                NpmMetadataSource::ConfiguredRegistry => reads.lpm = true,
+            }
+            npm_targets
+                .entry((lp.name.clone(), source))
+                .or_default()
+                .push((source_key, lp.version.clone()));
+        }
+    }
+
+    if npm_targets.is_empty() && lpm_targets.is_empty() {
+        return Ok(HydratedPublishTimes::default());
+    }
+
+    let read_context = crate::commands::registry_reads::prepare_registry_read_context(
+        client,
+        project_root,
+        reads,
+    )?;
+    if !json_output {
+        read_context.announce();
+    }
+    let effective_client = &read_context.client;
+
+    let mut out = HydratedPublishTimes::default();
+
+    const CONCURRENCY: usize = 16;
+    let npm_results: Vec<_> = futures::stream::iter(npm_targets.into_iter().map(
+        |((name, source), entries)| async move {
+            let result = match source {
+                NpmMetadataSource::PublicNpm => {
+                    effective_client
+                        .get_npm_release_times_routed_full_with_hint(
+                            &name,
+                            lpm_registry::UpstreamRoute::NpmDirect,
+                            None,
+                            None,
+                        )
+                        .await
+                }
+                NpmMetadataSource::ConfiguredRegistry => effective_client
+                    .get_npm_release_times_proxy_only(&name)
+                    .await
+                    .map(std::sync::Arc::new),
+            };
+            ((name, source), entries, result)
+        },
+    ))
+    .buffer_unordered(CONCURRENCY)
+    .collect()
+    .await;
+
+    for ((name, _), entries, result) in npm_results {
+        match result {
+            Ok(rt) => {
+                for (source_key, version) in entries {
+                    if let Some(secs) = rt
+                        .time
+                        .get(&version)
+                        .and_then(|raw| query::parse_rfc3339_unix_secs(raw))
+                    {
+                        out.published_at_secs
+                            .insert((source_key, name.clone(), version), secs);
+                    } else {
+                        out.unavailable_reasons.insert(
+                            (source_key, name.clone(), version),
+                            "registry metadata omitted publish timestamp for this version"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                for (source_key, version) in entries {
+                    out.unavailable_reasons.insert(
+                        (source_key, name.clone(), version),
+                        "publish timestamp lookup failed".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    use futures::TryStreamExt as _;
+    type LpmHydrationEntry = (String, Vec<(String, String)>, lpm_registry::PackageMetadata);
+    let lpm_results: Vec<LpmHydrationEntry> =
+        futures::stream::iter(lpm_targets.into_iter().map(|(name, entries)| async move {
+            let parsed = lpm_common::PackageName::parse(&name)?;
+            let meta = effective_client.get_package_metadata(&parsed).await?;
+            Ok::<LpmHydrationEntry, LpmError>((name, entries, meta))
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    for (name, entries, meta) in lpm_results {
+        for (source_key, version) in entries {
+            if let Some(secs) = meta
+                .time
+                .get(&version)
+                .and_then(|raw| query::parse_rfc3339_unix_secs(raw))
+            {
+                out.published_at_secs
+                    .insert((source_key, name.clone(), version), secs);
+            } else {
+                out.unavailable_reasons.insert(
+                    (source_key, name.clone(), version),
+                    "registry metadata omitted publish timestamp for this version".to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Which installed versions are vulnerable or deprecated. OSV answers for npm
@@ -4661,11 +4910,22 @@ impl WorkspaceSourceContext<'_> {
     }
 }
 
+#[cfg(test)]
 fn build_lockfile_facts<'a>(
     inv: &'a PackageInventory,
     is_lpm_project: bool,
     fields: LockfileFieldRequirements,
     from_lockfile: bool,
+) -> Vec<PackageLockfileFacts<'a>> {
+    build_lockfile_facts_with_publish_times(inv, is_lpm_project, fields, from_lockfile, None)
+}
+
+fn build_lockfile_facts_with_publish_times<'a>(
+    inv: &'a PackageInventory,
+    is_lpm_project: bool,
+    fields: LockfileFieldRequirements,
+    from_lockfile: bool,
+    hydrated_publish_times: Option<&'a HydratedPublishTimes>,
 ) -> Vec<PackageLockfileFacts<'a>> {
     use crate::commands::audit::discovery::ManagerKind;
 
@@ -4955,6 +5215,51 @@ fn build_lockfile_facts<'a>(
                         .and_then(|lookup| lookup.is_overridden(pkg_index, lp))
                 };
 
+                let source_key = lp.source.clone().unwrap_or_default();
+                let published_at_secs = fields
+                    .age
+                    .then(|| {
+                        lp.registry_published_at
+                            .as_deref()
+                            .and_then(query::parse_rfc3339_unix_secs)
+                            .or_else(|| {
+                                hydrated_publish_times.and_then(|h| {
+                                    h.published_at_secs
+                                        .get(&(
+                                            source_key.clone(),
+                                            lp.name.clone(),
+                                            lp.version.clone(),
+                                        ))
+                                        .copied()
+                                })
+                            })
+                    })
+                    .flatten();
+                let publish_time_unavailable_reason = if fields.age && published_at_secs.is_none()
+                {
+                    if from_lockfile {
+                        Some("publish timestamp not recorded in lockfile (--from-lockfile is offline)")
+                    } else if let Some(reason) = hydrated_publish_times.and_then(|h| {
+                        h.unavailable_reasons
+                            .get(&(source_key, lp.name.clone(), lp.version.clone()))
+                            .map(String::as_str)
+                    }) {
+                        Some(reason)
+                    } else if lp
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| !source.starts_with("registry+"))
+                    {
+                        Some("publish timestamp unavailable for non-registry dependency")
+                    } else if lp.source.is_some() {
+                        Some("publish timestamp not fetched for non-public registry source")
+                    } else {
+                        Some("publish timestamp not recorded in lockfile")
+                    }
+                } else {
+                    None
+                };
+
                 PackageLockfileFacts {
                     source_kind,
                     is_patched: fields.patched.then_some(pkg.patch_sha256.is_some()),
@@ -4965,14 +5270,8 @@ fn build_lockfile_facts<'a>(
                             .as_deref()
                             .is_some_and(|integrity| !integrity.is_empty())
                     }),
-                    published_at_secs: fields
-                        .age
-                        .then(|| {
-                            lp.registry_published_at
-                                .as_deref()
-                                .and_then(query::parse_rfc3339_unix_secs)
-                        })
-                        .flatten(),
+                    published_at_secs,
+                    publish_time_unavailable_reason,
                     unpacked_size: fields
                         .size
                         .then(|| lp.unpacked_size.map(std::num::NonZeroU64::get))
@@ -5027,6 +5326,9 @@ fn build_lockfile_facts<'a>(
                         .is_some_and(|integrity| !integrity.is_empty())
                 }),
                 published_at_secs: None,
+                publish_time_unavailable_reason: fields
+                    .age
+                    .then_some("publish timestamp not recorded in lockfile"),
                 unpacked_size: None,
                 platform: None,
                 node_engine: None,
@@ -5777,12 +6079,13 @@ fn parse_baseline_lockfile(
                 "expected UTF-8 `lpm.lock` baseline for `--against`.".into(),
             ));
         };
-        let parsed_baseline =
-            lpm_lockfile::Lockfile::from_toml(&baseline_text).map_err(|error| {
+        let parsed_validated =
+            lpm_lockfile::ValidatedLockfile::from_toml(&baseline_text).map_err(|error| {
                 LpmError::Query(format!(
                     "failed to parse baseline `lpm.lock` from `--against {against}`: {error}"
                 ))
             })?;
+        let parsed_baseline = parsed_validated.as_lockfile();
 
         let lockfile_dir = discovery
             .lockfile_path
@@ -5792,9 +6095,38 @@ fn parse_baseline_lockfile(
         let importer_key = resolve_lpm_importer_key(&discovery.project_root, lockfile_dir)?;
         let has_root_importer = parsed_baseline.importers.contains_key(".");
 
-        let mut baseline_lf = if !parsed_baseline.importers.is_empty() {
+        let mut baseline_lf = if parsed_baseline.has_workspace_projections() {
+            if importer_key == "." {
+                let importer_set = lpm_lockfile::ImporterSet::from_validated(
+                    lockfile_dir.join(lpm_lockfile::LOCKFILE_NAME),
+                    importer_key.clone(),
+                    parsed_validated.clone(),
+                    lpm_lockfile::ImporterScope::SelectedOrAllAtRoot,
+                );
+                let mut merged = importer_set.merge().map_err(|error| {
+                    LpmError::Query(format!(
+                        "failed to merge baseline workspace lockfile from `--against {against}`: {error}"
+                    ))
+                })?;
+                merged.members.clear();
+                std::sync::Arc::unwrap_or_clone(merged.lockfile)
+            } else if parsed_baseline.importers.contains_key(&importer_key) {
+                parsed_validated
+                    .project_importer(&importer_key)
+                    .map_err(|error| {
+                        LpmError::Query(format!(
+                            "failed to project baseline importer '{importer_key}': {error}"
+                        ))
+                    })?
+            } else {
+                lpm_lockfile::Lockfile {
+                    metadata: parsed_baseline.metadata.clone(),
+                    ..Default::default()
+                }
+            }
+        } else if !parsed_baseline.importers.is_empty() {
             if parsed_baseline.importers.contains_key(&importer_key) {
-                parsed_baseline
+                parsed_validated
                     .project_importer(&importer_key)
                     .map_err(|error| {
                         LpmError::Query(format!(
@@ -5812,7 +6144,9 @@ fn parse_baseline_lockfile(
                 "baseline `lpm.lock` from `--against {against}` has no workspace importer projections for '{importer_key}'"
             )));
         } else {
-            return Ok(ParsedBaselineLockfile::Lpm(Box::new(parsed_baseline)));
+            return Ok(ParsedBaselineLockfile::Lpm(Box::new(
+                parsed_baseline.clone(),
+            )));
         };
 
         // Mirror workspace-root augmentation performed on the current graph when
@@ -7041,6 +7375,7 @@ struct QueryPackageManifest {
     scripts: Option<serde_json::Value>,
     gypfile: Option<serde_json::Value>,
     license: Option<serde_json::Value>,
+    licence: Option<serde_json::Value>,
     licenses: Option<serde_json::Value>,
     private: Option<serde_json::Value>,
 }
@@ -7079,6 +7414,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for QueryPackageManifestSeed {
                 let mut scripts = None;
                 let mut gypfile = None;
                 let mut license = None;
+                let mut licence = None;
                 let mut licenses = None;
                 let mut private = None;
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -7086,6 +7422,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for QueryPackageManifestSeed {
                         "scripts" if self.want_scripts => scripts = Some(map.next_value()?),
                         "gypfile" if self.want_gypfile => gypfile = Some(map.next_value()?),
                         "license" if self.want_license => license = Some(map.next_value()?),
+                        "licence" if self.want_license => licence = Some(map.next_value()?),
                         "licenses" if self.want_license => licenses = Some(map.next_value()?),
                         "private" if self.want_private => private = Some(map.next_value()?),
                         _ => {
@@ -7097,6 +7434,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for QueryPackageManifestSeed {
                     scripts,
                     gypfile,
                     license,
+                    licence,
                     licenses,
                     private,
                 })
@@ -7198,22 +7536,14 @@ fn read_package_manifest_facts(
 
     let manifest = if manifest_fields.any() {
         let (license_expression, licenses) = if manifest_fields.license {
-            let mut license_obj = serde_json::Map::new();
-            if let Some(license) = parsed.license {
-                license_obj.insert("license".into(), license);
-            }
-            if let Some(licenses) = parsed.licenses {
-                license_obj.insert("licenses".into(), licenses);
-            }
-            let meta = crate::commands::manifest_metadata::extract_manifest_metadata(
-                &serde_json::Value::Object(license_obj),
+            let licenses = lpm_security::license::extract_manifest_licenses_from_fields(
+                parsed.license.as_ref(),
+                parsed.licence.as_ref(),
+                parsed.licenses.as_ref(),
             );
-            let expr = if meta.licenses.is_empty() {
-                String::new()
-            } else {
-                crate::commands::manifest_metadata::license_expression_from_list(&meta.licenses)
-            };
-            (Some(expr), meta.licenses)
+            let expr =
+                lpm_security::license::join_license_expressions(&licenses).unwrap_or_default();
+            (Some(expr), licenses)
         } else {
             (None, Vec::new())
         };
@@ -7324,12 +7654,8 @@ fn output_mermaid_edges(
     for &(from, to) in edges {
         println!("    n{from} --> n{to}");
     }
-    if !matched_indices.is_empty() {
-        let ids = matched_indices
-            .iter()
-            .map(|index| format!("n{index}"))
-            .collect::<Vec<_>>();
-        println!("    style {} fill:#f96,stroke:#333", ids.join(","));
+    for &index in matched_indices {
+        println!("    style n{index} fill:#f96,stroke:#333");
     }
 }
 
@@ -8012,6 +8338,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![good_pkg.clone(), tampered_pkg.clone()],
             ..Default::default()
@@ -8417,6 +8744,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![pkg.clone()],
             ..Default::default()
@@ -8431,6 +8759,7 @@ mod tests {
                 lockfile_version: 13,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![pkg],
             ..Default::default()
@@ -8630,6 +8959,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![member_pkg.clone()],
             ..Default::default()
@@ -8654,6 +8984,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![ws_dev_pkg.clone()],
             ..Default::default()
@@ -8804,6 +9135,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![LockedPackage {
                 name: "workspace-lib".into(),
@@ -9141,6 +9473,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![parent_a, parent_b, leaf_a, leaf_b, pinned, ranged],
             ..Default::default()
@@ -9179,6 +9512,7 @@ mod tests {
                 lockfile_version: 9,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![
                 lpm_lockfile::LockedPackage {
@@ -9555,6 +9889,7 @@ mod tests {
                 lockfile_version: 9,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![
                 lpm_lockfile::LockedPackage {
@@ -11006,5 +11341,321 @@ mod tests {
                 "ordering ({direct_importer}, {ambient_importer}) must not promote dev ambient peer react@19 to :prod"
             );
         }
+    }
+
+    #[test]
+    fn query_match_set_normalizes_relative_local_sources_across_member_depths() {
+        let id = lpm_common::PackageInstanceId::derive("shared-local", "1.0.0", "directory", "1");
+        let match_set = QueryMatchSet {
+            selector: "*".into(),
+            matched: vec![MatchedPackageIdentity {
+                name: "shared-local".into(),
+                version: "1.0.0".into(),
+                path: "packages/a/node_modules/shared-local".into(),
+                local_source_dir: None,
+                source: Some("directory+shared".into()),
+                integrity: None,
+                instance_id: Some(id),
+            }],
+            undecided_count: 0,
+            instance_to_index: HashMap::from([(id, 0)]),
+            indices_by_name: HashMap::from([("shared-local".into(), vec![0])]),
+            ambiguous_artifact_keys: HashSet::new(),
+        };
+
+        let lp_a = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../shared".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+        let lp_b = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../../shared".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+        let lp_other = lpm_lockfile::LockedPackage {
+            name: "shared-local".into(),
+            version: "1.0.0".into(),
+            source: Some("directory+../../other".into()),
+            instance_id: Some(id),
+            ..Default::default()
+        };
+
+        assert!(match_set.matches_locked_package_for_importer(&lp_a, Some(id), "packages/a"));
+        assert!(match_set.matches_locked_package_for_importer(&lp_b, Some(id), "apps/web/sub"));
+        assert!(!match_set.matches_locked_package_for_importer(&lp_other, Some(id), "packages/a"));
+    }
+
+    #[tokio::test]
+    async fn query_age_hydration_preserves_source_identity_and_checks_lpm_origin() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/shared-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "shared-pkg",
+                "time": { "1.0.0": "2020-01-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        let project = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "NPM_CONFIG_USERCONFIG",
+            project.path().join("empty.npmrc").as_os_str().to_owned(),
+        )]);
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"age-source-test","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let id_pub = lpm_common::PackageInstanceId::derive(
+            "shared-pkg",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "pub",
+        );
+        let id_private = lpm_common::PackageInstanceId::derive(
+            "shared-pkg",
+            "1.0.0",
+            "registry+https://private.example.com",
+            "priv",
+        );
+        let mut lf = lpm_lockfile::Lockfile::default();
+        lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "shared-pkg".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            instance_id: Some(id_pub),
+            ..Default::default()
+        });
+        lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "shared-pkg".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://private.example.com".into()),
+            instance_id: Some(id_private),
+            ..Default::default()
+        });
+        lf.root_resolutions.insert(
+            "shared-pkg".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "shared-pkg".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_pub),
+                source: Some("registry+https://registry.npmjs.org".into()),
+            },
+        );
+        lf.root_resolutions.insert(
+            "shared-pkg-priv".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "shared-pkg".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(id_private),
+                source: Some("registry+https://private.example.com".into()),
+            },
+        );
+        lf.write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None);
+
+        let selector = parse_query_selector(":age(>365d)").unwrap();
+        let res = evaluate_project_query_with_inventory(
+            &client,
+            project.path(),
+            &selector,
+            QueryEvalOptions {
+                keep_omitted_rows: true,
+                populate_lpm_dependencies: false,
+                include_workspace_members: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let matched_sources: Vec<Option<String>> = res
+            .match_set
+            .matched
+            .iter()
+            .map(|m| m.source.clone())
+            .collect();
+        assert_eq!(
+            matched_sources,
+            vec![Some("registry+https://registry.npmjs.org".to_string())],
+            "public npm publish time must NEVER attach to a private instance with the same (name, version)"
+        );
+        assert_eq!(
+            res.match_set.undecided_count, 1,
+            "private instance must remain undecided"
+        );
+
+        // Also verify `hydrate_query_publish_times` enforces `is_lpm_registry_origin`
+        // for `@lpm.dev/` packages and fetches allowed LPM packages concurrently.
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.good"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@lpm.dev/acme.good",
+                "versions": { "1.0.0": { "name": "@lpm.dev/acme.good", "version": "1.0.0" } },
+                "time": { "1.0.0": "2020-01-01T00:00:00.000Z" }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut origin_lf = lpm_lockfile::Lockfile::default();
+        let good_src = format!("registry+{}", server.uri());
+        let evil_src = "registry+https://evil.example.com".to_string();
+        origin_lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "@lpm.dev/acme.good".into(),
+            version: "1.0.0".into(),
+            source: Some(good_src.clone()),
+            ..Default::default()
+        });
+        origin_lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "@lpm.dev/acme.evil".into(),
+            version: "1.0.0".into(),
+            source: Some(evil_src.clone()),
+            ..Default::default()
+        });
+        let hydrated = hydrate_lockfile_publish_times(&client, project.path(), &origin_lf, true)
+            .await
+            .unwrap();
+        assert!(
+            hydrated.published_at_secs.contains_key(&(
+                good_src,
+                "@lpm.dev/acme.good".to_string(),
+                "1.0.0".to_string(),
+            )),
+            "allowed LPM registry origin must hydrate"
+        );
+        assert!(
+            !hydrated.published_at_secs.contains_key(&(
+                evil_src.clone(),
+                "@lpm.dev/acme.evil".to_string(),
+                "1.0.0".to_string(),
+            )) && !hydrated.unavailable_reasons.contains_key(&(
+                evil_src,
+                "@lpm.dev/acme.evil".to_string(),
+                "1.0.0".to_string(),
+            )),
+            "foreign-origin @lpm.dev package must not be queried at all"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_age_hydration_propagates_npmrc_tls_context_errors() {
+        let project = tempfile::tempdir().unwrap();
+        let user_npmrc = project.path().join("user.npmrc");
+        std::fs::write(&user_npmrc, "cafile=/nonexistent/path/to/ca-bundle.pem\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "NPM_CONFIG_USERCONFIG",
+            user_npmrc.as_os_str().to_owned(),
+        )]);
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"age-tls-err","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let id_pub = lpm_common::PackageInstanceId::derive(
+            "left-pad",
+            "1.3.0",
+            "registry+https://registry.npmjs.org",
+            "pub",
+        );
+        let mut lf = lpm_lockfile::Lockfile::default();
+        lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "left-pad".into(),
+            version: "1.3.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            instance_id: Some(id_pub),
+            ..Default::default()
+        });
+        lf.root_resolutions.insert(
+            "left-pad".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "left-pad".into(),
+                version: "1.3.0".into(),
+                instance_id: Some(id_pub),
+                source: Some("registry+https://registry.npmjs.org".into()),
+            },
+        );
+        lf.write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let client = RegistryClient::new().with_cache_dir(None);
+        let selector = parse_query_selector(":age(>30d)").unwrap();
+        let err = match evaluate_project_query_with_inventory(
+            &client,
+            project.path(),
+            &selector,
+            QueryEvalOptions {
+                keep_omitted_rows: true,
+                populate_lpm_dependencies: false,
+                include_workspace_members: false,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("broken .npmrc cafile must propagate instead of falling back silently"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("ca-bundle.pem")
+                || err.to_string().to_lowercase().contains("cafile")
+                || err.to_string().to_lowercase().contains("tls"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_age_hydration_propagates_lpm_metadata_fetch_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/registry/@lpm.dev/acme.down"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let project = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([(
+            "NPM_CONFIG_USERCONFIG",
+            project.path().join("empty.npmrc").as_os_str().to_owned(),
+        )]);
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"age-lpm-err","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut lf = lpm_lockfile::Lockfile::default();
+        lf.packages.push(lpm_lockfile::LockedPackage {
+            name: "@lpm.dev/acme.down".into(),
+            version: "1.0.0".into(),
+            source: Some(format!("registry+{}", server.uri())),
+            ..Default::default()
+        });
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_cache_dir(None);
+        let result = hydrate_lockfile_publish_times(&client, project.path(), &lf, true).await;
+        assert!(
+            result.is_err(),
+            "HTTP 503 on @lpm.dev metadata hydration must propagate instead of swallowing into undecided"
+        );
     }
 }

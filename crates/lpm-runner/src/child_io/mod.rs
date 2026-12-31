@@ -204,6 +204,12 @@ pub(crate) fn configure_null_stdin_child_hardening(
     }
 }
 
+/// Inherits stdin for an interactive foreground-TTY dev server whose stdout and
+/// stderr remain piped through the stream masker.
+pub(crate) fn configure_inherited_stdin_for_piped_child(command: &mut Command) {
+    command.stdin(std::process::Stdio::inherit());
+}
+
 /// Restores outer terminal raw mode from the process panic hook before any
 /// panic diagnostic is written to stderr, and halts raw stdin forwarding.
 ///

@@ -39,7 +39,10 @@ use self::prepare::{
     StagedUpgrade, UpgradePrep, active_matches_planned_snapshot, prepare_upgrade_batch_locked,
     prepare_upgrade_locked,
 };
-use super::global_util::{discover_bin_commands, mk_tx_id, pick_version_with_policy};
+use super::global_util::{
+    discover_materialized_bin_commands, load_and_authorize_scoped_global_trust, mk_tx_id,
+    pick_version_with_policy,
+};
 use crate::save_spec::{
     SaveConfig, SaveFlags, UserSaveIntent, decide_saved_dependency_spec, parse_global_save_intent,
 };
@@ -286,11 +289,28 @@ pub async fn run(
             UpgradePlan::AlreadyCurrent { package, version } => {
                 ordered_results[index] = Some(UpgradeResult::AlreadyCurrent { package, version });
             }
+            UpgradePlan::PendingScriptReview {
+                package,
+                version,
+                pending_commands,
+            } => {
+                ordered_results[index] = Some(UpgradeResult::PendingScriptReview {
+                    package,
+                    version,
+                    pending_commands,
+                });
+            }
             UpgradePlan::PlanError { package, failure } => {
                 ordered_results[index] = Some(UpgradeResult::Failed { package, failure });
             }
         }
     }
+
+    let authorized_global_trust = if upgrades.is_empty() {
+        None
+    } else {
+        Some(load_and_authorize_scoped_global_trust(&root, json_output)?)
+    };
 
     // A lone upgrade's install prints these itself; a batch installs quietly.
     if !json_output && upgrades.len() != 1 {
@@ -298,13 +318,15 @@ pub async fn run(
     }
     if upgrades.len() == 1 {
         let (index, prep) = upgrades.pop().expect("one queued global upgrade");
+        let trust = authorized_global_trust
+            .expect("authorized global trust is loaded whenever upgrades are queued");
         ordered_results[index] = Some(
-            match execute_upgrade(&root, &install_registry, prep, json_output).await {
+            match execute_upgrade(&root, &install_registry, prep, trust, json_output).await {
                 Ok(output) => UpgradeResult::Upgraded(output),
                 Err((package, failure)) => UpgradeResult::Failed { package, failure },
             },
         );
-    } else {
+    } else if let Some(trust) = authorized_global_trust {
         let mut queued_upgrades = upgrades.into_iter();
         loop {
             let batch = queued_upgrades
@@ -315,7 +337,7 @@ pub async fn run(
                 break;
             }
             for (index, result) in
-                execute_upgrade_batch(&root, &install_registry, batch, true).await
+                execute_upgrade_batch(&root, &install_registry, batch, &trust, true).await
             {
                 ordered_results[index] = Some(result);
             }
@@ -461,6 +483,13 @@ enum UpgradePlan {
     },
     /// No version change AND no saved_spec change.
     AlreadyCurrent { package: String, version: String },
+    /// Package was installed with blocked lifecycle scripts and has not yet
+    /// been approved and rebuilt; skip cleanly with review guidance.
+    PendingScriptReview {
+        package: String,
+        version: String,
+        pending_commands: Vec<String>,
+    },
     PlanError {
         package: String,
         failure: UpdateFailure,
@@ -488,6 +517,16 @@ async fn plan_upgrade(
              `lpm global unlink {}` and `lpm global link <path>` if the package metadata changed.",
             target.name, target.name
         )));
+    }
+    if let Ok(active_root) = lpm_global::validated_install_root_relative(global_root, &active.root)
+        && let Ok(Some(marker)) = lpm_global::read_marker(&active_root)
+        && marker.is_pending_script_review()
+    {
+        return Ok(UpgradePlan::PendingScriptReview {
+            package: target.name.clone(),
+            version: active.resolved.clone(),
+            pending_commands: marker.pending_commands,
+        });
     }
 
     // `decide_saved_dependency_spec` needs a UserSaveIntent. For bulk
@@ -563,10 +602,15 @@ async fn plan_upgrade(
     let root_healthy = lpm_global::validated_install_root_relative(global_root, &active.root)
         .ok()
         .is_some_and(|install_root| {
-            matches!(
-                lpm_global::validate_install_root(&install_root, Some(&active.commands)),
-                Ok(lpm_global::InstallRootStatus::Ready { .. })
-            )
+            let pending_review = lpm_global::read_marker(&install_root)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.is_pending_script_review());
+            !pending_review
+                && matches!(
+                    lpm_global::validate_install_root(&install_root, Some(&active.commands)),
+                    Ok(lpm_global::InstallRootStatus::Ready { .. })
+                )
         });
     // Preserve implicit downgrade protection even when repairing a broken root:
     // if the registry rolled back below the installed version, never downgrade
@@ -709,6 +753,8 @@ fn compact_metadata_for_version(
     Ok(PackageMetadata {
         name: metadata.name.clone(),
         description: None,
+        license: None,
+        homepage: None,
         modified: metadata.modified.clone(),
         dist_tags,
         versions,
@@ -771,6 +817,11 @@ enum UpgradeResult {
     AlreadyCurrent {
         package: String,
         version: String,
+    },
+    PendingScriptReview {
+        package: String,
+        version: String,
+        pending_commands: Vec<String>,
     },
     Failed {
         package: String,
@@ -989,6 +1040,7 @@ async fn execute_upgrade_batch(
     root: &LpmRoot,
     registry: &RegistryClient,
     upgrades: Vec<(usize, Box<UpgradePrep>)>,
+    authorized_global_trust: &lpm_workspace::TrustedDependencies,
     suppress_nested_output: bool,
 ) -> Vec<(usize, UpgradeResult)> {
     let upgrade_count = upgrades.len();
@@ -1058,19 +1110,23 @@ async fn execute_upgrade_batch(
         }
     }
 
-    let installs = bounded_install_stream(ready.into_iter().map(|upgrade| async move {
-        let installed = do_install_upgrade(
-            root,
-            registry,
-            &upgrade.prep,
-            &upgrade.staged,
-            suppress_nested_output,
-        )
-        .await;
-        let result = installed
-            .result
-            .and_then(|()| mark_upgrade_ready(&upgrade.staged, &upgrade.prep.name));
-        (upgrade, result, installed.firewall_bypassed)
+    let installs = bounded_install_stream(ready.into_iter().map(|upgrade| {
+        let trust = authorized_global_trust.clone();
+        async move {
+            let installed = do_install_upgrade(
+                root,
+                registry,
+                &upgrade.prep,
+                &upgrade.staged,
+                trust,
+                suppress_nested_output,
+            )
+            .await;
+            let result = installed
+                .result
+                .and_then(|()| mark_upgrade_ready(&upgrade.staged, &upgrade.prep.name));
+            (upgrade, result, installed.firewall_bypassed)
+        }
     }));
     futures::pin_mut!(installs);
     let mut commit_ready = Vec::with_capacity(upgrade_count);
@@ -1145,6 +1201,7 @@ async fn execute_upgrade(
     root: &LpmRoot,
     registry: &RegistryClient,
     prep: Box<UpgradePrep>,
+    authorized_global_trust: lpm_workspace::TrustedDependencies,
     suppress_nested_output: bool,
 ) -> Result<UpgradeOutput, (String, UpdateFailure)> {
     let package_name = prep.name.clone();
@@ -1156,8 +1213,15 @@ async fn execute_upgrade(
             prepare_upgrade_locked(root, &prep, tx_id)
         })?;
 
-        let installed =
-            do_install_upgrade(root, registry, &prep, &staged, suppress_nested_output).await;
+        let installed = do_install_upgrade(
+            root,
+            registry,
+            &prep,
+            &staged,
+            authorized_global_trust,
+            suppress_nested_output,
+        )
+        .await;
         firewall_bypassed = installed.firewall_bypassed;
         installed.result?;
         mark_upgrade_ready(&staged, &prep.name)?;
@@ -1182,13 +1246,13 @@ async fn execute_upgrade(
     })
 }
 
-/// Marks a staged upgrade ready to commit once it exposes the commands a
-/// global package must.
+/// Marks a staged upgrade ready to commit once it exposes executable commands
+/// so an upgrade never replaces a working global tool with an unbuilt version.
 fn mark_upgrade_ready(staged: &StagedUpgrade, package: &str) -> Result<(), LpmError> {
-    let commands = discover_bin_commands(&staged.install_root, package)?;
+    let commands = discover_materialized_bin_commands(&staged.install_root, package)?;
     if commands.is_empty() {
         return Err(LpmError::Global(format!(
-            "package '{package}' exposes no bin entries — refusing to upgrade"
+            "staged update for '{package}' has no materialized executable bin entries — keeping the previous working version"
         )));
     }
     write_marker(&staged.install_root, &InstallReadyMarker::new(commands))
@@ -1228,6 +1292,26 @@ fn emit_dry_run(plans: &[UpgradePlan], json_output: bool) {
                     "package": package,
                     "action": "skip",
                     "current": version,
+                }),
+                UpgradePlan::PendingScriptReview {
+                    package,
+                    version,
+                    pending_commands,
+                } => serde_json::json!({
+                    "package": package,
+                    "action": "pending_script_review",
+                    "current": version,
+                    "pending_commands": pending_commands,
+                    "next_steps": [
+                        crate::json_contract::command_next_step(
+                            &format!("Review and approve lifecycle scripts for {package}"),
+                            "lpm approve-scripts --global",
+                        ),
+                        crate::json_contract::command_next_step(
+                            &format!("Rebuild {package} to publish approved commands"),
+                            &format!("lpm global rebuild {package}"),
+                        ),
+                    ],
                 }),
                 UpgradePlan::PlanError { package, failure } => {
                     failure.to_json(package, "plan_error")
@@ -1287,6 +1371,18 @@ fn emit_dry_run(plans: &[UpgradePlan], json_output: bool) {
                     "  {} {} (already current)",
                     package_safe.dimmed(),
                     format!("@{version_safe}").dimmed()
+                );
+            }
+            UpgradePlan::PendingScriptReview {
+                package, version, ..
+            } => {
+                let package_safe = sanitize_for_terminal(package);
+                let version_safe = sanitize_for_terminal(version);
+                eprintln!(
+                    "  {} {} (pending script review — run `lpm approve-scripts --global` then `lpm global rebuild {}`)",
+                    package_safe.bold(),
+                    format!("@{version_safe}").dimmed(),
+                    package_safe,
                 );
             }
             UpgradePlan::PlanError { package, failure } => {
@@ -1364,6 +1460,26 @@ fn emit_results(
                     "action": "skip",
                     "current": version,
                 }),
+                UpgradeResult::PendingScriptReview {
+                    package,
+                    version,
+                    pending_commands,
+                } => serde_json::json!({
+                    "package": package,
+                    "action": "pending_script_review",
+                    "current": version,
+                    "pending_commands": pending_commands,
+                    "next_steps": [
+                        crate::json_contract::command_next_step(
+                            &format!("Review and approve lifecycle scripts for {package}"),
+                            "lpm approve-scripts --global",
+                        ),
+                        crate::json_contract::command_next_step(
+                            &format!("Rebuild {package} to publish approved commands"),
+                            &format!("lpm global rebuild {package}"),
+                        ),
+                    ],
+                }),
                 UpgradeResult::Failed { package, failure } => failure.to_json(package, "failed"),
             })
             .collect();
@@ -1423,6 +1539,18 @@ fn emit_results(
                     "{} {} already current",
                     install_ui::dim(&package_safe),
                     install_ui::dim(&format!("@{version_safe}")),
+                ));
+            }
+            UpgradeResult::PendingScriptReview {
+                package, version, ..
+            } => {
+                let package_safe = sanitize_for_terminal(package);
+                let version_safe = sanitize_for_terminal(version);
+                output::warn_line(install_ui::terminal_line!(
+                    "{} {} skipped (pending script review — run `lpm approve-scripts --global` then `lpm global rebuild {}`)",
+                    install_ui::bold(&package_safe),
+                    install_ui::dim(&format!("@{version_safe}")),
+                    package_safe,
                 ));
             }
             UpgradeResult::Failed { package, failure } => {

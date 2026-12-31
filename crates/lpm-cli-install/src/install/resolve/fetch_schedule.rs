@@ -166,6 +166,7 @@ pub(super) fn spawn_missing_fetches_for_drafts(
     fetch_handles: &mut HashMap<String, FetchHandle>,
     stats: &mut ExperimentalResolverStats,
 ) -> Result<(), LpmError> {
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(project_dir);
     for draft in packages.values() {
         let package = &draft.package;
         if fetch_handles.contains_key(&install_pkg_key(package)) {
@@ -184,7 +185,7 @@ pub(super) fn spawn_missing_fetches_for_drafts(
                 force,
                 fetch_extract_limiter.clone(),
                 install_accounting,
-                ArtifactSelection::FreshResolution,
+                artifact_selection,
                 fetch_handles,
                 stats,
             );
@@ -306,7 +307,7 @@ pub(super) fn maybe_spawn_fetch(
             .await
             .map_err(|_| LpmError::Internal("experimental resolver queue closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
-        let (computed_sri, timings, _, _) = fetch_and_store_registry(
+        let (computed_sri, timings, _, extracted_obj) = fetch_and_store_registry(
             true,
             &client,
             &route_table,
@@ -324,6 +325,20 @@ pub(super) fn maybe_spawn_fetch(
         )
         .await
         .map_err(|error| package_fetch_error(error, &package))?;
+        if let Some(store_v2_arc) = store_v2_handle.as_ref()
+            && !extracted_obj
+                .as_ref()
+                .is_some_and(|obj| obj.has_verified_for(&package.name, &package.version))
+        {
+            let store_v2_bind = Arc::clone(store_v2_arc);
+            let sri_bind = computed_sri.clone();
+            let name_bind = package.name.clone();
+            let version_bind = package.version.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_v2_bind.record_verified_for(&sri_bind, &name_bind, &version_bind)
+            })
+            .await;
+        }
         Ok(FetchOutcome {
             key,
             package_display,
@@ -369,6 +384,8 @@ mod tests {
             unpacked_size: unpacked_size.and_then(std::num::NonZeroU64::new),
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,

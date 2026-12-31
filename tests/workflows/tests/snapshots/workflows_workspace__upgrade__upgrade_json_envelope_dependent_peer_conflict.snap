@@ -1,0 +1,33 @@
+---
+source: tests/workflows/tests/harnesses/../upgrade.rs
+expression: json
+---
+{
+  "success": true,
+  "dry_run": true,
+  "upgraded": 1,
+  "packages": [
+    {
+      "name": "react",
+      "from": "18.2.0",
+      "to": "19.0.0",
+      "new_range": "^19.0.0",
+      "is_dev": false,
+      "semver_class": "major",
+      "has_install_scripts": false,
+      "peer_impact": {
+        "ok": false,
+        "basis": "current_lockfile",
+        "dependents": [
+          {
+            "name": "react-dom",
+            "version": "18.2.0",
+            "range": "^18.0.0"
+          }
+        ]
+      },
+      "patch_invalidation": null
+    }
+  ],
+  "fetch_errors": 0
+}

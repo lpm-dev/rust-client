@@ -122,7 +122,7 @@ pub(super) const MAX_PENDING_METADATA_CACHE_BYTES: usize = 128 * 1024 * 1024;
 // other `0xc1`-prefixed payloads are JSON fallback entries (valid JSON never starts with 0x28).
 pub(super) const METADATA_CACHE_JSON_MARKER: u8 = 0xc1;
 pub(super) const ZSTD_FRAME_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
-const ZSTD_COMPRESS_THRESHOLD: usize = 4096;
+const ZSTD_COMPRESS_THRESHOLD: usize = 32 * 1024;
 const ZSTD_COMPRESS_LEVEL: i32 = 1;
 pub(super) const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
@@ -1587,6 +1587,130 @@ impl RegistryClient {
         })
     }
 
+    /// Read a cached full packument (including `time` and trust metadata)
+    /// without issuing a network request. Consults only genuine full-packument
+    /// cache keys (never abbreviated metadata) and prefers the freshest valid
+    /// entry when multiple full cache entries exist.
+    pub fn cached_full_package_metadata<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<Arc<PackageMetadata>>> {
+        Box::pin(async move {
+            let mut candidate_keys: Vec<String> = Vec::with_capacity(2);
+            match route {
+                crate::UpstreamRoute::LpmWorker => {
+                    if let Ok(key) = self.npm_worker_full_metadata_cache_key(name) {
+                        candidate_keys.push(key);
+                    }
+                }
+                crate::UpstreamRoute::NpmDirect => {
+                    candidate_keys.push(self.npm_direct_full_metadata_cache_key(name));
+                    candidate_keys.push(self.npm_direct_full_resolver_metadata_cache_key(name));
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    let base_url = target.base_url.trim_end_matches('/');
+                    if let Ok(destination) = super::RequestDestination::parse(
+                        &super::metadata::npm_packument_url(base_url, name),
+                    ) {
+                        let url = destination.as_str();
+                        candidate_keys.push(format!(
+                            "npm-full:{}:{url}",
+                            super::principal_fingerprint(
+                                auth.as_deref(),
+                                self.http.identity_fp_for_destination(&destination)
+                            )
+                        ));
+                    }
+                    if let Some(key) = self.npm_custom_full_resolver_metadata_cache_key(
+                        base_url,
+                        name,
+                        auth.as_deref(),
+                    ) {
+                        candidate_keys.push(key);
+                    }
+                }
+            }
+            let existing_paths: Vec<std::path::PathBuf> = candidate_keys
+                .into_iter()
+                .filter_map(|key| self.existing_cache_path(&key))
+                .collect();
+            if existing_paths.is_empty() {
+                return None;
+            }
+            let expected_name = name.to_string();
+            tokio::task::spawn_blocking(move || {
+                let now = std::time::SystemTime::now();
+                let mut ranked: Vec<(
+                    Option<std::time::SystemTime>,
+                    std::time::Duration,
+                    std::path::PathBuf,
+                )> = Vec::with_capacity(existing_paths.len());
+                for path in existing_paths {
+                    let Some((header, file_metadata)) = open_metadata_cache_header(&path, true)
+                    else {
+                        continue;
+                    };
+                    let modified = file_metadata.modified().ok();
+                    let validated_at = header
+                        .validated_at
+                        .or_else(|| modified.and_then(|m| m.checked_sub(header.fresh_for)));
+                    let remaining_freshness = modified
+                        .and_then(|m| m.duration_since(now).ok())
+                        .unwrap_or_default();
+                    ranked.push((validated_at, remaining_freshness, path));
+                }
+                ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+                for (_, _, path) in ranked {
+                    let Some(mut entry) = open_metadata_cache_entry(&path) else {
+                        continue;
+                    };
+                    let Some(metadata) =
+                        decode_metadata_cache_payload::<PackageMetadata>(&mut entry.reader)
+                    else {
+                        continue;
+                    };
+                    if metadata.name != expected_name
+                        || !metadata
+                            .versions
+                            .values()
+                            .all(|version| version.name == expected_name)
+                    {
+                        continue;
+                    }
+                    return Some(Arc::new(metadata));
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
+    /// Read cached release timestamps (`time` map) without issuing a network
+    /// request. Consults route-specific release-time cache keys and honors the
+    /// client's configured `--prefer-offline` / offline staleness window.
+    pub fn cached_release_times<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<ReleaseTimeMetadata>> {
+        Box::pin(async move {
+            let key = match route {
+                crate::UpstreamRoute::LpmWorker => {
+                    self.npm_worker_release_times_cache_key(name).ok()?
+                }
+                crate::UpstreamRoute::NpmDirect => self.npm_direct_release_times_cache_key(name),
+                crate::UpstreamRoute::Custom { .. } => return None,
+            };
+            let (cached, _etag) = self
+                .read_metadata_cache_as_async::<ReleaseTimeMetadata>(&key)
+                .await?;
+            (cached.matches_package(name) && !cached.time.is_empty()).then_some(cached)
+        })
+    }
+
     /// Read only the `dist-tags` and per-version `os`/`cpu`/`libc` fields of a
     /// cached packument without decoding full `PackageMetadata`.
     pub fn cached_platform_metadata<'fut>(
@@ -1900,6 +2024,10 @@ impl RegistryClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
+        self.selective_raw_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(super) fn read_release_time_memory_cache(
@@ -2314,7 +2442,9 @@ impl RegistryClient {
             self.invalidate_public_npm_metadata(name, PublicNpmAccess::with_auth(auth));
             return;
         }
-        let Ok(destination) = RequestDestination::parse(&format!("{base_url}/{name}")) else {
+        let Ok(destination) =
+            RequestDestination::parse(&super::metadata::npm_packument_url(base_url, name))
+        else {
             return;
         };
         let url = destination.as_str();
@@ -2466,7 +2596,7 @@ impl RegistryClient {
     /// skip the synchronous Tokio-worker `symlink_metadata` probe so warm hits
     /// avoid a redundant VM/network round-trip and never stall async workers.
     #[inline]
-    fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
+    pub(super) fn existing_cache_path(&self, key: &str) -> Option<std::path::PathBuf> {
         let dir = self.cache_dir.as_ref()?;
         let path = self.cache_path(key)?;
         if cache_dir_avoids_inline_stat(dir) {
@@ -3806,6 +3936,12 @@ struct SparseVersionMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     deprecated: &'a Option<serde_json::Value>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     dependencies: &'a HashMap<String, String>,
@@ -3868,6 +4004,7 @@ impl<'a> From<&'a VersionMetadata> for SparseVersionMetadata<'a> {
             version,
             publication_status,
             description,
+            display,
             deprecated,
             dependencies,
             dev_dependencies,
@@ -3898,6 +4035,9 @@ impl<'a> From<&'a VersionMetadata> for SparseVersionMetadata<'a> {
             version: version.as_str(),
             publication_status,
             description,
+            license: display.as_deref().and_then(|d| d.license.as_deref()),
+            homepage: display.as_deref().and_then(|d| d.homepage.as_deref()),
+            bin: display.as_deref().map(|d| &d.bin).filter(|b| !b.is_empty()),
             deprecated,
             dependencies,
             dev_dependencies,
@@ -3945,6 +4085,10 @@ struct SparsePackageMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    license: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     modified: &'a Option<String>,
     #[serde(rename = "dist-tags", skip_serializing_if = "HashMap::is_empty")]
     dist_tags: &'a HashMap<String, String>,
@@ -3973,6 +4117,8 @@ impl<'a> From<&'a PackageMetadata> for SparsePackageMetadata<'a> {
         let PackageMetadata {
             name,
             description,
+            license,
+            homepage,
             modified,
             dist_tags,
             versions,
@@ -3987,6 +4133,8 @@ impl<'a> From<&'a PackageMetadata> for SparsePackageMetadata<'a> {
         Self {
             name: name.as_str(),
             description,
+            license,
+            homepage,
             modified,
             dist_tags,
             versions: SparseVersionMap(versions),
@@ -4161,9 +4309,18 @@ fn remove_metadata_cache_files_locked(
     if mutation.published_revision.load(Ordering::Acquire) > revision {
         return;
     }
-    state.pending_projection = None;
-    mutation.projection_revision.fetch_add(1, Ordering::AcqRel);
-    for path in [path.to_path_buf(), projection_path(path)] {
+    state.pending_projections.clear();
+    mutation
+        .projection_invalidation_epoch
+        .fetch_add(1, Ordering::AcqRel);
+    let mut paths_to_remove = vec![path.to_path_buf(), projection_path(path)];
+    for &format in super::projection::KNOWN_SUFFIXED_PROJECTION_FORMATS {
+        paths_to_remove.push(super::projection::projection_path_for_format(path, format));
+    }
+    for format in super::projection::extra_written_projection_formats() {
+        paths_to_remove.push(super::projection::projection_path_for_format(path, format));
+    }
+    for path in paths_to_remove {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -4208,13 +4365,9 @@ impl Drop for PreparedMetadataCacheWrite {
             self.mutation
                 .completed_content_revision
                 .fetch_max(self.content_revision, Ordering::AcqRel);
-            if state
-                .pending_projection
-                .as_ref()
-                .is_some_and(|pending| pending.packument_revision <= self.revision)
-            {
-                state.pending_projection = None;
-            }
+            state
+                .pending_projections
+                .retain(|_, pending| pending.packument_revision > self.revision);
         } else {
             self.mutation
                 .completed_revision
@@ -4259,15 +4412,18 @@ fn finish_metadata_cache_write(
         .mutation
         .completed_content_revision
         .fetch_max(prepared.content_revision, Ordering::AcqRel);
-    let pending_projection = if state
-        .pending_projection
-        .as_ref()
-        .is_some_and(|pending| pending.packument_revision <= prepared.revision)
-    {
-        state.pending_projection.take()
-    } else {
-        None
-    };
+    let ready_formats: Vec<&'static str> = state
+        .pending_projections
+        .iter()
+        .filter(|(_, pending)| pending.packument_revision <= prepared.revision)
+        .map(|(&format, _)| format)
+        .collect();
+    let mut pending_projections = Vec::with_capacity(ready_formats.len());
+    for format in ready_formats {
+        if let Some(pending) = state.pending_projections.remove(format) {
+            pending_projections.push(pending);
+        }
+    }
     if prepared.mutation.revision.load(Ordering::Acquire) == prepared.revision
         && prepared
             .history_guard
@@ -4280,21 +4436,22 @@ fn finish_metadata_cache_write(
                     .mutation
                     .published_revision
                     .store(prepared.revision, Ordering::Release);
-                if let Some(pending) = pending_projection
-                    && pending.packument_revision == prepared.revision
-                    && pending.content_revision == prepared.content_revision
-                    && prepared
-                        .mutation
-                        .projection_revision
-                        .load(Ordering::Acquire)
-                        == pending.projection_revision
-                    && let Err(error) = super::projection::write_projection_file(
-                        &pending.entry,
-                        &pending.header,
-                        &pending.body,
-                    )
-                {
-                    tracing::debug!(%error, "failed to write parked metadata projection");
+                for pending in pending_projections {
+                    if pending.packument_revision == prepared.revision
+                        && pending.content_revision == prepared.content_revision
+                        && prepared.mutation.projection_revision_matches(
+                            pending.format,
+                            pending.projection_revision,
+                            pending.invalidation_epoch,
+                        )
+                        && let Err(error) = super::projection::write_projection_file(
+                            &pending.entry,
+                            &pending.header,
+                            &pending.body,
+                        )
+                    {
+                        tracing::debug!(%error, "failed to write parked metadata projection");
+                    }
                 }
             }
             Err(e) => {
@@ -4618,7 +4775,7 @@ mod pending_write_budget_tests {
         let client = RegistryClient::new().with_cache_dir(Some(cache_dir.path().to_path_buf()));
         let mut versions = HashMap::new();
         let mut time = HashMap::new();
-        for patch in 0..80 {
+        for patch in 0..200 {
             let version = format!("1.0.{patch}");
             versions.insert(
                 version.clone(),
@@ -4644,8 +4801,10 @@ mod pending_write_budget_tests {
         let metadata = PackageMetadata {
             name: "compressible".to_owned(),
             description: Some("compressible test package".to_owned()),
+            license: None,
+            homepage: None,
             modified: Some("2025-01-02T00:00:00Z".to_owned()),
-            dist_tags: HashMap::from([("latest".to_owned(), "1.0.79".to_owned())]),
+            dist_tags: HashMap::from([("latest".to_owned(), "1.0.199".to_owned())]),
             versions,
             time,
             downloads: None,
@@ -4684,7 +4843,7 @@ mod pending_write_budget_tests {
         let decoded_slice =
             RegistryClient::deserialize_cached_metadata_as::<PackageMetadata>(&content.data)
                 .unwrap();
-        assert_eq!(decoded_slice.versions.len(), 80);
+        assert_eq!(decoded_slice.versions.len(), 200);
 
         let path = client.cache_path(key).unwrap();
         let mut opened = open_metadata_cache_entry(&path).unwrap();
@@ -4914,6 +5073,8 @@ mod pending_write_budget_tests {
         let pkg = PackageMetadata {
             name: "shape-test".to_string(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::new(),
             versions: HashMap::from([(
@@ -5301,6 +5462,8 @@ mod metadata_cache_schema_tests {
         let PackageMetadata {
             name: _,
             description: _,
+            license: _,
+            homepage: _,
             modified: _,
             dist_tags: _,
             versions: _,
@@ -5319,6 +5482,7 @@ mod metadata_cache_schema_tests {
             name: _,
             version: _,
             description: _,
+            display: _,
             deprecated: _,
             dependencies: _,
             dev_dependencies: _,
@@ -5925,7 +6089,7 @@ mod timeline_tests {
             .with_synchronous_cache_writes(true);
 
         let mut versions = HashMap::new();
-        for i in 0..80 {
+        for i in 0..250 {
             let ver = format!("1.0.{i}");
             let mut deps = HashMap::new();
             deps.insert("dep-a".to_string(), "^1.0.0".to_string());
@@ -5950,10 +6114,12 @@ mod timeline_tests {
             );
         }
         let mut dist_tags = HashMap::new();
-        dist_tags.insert("latest".to_string(), "1.0.79".to_string());
+        dist_tags.insert("latest".to_string(), "1.0.249".to_string());
         let pkg = PackageMetadata {
             name: "sparse-pkg".to_string(),
             description: Some("middle field omitted elsewhere".to_string()),
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags,
             versions,
@@ -5986,7 +6152,7 @@ mod timeline_tests {
             .read_metadata_cache_as::<PackageMetadata>("sparse-pkg")
             .unwrap();
         assert_eq!(decoded.name, "sparse-pkg");
-        assert_eq!(decoded.versions.len(), 80);
+        assert_eq!(decoded.versions.len(), 250);
         assert_eq!(decoded.versions["1.0.0"].quality_score, Some(95));
         assert_eq!(decoded.versions["1.0.1"].description, None);
         assert_eq!(decoded.ecosystem.as_deref(), Some("npm"));
@@ -5995,7 +6161,7 @@ mod timeline_tests {
         let legacy_named = rmp_serde::to_vec_named(&pkg).unwrap();
         let from_legacy: PackageMetadata = rmp_serde::from_slice(&legacy_named).unwrap();
         assert_eq!(from_legacy.name, "sparse-pkg");
-        assert_eq!(from_legacy.versions.len(), 80);
+        assert_eq!(from_legacy.versions.len(), 250);
         assert_eq!(from_legacy.ecosystem.as_deref(), Some("npm"));
     }
 
@@ -6431,5 +6597,244 @@ mod timeline_tests {
             .await
             .unwrap();
         assert_eq!(second.name, "trust-pkg");
+    }
+
+    #[tokio::test]
+    async fn cached_full_package_metadata_rejects_abbreviated_entries_and_prefers_fresher_full_entry()
+     {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url("https://registry.npmjs.org")
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        let abbreviated_only: PackageMetadata = serde_json::from_str(
+            r#"{
+                "name": "abbr-only-pkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "abbr-only-pkg",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/abbr-only-pkg/-/abbr-only-pkg-1.0.0.tgz",
+                            "integrity": "sha512-abc",
+                            "attestations": {
+                                "url": "https://registry.npmjs.org/-/npm/v1/attestations/abbr-only-pkg@1.0.0"
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let abbr_key = client
+            .routed_metadata_storage_cache_key("abbr-only-pkg", &crate::UpstreamRoute::NpmDirect)
+            .unwrap();
+        client.write_metadata_cache(&abbr_key, &abbreviated_only, None);
+        client.flush_pending_cache_writes().await;
+        assert!(
+            client
+                .cached_full_package_metadata("abbr-only-pkg", &crate::UpstreamRoute::NpmDirect)
+                .await
+                .is_none(),
+            "abbreviated metadata cache entry must never satisfy offline full packument lookup"
+        );
+
+        let older_full: PackageMetadata = serde_json::from_str(
+            r#"{
+                "name": "fresh-pref-pkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "fresh-pref-pkg",
+                        "version": "1.0.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/fresh-pref-pkg/-/fresh-pref-pkg-1.0.0.tgz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let newer_full: PackageMetadata = serde_json::from_str(
+            r#"{
+                "name": "fresh-pref-pkg",
+                "dist-tags": { "latest": "1.1.0" },
+                "time": {
+                    "1.0.0": "2025-01-01T00:00:00.000Z",
+                    "1.1.0": "2025-02-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "1.0.0": {
+                        "name": "fresh-pref-pkg",
+                        "version": "1.0.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/fresh-pref-pkg/-/fresh-pref-pkg-1.0.0.tgz" }
+                    },
+                    "1.1.0": {
+                        "name": "fresh-pref-pkg",
+                        "version": "1.1.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/fresh-pref-pkg/-/fresh-pref-pkg-1.1.0.tgz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let first_full_key = client.npm_direct_full_metadata_cache_key("fresh-pref-pkg");
+        let second_full_key = client.npm_direct_full_resolver_metadata_cache_key("fresh-pref-pkg");
+        let _ = client.write_metadata_cache_with_directive(
+            &first_full_key,
+            &older_full,
+            None,
+            MetadataCacheDirective::Store {
+                fresh_for: std::time::Duration::from_secs(0),
+            },
+        );
+        client.flush_pending_cache_writes().await;
+        let first_path = client.existing_cache_path(&first_full_key).unwrap();
+        let older_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&first_path)
+            .and_then(|f| f.set_modified(older_mtime));
+        let _ = client.write_metadata_cache_with_directive(
+            &second_full_key,
+            &newer_full,
+            None,
+            MetadataCacheDirective::Store {
+                fresh_for: std::time::Duration::from_secs(300),
+            },
+        );
+        client.flush_pending_cache_writes().await;
+
+        let chosen = client
+            .cached_full_package_metadata("fresh-pref-pkg", &crate::UpstreamRoute::NpmDirect)
+            .await
+            .expect("must return fresher full entry");
+        assert!(
+            chosen.versions.contains_key("1.1.0"),
+            "must select the fresher full cache entry containing 1.1.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_full_package_metadata_ranks_by_validation_time_with_unequal_ttls() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url("https://registry.npmjs.org")
+            .with_cache_dir(Some(cache_dir.path().to_path_buf()));
+
+        let older_long_ttl: PackageMetadata = serde_json::from_str(
+            r#"{
+                "name": "ttl-order-pkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "time": { "1.0.0": "2025-01-01T00:00:00.000Z" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "ttl-order-pkg",
+                        "version": "1.0.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/ttl-order-pkg/-/ttl-order-pkg-1.0.0.tgz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let newer_short_ttl: PackageMetadata = serde_json::from_str(
+            r#"{
+                "name": "ttl-order-pkg",
+                "dist-tags": { "latest": "1.1.0" },
+                "time": {
+                    "1.0.0": "2025-01-01T00:00:00.000Z",
+                    "1.1.0": "2025-02-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "1.0.0": {
+                        "name": "ttl-order-pkg",
+                        "version": "1.0.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/ttl-order-pkg/-/ttl-order-pkg-1.0.0.tgz" }
+                    },
+                    "1.1.0": {
+                        "name": "ttl-order-pkg",
+                        "version": "1.1.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/ttl-order-pkg/-/ttl-order-pkg-1.1.0.tgz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let key_a = client.npm_direct_full_metadata_cache_key("ttl-order-pkg");
+        let key_b = client.npm_direct_full_resolver_metadata_cache_key("ttl-order-pkg");
+
+        // Entry A: validated at T0 with 5m TTL (StoreUntilStale omits header.validated_at,
+        // so validation time must be derived from modified - fresh_for = T0).
+        let _ = client.write_metadata_cache_with_directive(
+            &key_a,
+            &older_long_ttl,
+            None,
+            MetadataCacheDirective::StoreUntilStale {
+                fresh_for: std::time::Duration::from_secs(300),
+            },
+        );
+        // Entry B: validated at T0 + 60s with 1m TTL (expiry = T0 + 120s < T0 + 300s).
+        let _ = client.write_metadata_cache_with_directive(
+            &key_b,
+            &newer_short_ttl,
+            None,
+            MetadataCacheDirective::StoreUntilStale {
+                fresh_for: std::time::Duration::from_secs(60),
+            },
+        );
+        client.flush_pending_cache_writes().await;
+
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let path_a = client.existing_cache_path(&key_a).unwrap();
+        let path_b = client.existing_cache_path(&key_b).unwrap();
+        let (header_a, _) = open_metadata_cache_header(&path_a, false).unwrap();
+        let (header_b, _) = open_metadata_cache_header(&path_b, false).unwrap();
+        assert_eq!(header_a.validated_at, None);
+        assert_eq!(header_b.validated_at, None);
+        std::fs::File::options()
+            .write(true)
+            .open(&path_a)
+            .unwrap()
+            .set_modified(t0 + std::time::Duration::from_secs(300))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path_b)
+            .unwrap()
+            .set_modified(t0 + std::time::Duration::from_secs(120))
+            .unwrap();
+
+        let chosen = client
+            .cached_full_package_metadata("ttl-order-pkg", &crate::UpstreamRoute::NpmDirect)
+            .await
+            .expect("must return cached full entry");
+        assert!(
+            chosen.versions.contains_key("1.1.0"),
+            "entry validated later with a shorter TTL must outrank an older entry with a longer TTL"
+        );
+
+        // Mixed directives: Store (with explicit validated_at = T0 + 60s, 1m TTL) vs
+        // StoreUntilStale (validated_at = None, modified - 5m = T0).
+        let _ = client.write_metadata_cache_with_directive(
+            &key_b,
+            &newer_short_ttl,
+            None,
+            MetadataCacheDirective::Store {
+                fresh_for: std::time::Duration::from_secs(60),
+            },
+        );
+        client.flush_pending_cache_writes().await;
+        let path_b = client.existing_cache_path(&key_b).unwrap();
+        let (header_b_mixed, _) = open_metadata_cache_header(&path_b, false).unwrap();
+        assert!(header_b_mixed.validated_at.is_some());
+        let chosen_mixed = client
+            .cached_full_package_metadata("ttl-order-pkg", &crate::UpstreamRoute::NpmDirect)
+            .await
+            .expect("must return cached full entry for mixed directives");
+        assert!(
+            chosen_mixed.versions.contains_key("1.1.0"),
+            "fresher Store entry must outrank older StoreUntilStale entry with longer TTL"
+        );
     }
 }

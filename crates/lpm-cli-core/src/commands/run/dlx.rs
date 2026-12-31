@@ -85,10 +85,19 @@ fn lockfile_package_for_dlx<'a>(
         lookup,
     )?;
     let version = lpm_resolver::NpmVersion::parse(&candidate.version).ok()?;
-    range.satisfies(&version).then_some(candidate)
+    (range.dist_tag().is_some() || range.satisfies(&version)).then_some(candidate)
 }
 
 fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarget, LpmError> {
+    let home = lpm_common::npm_home_dir();
+    resolve_dlx_target_with_home(project_dir, home.as_deref(), package_spec)
+}
+
+fn resolve_dlx_target_with_home(
+    project_dir: &Path,
+    home: Option<&Path>,
+    package_spec: &str,
+) -> Result<DlxTarget, LpmError> {
     let (package_name, requested_spec) = lpm_runner::dlx::parse_package_spec(package_spec);
     let mut target = DlxTarget {
         package_name,
@@ -104,7 +113,11 @@ fn resolve_dlx_target(project_dir: &Path, package_spec: &str) -> Result<DlxTarge
         return Ok(target);
     }
 
-    let lockfile = match lpm_lockfile::Lockfile::read_for_project(project_dir) {
+    let Some(package_root) = lpm_workspace::find_package_root(project_dir, home) else {
+        return Ok(target);
+    };
+
+    let lockfile = match lpm_lockfile::Lockfile::read_for_project(&package_root) {
         Ok(project) => project.lockfile,
         Err(lpm_lockfile::LockfileError::NotFound(_)) => return Ok(target),
         Err(error) => {
@@ -211,6 +224,61 @@ pub struct DlxOptions<'a> {
     pub reserve_stdout: bool,
 }
 
+fn is_revalidatable_dlx_target(package_name: &str, requested_spec: &str) -> bool {
+    if package_name.is_empty() || package_name.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if lpm_common::package_name::is_lpm_package(package_name) {
+        if lpm_common::PackageName::parse(package_name).is_err() {
+            return false;
+        }
+    } else if let Some(rest) = package_name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        if scope.is_empty() || pkg.is_empty() || scope.contains('@') || pkg.contains(['@', '/']) {
+            return false;
+        }
+    } else if package_name.contains(['@', '/']) {
+        return false;
+    }
+    lpm_resolver::NpmRange::parse_registry_spec(requested_spec).is_ok()
+}
+
+fn dlx_target_needs_full_packument(
+    project_dir: &Path,
+    package_name: &str,
+    options: &DlxOptions<'_>,
+) -> bool {
+    let canonical = lpm_resolver::CanonicalKey::from_dep_name(package_name);
+    let release_age_needed =
+        crate::release_age_selection::resolver_policy_for_project_with_excludes_and_before(
+            project_dir,
+            options.min_release_age_override,
+            options.min_release_age_exclude,
+            options.allow_new,
+            None,
+            options.reserve_stdout,
+        )
+        .ok()
+        .is_some_and(|policy| policy.release_times_needed_for_package(&canonical));
+    if release_age_needed {
+        return true;
+    }
+    crate::security_approval::load_effective_authorized_posture()
+        .ok()
+        .and_then(|effective| {
+            let config = lpm_cli_config::GlobalConfig::load();
+            crate::trust_policy_config::resolve_trust_policy_config_readonly_with_effective(
+                &effective,
+                &config,
+                Some(project_dir),
+            )
+            .ok()
+        })
+        .is_some_and(|cfg| cfg.mode.is_no_downgrade())
+}
+
 async fn install_dlx_target(
     client: &lpm_registry::RegistryClient,
     project_dir: &Path,
@@ -232,44 +300,40 @@ async fn install_dlx_target(
         install_ui::yellow(&target.install_spec)
     ));
 
-    let expected_version = target
-        .expected_identity
-        .as_ref()
-        .map(|expected| expected.version.as_str())
-        .or_else(|| {
-            target
-                .install_spec
-                .strip_prefix(&target.package_name)
-                .and_then(|rest| rest.strip_prefix('@'))
-                .filter(|ver| lpm_semver::Version::parse(ver).is_ok())
-        });
-    if options.refresh || !client.prefer_offline() {
-        client.invalidate_routed_metadata_cache(
-            &lpm_registry::UpstreamRoute::NpmDirect,
-            &target.package_name,
-            expected_version,
-        );
-        if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
+    // Revalidate only the requested target package conditionally instead of
+    // deleting disk cache entries or forcing transitive revalidation. Validate
+    // the spec before touching the network so malformed specs return the
+    // resolver's invalid-range error, and create the command-scoped cache
+    // client first so HTTP cache-control directives (e.g. `no-store`) stay intact.
+    let install_client = if (options.refresh || !client.prefer_offline())
+        && is_revalidatable_dlx_target(&target.package_name, &target.requested_spec)
+    {
+        let is_lpm = lpm_common::package_name::is_lpm_package(&target.package_name);
+        let route = if is_lpm {
+            lpm_registry::UpstreamRoute::LpmWorker
+        } else {
             caller_routes.route_for_package(&target.package_name)
-        {
-            client.invalidate_routed_metadata_cache(&route, &target.package_name, expected_version);
+        };
+        let scoped = client.clone_with_metadata_memory_cache();
+        if is_lpm {
+            let pkg_name = lpm_common::PackageName::parse(&target.package_name)?;
+            scoped
+                .revalidate_package_metadata_with_timings(&pkg_name)
+                .await?;
+        } else if dlx_target_needs_full_packument(project_dir, &target.package_name, options) {
+            scoped
+                .revalidate_npm_metadata_routed_full_for_resolver(&target.package_name, route)
+                .await?;
+        } else {
+            scoped
+                .revalidate_npm_metadata_routed(&target.package_name, route)
+                .await?;
         }
+        Some(scoped)
     } else {
-        client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
-            &lpm_registry::UpstreamRoute::NpmDirect,
-            &target.package_name,
-            expected_version,
-        );
-        if let route @ lpm_registry::UpstreamRoute::Custom { .. } =
-            caller_routes.route_for_package(&target.package_name)
-        {
-            client.invalidate_routed_metadata_cache_if_stale_beyond_prefer_offline(
-                &route,
-                &target.package_name,
-                expected_version,
-            );
-        }
-    }
+        None
+    };
+    let effective_client = install_client.as_ref().unwrap_or(client);
 
     // With stdout reserved for the tool, the install is quiet, and what
     // bypass rules let through is reported here, on stderr.
@@ -277,7 +341,7 @@ async fn install_dlx_target(
         .reserve_stdout
         .then(|| std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default()));
     let installed = crate::commands::install::run_with_options_with_lpm_root(
-        client,
+        effective_client,
         install.root(),
         options.reserve_stdout, // json_output
         false,                  // offline
@@ -329,6 +393,10 @@ async fn install_dlx_target(
             resolution_mode_override: Some(lpm_resolver::ResolutionMode::Highest),
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
+            suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: std::collections::HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }),
         lpm_common::LpmRoot::from_env()?,
     )
@@ -343,13 +411,56 @@ async fn install_dlx_target(
     installed?.into_result(lpm_common::PoolAttributionRetry::SameCommand)
 }
 
-/// The cache entry's key: the target, and the receipt of the caller policy
-/// its install ran under, when that policy allows reuse.
-fn dlx_entry_key<'a>(cache_key: &'a str, receipt: Option<&str>) -> std::borrow::Cow<'a, str> {
-    match receipt {
-        Some(receipt) => std::borrow::Cow::Owned(format!("{cache_key}\0{receipt}")),
-        None => std::borrow::Cow::Borrowed(cache_key),
+fn dlx_platform_key(target: lpm_common::platform::TargetPlatform) -> String {
+    match target.libc {
+        Some(libc) => format!("{}-{}-{libc}", target.os, target.cpu),
+        None => format!("{}-{}", target.os, target.cpu),
     }
+}
+
+/// The cache entry's key: the target, the active Node target platform, and the
+/// receipt of the caller policy its install ran under, when that policy allows reuse.
+fn dlx_entry_key(cache_key: &str, platform_key: &str, receipt: Option<&str>) -> String {
+    match receipt {
+        Some(receipt) => format!("{cache_key}\0platform={platform_key}\0{receipt}"),
+        None => format!("{cache_key}\0platform={platform_key}"),
+    }
+}
+
+/// Report authenticated blocked lifecycle scripts for a staged or cached dlx
+/// install on stderr without touching stdout or the executed tool's exit code.
+fn emit_dlx_blocked_scripts_notice(install_root: &Path, package_spec: &str) {
+    let Ok(Some(state)) = crate::build_state::read_build_state_for_approval(install_root) else {
+        return;
+    };
+    if state.blocked_packages.is_empty() {
+        return;
+    }
+    let count = state.blocked_packages.len();
+    let preview: Vec<String> = state
+        .blocked_packages
+        .iter()
+        .take(5)
+        .map(|b| {
+            format!(
+                "{}@{}",
+                lpm_common::sanitize_terminal_inline(&b.name),
+                lpm_common::sanitize_terminal_inline(&b.version)
+            )
+        })
+        .collect();
+    let suffix = if count > preview.len() {
+        format!(", +{} more", count - preview.len())
+    } else {
+        String::new()
+    };
+    let spec_safe = lpm_common::sanitize_terminal_inline(package_spec);
+    install_ui::warn_untrusted(&format!(
+        "dlx blocked lifecycle scripts for {count} package{} in `{spec_safe}` ({}{suffix}); \
+         tools requiring install-time native builds can be installed in a project, approved with `lpm approve-scripts`, rebuilt, and run with `lpm exec`",
+        if count == 1 { "" } else { "s" },
+        preview.join(", "),
+    ));
 }
 
 fn cached_dlx_identity(
@@ -521,14 +632,20 @@ async fn dlx_under_store_lock(
     options: DlxOptions<'_>,
     root: &LpmRoot,
 ) -> Result<(), LpmError> {
-    let caller_root =
-        lpm_workspace::find_project_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    let home = lpm_common::npm_home_dir();
+    let caller_root = lpm_workspace::find_package_root(project_dir, home.as_deref())
+        .unwrap_or_else(|| project_dir.to_path_buf());
     let target = resolve_dlx_target(&caller_root, package_spec)?;
     let caller_policy = super::dlx_policy::authorize(client, &caller_root, &options)?;
     let receipt = caller_policy.receipt.as_deref();
-    // Each caller policy has its own entry, so running a tool in another
-    // project doesn't replace the entry this one reuses.
-    let entry_key = dlx_entry_key(&target.cache_key, receipt);
+    let effective_runtime =
+        lpm_runtime::effective_runtime::detect_effective_runtime_for_project(&caller_root);
+    let target_platform = effective_runtime.target;
+    let platform_key = dlx_platform_key(target_platform);
+    // Partition cache entries by active Node platform and caller policy so
+    // switching Node architectures (e.g. arm64 <-> x64 Rosetta) never reuses
+    // incompatible native dependencies.
+    let entry_key = dlx_entry_key(&target.cache_key, &platform_key, receipt);
     // The cache's migration and sweep run only while no dlx run holds it, so
     // before this one takes its hold.
     let cache_dir = lpm_runner::dlx::dlx_cache_dir(&entry_key)?;
@@ -553,6 +670,7 @@ async fn dlx_under_store_lock(
                         install_ui::phase_line(crate::install_ui::terminal_line!("Reusing dlx cache entry ({})", install_ui::status_ok("fresh")));
                     }
                     print_dlx_identity(&identity);
+                    emit_dlx_blocked_scripts_notice(install.root(), package_spec);
                     install_ui::warn_untrusted(&format!("running `{package_spec}` inherits cwd privileges; credential env vars are stripped"));
                     let tool = super::nested_pm::ToolRun::attach_in_project(&mut command, Some(project_dir));
                     let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
@@ -572,7 +690,11 @@ async fn dlx_under_store_lock(
                 let staged_install = lpm_runner::isolate::IsolatedInstall::ephemeral(
                     &target.install_spec, stage.path(), std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
                 );
-                install_dlx_target(client, &caller_root, &target, &staged_install, &options, &caller_policy.routes).await?;
+                lpm_common::platform::scope_target_platform(
+                    target_platform,
+                    install_dlx_target(client, &caller_root, &target, &staged_install, &options, &caller_policy.routes),
+                )
+                .await?;
                 let fully_checked = !crate::commands::install::socket_firewall::SocketScope::take_left_unchecked();
                 let identity = installed_dlx_identity(&target, stage.path())?;
                 let command = lpm_runner::dlx::build_dlx_command(project_dir, stage.path(), &target.install_spec, options.extra_args)?;
@@ -597,6 +719,7 @@ async fn dlx_under_store_lock(
                 PreparedDlx::Unchecked(unchecked) => {
                     let UncheckedDlx { stage, identity, mut command } = *unchecked;
                     print_dlx_identity(&identity);
+                    emit_dlx_blocked_scripts_notice(stage.path(), package_spec);
                     install_ui::warn_untrusted(&format!("running `{package_spec}` inherits cwd privileges; credential env vars are stripped"));
                     let tool = super::nested_pm::ToolRun::attach_in_project(&mut command, Some(project_dir));
                     let result = lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
@@ -933,5 +1056,124 @@ mod initializer_tests {
         for invalid in ["", "-y", "@", "@/app", "vite@", "a b"] {
             assert!(initializer_package(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn lockfile_package_for_dlx_accepts_prerelease_selected_by_dist_tag() {
+        let source = "registry+https://registry.npmjs.org";
+        let instance_id = lpm_common::PackageInstanceId::derive(
+            "demo-cli",
+            "2.0.0-beta.1",
+            source,
+            "root/demo-cli",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "demo-cli".to_string(),
+            version: "2.0.0-beta.1".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "demo-cli".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "demo-cli".to_string(),
+                version: "2.0.0-beta.1".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+
+        for tag in ["next", "latest"] {
+            let pkg = super::lockfile_package_for_dlx(&lockfile, "demo-cli", tag)
+                .unwrap_or_else(|| panic!("dist-tag `{tag}` must match locked prerelease root"));
+            assert_eq!(pkg.version, "2.0.0-beta.1");
+        }
+    }
+
+    #[test]
+    fn resolve_dlx_target_does_not_read_home_lockfile_from_manifest_free_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let child = home.join("scratch");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            home.join("package.json"),
+            r#"{"name":"home-stray","version":"1.0.0","dependencies":{"demo-cli":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let source = "registry+https://registry.npmjs.org";
+        let instance_id =
+            lpm_common::PackageInstanceId::derive("demo-cli", "1.0.0", source, "root/demo-cli");
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "demo-cli".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "demo-cli".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "demo-cli".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+        lockfile
+            .write_all(&home.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let resolved =
+            super::resolve_dlx_target_with_home(&child, Some(home), "demo-cli@^1.0.0").unwrap();
+        assert!(
+            resolved.expected_identity.is_none(),
+            "stray ~/package.json + ~/lpm.lock must not hijack manifest-free child dlx"
+        );
+        assert_eq!(resolved.install_spec, "demo-cli@^1.0.0");
+    }
+
+    #[test]
+    fn dlx_entry_key_partitions_by_active_node_platform_and_libc() {
+        let arm64 = super::dlx_platform_key(lpm_common::platform::TargetPlatform::new(
+            "darwin", "arm64", None,
+        ));
+        let x64 = super::dlx_platform_key(lpm_common::platform::TargetPlatform::new(
+            "darwin", "x64", None,
+        ));
+        let linux_gnu = super::dlx_platform_key(lpm_common::platform::TargetPlatform::new(
+            "linux",
+            "x64",
+            Some("glibc"),
+        ));
+        let linux_musl = super::dlx_platform_key(lpm_common::platform::TargetPlatform::new(
+            "linux",
+            "x64",
+            Some("musl"),
+        ));
+
+        let k_arm64 = super::dlx_entry_key("esbuild@0.25.9", &arm64, Some("receipt-1"));
+        let k_x64 = super::dlx_entry_key("esbuild@0.25.9", &x64, Some("receipt-1"));
+        let k_gnu = super::dlx_entry_key("esbuild@0.25.9", &linux_gnu, None);
+        let k_musl = super::dlx_entry_key("esbuild@0.25.9", &linux_musl, None);
+
+        assert_ne!(k_arm64, k_x64);
+        assert_ne!(k_gnu, k_musl);
+        assert_eq!(arm64, "darwin-arm64");
+        assert_eq!(x64, "darwin-x64");
+        assert_eq!(linux_musl, "linux-x64-musl");
+    }
+
+    #[test]
+    fn revalidatable_dlx_target_rejects_malformed_names_and_ranges() {
+        assert!(super::is_revalidatable_dlx_target("cowsay", "*"));
+        assert!(super::is_revalidatable_dlx_target("cowsay", "latest"));
+        assert!(super::is_revalidatable_dlx_target("@scope/pkg", "^1.0.0"));
+        assert!(!super::is_revalidatable_dlx_target("@", "@"));
+        assert!(!super::is_revalidatable_dlx_target("@@", ""));
+        assert!(!super::is_revalidatable_dlx_target("cowsay", "not a range"));
     }
 }

@@ -468,10 +468,7 @@ async fn run_inner(
             project_dir,
         ) {
             Ok((mode, source)) => {
-                let mode = match mode {
-                    lpm_linker::LinkerMode::Isolated => "isolated",
-                    lpm_linker::LinkerMode::Hoisted => "hoisted",
-                };
+                let mode = mode.as_str();
                 checks.push(Check::pass(
                     &doctor_catalog::LINKER_MODE_RESOLVED,
                     &format!("{mode} (source: {})", source.as_str()),
@@ -525,6 +522,13 @@ async fn run_inner(
             &doctor_catalog::NODE_MODULES_SYMLINKED,
             "is a symlink or directory junction — run: lpm doctor --fix, then run: lpm install",
         ));
+    } else if let Some(foreign_detail) =
+        detect_foreign_node_modules(project_dir, workspace.as_deref())
+    {
+        checks.push(Check::warn(
+            &doctor_catalog::NODE_MODULES_NO_STORE,
+            &foreign_detail,
+        ));
     } else if layout.needs_layout_migration() {
         checks.push(Check::warn(&doctor_catalog::NODE_MODULES_LEGACY_LAYOUT, "legacy wrapper layout detected — run: lpm install (one-time migration to .lpm/wrappers/)",));
     } else {
@@ -532,9 +536,9 @@ async fn run_inner(
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Isolated,
             } => {
-                if let Some(check) = check_direct_deps_materialized(
+                if let Some(check) = check_node_modules_materialized(
                     project_dir,
-                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    workspace.as_deref(),
                     package_manifest.as_deref(),
                 ) {
                     checks.push(check);
@@ -548,9 +552,9 @@ async fn run_inner(
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Hoisted,
             } => {
-                if let Some(check) = check_direct_deps_materialized(
+                if let Some(check) = check_node_modules_materialized(
                     project_dir,
-                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    workspace.as_deref(),
                     package_manifest.as_deref(),
                 ) {
                     checks.push(check);
@@ -564,21 +568,21 @@ async fn run_inner(
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Virtual,
             } => {
-                if let Some(check) = check_direct_deps_materialized(
+                if !lpm_linker::v2::project_manifest_path(project_dir).is_file() {
+                    checks.push(Check::warn(
+                        &doctor_catalog::NODE_MODULES_LEGACY_LAYOUT,
+                        "legacy global virtual store symlinks detected — run: lpm install (one-time migration to project-local node_modules/.lpm/)",
+                    ));
+                } else if let Some(check) = check_node_modules_materialized(
                     project_dir,
-                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    workspace.as_deref(),
                     package_manifest.as_deref(),
                 ) {
                     checks.push(check);
                 } else {
-                    let detail = if lpm_linker::v2::project_manifest_path(project_dir).is_file() {
-                        "uses project-local virtual store"
-                    } else {
-                        "symlinks into the global virtual store"
-                    };
                     checks.push(Check::pass(
                         &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
-                        detail,
+                        "uses project-local virtual store",
                     ));
                 }
             }
@@ -591,10 +595,21 @@ async fn run_inner(
                 ));
             }
             lpm_linker::InstallHealth::NodeModulesPresentButNoStore => {
-                checks.push(Check::warn(
-                    &doctor_catalog::NODE_MODULES_NO_STORE,
-                    "exists but no .lpm store — run: lpm install",
-                ));
+                let empty_project_with_lockfile = workspace.is_none()
+                    && package_manifest
+                        .as_deref()
+                        .is_some_and(crate::verify_deps::package_has_no_dependencies);
+                if empty_project_with_lockfile {
+                    checks.push(Check::pass(
+                        &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
+                        "empty (project has no dependencies)",
+                    ));
+                } else {
+                    checks.push(Check::warn(
+                        &doctor_catalog::NODE_MODULES_NO_STORE,
+                        "exists but no .lpm store — run: lpm install",
+                    ));
+                }
             }
             lpm_linker::InstallHealth::NoNodeModules => {
                 checks.push(Check::fail(
@@ -616,8 +631,18 @@ async fn run_inner(
         .unwrap_or_else(|_| DiagnosticLockfile::load(project_dir));
     checks.extend(check_lockfile_state(&diagnostic_lockfile));
 
-    // 6b. Tracked `.lpm/` state (Extended) — git hygiene, not a
-    // runtime-install gate.
+    // 6a. Validate `lpm.toml` schema when present (fast single-file check).
+    if project_dir.join("lpm.toml").exists()
+        && let Err(error) = lpm_cli_config::project_config::validate_project_toml_dir(project_dir)
+    {
+        checks.push(Check::fail(
+            &doctor_catalog::LPM_TOML_INVALID,
+            &format!("invalid lpm.toml: {error}"),
+        ));
+    }
+
+    // 6b. Root `.gitignore` coverage for `.lpm/` (Fast) and tracked `.lpm/` state (Extended).
+    checks.extend(project_state::check_root_gitignore_covers_lpm(project_dir));
     if all {
         checks.extend(project_state::check_project_state_tracked(project_dir));
         checks.extend(project_state::check_deploy_output_dependencies_committable(
@@ -630,6 +655,24 @@ async fn run_inner(
         && let Some(sync_check) = check_deps_in_sync(package_manifest, &diagnostic_lockfile)
     {
         checks.push(sync_check);
+    }
+
+    if let Some(ws) = workspace.as_ref()
+        && lpm_workspace::is_same_directory(&ws.root, project_dir)
+        && !ws.skipped_member_symlinks.is_empty()
+    {
+        let details: Vec<String> = ws
+            .skipped_member_symlinks
+            .iter()
+            .map(|entry| format!("{} -> {}", entry.path, entry.target))
+            .collect();
+        checks.push(Check::warn(
+            &doctor_catalog::WORKSPACE_MEMBER_SYMLINK_SKIPPED,
+            &format!(
+                "skipped symlinked workspace member(s): {} — move to a real directory or use a `link:` dependency",
+                details.join(", ")
+            ),
+        ));
     }
 
     // 6c-audit. `lpm.audit` ignore rules (project + inherited workspace root).
@@ -1002,12 +1045,52 @@ async fn run_inner(
     if let Some(ref det) = detected {
         let spec = &det.spec;
         let matched_managed = matched_managed_node;
+        let node_unavailable = lpm_runtime::platform::Platform::current()
+            .ok()
+            .and_then(|platform| platform.node_unavailable_reason());
+        let spec_validation_err = lpm_runtime::node::validate_version_spec(spec).err();
 
         if let Some(ver) = matched_managed {
             checks.push(Check::pass(
                 &doctor_catalog::NODE_MANAGED_MATCH,
                 &format!("v{ver} (managed, from {})", det.source_label()),
             ));
+        } else if let Some(err) = spec_validation_err {
+            if let Some(sys) = &effective_version {
+                checks.push(Check::warn(
+                    &doctor_catalog::NODE_PINNED_UNMET,
+                    &format!(
+                        "{sys} (system PATH) — pinned {spec} from {} is not a valid Node.js selector ({err}); update it to a valid version or channel such as `22` or `lts/*`",
+                        det.source_label()
+                    ),
+                ));
+            } else {
+                checks.push(Check::fail(
+                    &doctor_catalog::NODE_MISSING_PINNED,
+                    &format!(
+                        "not found — pinned {spec} from {} is not a valid Node.js selector ({err}); update it to a valid version or channel such as `22` or `lts/*`",
+                        det.source_label()
+                    ),
+                ));
+            }
+        } else if let Some(reason) = node_unavailable {
+            if let Some(sys) = &effective_version {
+                checks.push(Check::warn(
+                    &doctor_catalog::NODE_PINNED_UNMET,
+                    &format!(
+                        "{sys} (system PATH) — pinned {spec} from {} cannot be managed on this platform ({reason})",
+                        det.source_label()
+                    ),
+                ));
+            } else {
+                checks.push(Check::fail(
+                    &doctor_catalog::NODE_MISSING_PINNED,
+                    &format!(
+                        "not found — pinned {spec} from {} cannot be managed on this platform ({reason})",
+                        det.source_label()
+                    ),
+                ));
+            }
         } else if let Some(sys) = &effective_version {
             checks.push(Check::warn_with_fix_target(
                 &doctor_catalog::NODE_PINNED_UNMET,
@@ -1129,19 +1212,22 @@ async fn run_inner(
 
         let display_registry_url = install_ui::safe_url_origin(registry_url);
         let registry_check = match registry_health_result {
-            Ok(registry_result) => {
-                let registry_ok = registry_result.is_ok_and(|result| result.unwrap_or(false));
-                if registry_ok {
-                    Check::pass(&doctor_catalog::REGISTRY_REACHABLE, &display_registry_url)
-                } else {
-                    Check::fail(
-                        &doctor_catalog::REGISTRY_UNREACHABLE,
-                        &format!(
-                            "{display_registry_url} — unreachable. Check your network or try again later"
-                        ),
-                    )
-                }
+            Ok(Ok(Ok(probe))) if probe.ok => {
+                Check::pass(&doctor_catalog::REGISTRY_REACHABLE, &display_registry_url)
             }
+            Ok(Ok(Ok(probe))) => Check::fail(
+                &doctor_catalog::REGISTRY_UNREACHABLE,
+                &format!(
+                    "{display_registry_url} — responded with HTTP {} on /api/registry/health",
+                    probe.status
+                ),
+            ),
+            Ok(_) => Check::fail(
+                &doctor_catalog::REGISTRY_UNREACHABLE,
+                &format!(
+                    "{display_registry_url} — unreachable. Check your network or try again later"
+                ),
+            ),
             Err(error) => Check::fail(
                 &doctor_catalog::REGISTRY_UNREACHABLE,
                 &format!("{display_registry_url} — diagnostic worker failed: {error}"),
@@ -1223,6 +1309,16 @@ async fn run_inner(
     if let Some(check) = self::sigstore::check_sigstore_authorization(project_dir, &global_config) {
         checks.push(check);
     }
+    if let Ok(effective) = crate::security_approval::load_effective_authorized_posture()
+        && let Some(policy) = effective.managed_policy
+    {
+        for warning in policy.warnings {
+            checks.push(Check::warn(
+                &doctor_catalog::MANAGED_POLICY_UNKNOWN_KEY,
+                &warning.message,
+            ));
+        }
+    }
 
     // === — Script policy + sandbox (Extended) ===
     //
@@ -1268,7 +1364,7 @@ async fn run_inner(
         progress.settle();
     }
 
-    if fix && self::fix::confirm_before_apply(&checks, json_output, yes)? {
+    if fix && self::fix::confirm_before_apply(&checks, all, json_output, yes)? {
         let report = self::fix::apply(&checks, client, project_dir, json_output).await;
         return Ok(DiagnosticPass::Recheck(report));
     }
@@ -1644,10 +1740,242 @@ fn recorded_omit_dev(project_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn detect_foreign_node_modules(
+    project_dir: &Path,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> Option<String> {
+    if let Some(marker) = lpm_linker::v2::detect_foreign_package_manager(project_dir) {
+        return Some(format!(
+            "contains foreign package manager marker ({marker}) — run: lpm install"
+        ));
+    }
+    if let Some(ws) = workspace
+        && lpm_workspace::is_same_directory(&ws.root, project_dir)
+    {
+        for member in &ws.members {
+            if let Some(marker) = lpm_linker::v2::detect_foreign_package_manager(&member.path) {
+                let rel = member
+                    .path
+                    .strip_prefix(&ws.root)
+                    .unwrap_or(member.path.as_path());
+                let safe_rel =
+                    lpm_common::sanitize_terminal_inline(&rel.display().to_string()).into_owned();
+                return Some(format!(
+                    "workspace member {safe_rel} contains foreign package manager marker ({marker}) — run: lpm install"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn check_ownership_entries_materialized(target_dir: &Path, label: Option<&str>) -> Option<Check> {
+    let nm = target_dir.join("node_modules");
+    let scope = label.map_or_else(String::new, |l| {
+        format!(" in {}", lpm_common::sanitize_terminal_inline(l))
+    });
+    let hoisted_path = lpm_linker::v2::hoisted_v2_manifest_path(target_dir);
+    if hoisted_path.symlink_metadata().is_ok() {
+        let Some(hoisted) = lpm_linker::v2::HoistedV2Manifest::read_from(target_dir) else {
+            return Some(Check::warn(
+                &doctor_catalog::NODE_MODULES_INCOMPLETE,
+                &format!(
+                    "ownership manifest (.lpm/hoisted-v2.json) is corrupted or unreadable{scope} — run: lpm install"
+                ),
+            ));
+        };
+        let mut missing = Vec::new();
+        for entry in &hoisted.entries {
+            let mut path = nm.clone();
+            for seg in entry.rel_path.split('/') {
+                path.push(seg);
+            }
+            let ok = std::fs::symlink_metadata(&path).is_ok_and(|lmeta| {
+                if entry.kind == "linked" {
+                    lpm_common::is_symlink_or_junction(&lmeta) && path.exists()
+                } else {
+                    lmeta.is_dir() && !lpm_common::is_symlink_or_junction(&lmeta)
+                }
+            });
+            if !ok {
+                missing.push(entry.rel_path.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            missing.dedup();
+            return Some(format_incomplete_entries_check(&missing, "package", label));
+        }
+        return None;
+    }
+    let project_manifest_path = lpm_linker::v2::project_manifest_path(target_dir);
+    if project_manifest_path.symlink_metadata().is_err() {
+        return None;
+    }
+    let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(target_dir) else {
+        return Some(Check::warn(
+            &doctor_catalog::NODE_MODULES_INCOMPLETE,
+            &format!(
+                "ownership manifest (node_modules/.lpm/.manifest.json) is corrupted or unreadable{scope} — run: lpm install"
+            ),
+        ));
+    };
+    let Some(store_root) = manifest.resolve_virtual_store_root(target_dir) else {
+        return Some(Check::warn(
+            &doctor_catalog::NODE_MODULES_INCOMPLETE,
+            &format!("virtual store root could not be resolved{scope} — run: lpm install"),
+        ));
+    };
+    let mut missing = Vec::new();
+    for entry in &manifest.root_entries {
+        let entry_path = nm.join(entry);
+        let ok = std::fs::symlink_metadata(&entry_path)
+            .is_ok_and(|lmeta| lpm_common::is_symlink_or_junction(&lmeta))
+            && std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir());
+        if !ok {
+            missing.push(entry.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        missing.dedup();
+        return Some(format_incomplete_entries_check(
+            &missing,
+            "direct dependency",
+            label,
+        ));
+    }
+    for key in &manifest.store_keys {
+        let ok = store_root
+            .join(key)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+        if !ok {
+            missing.push(key.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        missing.dedup();
+        return Some(format_incomplete_entries_check(
+            &missing,
+            "virtual store package",
+            label,
+        ));
+    }
+    None
+}
+
+fn format_incomplete_entries_check(missing: &[&str], kind: &str, label: Option<&str>) -> Check {
+    let total = missing.len();
+    let preview: Vec<String> = missing
+        .iter()
+        .take(5)
+        .map(|name| lpm_common::sanitize_terminal_inline(name).into_owned())
+        .collect();
+    let suffix = if total > 5 {
+        format!(" (+{} more)", total - 5)
+    } else {
+        String::new()
+    };
+    let noun = if total == 1 {
+        kind.to_string()
+    } else if let Some(stem) = kind.strip_suffix('y') {
+        format!("{stem}ies")
+    } else {
+        format!("{kind}s")
+    };
+    let scope = label.map_or_else(String::new, |l| {
+        format!(" in {}", lpm_common::sanitize_terminal_inline(l))
+    });
+    Check::warn(
+        &doctor_catalog::NODE_MODULES_INCOMPLETE,
+        &format!(
+            "missing {total} {noun}{scope}: {}{suffix} — run: lpm install",
+            preview.join(", ")
+        ),
+    )
+}
+
+fn check_node_modules_materialized(
+    project_dir: &Path,
+    workspace: Option<&lpm_workspace::Workspace>,
+    package_manifest: Option<&lpm_workspace::PackageJson>,
+) -> Option<Check> {
+    let workspace_root = workspace.map(|ws| ws.root.as_path());
+    if let Some(check) =
+        check_direct_deps_materialized(project_dir, workspace_root, package_manifest, None)
+    {
+        return Some(check);
+    }
+    if let Some(check) = check_ownership_entries_materialized(project_dir, None) {
+        return Some(check);
+    }
+    if let Some(ws) = workspace
+        && lpm_workspace::is_same_directory(&ws.root, project_dir)
+    {
+        let active_focus_indices = if crate::workspace_focus::has_potential_focus_near(&ws.root) {
+            let graph = lpm_task::graph::WorkspaceGraph::from_workspace(ws);
+            crate::workspace_focus::resolve_workspace_focus_for_gate(ws, &graph)
+                .ok()
+                .filter(|focus| focus.active)
+                .map(|focus| focus.member_indices)
+        } else {
+            None
+        };
+        let has_full_workspace_sync_noop = ws
+            .root
+            .join(".lpm")
+            .join("workspace-sync-noop.json")
+            .is_file();
+        let is_explicitly_focused = active_focus_indices.is_some();
+        for (idx, member) in ws.members.iter().enumerate() {
+            if let Some(ref focused) = active_focus_indices
+                && !focused.contains(&idx)
+            {
+                continue;
+            }
+            let rel = member
+                .path
+                .strip_prefix(&ws.root)
+                .unwrap_or(member.path.as_path())
+                .display()
+                .to_string();
+            if let Some(check) = check_ownership_entries_materialized(&member.path, Some(&rel)) {
+                return Some(check);
+            }
+            let member_expected_installed = is_explicitly_focused
+                || has_full_workspace_sync_noop
+                || member.path.join("node_modules").symlink_metadata().is_ok()
+                || member
+                    .path
+                    .join(".lpm")
+                    .join("install-hash")
+                    .symlink_metadata()
+                    .is_ok()
+                || crate::install_state::omit_install_state_path(&member.path)
+                    .symlink_metadata()
+                    .is_ok();
+            if member_expected_installed
+                && let Some(check) = check_direct_deps_materialized(
+                    &member.path,
+                    Some(&ws.root),
+                    Some(&member.package),
+                    Some(&rel),
+                )
+            {
+                return Some(check);
+            }
+        }
+    }
+    None
+}
+
 fn check_direct_deps_materialized(
     project_dir: &Path,
     workspace_root: Option<&Path>,
     package_manifest: Option<&lpm_workspace::PackageJson>,
+    label: Option<&str>,
 ) -> Option<Check> {
     let pkg = package_manifest?;
     let omit_dev = recorded_omit_dev(project_dir);
@@ -1699,10 +2027,13 @@ fn check_direct_deps_materialized(
     } else {
         "dependencies"
     };
+    let scope = label.map_or_else(String::new, |l| {
+        format!(" in {}", lpm_common::sanitize_terminal_inline(l))
+    });
     Some(Check::warn(
         &doctor_catalog::NODE_MODULES_INCOMPLETE,
         &format!(
-            "missing {total} direct {noun}: {}{suffix} — run: lpm install",
+            "missing {total} direct {noun}{scope}: {}{suffix} — run: lpm install",
             preview.join(", ")
         ),
     ))
@@ -1807,7 +2138,7 @@ mod direct_deps_tests {
         }))
         .unwrap();
 
-        let warn = check_direct_deps_materialized(dir.path(), None, Some(&pkg))
+        let warn = check_direct_deps_materialized(dir.path(), None, Some(&pkg), None)
             .expect("missing direct dependencies must trigger NODE_MODULES_INCOMPLETE");
         assert_eq!(warn.code(), doctor_catalog::NODE_MODULES_INCOMPLETE.code);
         assert!(warn.detail.contains("missing-pkg"));
@@ -1816,8 +2147,115 @@ mod direct_deps_tests {
         std::fs::create_dir_all(dir.path().join("node_modules/missing-pkg")).unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/missing-dev")).unwrap();
         assert!(
-            check_direct_deps_materialized(dir.path(), None, Some(&pkg)).is_none(),
+            check_direct_deps_materialized(dir.path(), None, Some(&pkg), None).is_none(),
             "once all direct dependencies are present, check must pass"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_ownership_checks_catch_foreign_marker_missing_store_key_and_missing_hoisted_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nm = root.join("node_modules");
+        let express_pkg = nm.join(".lpm/express@4.21.2+aaa/node_modules/express");
+        let qs_pkg = nm.join(".lpm/qs@6.13.0+bbb/node_modules/qs");
+        std::fs::create_dir_all(&express_pkg).unwrap();
+        std::fs::create_dir_all(&qs_pkg).unwrap();
+        std::os::unix::fs::symlink(
+            ".lpm/express@4.21.2+aaa/node_modules/express",
+            nm.join("express"),
+        )
+        .unwrap();
+        lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "project-local-v2".into(),
+            linker_mode: "linked".into(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".into()),
+            root_entries: ["express".to_string()].into_iter().collect(),
+            store_keys: [
+                "express@4.21.2+aaa".to_string(),
+                "qs@6.13.0+bbb".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            bin_shims: Some(Vec::new()),
+        }
+        .write_atomic(root)
+        .unwrap();
+
+        assert!(check_ownership_entries_materialized(root, None).is_none());
+
+        // Deleting a virtual-store package triggers NODE_MODULES_INCOMPLETE.
+        std::fs::remove_dir_all(nm.join(".lpm/qs@6.13.0+bbb")).unwrap();
+        let warn = check_ownership_entries_materialized(root, None)
+            .expect("missing virtual store entry must trigger NODE_MODULES_INCOMPLETE");
+        assert_eq!(warn.code(), doctor_catalog::NODE_MODULES_INCOMPLETE.code);
+        assert!(warn.detail.contains("qs@6.13.0+bbb"), "{}", warn.detail);
+
+        // Foreign package manager marker is detected before layout health passes.
+        std::fs::write(nm.join(".package-lock.json"), "{}").unwrap();
+        let foreign = detect_foreign_node_modules(root, None)
+            .expect("foreign marker must be detected by doctor");
+        assert!(foreign.contains(".package-lock.json"), "{foreign}");
+
+        // Flat hoisted manifest missing an entry triggers NODE_MODULES_INCOMPLETE.
+        let hoisted_dir = tempfile::tempdir().unwrap();
+        let hroot = hoisted_dir.path();
+        std::fs::create_dir_all(hroot.join("node_modules/ms")).unwrap();
+        lpm_linker::v2::HoistedV2Manifest {
+            schema_version: lpm_linker::v2::flat_hoist::HOISTED_V2_SCHEMA_VERSION,
+            generation_id: "gen-1".into(),
+            entries: vec![lpm_linker::v2::HoistedV2Entry {
+                rel_path: "ms".into(),
+                name: "ms".into(),
+                version: "2.1.3".into(),
+                source_sri: "sha512-test".into(),
+                fingerprint: "fp-1".into(),
+                kind: "cas".into(),
+                link_target: None,
+                detached: false,
+                patch_fingerprint: None,
+                instance_id: None,
+            }],
+            bin_shims: Some(Vec::new()),
+        }
+        .write_atomic(hroot)
+        .unwrap();
+        assert!(check_ownership_entries_materialized(hroot, None).is_none());
+        std::fs::remove_dir_all(hroot.join("node_modules/ms")).unwrap();
+        let hwarn = check_ownership_entries_materialized(hroot, None)
+            .expect("missing flat hoisted entry must trigger NODE_MODULES_INCOMPLETE");
+        assert_eq!(hwarn.code(), doctor_catalog::NODE_MODULES_INCOMPLETE.code);
+        assert!(hwarn.detail.contains("ms"), "{}", hwarn.detail);
+
+        // Truncating/corrupting ownership manifests must also trigger NODE_MODULES_INCOMPLETE.
+        std::fs::write(lpm_linker::v2::hoisted_v2_manifest_path(hroot), "{corrupt").unwrap();
+        let corrupt_hoisted = check_ownership_entries_materialized(hroot, Some("packages/h"))
+            .expect("corrupted hoisted manifest must trigger NODE_MODULES_INCOMPLETE");
+        assert_eq!(
+            corrupt_hoisted.code(),
+            doctor_catalog::NODE_MODULES_INCOMPLETE.code
+        );
+        assert!(
+            corrupt_hoisted.detail.contains("hoisted-v2.json")
+                && corrupt_hoisted.detail.contains("packages/h"),
+            "{}",
+            corrupt_hoisted.detail
+        );
+
+        std::fs::write(lpm_linker::v2::project_manifest_path(root), "").unwrap();
+        let corrupt_virtual = check_ownership_entries_materialized(root, None)
+            .expect("truncated virtual-store manifest must trigger NODE_MODULES_INCOMPLETE");
+        assert_eq!(
+            corrupt_virtual.code(),
+            doctor_catalog::NODE_MODULES_INCOMPLETE.code
+        );
+        assert!(
+            corrupt_virtual.detail.contains(".manifest.json"),
+            "{}",
+            corrupt_virtual.detail
         );
     }
 }

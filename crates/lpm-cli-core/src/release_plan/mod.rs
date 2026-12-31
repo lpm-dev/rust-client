@@ -808,9 +808,11 @@ pub(crate) use planning::{
     CHANGES_DIR, ChangeFileUpdate, ReleaseChanges, ensure_unique_selection, load_release_changes,
     plan_workspace_from_open_root, sorted_selected_indices, validate_workspace_internal_ranges,
 };
+pub(crate) use transaction::fs::is_release_temp_name;
 pub(crate) use transaction::{
-    ensure_no_pending_release_transaction, ensure_no_pending_release_transaction_from_open_root,
-    has_release_transaction_from_open_root, recover_pending_release_transaction_from_open_root,
+    ensure_no_pending_release_transaction, ensure_no_pending_release_transaction_for_install,
+    ensure_no_pending_release_transaction_from_open_root, has_release_transaction_from_open_root,
+    recover_pending_release_transaction_from_open_root,
 };
 pub(crate) use version_git::create_version_commit_and_tag;
 
@@ -849,6 +851,7 @@ mod tests {
                     package: lpm_workspace::read_package_json(&app.join("package.json")).unwrap(),
                 },
             ],
+            skipped_member_symlinks: Vec::new(),
         };
         (tmp, workspace)
     }
@@ -2802,5 +2805,161 @@ mod tests {
             // remain live through `text_guard`.
             std::slice::from_raw_parts(text_guard.0.cast::<u16>(), text_len as usize)
         })
+    }
+
+    #[test]
+    fn release_plan_accepts_a_bump_of_a_member_referenced_by_folder_path() {
+        for spec in ["workspace:../core", "link:../core", "file:../core"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("packages/core")).unwrap();
+            std::fs::create_dir_all(root.join("packages/web")).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"name":"root","private":true,"version":"1.0.0","workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("packages/core/package.json"),
+                r#"{"name":"core","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("packages/web/package.json"),
+                format!(r#"{{"name":"web","version":"1.0.0","dependencies":{{"core":"{spec}"}}}}"#),
+            )
+            .unwrap();
+
+            let workspace = lpm_workspace::discover_workspace(&root).unwrap().unwrap();
+            validate_workspace_internal_ranges(&workspace)
+                .unwrap_or_else(|e| panic!("internal range check failed for {spec}: {e}"));
+            let core_idx = workspace
+                .members
+                .iter()
+                .position(|m| m.package.name.as_deref() == Some("core"))
+                .unwrap();
+            let plan = plan_workspace(
+                &workspace,
+                &[core_idx],
+                &HashMap::new(),
+                Some(&VersionBump::Patch),
+            )
+            .unwrap_or_else(|e| panic!("release plan failed for {spec}: {e}"));
+            assert_eq!(plan.packages.len(), 1);
+            assert_eq!(plan.packages[0].new_version, "1.0.1");
+            assert!(
+                plan.dependency_updates.is_empty(),
+                "folder spec {spec} should not be rewritten as a semver range"
+            );
+        }
+    }
+
+    #[test]
+    fn release_recovery_removes_manifest_temporaries_left_by_a_killed_apply() {
+        let (tmp, workspace) = workspace_with_app_dep("^1.2.3");
+        let manifests = major_release_manifests(&workspace);
+        let root = seed_release_journal(tmp.path(), &manifests);
+
+        // Simulate stray release-transaction temporary files left behind by a
+        // SIGKILL mid-apply in both a member manifest folder and `.lpm/release-apply/`.
+        let member_dir = manifests[0].path.parent().unwrap();
+        let member_stray = member_dir.join(".lpm-release-tmp-0123456789abcdef");
+        let state_stray = root.join(".lpm/release-apply/.lpm-release-tmp-fedcba9876543210");
+        std::fs::write(&member_stray, b"partial").unwrap();
+        std::fs::write(&state_stray, b"partial-state").unwrap();
+
+        let allowed: Vec<PathBuf> = manifests.iter().map(|m| m.path.clone()).collect();
+        let recovered = recover_pending_release_transaction(tmp.path(), &allowed).unwrap();
+        assert!(recovered);
+        assert!(
+            !member_stray.exists(),
+            "recovery must sweep stray release manifest temporaries"
+        );
+        assert!(
+            !state_stray.exists(),
+            "recovery must sweep stray release-apply state temporaries"
+        );
+    }
+
+    #[test]
+    fn release_recovery_leaves_unrelated_dot_lpm_files_alone() {
+        let (tmp, workspace) = workspace_with_app_dep("^1.2.3");
+        let manifests = major_release_manifests(&workspace);
+        let root = seed_release_journal(tmp.path(), &manifests);
+
+        let member_dir = manifests[0].path.parent().unwrap();
+        let unrelated_short = member_dir.join(".lpm-notes");
+        let unrelated_16_char = member_dir.join(".lpm-deployment-notes");
+        let generic_atomic_tmp = member_dir.join(".lpm-IY-jkK8hJ7ut1ap4");
+        let unrelated_long = member_dir.join(".lpm-custom-user-file-keep");
+        let unrelated_state = root.join(".lpm/release-apply/.lpm-readme.txt");
+        let stray = member_dir.join(".lpm-release-tmp-0123456789abcdef");
+        std::fs::write(&unrelated_short, b"keep-1").unwrap();
+        std::fs::write(&unrelated_16_char, b"keep-user-16").unwrap();
+        std::fs::write(&generic_atomic_tmp, b"keep-other-command-tmp").unwrap();
+        std::fs::write(&unrelated_long, b"keep-2").unwrap();
+        std::fs::write(&unrelated_state, b"keep-3").unwrap();
+        std::fs::write(&stray, b"remove-me").unwrap();
+
+        let allowed: Vec<PathBuf> = manifests.iter().map(|m| m.path.clone()).collect();
+        assert!(recover_pending_release_transaction(tmp.path(), &allowed).unwrap());
+        assert!(!stray.exists());
+        assert!(unrelated_short.exists(), "unrelated .lpm- file must remain");
+        assert!(
+            unrelated_16_char.exists(),
+            "user file matching 16-char base64url alphabet must never be swept"
+        );
+        assert!(
+            generic_atomic_tmp.exists(),
+            "generic non-release atomic temp files must never be swept"
+        );
+        assert!(unrelated_long.exists(), "unrelated .lpm- file must remain");
+        assert!(
+            unrelated_state.exists(),
+            "unrelated file in .lpm/release-apply/ must remain"
+        );
+    }
+
+    #[test]
+    fn version_abort_sweeps_release_temporaries_from_journaled_manifest_dirs() {
+        let (tmp, workspace) = workspace_with_app_dep("^1.2.3");
+        let manifests = major_release_manifests(&workspace);
+        let root = tmp.path().canonicalize().unwrap();
+        let operation =
+            ReleaseTransactionOperation::new(ReleaseTransactionOperationKind::Version, b"abort");
+        let applied = apply_planned_manifests_with(
+            &root,
+            &manifests,
+            operation,
+            None,
+            write_manifest_target_durable,
+        )
+        .unwrap();
+        // Drop without committing so a pending `version` journal remains.
+        drop(applied);
+
+        let member_dir = manifests[0].path.parent().unwrap();
+        let member_stray = member_dir.join(".lpm-release-tmp-abcdef0123456789");
+        let user_file = member_dir.join(".lpm-deployment-notes");
+        let state_stray = root.join(".lpm/release-apply/.lpm-release-tmp-0011223344556677");
+        std::fs::write(&member_stray, b"partial").unwrap();
+        std::fs::write(&user_file, b"keep-me").unwrap();
+        std::fs::write(&state_stray, b"partial-state").unwrap();
+
+        let cap_root =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let state = open_release_state_directory_from_open_root(&root, &cap_root, false)
+            .unwrap()
+            .expect("pending version journal state dir");
+        assert!(abort_pending_release_transaction_in(&root, &cap_root, &state).unwrap());
+        assert!(
+            !member_stray.exists(),
+            "version --abort must sweep release temporaries in journaled manifest dirs"
+        );
+        assert!(
+            !state_stray.exists(),
+            "version --abort must sweep release temporaries in .lpm/release-apply/"
+        );
+        assert!(user_file.exists(), "unrelated user file must remain");
     }
 }

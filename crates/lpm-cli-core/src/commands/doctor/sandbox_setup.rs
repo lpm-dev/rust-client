@@ -100,6 +100,7 @@ pub fn run(
                         command: "lpm doctor sandbox-setup",
                         change: format!("{operation} the sandbox permissions"),
                         help: "Review the preview, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+                        agent_command: None,
                     });
                 }
                 if !cliclack::confirm(if remove {

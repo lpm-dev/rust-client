@@ -171,8 +171,12 @@ fn ports_list_human_renders_table_and_slim_completion() {
         "ports list must render service rows, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("● ready") && stdout.contains("● listening"),
-        "ports list must render slim status dots for ready and listening services, got:\n{stdout}"
+        stdout.contains("● free") && stdout.contains("● listening"),
+        "ports list must render slim status dots for free and listening services, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("● ready"),
+        "idle service ports must not be rendered as ready, got:\n{stdout}"
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -177,6 +177,19 @@ pub fn detect_node_version_with_lpm_json_spec(
     detect_node_version_with_preloaded(project_dir, lpm_json_spec, None)
 }
 
+/// Detect a Node.js selector from `lpm.json`, `.nvmrc`, and `.node-version`
+/// without reading or parsing `package.json`. Callers that already hold a
+/// parsed `PackageJson` can check `devEngines.runtime` in memory if this
+/// returns `Ok(None)`.
+pub fn detect_node_selector_without_package_json(
+    project_dir: &Path,
+) -> DetectionResult<Option<DetectedNodeVersion>> {
+    if let Some(v) = detect_from_lpm_json_runtime(project_dir, RuntimeKind::Node)? {
+        return Ok(Some(v));
+    }
+    detect_node_version_files(project_dir)
+}
+
 fn detect_node_version_with_preloaded(
     project_dir: &Path,
     lpm_json_spec: Option<&str>,
@@ -532,6 +545,8 @@ fn parse_version_file(content: &str) -> Option<String> {
         .map(|l| {
             if l.eq_ignore_ascii_case("lts/*") {
                 "lts"
+            } else if l.eq_ignore_ascii_case("node") || l.eq_ignore_ascii_case("stable") {
+                "latest"
             } else {
                 l
             }
@@ -1022,5 +1037,15 @@ mod tests {
         fs::write(dir.path().join(".nvmrc"), "# Use Node 22\n\n22.5.0\n# end").unwrap();
         let v = detect_node_version(dir.path()).unwrap().unwrap();
         assert_eq!(v.spec, "22.5.0");
+    }
+
+    #[test]
+    fn nvmrc_node_and_stable_aliases_map_to_latest() {
+        for alias in ["node", "NODE", "stable", "Stable"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(".nvmrc"), alias).unwrap();
+            let v = detect_node_version(dir.path()).unwrap().unwrap();
+            assert_eq!(v.spec, "latest", "alias {alias} must map to latest");
+        }
     }
 }

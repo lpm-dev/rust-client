@@ -4,7 +4,7 @@ use lpm_common::{LpmError, write_file_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::fs_util::{harden_store_tier_once, tmp_sibling};
+use super::fs_util::tmp_sibling;
 use super::object_record::{
     ObjectRecord, has_object_record, read_object_record, read_object_record_with_parent_check,
     remove_object_record_best_effort, replace_object_record, settle_object_record_after_publish,
@@ -213,48 +213,154 @@ impl ShallowPackageGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TreeSnapshotWire", into = "TreeSnapshotWire")]
 pub(crate) struct TreeSnapshot {
     pub(crate) schema: u32,
     pub(crate) content_integrity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) layout_content_integrity: Option<String>,
     pub(crate) metadata_integrity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata_integrity_no_ctime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_mtime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_ctime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_mtime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_ctime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_entry_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) snapshot_captured_at_nanos: Option<i128>,
     /// For an object: the digests every clone of its tree keeps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) clone_preserved: Option<ClonePreservedDigests>,
     /// For a link with [`MetadataBasis::ClonePreserved`]: when its clone
     /// started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cloned_after_nanos: Option<i128>,
     /// For an object with [`MetadataBasis::StructuralWindow`]: the lower bound
     /// (Unix nanos) of the extraction time window `[extracted_after_nanos,
     /// snapshot_captured_at_nanos]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) extracted_after_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "MetadataBasis::is_strict")]
     pub(crate) metadata_basis: MetadataBasis,
+}
+
+/// Wire representation of [`TreeSnapshot`] that keeps `metadata_basis`
+/// restricted to values older v2 store readers (`strict` / `clone_preserved`)
+/// deserialize cleanly, encoding [`MetadataBasis::StructuralWindow`] via the
+/// additive `structural_window` boolean while still accepting the legacy
+/// `"metadata_basis": "structural_window"` variant on read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TreeSnapshotWire {
+    schema: u32,
+    content_integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_content_integrity: Option<String>,
+    metadata_integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_integrity_no_ctime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_mtime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_ctime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_mtime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_ctime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_entry_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_captured_at_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clone_preserved: Option<ClonePreservedDigests>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloned_after_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extracted_after_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "MetadataBasisWire::is_strict")]
+    metadata_basis: MetadataBasisWire,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    structural_window: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MetadataBasisWire {
+    #[default]
+    Strict,
+    ClonePreserved,
+    StructuralWindow,
+}
+
+impl MetadataBasisWire {
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+}
+
+impl From<TreeSnapshot> for TreeSnapshotWire {
+    fn from(snapshot: TreeSnapshot) -> Self {
+        let (metadata_basis, structural_window) = match snapshot.metadata_basis {
+            MetadataBasis::Strict => (MetadataBasisWire::Strict, false),
+            MetadataBasis::ClonePreserved => (MetadataBasisWire::ClonePreserved, false),
+            MetadataBasis::StructuralWindow => (MetadataBasisWire::Strict, true),
+        };
+        Self {
+            schema: snapshot.schema,
+            content_integrity: snapshot.content_integrity,
+            layout_content_integrity: snapshot.layout_content_integrity,
+            metadata_integrity: snapshot.metadata_integrity,
+            metadata_integrity_no_ctime: snapshot.metadata_integrity_no_ctime,
+            package_dir_mtime_nanos: snapshot.package_dir_mtime_nanos,
+            package_dir_ctime_nanos: snapshot.package_dir_ctime_nanos,
+            package_json_size: snapshot.package_json_size,
+            package_json_mtime_nanos: snapshot.package_json_mtime_nanos,
+            package_json_ctime_nanos: snapshot.package_json_ctime_nanos,
+            package_dir_entry_count: snapshot.package_dir_entry_count,
+            snapshot_captured_at_nanos: snapshot.snapshot_captured_at_nanos,
+            clone_preserved: snapshot.clone_preserved,
+            cloned_after_nanos: snapshot.cloned_after_nanos,
+            extracted_after_nanos: snapshot.extracted_after_nanos,
+            metadata_basis,
+            structural_window,
+        }
+    }
+}
+
+impl TryFrom<TreeSnapshotWire> for TreeSnapshot {
+    type Error = &'static str;
+
+    fn try_from(wire: TreeSnapshotWire) -> Result<Self, Self::Error> {
+        let metadata_basis = match (wire.metadata_basis, wire.structural_window) {
+            (MetadataBasisWire::ClonePreserved, true) => {
+                return Err("conflicting tree snapshot metadata_basis and structural_window");
+            }
+            (MetadataBasisWire::StructuralWindow, _) | (MetadataBasisWire::Strict, true) => {
+                MetadataBasis::StructuralWindow
+            }
+            (MetadataBasisWire::ClonePreserved, false) => MetadataBasis::ClonePreserved,
+            (MetadataBasisWire::Strict, false) => MetadataBasis::Strict,
+        };
+        Ok(Self {
+            schema: wire.schema,
+            content_integrity: wire.content_integrity,
+            layout_content_integrity: wire.layout_content_integrity,
+            metadata_integrity: wire.metadata_integrity,
+            metadata_integrity_no_ctime: wire.metadata_integrity_no_ctime,
+            package_dir_mtime_nanos: wire.package_dir_mtime_nanos,
+            package_dir_ctime_nanos: wire.package_dir_ctime_nanos,
+            package_json_size: wire.package_json_size,
+            package_json_mtime_nanos: wire.package_json_mtime_nanos,
+            package_json_ctime_nanos: wire.package_json_ctime_nanos,
+            package_dir_entry_count: wire.package_dir_entry_count,
+            snapshot_captured_at_nanos: wire.snapshot_captured_at_nanos,
+            clone_preserved: wire.clone_preserved,
+            cloned_after_nanos: wire.cloned_after_nanos,
+            extracted_after_nanos: wire.extracted_after_nanos,
+            metadata_basis,
+        })
+    }
 }
 
 /// What a snapshot's `metadata_integrity` and `metadata_integrity_no_ctime`
 /// digest.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MetadataBasis {
     /// The tree's own entries, change times included in the first.
     #[default]
@@ -276,12 +382,6 @@ pub(crate) enum MetadataBasis {
     /// snapshot_captured_at_nanos]` (with `readonly_files` / restored-store
     /// semantics applied identically to `Strict` during `--deep` / `--force`).
     StructuralWindow,
-}
-
-impl MetadataBasis {
-    fn is_strict(&self) -> bool {
-        *self == Self::Strict
-    }
 }
 
 impl TreeSnapshot {
@@ -506,11 +606,22 @@ pub(crate) fn read_shallow_package_guard_with_pkg_json_meta(
 }
 
 /// Object digest validated according to the active integrity policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VerifiedObjectIntegrity {
     digest: String,
     source_integrity: Option<bool>,
+    source_known_readonly: bool,
+    object_dir_owner_writable: bool,
+    has_bundled_node_modules: Option<bool>,
 }
+
+impl PartialEq for VerifiedObjectIntegrity {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.source_integrity == other.source_integrity
+    }
+}
+
+impl Eq for VerifiedObjectIntegrity {}
 
 impl VerifiedObjectIntegrity {
     #[inline]
@@ -519,10 +630,41 @@ impl VerifiedObjectIntegrity {
     }
 
     #[inline]
+    pub fn source_known_readonly(&self) -> bool {
+        self.source_known_readonly
+    }
+
+    #[inline]
+    pub fn object_dir_owner_writable(&self) -> bool {
+        self.object_dir_owner_writable
+    }
+
+    #[inline]
+    pub fn has_bundled_node_modules(&self) -> Option<bool> {
+        self.has_bundled_node_modules
+    }
+
+    #[inline]
+    pub(crate) fn with_warm_hints(
+        mut self,
+        source_known_readonly: bool,
+        object_dir_owner_writable: bool,
+        has_bundled_node_modules: Option<bool>,
+    ) -> Self {
+        self.source_known_readonly = source_known_readonly;
+        self.object_dir_owner_writable = object_dir_owner_writable;
+        self.has_bundled_node_modules = has_bundled_node_modules;
+        self
+    }
+
+    #[inline]
     pub(crate) fn new(digest: String) -> Self {
         Self {
             digest,
             source_integrity: None,
+            source_known_readonly: false,
+            object_dir_owner_writable: false,
+            has_bundled_node_modules: None,
         }
     }
 
@@ -531,6 +673,9 @@ impl VerifiedObjectIntegrity {
         Self {
             digest,
             source_integrity: Some(true),
+            source_known_readonly: false,
+            object_dir_owner_writable: false,
+            has_bundled_node_modules: None,
         }
     }
 
@@ -539,6 +684,9 @@ impl VerifiedObjectIntegrity {
         Self {
             digest,
             source_integrity: Some(false),
+            source_known_readonly: false,
+            object_dir_owner_writable: false,
+            has_bundled_node_modules: None,
         }
     }
 
@@ -844,6 +992,126 @@ pub(crate) fn read_object_source_sri(
     }
 }
 
+fn object_adopt_lock_path_for_dir(dir: &Path) -> Option<PathBuf> {
+    let objects_dir = dir.parent()?;
+    if objects_dir.file_name() != Some(std::ffi::OsStr::new("objects")) {
+        return None;
+    }
+    let store_root = objects_dir.parent()?;
+    let segment = dir.file_name()?.to_str()?;
+    Some(
+        store_root
+            .join("build-entry-locks")
+            .join(format!("adopt-{segment}.lock")),
+    )
+}
+
+enum AdoptEvictionLock {
+    Acquired(lpm_common::SingleFileExclusiveLockHandle),
+    NotApplicable,
+    ContendedOrReadOnly,
+}
+
+/// Non-blocking exclusive acquisition of the cross-process `adopt-<segment>.lock`
+/// for coordinating completeness-failure eviction with concurrent publishers,
+/// adopters, and `--force` replacers. Non-blocking acquisition preserves
+/// deadlock freedom even when called while holding `object_move_lock(sri).read()`
+/// or a shared `adopt-<segment>.lock`. On read-only stores or when contended,
+/// returns `ContendedOrReadOnly` without `chmod`ing directories or creating
+/// lock files.
+fn try_acquire_object_adopt_exclusive_lock_for_eviction(dir: &Path) -> AdoptEvictionLock {
+    let Some(lock_path) = object_adopt_lock_path_for_dir(dir) else {
+        return AdoptEvictionLock::NotApplicable;
+    };
+    let Some(objects_dir) = dir.parent() else {
+        return AdoptEvictionLock::ContendedOrReadOnly;
+    };
+    if super::fs_util::path_is_on_readonly_filesystem(objects_dir) {
+        return AdoptEvictionLock::ContendedOrReadOnly;
+    }
+    let Some(locks_root) = lock_path.parent() else {
+        return AdoptEvictionLock::ContendedOrReadOnly;
+    };
+    #[cfg(unix)]
+    {
+        if !super::store::dir_writable_for_current_user(objects_dir, false) {
+            return AdoptEvictionLock::ContendedOrReadOnly;
+        }
+        let locks_writable = match std::fs::symlink_metadata(locks_root) {
+            Ok(meta) => {
+                super::store::dir_writable_for_current_user_with_meta(locks_root, &meta, false)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => locks_root
+                .parent()
+                .is_some_and(|root| super::store::dir_writable_for_current_user(root, true)),
+            Err(_) => false,
+        };
+        if !locks_writable {
+            return AdoptEvictionLock::ContendedOrReadOnly;
+        }
+    }
+    if super::fs_util::ensure_store_tier_dir_locked_once(locks_root).is_err() {
+        return AdoptEvictionLock::ContendedOrReadOnly;
+    }
+    let Ok(file) = lpm_common::open_lock_file_nofollow(&lock_path) else {
+        return AdoptEvictionLock::ContendedOrReadOnly;
+    };
+    match lpm_common::try_acquire_single_file_exclusive_lock_from_file(file) {
+        Ok(Some(handle)) => AdoptEvictionLock::Acquired(handle),
+        Ok(None) | Err(_) => AdoptEvictionLock::ContendedOrReadOnly,
+    }
+}
+
+/// Evicts an incomplete/truncated object directory ONLY after acquiring the
+/// cross-process `adopt-<segment>.lock` exclusively (non-blocking) and
+/// confirming under that lock that `dir` still has the exact directory identity
+/// observed during the completeness walk. Returns `Ok(true)` iff evicted, or
+/// `Ok(false)` if another process replaced the object, holds the adopt lock,
+/// or the store is read-only.
+pub(crate) fn evict_incomplete_object_if_identity_matches(
+    dir: &Path,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] walked_root_identity: (u64, u64),
+    context: &str,
+) -> Result<bool, LpmError> {
+    let _adopt_guard = match try_acquire_object_adopt_exclusive_lock_for_eviction(dir) {
+        AdoptEvictionLock::Acquired(handle) => Some(handle),
+        AdoptEvictionLock::NotApplicable => None,
+        AdoptEvictionLock::ContendedOrReadOnly => return Ok(false),
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !super::tree_hash::root_dir_identity_matches(dir, walked_root_identity) {
+        return Ok(false);
+    }
+    tracing::warn!(
+        target = %dir.display(),
+        "virtual store: evicting incomplete or truncated store object {context}"
+    );
+    remove_unusable_object_dir(dir, context)?;
+    drop(_adopt_guard);
+    Ok(true)
+}
+
+/// Acquire the shared cross-process `adopt-<segment>.lock` so `ObjectRecord`
+/// identity/snapshot rewrites called under read-locked validation paths (which
+/// may already hold a shared adopt lock) never self-deadlock while still
+/// mutually excluding exclusive writers (`try_backfill_manifest_name_locked`,
+/// `backfill_security_cache_if_enabled`, `try_adopt`, `force_reverify`).
+fn acquire_object_adopt_shared_lock_for_dir(
+    dir: &Path,
+) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+    let Some(lock_path) = object_adopt_lock_path_for_dir(dir) else {
+        return Ok(None);
+    };
+    if let Some(parent) = lock_path.parent() {
+        super::fs_util::ensure_store_tier_dir_locked_once(parent).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store build-entry locks dir: {error}"
+            ))
+        })?;
+    }
+    lpm_common::acquire_single_file_shared_lock(lock_path).map(Some)
+}
+
 /// Rewrite a published object's policy identity and tree snapshot where
 /// the object keeps them.
 fn rewrite_object_identity(
@@ -855,6 +1123,16 @@ fn rewrite_object_identity(
         write_object_integrity_content(dir, object_integrity)?;
         return write_tree_snapshot(dir, actual);
     }
+    let _adopt_lock = match acquire_object_adopt_shared_lock_for_dir(dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::debug!(
+                target = %dir.display(),
+                "virtual store: skipping object identity rewrite because adopt lock is unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
     let mut record = read_object_record(dir).ok_or_else(|| {
         LpmError::Store(format!(
             "virtual-store object record is missing or invalid at {}",
@@ -870,13 +1148,19 @@ fn rewrite_object_tree_snapshot_best_effort(dir: &Path, integrities: &TreeIntegr
     let result = if object_identity_is_in_tree(dir) {
         write_tree_snapshot(dir, integrities)
     } else {
-        match read_object_record(dir) {
+        let adopt_lock = match acquire_object_adopt_shared_lock_for_dir(dir) {
+            Ok(lock) => lock,
+            Err(_) => return,
+        };
+        let res = match read_object_record(dir) {
             Some(mut record) => {
                 record.tree_snapshot = TreeSnapshot::of_object_tree(integrities);
                 replace_object_record(dir, &record)
             }
             None => Ok(()),
-        }
+        };
+        drop(adopt_lock);
+        res
     };
     if let Err(error) = result {
         tracing::debug!(
@@ -951,11 +1235,19 @@ pub(crate) fn source_policy_uses_source_integrity(
 /// process, before anything in it is reused: an earlier release may have
 /// left the tier open to other accounts, and what it holds is readable
 /// through it. `tier` names the tier in the error.
+///
+/// On read-only shared caches (on Unix: `0555`/`0500` user-owned, root-owned
+/// non-group/world-writable, or `EROFS` mounts; on non-Unix: read-only
+/// filesystems only), validates ancestors beneath `LPM_HOME` and refuses
+/// symlinks (except a single verified user-owned `store` or `store/v2` link),
+/// world-writable directories, and non-`EROFS` group-writable or other-user
+/// writable directories while memoizing read-only reuse without requiring
+/// `chmod` permissions.
 pub(crate) fn harden_tier_of(dir: &Path, tier: &str) -> Result<(), LpmError> {
     let Some(parent) = dir.parent() else {
         return Ok(());
     };
-    harden_store_tier_once(parent).map_err(|error| {
+    super::fs_util::harden_store_tier_once_or_readonly(parent).map_err(|error| {
         LpmError::Store(format!(
             "failed to keep the virtual-store {tier} dir private: {error}"
         ))
@@ -978,16 +1270,65 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) clean_package_root: bool,
     pub(crate) no_optional_peers: bool,
     pub(crate) no_lifecycle_scripts: bool,
+    pub(crate) manifest_identity: super::object_record::WarmManifestIdentity,
+    pub(crate) pending_manifest_identity_backfill:
+        Option<super::object_record::PendingManifestIdentityBackfill>,
+    pub(crate) pending_timestamp_refresh: Option<super::object_record::PendingTimestampRefresh>,
+    pub(crate) expected_file_count: Option<u64>,
+    pub(crate) expected_total_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ObjectValidationHints {
     /// Caller already confirmed `dir` is a real non-symlink directory via `symlink_metadata`.
     pub(crate) dir_verified_real: bool,
+    /// Caller already captured `dir`'s mtime (Unix nanos) from `symlink_metadata`.
+    pub(crate) dir_mtime_nanos: Option<i128>,
+    /// Caller already captured `dir`'s ctime (Unix nanos) from `symlink_metadata`.
+    pub(crate) dir_ctime_nanos: Option<i128>,
+    /// Caller already captured `dir`'s inode number (Unix) from `symlink_metadata`.
+    pub(crate) dir_ino: Option<u64>,
+    /// Caller already captured `dir`'s link count (Unix) from `symlink_metadata`.
+    pub(crate) dir_nlink: Option<u64>,
+    /// Caller already captured whether `dir` has owner write bit (`0o200`).
+    pub(crate) dir_owner_writable: Option<bool>,
     /// Caller already ran `harden_tier_of(dir, "objects")` for this store root.
     pub(crate) tier_already_hardened: bool,
     /// Caller already verified `objects/.lpm-object-meta` is a real directory.
     pub(crate) meta_parent_verified: bool,
+    /// Cached open directory fd for `objects/.lpm-object-meta`.
+    #[cfg(unix)]
+    pub(crate) meta_dir_fd: Option<std::os::fd::RawFd>,
+}
+
+fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> Option<i128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i128::try_from(d.as_nanos()).ok())
+}
+
+#[cfg(unix)]
+fn metadata_ino_and_nlink(meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    use std::os::unix::fs::MetadataExt as _;
+    (Some(meta.ino()), Some(meta.nlink()))
+}
+
+#[cfg(not(unix))]
+fn metadata_ino_and_nlink(_meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn metadata_ino(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some(meta.ino())
+}
+
+#[cfg(not(unix))]
+fn metadata_ino(_meta: &std::fs::Metadata) -> Option<u64> {
+    None
 }
 
 pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
@@ -1004,11 +1345,56 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     let uses_source_integrity = source_policy_uses_source_integrity(dir, policy);
     if uses_source_integrity {
         let complete_check_start = std::time::Instant::now();
+        let (
+            dir_ok,
+            observed_dir_mtime_nanos,
+            observed_dir_ctime_nanos,
+            observed_dir_ino,
+            observed_dir_nlink,
+            object_dir_owner_writable,
+        ) = if hints.dir_verified_real {
+            (
+                true,
+                hints.dir_mtime_nanos,
+                hints.dir_ctime_nanos,
+                hints.dir_ino,
+                hints.dir_nlink,
+                hints.dir_owner_writable.unwrap_or(false),
+            )
+        } else {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {
+                    let (ino, nlink) = metadata_ino_and_nlink(&meta);
+                    #[cfg(unix)]
+                    let owner_writable = {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        (meta.permissions().mode() & 0o200) != 0
+                    };
+                    #[cfg(not(unix))]
+                    let owner_writable = false;
+                    (
+                        true,
+                        metadata_mtime_nanos(&meta),
+                        metadata_ctime_nanos(&meta),
+                        ino,
+                        nlink,
+                        owner_writable,
+                    )
+                }
+                _ => (false, None, None, None, None, false),
+            }
+        };
         let mut probe = PathBuf::with_capacity(dir.as_os_str().len() + 16);
         probe.push(dir);
         probe.push("package.json");
-        let has_pkg_json = (hints.dir_verified_real || is_real_directory(dir))
-            && is_regular_file_no_symlink(&probe);
+        let pkg_json_meta = if dir_ok {
+            std::fs::symlink_metadata(&probe)
+                .ok()
+                .filter(|meta| meta.file_type().is_file())
+        } else {
+            None
+        };
+        let has_pkg_json = pkg_json_meta.is_some();
         timings.complete_check_ms = timings
             .complete_check_ms
             .saturating_add(complete_check_start.elapsed().as_millis());
@@ -1023,10 +1409,21 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
         }
         timings.object_sidecar_read_count = timings.object_sidecar_read_count.saturating_add(1);
         let sidecar_start = std::time::Instant::now();
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i128::try_from(d.as_nanos()).ok());
+        let dir_mtime_recent = match (now_nanos, observed_dir_mtime_nanos) {
+            (Some(now), Some(mtime)) => now.saturating_sub(mtime) < 2_000_000_000,
+            _ => true,
+        };
         let result = verified_source_object_integrity_with_flags(
             dir,
             source_sri,
             !hints.meta_parent_verified,
+            dir_mtime_recent,
+            #[cfg(unix)]
+            hints.meta_dir_fd,
         );
         timings.object_sidecar_read_ms = timings
             .object_sidecar_read_ms
@@ -1034,17 +1431,157 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
         return match result {
             Ok((
                 digest,
-                readonly_files,
+                mut readonly_files,
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
-            )) => Ok(Some(VerifiedObjectDetails {
-                integrity: VerifiedObjectIntegrity::new_source(digest),
-                readonly_files,
-                clean_package_root,
-                no_optional_peers,
-                no_lifecycle_scripts,
-            })),
+                manifest_identity,
+                pending_manifest_identity_backfill,
+                completeness,
+            )) => {
+                let mut pending_timestamp_refresh = None;
+                let mut clear_readonly_files = false;
+                if let Some((expected_files, expected_bytes)) = completeness
+                    .expected_file_count
+                    .zip(completeness.expected_total_bytes)
+                {
+                    let dir_mtime_drifted = completeness
+                        .object_dir_mtime_nanos
+                        .zip(observed_dir_mtime_nanos)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let dir_ctime_drifted = completeness
+                        .object_dir_ctime_nanos
+                        .zip(observed_dir_ctime_nanos)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let dir_ino_drifted = completeness
+                        .object_dir_ino
+                        .zip(observed_dir_ino)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let dir_nlink_drifted = completeness
+                        .object_dir_nlink
+                        .zip(observed_dir_nlink)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let observed_pkg_ino = pkg_json_meta.as_ref().and_then(metadata_ino);
+                    let observed_pkg_mtime_nanos =
+                        pkg_json_meta.as_ref().and_then(metadata_mtime_nanos);
+                    let pkg_ino_drifted = completeness
+                        .package_json_ino
+                        .zip(observed_pkg_ino)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let pkg_mtime_drifted = completeness
+                        .package_json_mtime_nanos
+                        .zip(observed_pkg_mtime_nanos)
+                        .is_some_and(|(recorded, observed)| recorded != observed);
+                    let any_anchor_drifted = dir_mtime_drifted
+                        || dir_ctime_drifted
+                        || dir_ino_drifted
+                        || dir_nlink_drifted
+                        || pkg_ino_drifted
+                        || pkg_mtime_drifted;
+                    let skipped_in_tree_probe = !dir_mtime_recent
+                        && clean_package_root
+                        && all_expected_anchors_present(
+                            completeness.object_dir_mtime_nanos,
+                            completeness.object_dir_ctime_nanos,
+                            completeness.object_dir_ino,
+                            completeness.object_dir_nlink,
+                            completeness.package_json_ino,
+                            completeness.package_json_mtime_nanos,
+                        );
+                    if any_anchor_drifted
+                        && skipped_in_tree_probe
+                        && validate_optional_in_tree_integrity_sidecar(dir, &digest).is_err()
+                    {
+                        let remove_start = std::time::Instant::now();
+                        remove_unusable_object_dir(dir, context)?;
+                        timings.removed_count = timings.removed_count.saturating_add(1);
+                        timings.remove_ms = timings
+                            .remove_ms
+                            .saturating_add(remove_start.elapsed().as_millis());
+                        return Ok(None);
+                    }
+                    if trust_restored_store_enabled(policy) || any_anchor_drifted {
+                        let (status, all_files_readonly) = if readonly_files {
+                            super::tree_hash::verify_object_structural_completeness_checking_readonly(
+                                dir,
+                                expected_files,
+                                expected_bytes,
+                            )?
+                        } else {
+                            (
+                                super::tree_hash::verify_object_structural_completeness(
+                                    dir,
+                                    expected_files,
+                                    expected_bytes,
+                                )?,
+                                false,
+                            )
+                        };
+                        match status {
+                            super::tree_hash::StructuralCompleteness::Complete => {
+                                if readonly_files && !all_files_readonly {
+                                    readonly_files = false;
+                                    clear_readonly_files = true;
+                                }
+                            }
+                            super::tree_hash::StructuralCompleteness::Incomplete {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                walked_root_identity,
+                            } => {
+                                let remove_start = std::time::Instant::now();
+                                let evicted = evict_incomplete_object_if_identity_matches(
+                                    dir,
+                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    walked_root_identity,
+                                    context,
+                                )?;
+                                if evicted {
+                                    timings.removed_count = timings.removed_count.saturating_add(1);
+                                    timings.remove_ms = timings
+                                        .remove_ms
+                                        .saturating_add(remove_start.elapsed().as_millis());
+                                }
+                                return Ok(None);
+                            }
+                            super::tree_hash::StructuralCompleteness::ConcurrentlySwapped => {
+                                return Ok(None);
+                            }
+                        }
+                        if (any_anchor_drifted || clear_readonly_files)
+                            && let Some(expected_record) = read_object_record(dir)
+                            && expected_record.source_sri == source_sri
+                        {
+                            pending_timestamp_refresh =
+                                Some(super::object_record::PendingTimestampRefresh {
+                                    expected_record,
+                                    object_dir_mtime_nanos: observed_dir_mtime_nanos,
+                                    object_dir_ctime_nanos: observed_dir_ctime_nanos,
+                                    object_dir_ino: observed_dir_ino,
+                                    object_dir_nlink: observed_dir_nlink,
+                                    package_json_ino: observed_pkg_ino,
+                                    package_json_mtime_nanos: observed_pkg_mtime_nanos,
+                                    clear_readonly_files,
+                                });
+                        }
+                    }
+                }
+                Ok(Some(VerifiedObjectDetails {
+                    integrity: VerifiedObjectIntegrity::new_source(digest).with_warm_hints(
+                        false,
+                        object_dir_owner_writable,
+                        completeness.has_bundled_node_modules,
+                    ),
+                    readonly_files,
+                    clean_package_root,
+                    no_optional_peers,
+                    no_lifecycle_scripts,
+                    manifest_identity,
+                    pending_manifest_identity_backfill,
+                    pending_timestamp_refresh,
+                    expected_file_count: completeness.expected_file_count,
+                    expected_total_bytes: completeness.expected_total_bytes,
+                }))
+            }
             Err(err) => {
                 if !object_has_identity(dir) {
                     let remove_start = std::time::Instant::now();
@@ -1064,17 +1601,62 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
+                            manifest_identity,
+                            pending_manifest_identity_backfill,
+                            expected_file_count,
+                            expected_total_bytes,
                         ) = if object_identity_is_in_tree(dir) {
-                            (false, false, false, false)
+                            let (manifest_name, manifest_version) =
+                                super::store::read_manifest_identity_from_dir(dir);
+                            (
+                                false,
+                                false,
+                                false,
+                                false,
+                                super::object_record::WarmManifestIdentity {
+                                    manifest_name,
+                                    manifest_version,
+                                    verified_for: Vec::new(),
+                                },
+                                None,
+                                None,
+                                None,
+                            )
                         } else {
-                            read_object_record(dir).map_or((false, false, false, false), |r| {
+                            read_object_record(dir).map_or(
                                 (
-                                    r.readonly_files,
-                                    r.clean_package_root,
-                                    r.no_optional_peers,
-                                    r.no_lifecycle_scripts,
-                                )
-                            })
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    super::object_record::WarmManifestIdentity::default(),
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                                |r| {
+                                    let readonly_files = r.readonly_files;
+                                    let clean_package_root = r.clean_package_root;
+                                    let no_optional_peers = r.no_optional_peers;
+                                    let no_lifecycle_scripts = r.no_lifecycle_scripts;
+                                    let expected_file_count = r.expected_file_count;
+                                    let expected_total_bytes = r.expected_total_bytes;
+                                    let (manifest_identity, pending_backfill) =
+                                        super::object_record::resolve_store_record_manifest_identity_read_only(
+                                            dir, r,
+                                        );
+                                    (
+                                        readonly_files,
+                                        clean_package_root,
+                                        no_optional_peers,
+                                        no_lifecycle_scripts,
+                                        manifest_identity,
+                                        pending_backfill,
+                                        expected_file_count,
+                                        expected_total_bytes,
+                                    )
+                                },
+                            )
                         };
                         return Ok(Some(VerifiedObjectDetails {
                             integrity: VerifiedObjectIntegrity::new_source(digest.digest),
@@ -1082,6 +1664,11 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
+                            manifest_identity,
+                            pending_manifest_identity_backfill,
+                            pending_timestamp_refresh: None,
+                            expected_file_count,
+                            expected_total_bytes,
                         }));
                     }
                     Ok(None) => {}
@@ -1129,28 +1716,79 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     }
     match verified_tree_object_integrity_or_migrate_with_timings(dir, source_sri, timings) {
         Ok(digest) => {
-            let (readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
-                if object_identity_is_in_tree(dir) {
-                    (false, false, false, false)
-                } else {
-                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
-                        (false, false, false, false),
-                        |r| {
-                            (
-                                r.readonly_files,
-                                r.clean_package_root,
-                                r.no_optional_peers,
-                                r.no_lifecycle_scripts,
-                            )
-                        },
-                    )
-                };
+            let (
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+                manifest_identity,
+                pending_manifest_identity_backfill,
+                expected_file_count,
+                expected_total_bytes,
+            ) = if object_identity_is_in_tree(dir) {
+                let (manifest_name, manifest_version) =
+                    super::store::read_manifest_identity_from_dir(dir);
+                (
+                    false,
+                    false,
+                    false,
+                    false,
+                    super::object_record::WarmManifestIdentity {
+                        manifest_name,
+                        manifest_version,
+                        verified_for: Vec::new(),
+                    },
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
+                    (
+                        false,
+                        false,
+                        false,
+                        false,
+                        super::object_record::WarmManifestIdentity::default(),
+                        None,
+                        None,
+                        None,
+                    ),
+                    |r| {
+                        let readonly_files = r.readonly_files;
+                        let clean_package_root = r.clean_package_root;
+                        let no_optional_peers = r.no_optional_peers;
+                        let no_lifecycle_scripts = r.no_lifecycle_scripts;
+                        let expected_file_count = r.expected_file_count;
+                        let expected_total_bytes = r.expected_total_bytes;
+                        let (manifest_identity, pending_backfill) =
+                            super::object_record::resolve_store_record_manifest_identity_read_only(
+                                dir, r,
+                            );
+                        (
+                            readonly_files,
+                            clean_package_root,
+                            no_optional_peers,
+                            no_lifecycle_scripts,
+                            manifest_identity,
+                            pending_backfill,
+                            expected_file_count,
+                            expected_total_bytes,
+                        )
+                    },
+                )
+            };
             Ok(Some(VerifiedObjectDetails {
                 integrity: VerifiedObjectIntegrity::new_tree(digest.digest),
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_identity,
+                pending_manifest_identity_backfill,
+                pending_timestamp_refresh: None,
+                expected_file_count,
+                expected_total_bytes,
             }))
         }
         Err(err) => {
@@ -1353,18 +1991,66 @@ pub(crate) fn verified_source_object_integrity(
     dir: &Path,
     source_sri: &str,
 ) -> Result<String, LpmError> {
-    verified_source_object_integrity_with_flags(dir, source_sri, true)
-        .map(|(digest, _, _, _, _)| digest)
+    let expected = source_object_integrity(source_sri);
+    let actual = read_object_integrity(dir)?;
+    if actual == expected {
+        return Ok(actual);
+    }
+    Err(LpmError::Store(format!(
+        "virtual-store object source integrity mismatch at {}: expected {expected}, actual {actual}",
+        dir.display()
+    )))
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ObjectRecordCompletenessHints {
+    expected_file_count: Option<u64>,
+    expected_total_bytes: Option<u64>,
+    object_dir_mtime_nanos: Option<i128>,
+    object_dir_ctime_nanos: Option<i128>,
+    object_dir_ino: Option<u64>,
+    object_dir_nlink: Option<u64>,
+    package_json_ino: Option<u64>,
+    package_json_mtime_nanos: Option<i128>,
+    has_bundled_node_modules: Option<bool>,
+}
+
+type VerifiedObjectIntegrityFlags = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    super::object_record::WarmManifestIdentity,
+    Option<super::object_record::PendingManifestIdentityBackfill>,
+    ObjectRecordCompletenessHints,
+);
 
 fn verified_source_object_integrity_with_flags(
     dir: &Path,
     source_sri: &str,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool, bool), LpmError> {
+    probe_in_tree_sidecar: bool,
+    #[cfg(unix)] meta_dir_fd: Option<std::os::fd::RawFd>,
+) -> Result<VerifiedObjectIntegrityFlags, LpmError> {
     let expected = source_object_integrity(source_sri);
-    let (actual, readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
-        read_object_integrity_with_flags(dir, verify_meta_parent)?;
+    let (
+        actual,
+        readonly_files,
+        clean_package_root,
+        no_optional_peers,
+        no_lifecycle_scripts,
+        manifest_identity,
+        pending_manifest_identity_backfill,
+        completeness,
+    ) = read_object_integrity_with_flags(
+        dir,
+        verify_meta_parent,
+        true,
+        probe_in_tree_sidecar,
+        #[cfg(unix)]
+        meta_dir_fd,
+    )?;
     if actual == expected {
         return Ok((
             actual,
@@ -1372,6 +2058,9 @@ fn verified_source_object_integrity_with_flags(
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_identity,
+            pending_manifest_identity_backfill,
+            completeness,
         ));
     }
     Err(LpmError::Store(format!(
@@ -2033,31 +2722,163 @@ pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
 /// The object's policy identity: its `.lpm-object-integrity`, or, for an
 /// object whose tree holds none, its record's.
 pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
-    read_object_integrity_with_flags(dir, true).map(|(digest, _, _, _, _)| digest)
+    read_object_integrity_with_flags(
+        dir,
+        true,
+        false,
+        true,
+        #[cfg(unix)]
+        None,
+    )
+    .map(|(digest, _, _, _, _, _, _, _)| digest)
+}
+
+fn validate_optional_in_tree_integrity_sidecar(dir: &Path, expected: &str) -> Result<(), LpmError> {
+    let path = dir.join(OBJECT_INTEGRITY_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to read virtual-store object integrity sidecar at {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let digest = raw.trim();
+            if digest == expected {
+                Ok(())
+            } else {
+                Err(LpmError::Store(format!(
+                    "virtual-store object integrity sidecar mismatch at {}",
+                    path.display()
+                )))
+            }
+        }
+        _ => Err(LpmError::Store(format!(
+            "virtual-store object integrity sidecar is not a regular file at {}",
+            path.display()
+        ))),
+    }
+}
+
+fn all_expected_anchors_present(
+    object_dir_mtime_nanos: Option<i128>,
+    object_dir_ctime_nanos: Option<i128>,
+    object_dir_ino: Option<u64>,
+    object_dir_nlink: Option<u64>,
+    package_json_ino: Option<u64>,
+    package_json_mtime_nanos: Option<i128>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        object_dir_mtime_nanos.is_some()
+            && object_dir_ctime_nanos.is_some()
+            && object_dir_ino.is_some()
+            && object_dir_nlink.is_some()
+            && package_json_ino.is_some()
+            && package_json_mtime_nanos.is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            object_dir_ctime_nanos,
+            object_dir_ino,
+            object_dir_nlink,
+            package_json_ino,
+        );
+        object_dir_mtime_nanos.is_some() && package_json_mtime_nanos.is_some()
+    }
 }
 
 fn read_object_integrity_with_flags(
     dir: &Path,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool, bool), LpmError> {
+    resolve_manifest_name: bool,
+    probe_in_tree_sidecar: bool,
+    #[cfg(unix)] meta_dir_fd: Option<std::os::fd::RawFd>,
+) -> Result<VerifiedObjectIntegrityFlags, LpmError> {
     let path = dir.join(OBJECT_INTEGRITY_FILENAME);
+    let record = {
+        #[cfg(unix)]
+        {
+            match meta_dir_fd {
+                Some(fd) => super::object_record::read_object_record_from_meta_dir_fd(fd, dir),
+                None => read_object_record_with_parent_check(dir, verify_meta_parent),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            read_object_record_with_parent_check(dir, verify_meta_parent)
+        }
+    };
+    let can_skip_in_tree_probe = !probe_in_tree_sidecar
+        && record.as_ref().is_some_and(|rec| {
+            rec.clean_package_root
+                && rec.expected_file_count.is_some()
+                && rec.expected_total_bytes.is_some()
+                && all_expected_anchors_present(
+                    rec.object_dir_mtime_nanos,
+                    rec.object_dir_ctime_nanos,
+                    rec.object_dir_ino,
+                    rec.object_dir_nlink,
+                    rec.package_json_ino,
+                    rec.package_json_mtime_nanos,
+                )
+        });
+    let use_record = if record.is_some() {
+        if !can_skip_in_tree_probe {
+            matches!(
+                std::fs::symlink_metadata(&path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if use_record && let Some(record) = record {
+        let object_integrity = record.object_integrity.clone();
+        let readonly_files = record.readonly_files;
+        let clean_package_root = record.clean_package_root;
+        let no_optional_peers = record.no_optional_peers;
+        let no_lifecycle_scripts = record.no_lifecycle_scripts;
+        let completeness = ObjectRecordCompletenessHints {
+            expected_file_count: record.expected_file_count,
+            expected_total_bytes: record.expected_total_bytes,
+            object_dir_mtime_nanos: record.object_dir_mtime_nanos,
+            object_dir_ctime_nanos: record.object_dir_ctime_nanos,
+            object_dir_ino: record.object_dir_ino,
+            object_dir_nlink: record.object_dir_nlink,
+            package_json_ino: record.package_json_ino,
+            package_json_mtime_nanos: record.package_json_mtime_nanos,
+            has_bundled_node_modules: record.has_bundled_node_modules,
+        };
+        let (manifest_identity, pending_backfill) = if resolve_manifest_name {
+            super::object_record::resolve_store_record_manifest_identity_read_only(dir, record)
+        } else {
+            (
+                super::object_record::WarmManifestIdentity {
+                    manifest_name: record.manifest_name,
+                    manifest_version: record.manifest_version,
+                    verified_for: record.verified_for,
+                },
+                None,
+            )
+        };
+        return Ok((
+            object_integrity,
+            readonly_files,
+            clean_package_root,
+            no_optional_peers,
+            no_lifecycle_scripts,
+            manifest_identity,
+            pending_backfill,
+            completeness,
+        ));
+    }
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(record) = read_object_record_with_parent_check(dir, verify_meta_parent) {
-                return Ok((
-                    record.object_integrity,
-                    record.readonly_files,
-                    record.clean_package_root,
-                    record.no_optional_peers,
-                    record.no_lifecycle_scripts,
-                ));
-            }
-            return Err(LpmError::Store(format!(
-                "virtual-store object integrity sidecar is missing or not a regular file at {}",
-                path.display()
-            )));
-        }
         _ => {
             return Err(LpmError::Store(format!(
                 "virtual-store object integrity sidecar is missing or not a regular file at {}",
@@ -2084,7 +2905,26 @@ fn read_object_integrity_with_flags(
             path.display()
         )));
     }
-    Ok((digest.to_string(), false, false, false, false))
+    let manifest_identity = if resolve_manifest_name {
+        let (manifest_name, manifest_version) = super::store::read_manifest_identity_from_dir(dir);
+        super::object_record::WarmManifestIdentity {
+            manifest_name,
+            manifest_version,
+            verified_for: Vec::new(),
+        }
+    } else {
+        super::object_record::WarmManifestIdentity::default()
+    };
+    Ok((
+        digest.to_string(),
+        false,
+        false,
+        false,
+        false,
+        manifest_identity,
+        None,
+        ObjectRecordCompletenessHints::default(),
+    ))
 }
 
 pub(crate) fn write_tree_object_integrity(dir: &Path) -> Result<TreeIntegrities, LpmError> {

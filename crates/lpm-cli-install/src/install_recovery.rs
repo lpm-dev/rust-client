@@ -22,18 +22,32 @@ const COMMITTED: &str = "committed";
 const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedPlaceholder {
+    pub section: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_spec: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     schema_version: u32,
     path: PathBuf,
     original: String,
     written: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    staged_placeholders: Vec<StagedPlaceholder>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    originally_absent: bool,
 }
 
 impl Record {
     fn accepts(&self, bytes: &[u8]) -> bool {
-        bytes == self.original.as_bytes() || self.written.contains(&digest(bytes))
+        (!self.originally_absent && bytes == self.original.as_bytes())
+            || self.written.contains(&digest(bytes))
     }
 
     fn name(&self) -> String {
@@ -51,7 +65,21 @@ struct Recovery {
     total_bytes: usize,
     sources: Option<source::Sources>,
     moves: Option<moves::Moves>,
+    mutation_started: Arc<AtomicBool>,
     finished: bool,
+}
+
+/// Record that filesystem or manifest mutations have started for the active
+/// install recovery scope (including workspace members and nested
+/// `node_modules`).
+pub fn mark_mutation_started() {
+    let _ = ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mutation_started
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
 }
 
 tokio::task_local! {
@@ -313,6 +341,9 @@ impl Recovery {
             if !allow_manifest_discard {
                 for (record, parent) in &records {
                     let Some(parent) = parent else {
+                        if record.originally_absent {
+                            continue;
+                        }
                         return Err(self.conflict(&record.path, manifest_only));
                     };
                     let current = match read_regular(
@@ -322,11 +353,20 @@ impl Recovery {
                     ) {
                         Ok(bytes) => bytes,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            if record.originally_absent {
+                                continue;
+                            }
                             return Err(self.conflict(&record.path, manifest_only));
                         }
                         Err(error) => return Err(error),
                     };
                     if !record.accepts(&current) {
+                        // A manifest created during this install had no prior
+                        // baseline; if the user edited it before a pre-finalize
+                        // failure, preserve their edits without blocking rollback.
+                        if record.originally_absent {
+                            continue;
+                        }
                         return Err(self.conflict(&record.path, manifest_only));
                     }
                 }
@@ -363,7 +403,7 @@ impl Recovery {
             }
             for (record, parent) in &records {
                 let Some(parent) = parent else {
-                    if allow_manifest_discard {
+                    if allow_manifest_discard || record.originally_absent {
                         continue;
                     }
                     return Err(self.conflict(&record.path, manifest_only));
@@ -375,7 +415,7 @@ impl Recovery {
                 ) {
                     Ok(bytes) => bytes,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        if allow_manifest_discard {
+                        if allow_manifest_discard || record.originally_absent {
                             invalidate_hash(parent)?;
                             continue;
                         }
@@ -385,12 +425,38 @@ impl Recovery {
                 };
                 if !record.accepts(&current) {
                     if allow_manifest_discard {
+                        if let Ok(cleaned) = strip_staged_placeholders_from_current(
+                            &record.original,
+                            &current,
+                            &record.staged_placeholders,
+                        ) && let Some(cleaned_bytes) = cleaned
+                        {
+                            lpm_common::write_file_atomic_in_dir_with(
+                                parent,
+                                OsStr::new("package.json"),
+                                |file| {
+                                    file.write_all(&cleaned_bytes)?;
+                                    file.sync_all()
+                                },
+                            )?;
+                            sync_directory(parent)?;
+                        }
+                        invalidate_hash(parent)?;
+                        continue;
+                    }
+                    if record.originally_absent {
                         invalidate_hash(parent)?;
                         continue;
                     }
                     return Err(self.conflict(&record.path, manifest_only));
                 }
-                if current != record.original.as_bytes() {
+                if record.originally_absent {
+                    match parent.remove_file(OsStr::new("package.json")) {
+                        Ok(()) => sync_directory(parent)?,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                } else if current != record.original.as_bytes() {
                     lpm_common::write_file_atomic_in_dir_with(
                         parent,
                         OsStr::new("package.json"),
@@ -439,7 +505,96 @@ impl Recovery {
         Ok(())
     }
 
-    fn write(&mut self, path: &Path, expected: &str, contents: &[u8]) -> io::Result<()> {
+    fn create_originally_absent(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        on_created: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.create_originally_absent_with_before_open(path, contents, || {}, on_created)
+    }
+
+    fn create_originally_absent_with_before_open(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        on_before_open: impl FnOnce(),
+        on_created: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.ensure_not_finished()?;
+        let canonical_parent = path
+            .parent()
+            .ok_or_else(|| invalid("manifest has no parent"))?
+            .canonicalize()?;
+        let canonical_path = canonical_parent.join("package.json");
+        let relative = canonical_path
+            .strip_prefix(&self.root)
+            .map_err(|_| invalid("install manifest is outside the locked project"))?
+            .to_path_buf();
+        let parent = open_parent(&self.directory, &relative)?;
+        if !matches!(
+            parent.symlink_metadata(OsStr::new("package.json")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        let record = Record {
+            schema_version: 1,
+            path: relative.clone(),
+            original: String::new(),
+            // Accept both an empty file (crash between `create_new` and `write_all`)
+            // and the intended minimal manifest contents during recovery.
+            written: vec![digest(b""), digest(contents)],
+            staged_placeholders: Vec::new(),
+            originally_absent: true,
+        };
+        let name = record.name();
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(invalid("install recovery record exceeds its size limit"));
+        }
+        let state = self
+            .state_directory(true)?
+            .ok_or_else(|| invalid("missing install recovery directory"))?;
+        write_record(&state, OsStr::new(&name), &bytes)?;
+
+        on_before_open();
+
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut file = match parent.open_with(OsStr::new("package.json"), &options) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = state.remove_file(&name);
+                let _ = sync_directory(&state);
+                if self.records.is_empty() && self.sources.is_none() && self.moves.is_none() {
+                    let _ = state.remove_open_dir();
+                    if let Ok(lpm) = self.directory.open_dir_nofollow(".lpm") {
+                        let _ = sync_directory(&lpm);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        self.records.insert(relative, record);
+        on_created();
+        file.write_all(contents)
+    }
+
+    fn write_with_verified_hook(
+        &mut self,
+        path: &Path,
+        expected: &str,
+        contents: &[u8],
+        staged_placeholders: &[StagedPlaceholder],
+        on_verified_before_write: impl FnOnce(),
+    ) -> io::Result<()> {
         self.ensure_not_finished()?;
         let canonical_parent = path
             .parent()
@@ -478,6 +633,8 @@ impl Recovery {
                     path: relative.clone(),
                     original: expected.to_owned(),
                     written: Vec::with_capacity(3),
+                    staged_placeholders: Vec::new(),
+                    originally_absent: false,
                 },
             );
         }
@@ -485,6 +642,11 @@ impl Recovery {
             .records
             .get_mut(&relative)
             .ok_or_else(|| invalid("missing install recovery record"))?;
+        for placeholder in staged_placeholders {
+            if !record.staged_placeholders.contains(placeholder) {
+                record.staged_placeholders.push(placeholder.clone());
+            }
+        }
         let fingerprint = digest(contents);
         if !record.written.contains(&fingerprint) {
             if record.written.len() >= 256 {
@@ -502,9 +664,117 @@ impl Recovery {
             .ok_or_else(|| invalid("missing install recovery directory"))?;
         // Persist the intended bytes before replacement so interruption in either write is recoverable.
         write_record(&state, OsStr::new(&name), &bytes)?;
+        self.mutation_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        on_verified_before_write();
         lpm_common::write_file_atomic_in_dir_with(&parent, OsStr::new("package.json"), |file| {
             file.write_all(contents)
         })
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("{err} at path {}", canonical_path.display()),
+            )
+        })
+    }
+
+    fn write_merging_concurrent_edit(
+        &mut self,
+        path: &Path,
+        expected_current: &str,
+        rollback_baseline: &str,
+        merged_contents: Option<&[u8]>,
+        on_record_persisted: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.ensure_not_finished()?;
+        let canonical_parent = path
+            .parent()
+            .ok_or_else(|| invalid("manifest has no parent"))?
+            .canonicalize()?;
+        let canonical_path = canonical_parent.join("package.json");
+        let relative = canonical_path
+            .strip_prefix(&self.root)
+            .map_err(|_| invalid("install manifest is outside the locked project"))?
+            .to_path_buf();
+        let parent = open_parent(&self.directory, &relative)?;
+        let current = read_regular(
+            &parent,
+            OsStr::new("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )?;
+        if current != expected_current.as_bytes() {
+            return Err(self.conflict(&relative, false));
+        }
+        let current_fingerprint = digest(&current);
+        let target_bytes = merged_contents.unwrap_or(current.as_slice());
+        let target_fingerprint = digest(target_bytes);
+        let mut required_digests = Vec::with_capacity(2);
+        required_digests.push(current_fingerprint);
+        if target_fingerprint != required_digests[0] {
+            required_digests.push(target_fingerprint);
+        }
+        let (candidate, next_total_bytes) = if let Some(existing) = self.records.get(&relative) {
+            let mut updated = existing.clone();
+            let old_len = updated.original.len();
+            updated.original = rollback_baseline.to_owned();
+            updated.originally_absent = false;
+            let next_total = self
+                .total_bytes
+                .saturating_sub(old_len)
+                .saturating_add(updated.original.len());
+            if next_total > TOTAL_LIMIT / 2 {
+                return Err(invalid("install recovery exceeds its size limit"));
+            }
+            for fp in required_digests {
+                if let Some(pos) = updated.written.iter().position(|d| *d == fp) {
+                    updated.written.remove(pos);
+                } else if updated.written.len() >= 256 {
+                    return Err(invalid("too many staged manifest revisions"));
+                }
+                updated.written.push(fp);
+            }
+            (updated, next_total)
+        } else {
+            let next_total = self.total_bytes.saturating_add(rollback_baseline.len());
+            if next_total > TOTAL_LIMIT / 2 {
+                return Err(invalid("install recovery exceeds its size limit"));
+            }
+            let fresh = Record {
+                schema_version: 1,
+                path: relative.clone(),
+                original: rollback_baseline.to_owned(),
+                written: required_digests,
+                staged_placeholders: Vec::new(),
+                originally_absent: false,
+            };
+            (fresh, next_total)
+        };
+        let name = candidate.name();
+        let bytes = serde_json::to_vec(&candidate).map_err(io::Error::other)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(invalid("install recovery record exceeds its size limit"));
+        }
+        let state = self
+            .state_directory(true)?
+            .ok_or_else(|| invalid("missing install recovery directory"))?;
+        write_record(&state, OsStr::new(&name), &bytes)?;
+        self.total_bytes = next_total_bytes;
+        self.records.insert(relative, candidate);
+        on_record_persisted();
+        if let Some(merged) = merged_contents {
+            lpm_common::write_file_atomic_in_dir_with(
+                &parent,
+                OsStr::new("package.json"),
+                |file| file.write_all(merged),
+            )
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("{err} at path {}", canonical_path.display()),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, success: bool) -> io::Result<()> {
@@ -533,15 +803,183 @@ fn invalidate_hash(parent: &Dir) -> io::Result<()> {
     }
 }
 
-pub fn write_manifest(path: &Path, expected: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
+/// Returns `true` when no install recovery scope is active, or when `path`
+/// lies within the active recovery scope's locked project root.
+pub fn is_manifest_within_active_scope(path: &Path) -> bool {
+    ACTIVE
+        .try_with(|recovery| {
+            let recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+                return false;
+            };
+            let canonical = parent.join(path.file_name().unwrap_or_default());
+            canonical.strip_prefix(&recovery.root).is_ok()
+        })
+        .unwrap_or(true)
+}
+
+/// Returns `true` when an active install recovery scope already tracks `path`.
+pub fn has_active_record(path: &Path) -> bool {
+    ACTIVE
+        .try_with(|recovery| {
+            let recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+                return false;
+            };
+            let canonical = parent.join(path.file_name().unwrap_or_default());
+            canonical
+                .strip_prefix(&recovery.root)
+                .ok()
+                .is_some_and(|relative| recovery.records.contains_key(relative))
+        })
+        .unwrap_or(false)
+}
+
+/// Exclusively creates a new `package.json` in a directory that had none and
+/// records it with active install recovery as originally absent so rollback or
+/// crash recovery removes it cleanly without raising a missing-file conflict.
+pub fn create_originally_absent_manifest(
+    path: &Path,
+    contents: &[u8],
+    on_created: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_created);
     match ACTIVE.try_with(|recovery| {
         recovery
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write(path, expected, contents.as_ref())
+            .create_originally_absent(path, contents, || {
+                if let Some(callback) = hook.take() {
+                    callback();
+                }
+            })
     }) {
         Ok(result) => result,
-        Err(_) => lpm_common::write_file_atomic(path, contents),
+        Err(_) => {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            file.write_all(contents)
+        }
+    }
+}
+
+pub fn write_manifest(path: &Path, expected: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    write_manifest_with_verified_hook_and_placeholders(path, expected, contents, &[], || {})
+}
+
+pub fn write_manifest_with_staged_placeholders(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    staged_placeholders: &[StagedPlaceholder],
+) -> io::Result<()> {
+    write_manifest_with_verified_hook_and_placeholders(
+        path,
+        expected,
+        contents,
+        staged_placeholders,
+        || {},
+    )
+}
+
+/// Write `contents` to `path` via install recovery, invoking
+/// `on_verified_before_write` strictly after recovery confirms the on-disk
+/// manifest still equals `expected` and persists its recovery record.
+pub fn write_manifest_with_verified_hook(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    on_verified_before_write: impl FnOnce(),
+) -> io::Result<()> {
+    write_manifest_with_verified_hook_and_placeholders(
+        path,
+        expected,
+        contents,
+        &[],
+        on_verified_before_write,
+    )
+}
+
+fn write_manifest_with_verified_hook_and_placeholders(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    staged_placeholders: &[StagedPlaceholder],
+    on_verified_before_write: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_verified_before_write);
+    match ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_with_verified_hook(
+                path,
+                expected,
+                contents.as_ref(),
+                staged_placeholders,
+                || {
+                    if let Some(callback) = hook.take() {
+                        callback();
+                    }
+                },
+            )
+    }) {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            lpm_common::write_file_atomic(path, contents)
+        }
+    }
+}
+
+/// Rebase the active recovery record for `path` after reconciling a concurrent
+/// user edit (recording `rollback_baseline` as the rollback target) and, when
+/// `merged_contents` is `Some`, atomically write `merged_contents` to `path`.
+/// When `merged_contents` is `None`, `path` on disk is left untouched.
+/// `on_record_persisted` runs only after the recovery record is durably written
+/// and immediately before any atomic manifest write so rollback snapshots stay
+/// aligned if the write fails.
+pub fn write_manifest_merging_concurrent_edit(
+    path: &Path,
+    expected_current: &str,
+    rollback_baseline: &str,
+    merged_contents: Option<&[u8]>,
+    on_record_persisted: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_record_persisted);
+    match ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_merging_concurrent_edit(
+                path,
+                expected_current,
+                rollback_baseline,
+                merged_contents,
+                || {
+                    if let Some(callback) = hook.take() {
+                        callback();
+                    }
+                },
+            )
+    }) {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            match merged_contents {
+                Some(bytes) => lpm_common::write_file_atomic(path, bytes),
+                None => Ok(()),
+            }
+        }
     }
 }
 
@@ -862,6 +1300,180 @@ pub fn remove_source(path: &Path) -> io::Result<()> {
     })
 }
 
+/// Run pending install recovery synchronously (used by commands such as
+/// `lpm version` before reading `package.json`).
+pub fn recover_pending_sync(root: &Path, directory: Dir) -> Result<(), LpmError> {
+    let mut recovery = Recovery {
+        root: root.to_path_buf(),
+        directory,
+        records: HashMap::new(),
+        total_bytes: 0,
+        sources: None,
+        moves: None,
+        finished: false,
+        mutation_started: Arc::new(AtomicBool::new(false)),
+    };
+    recovery.recover(false).map_err(LpmError::Io)
+}
+
+fn strip_staged_placeholders_from_current(
+    original: &str,
+    current_bytes: &[u8],
+    staged_placeholders: &[StagedPlaceholder],
+) -> io::Result<Option<Vec<u8>>> {
+    if staged_placeholders.is_empty() {
+        return Ok(None);
+    }
+    let Ok(current_text) = std::str::from_utf8(current_bytes) else {
+        return Ok(None);
+    };
+    let Ok(orig_doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(original))
+    else {
+        return Ok(None);
+    };
+    let Ok(mut cur_doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(current_text))
+    else {
+        return Ok(None);
+    };
+    let mut mutated = false;
+    for placeholder in staged_placeholders {
+        let section = placeholder.section.as_str();
+        let name = placeholder.name.as_str();
+        let orig_section = orig_doc.get(section).and_then(serde_json::Value::as_object);
+        let Some(cur_section) = cur_doc
+            .get_mut(section)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(cur_value) = cur_section.get(name) else {
+            continue;
+        };
+        let is_staged_placeholder = match placeholder.staged_spec.as_deref() {
+            Some(expected_spec) => cur_value.as_str() == Some(expected_spec),
+            None => matches!(cur_value.as_str(), Some("*" | "latest")),
+        };
+        if !is_staged_placeholder {
+            continue;
+        }
+        let orig_value = orig_section.and_then(|map| map.get(name));
+        if orig_value == Some(cur_value) {
+            continue;
+        }
+        match orig_value {
+            Some(original_val) => {
+                cur_section.insert(name.to_string(), original_val.clone());
+            }
+            None => {
+                cur_section.shift_remove(name);
+            }
+        }
+        mutated = true;
+        if cur_section.is_empty()
+            && orig_section.is_none()
+            && let Some(root) = cur_doc.as_object_mut()
+        {
+            root.shift_remove(section);
+        }
+    }
+    if !mutated {
+        return Ok(None);
+    }
+    let formatted = lpm_common::json_edit::format_json_like_original(current_text, &cur_doc)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(Some(formatted.into_bytes()))
+}
+
+const INTERRUPTED_PRE_MUTATION_MESSAGE: &str = "Install interrupted";
+const INTERRUPTED_POST_MUTATION_MESSAGE: &str =
+    "Install interrupted. Retry the install to reconcile node_modules.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryFingerprint {
+    exists: bool,
+    is_dir: bool,
+    len: u64,
+    modified: Option<cap_std::time::SystemTime>,
+}
+
+impl EntryFingerprint {
+    fn capture(directory: &Dir, path: &str) -> Self {
+        match directory.symlink_metadata(path) {
+            Ok(meta) => Self {
+                exists: true,
+                is_dir: meta.is_dir(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            Err(_) => Self {
+                exists: false,
+                is_dir: false,
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+}
+
+struct MutationSnapshot {
+    node_modules: EntryFingerprint,
+    virtual_store: EntryFingerprint,
+    lockfile: EntryFingerprint,
+    install_hash: EntryFingerprint,
+}
+
+impl MutationSnapshot {
+    fn capture(directory: &Dir) -> Self {
+        Self {
+            node_modules: EntryFingerprint::capture(directory, "node_modules"),
+            virtual_store: EntryFingerprint::capture(directory, "node_modules/.lpm"),
+            lockfile: EntryFingerprint::capture(directory, "lpm.lock"),
+            install_hash: EntryFingerprint::capture(directory, ".lpm/install-hash"),
+        }
+    }
+
+    fn changed(&self, directory: &Dir) -> bool {
+        self.node_modules != EntryFingerprint::capture(directory, "node_modules")
+            || self.virtual_store != EntryFingerprint::capture(directory, "node_modules/.lpm")
+            || self.lockfile != EntryFingerprint::capture(directory, "lpm.lock")
+            || self.install_hash != EntryFingerprint::capture(directory, ".lpm/install-hash")
+    }
+}
+
+fn cancellation_message(mutation_started: bool) -> &'static str {
+    if mutation_started {
+        INTERRUPTED_POST_MUTATION_MESSAGE
+    } else {
+        INTERRUPTED_PRE_MUTATION_MESSAGE
+    }
+}
+
+fn interrupted_error(mutation_started: bool, exit_code: i32) -> LpmError {
+    LpmError::Interrupted {
+        message: cancellation_message(mutation_started).to_string(),
+        exit_code,
+    }
+}
+
+enum ScopeOutcome<T> {
+    Completed(Result<T, LpmError>),
+    Cancelled { exit_code: i32 },
+}
+
+fn promote_signal_cancellation<T>(
+    outcome: ScopeOutcome<T>,
+    cancelled_exit_code: Option<i32>,
+) -> ScopeOutcome<T> {
+    match (outcome, cancelled_exit_code) {
+        (ScopeOutcome::Completed(_) | ScopeOutcome::Cancelled { .. }, Some(exit_code)) => {
+            ScopeOutcome::Cancelled { exit_code }
+        }
+        (outcome, None) => outcome,
+    }
+}
+
 pub async fn scope<F, T>(root: &Path, directory: Dir, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -873,9 +1485,11 @@ where
         total_bytes: 0,
         sources: None,
         moves: None,
+        mutation_started: Arc::new(AtomicBool::new(false)),
         finished: false,
     };
     recovery.recover(discard_manifest_conflicts_active())?;
+    let pre_mutation = MutationSnapshot::capture(&recovery.directory);
     #[cfg(unix)]
     let trap_hangup = !cancellation::hangup_is_ignored();
     // Declared first so that it outlives the handlers below.
@@ -910,41 +1524,74 @@ where
     } else {
         None
     };
-    cancellation.scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
-        let result = {
-            tokio::pin!(future);
-            #[cfg(unix)]
-            let cancelled = async {
-                let hangup_fut = async {
-                    match hangup.as_mut() {
-                        Some(sig) => {
-                            let _ = sig.recv().await;
+    cancellation
+        .scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
+            let outcome = {
+                tokio::pin!(future);
+                #[cfg(unix)]
+                let cancelled = async {
+                    let hangup_fut = async {
+                        match hangup.as_mut() {
+                            Some(sig) => {
+                                let _ = sig.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
                         }
-                        None => std::future::pending::<()>().await,
+                    };
+                    tokio::select! {
+                        _ = interrupt.recv() => 128 + libc::SIGINT,
+                        _ = terminate.recv() => 128 + libc::SIGTERM,
+                        _ = hangup_fut => 128 + libc::SIGHUP,
                     }
                 };
+                #[cfg(not(unix))]
+                let cancelled = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    130i32
+                };
                 tokio::select! {
-                    _ = interrupt.recv() => {},
-                    _ = terminate.recv() => {},
-                    _ = hangup_fut => {},
+                    biased;
+                    exit_code = cancelled => {
+                        lpm_cli_ui::install_ui::clear_active_progress();
+                        ScopeOutcome::Cancelled {
+                            exit_code: cancellation.cancelled_exit_code().unwrap_or(exit_code),
+                        }
+                    }
+                    result = &mut future => ScopeOutcome::Completed(result),
                 }
             };
-            #[cfg(not(unix))]
-            let cancelled = tokio::signal::ctrl_c();
-            tokio::select! {
-                biased;
-                _ = cancelled => Err(LpmError::Io(io::Error::new(io::ErrorKind::Interrupted, "Install interrupted. Retry the install to reconcile node_modules."))),
-                result = &mut future => result,
+            let outcome = promote_signal_cancellation(outcome, cancellation.cancelled_exit_code());
+            match outcome {
+                ScopeOutcome::Completed(result) => {
+                    ACTIVE.with(|recovery| {
+                        recovery
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .finish(result.is_ok())
+                    })?;
+                    result
+                }
+                ScopeOutcome::Cancelled { exit_code } => {
+                    // Clear any progress UI again after `future` has dropped so
+                    // nothing can redraw beneath notices or the cancellation line.
+                    lpm_cli_ui::install_ui::clear_active_progress();
+                    let mutation_started = ACTIVE.with(|recovery| {
+                        let mut recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+                        let explicit_mutation = recovery
+                            .mutation_started
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let recorded_mutation = !recovery.records.is_empty()
+                            || recovery.sources.is_some()
+                            || recovery.moves.is_some();
+                        let fs_mutation = pre_mutation.changed(&recovery.directory);
+                        recovery.finish(false)?;
+                        Ok::<bool, io::Error>(explicit_mutation || recorded_mutation || fs_mutation)
+                    })?;
+                    Err(interrupted_error(mutation_started, exit_code))
+                }
             }
-        };
-        ACTIVE.with(|recovery| {
-            recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .finish(result.is_ok())
-        })?;
-        result
-    })).await
+        }))
+        .await
 }
 
 #[cfg(test)]
@@ -1029,6 +1676,8 @@ mod tests {
             path: PathBuf::from("package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1082,6 +1731,8 @@ mod tests {
             path: PathBuf::from("packages/deleted/package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1130,6 +1781,8 @@ mod tests {
             path: PathBuf::from("packages/kept-dir/package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1184,5 +1837,661 @@ mod tests {
         })
         .await;
         assert_eq!(std::fs::read(&file).unwrap(), b"orig");
+    }
+
+    #[tokio::test]
+    async fn concurrent_merge_records_both_current_and_merged_digests_for_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let pkg_path = root.join("package.json");
+        let original = r#"{"name":"merge-app","version":"1.0.0","dependencies":{}}"#;
+        let user_edited =
+            r#"{"name":"merge-app","version":"1.0.0","description":"user","dependencies":{}}"#;
+        let merged = r#"{"name":"merge-app","version":"1.0.0","description":"user","dependencies":{"a":"^1.0.0"}}"#;
+        std::fs::write(&pkg_path, user_edited).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut hook_called = false;
+        let result = scope(&root, root_dir, async {
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited,
+                user_edited,
+                Some(merged.as_bytes()),
+                || hook_called = true,
+            )
+            .unwrap();
+            assert!(hook_called);
+            // Simulate a crash/write-failure leaving the pre-write `user_edited`
+            // bytes on disk while the recovery record is already persisted.
+            std::fs::write(&pkg_path, user_edited).unwrap();
+            let rec_dir = root.join(".lpm").join(DIRECTORY);
+            let rec_file = std::fs::read_dir(&rec_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().and_then(OsStr::to_str) == Some("json"))
+                .expect("recovery record written");
+            let record: Record =
+                serde_json::from_slice(&std::fs::read(&rec_file).unwrap()).unwrap();
+            assert!(
+                record.written.contains(&digest(user_edited.as_bytes())),
+                "recovery record must include pre-write current digest"
+            );
+            assert_eq!(
+                record.written.last(),
+                Some(&digest(merged.as_bytes())),
+                "recovery record must leave merged target digest as the latest revision"
+            );
+            assert_eq!(record.original, user_edited);
+            assert_ne!(record.original, original);
+            Err::<(), LpmError>(LpmError::Registry("simulated failure".into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(hook_called, "concurrent merge hook must run inside scope");
+
+        assert!(
+            !pending(&root),
+            "rollback must recover cleanly without reporting a conflict"
+        );
+        assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), user_edited);
+    }
+
+    #[test]
+    fn interrupted_error_distinguishes_pre_and_post_mutation_and_signal_exit_codes() {
+        assert_eq!(cancellation_message(false), "Install interrupted");
+        assert_eq!(
+            cancellation_message(true),
+            "Install interrupted. Retry the install to reconcile node_modules."
+        );
+
+        let pre = interrupted_error(false, 130);
+        assert!(
+            matches!(
+                &pre,
+                LpmError::Interrupted { message, exit_code: 130 }
+                    if message == "Install interrupted"
+            ),
+            "{pre:?}"
+        );
+        let post = interrupted_error(true, 143);
+        assert!(
+            matches!(
+                &post,
+                LpmError::Interrupted { message, exit_code: 143 }
+                    if message == "Install interrupted. Retry the install to reconcile node_modules."
+            ),
+            "{post:?}"
+        );
+
+        // When a signal (e.g. SIGTERM -> 143) fires while a guarded prompt
+        // returns `ExitCode(130)` or `Ok(())`, signal cancellation wins.
+        let promoted_err = promote_signal_cancellation::<()>(
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130))),
+            Some(143),
+        );
+        assert!(matches!(
+            promoted_err,
+            ScopeOutcome::Cancelled { exit_code: 143 }
+        ));
+        let promoted_ok = promote_signal_cancellation(ScopeOutcome::Completed(Ok(())), Some(129));
+        assert!(matches!(
+            promoted_ok,
+            ScopeOutcome::Cancelled { exit_code: 129 }
+        ));
+        let uncancelled = promote_signal_cancellation::<()>(
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130))),
+            None,
+        );
+        assert!(matches!(
+            uncancelled,
+            ScopeOutcome::Completed(Err(LpmError::ExitCode(130)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mark_mutation_started_flags_active_recovery_scope_and_spawned_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+        scope(&root, root_dir, async move {
+            let before = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(!before);
+
+            let spawned = capture_spawned_scope();
+            tokio::spawn(with_spawned_scope(spawned, async {
+                mark_mutation_started();
+            }))
+            .await
+            .unwrap();
+
+            let after = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(after);
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn mutation_snapshot_detects_node_modules_and_lockfile_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
+        let snapshot = MutationSnapshot::capture(&root_dir);
+        assert!(!snapshot.changed(&root_dir));
+
+        std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        assert!(snapshot.changed(&root_dir));
+
+        let after_nm = MutationSnapshot::capture(&root_dir);
+        assert!(!after_nm.changed(&root_dir));
+
+        std::fs::write(dir.path().join("lpm.lock"), "lockfileVersion = 1\n").unwrap();
+        assert!(after_nm.changed(&root_dir));
+    }
+
+    #[tokio::test]
+    async fn nested_recovery_scopes_isolate_mutation_started_tracking() {
+        let outer_dir_tmp = tempfile::tempdir().unwrap();
+        let outer_root = outer_dir_tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outer_root.join(".lpm")).unwrap();
+        let outer_dir = Dir::open_ambient_dir(&outer_root, cap_std::ambient_authority()).unwrap();
+
+        let inner_dir_tmp = tempfile::tempdir().unwrap();
+        let inner_root = inner_dir_tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(inner_root.join(".lpm")).unwrap();
+        let inner_dir = Dir::open_ambient_dir(&inner_root, cap_std::ambient_authority()).unwrap();
+
+        scope(&outer_root, outer_dir, async move {
+            let outer_before = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(!outer_before);
+
+            scope(&inner_root, inner_dir, async move {
+                mark_mutation_started();
+                let inner_after = ACTIVE.with(|r| {
+                    r.lock()
+                        .unwrap()
+                        .mutation_started
+                        .load(std::sync::atomic::Ordering::Acquire)
+                });
+                assert!(inner_after);
+                Ok::<(), LpmError>(())
+            })
+            .await
+            .unwrap();
+
+            let outer_after = ACTIVE.with(|r| {
+                r.lock()
+                    .unwrap()
+                    .mutation_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            assert!(
+                !outer_after,
+                "inner scope mutation_started must not leak to outer scope"
+            );
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_wakes_guarded_prompt_on_non_main_thread_restores_terminal_and_exits_143() {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("LPM_RECOVERY_PTY_SIGTERM_CHILD").is_some() {
+            // Become session leader with the PTY slave as controlling terminal.
+            // SAFETY: child-only test process before spawning worker threads.
+            unsafe {
+                let _ = libc::setsid();
+                let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0);
+            }
+            // Mirror `main.rs`: run the Tokio runtime and synchronous guarded
+            // prompt on a non-main thread (`lpm-async-main`) while the main
+            // thread waits to join it with SIGTERM unblocked, so a process-wide
+            // SIGTERM can land on the main thread instead of the prompt thread.
+            let prompt_woke = Arc::new(AtomicBool::new(false));
+            let prompt_woke_worker = Arc::clone(&prompt_woke);
+            let worker = std::thread::Builder::new()
+                .name("lpm-async-main".to_string())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build runtime");
+
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = dir.path().canonicalize().unwrap();
+                    std::fs::create_dir_all(root.join(".lpm")).unwrap();
+                    let root_dir =
+                        Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+                    rt.block_on(scope(&root, root_dir, async move {
+                        lpm_cli_ui::prompt::run_guarded(|| {
+                            let mut ios = std::mem::MaybeUninit::<libc::termios>::uninit();
+                            // SAFETY: STDIN_FILENO is an open PTY slave.
+                            assert_eq!(
+                                unsafe { libc::tcgetattr(libc::STDIN_FILENO, ios.as_mut_ptr()) },
+                                0
+                            );
+                            // SAFETY: initialized by `tcgetattr`.
+                            let mut raw = unsafe { ios.assume_init() };
+                            // SAFETY: valid termios struct.
+                            unsafe { libc::cfmakeraw(&mut raw) };
+                            // SAFETY: applying raw mode to STDIN_FILENO.
+                            assert_eq!(
+                                unsafe {
+                                    libc::tcsetattr(
+                                        libc::STDIN_FILENO,
+                                        libc::TCSANOW,
+                                        &raw const raw,
+                                    )
+                                },
+                                0
+                            );
+                            // Notify parent that the non-main prompt thread is armed and about to block.
+                            let _ = std::io::stdout().write_all(b"PROMPT_ARMED\n");
+                            let _ = std::io::stdout().flush();
+
+                            let mut byte = 0u8;
+                            // SAFETY: reading 1 byte from STDIN_FILENO into valid stack buffer.
+                            let rc = unsafe {
+                                libc::read(libc::STDIN_FILENO, (&raw mut byte).cast(), 1)
+                            };
+                            prompt_woke_worker.store(true, std::sync::atomic::Ordering::Release);
+                            if rc < 0 {
+                                Err(io::Error::last_os_error())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(lpm_cli_ui::prompt::prompt_err)
+                    }))
+                })
+                .expect("spawn lpm-async-main");
+
+            let outcome = worker.join().expect("lpm-async-main must not panic");
+            assert!(
+                prompt_woke.load(std::sync::atomic::Ordering::Acquire),
+                "blocked prompt thread itself must wake on SIGTERM"
+            );
+
+            let mut after = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: STDIN_FILENO is still open.
+            assert_eq!(
+                unsafe { libc::tcgetattr(libc::STDIN_FILENO, after.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: initialized by `tcgetattr`.
+            let after = unsafe { after.assume_init() };
+            assert_eq!(
+                after.c_lflag & (libc::ICANON | libc::ECHO),
+                libc::ICANON | libc::ECHO,
+                "cooked mode (ICANON | ECHO) must be restored after SIGTERM, lflag={:#x}",
+                after.c_lflag
+            );
+
+            match outcome {
+                Err(LpmError::Interrupted { exit_code: 143, .. }) => std::process::exit(0),
+                other => {
+                    panic!("expected LpmError::Interrupted with exit_code 143, got: {other:?}")
+                }
+            }
+        }
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: `openpty` writes two valid descriptors on zero return.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        for fd in [master, slave] {
+            // SAFETY: `fd` is an open descriptor just created by `openpty`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0);
+            // SAFETY: setting `FD_CLOEXEC` prevents child inheritance of `master`.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        // SAFETY: owned descriptors created by `openpty`.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: owned descriptor created by `openpty`.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let slave_stdout = slave.try_clone().expect("clone slave for stdout");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "install_recovery::tests::sigterm_wakes_guarded_prompt_on_non_main_thread_restores_terminal_and_exits_143",
+                "--nocapture",
+            ])
+            .env("LPM_RECOVERY_PTY_SIGTERM_CHILD", "1")
+            .stdin(std::process::Stdio::from(slave))
+            .stdout(std::process::Stdio::from(slave_stdout))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn PTY SIGTERM child");
+
+        let mut master_file = std::fs::File::from(master);
+        let mut seen = Vec::new();
+        let wait_started = Instant::now();
+        while !seen.windows(12).any(|w| w == b"PROMPT_ARMED") {
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "child did not arm guarded prompt; output: {:?}",
+                String::from_utf8_lossy(&seen)
+            );
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 50) } > 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+        // Give the prompt thread a brief moment to enter `read(STDIN_FILENO)`.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let sent_at = Instant::now();
+        // SAFETY: sending SIGTERM to our own child test process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+
+        let mut after_sig = Vec::new();
+        let status = loop {
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 10) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf)
+                    && n > 0
+                {
+                    after_sig.extend_from_slice(&buf[..n]);
+                }
+            }
+            if let Some(status) = child.try_wait().expect("poll child status") {
+                break status;
+            }
+            if sent_at.elapsed() >= Duration::from_secs(2) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!(
+                    "guarded prompt on non-main thread did not wake within 2s after SIGTERM\nstderr:\n{stderr}"
+                );
+            }
+        };
+
+        // Drain any trailing cursor-restore bytes from the PTY master.
+        for _ in 0..5 {
+            let mut pfd = libc::pollfd {
+                fd: master_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single-element `pollfd`.
+            if unsafe { libc::poll(&raw mut pfd, 1, 10) } > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = master_file.read(&mut buf)
+                    && n > 0
+                {
+                    after_sig.extend_from_slice(&buf[..n]);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if !status.success() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!(
+                "child failed after SIGTERM ({status})\npty after sig: {:?}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&after_sig)
+            );
+        }
+        assert!(
+            after_sig.windows(6).any(|w| w == b"\x1b[?25h"),
+            "cursor-show escape sequence must be emitted on SIGTERM: {:?}",
+            String::from_utf8_lossy(&after_sig)
+        );
+    }
+
+    #[test]
+    fn promote_signal_cancellation_prefers_recorded_signal_exit_code_over_select_branch() {
+        let promoted: ScopeOutcome<()> =
+            promote_signal_cancellation(ScopeOutcome::Cancelled { exit_code: 130 }, Some(143));
+        assert!(
+            matches!(promoted, ScopeOutcome::Cancelled { exit_code: 143 }),
+            "recorded triggering signal exit code must take precedence over select branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn originally_absent_manifest_rolls_back_without_missing_file_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let pkg_path = root.join("package.json");
+        let minimal = "{\n  \"dependencies\": {}\n}\n";
+        let finalized = "{\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+
+        // Case 1: ManifestTransaction removes newly created package.json before recovery finishes.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let err = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            write_manifest(&pkg_path, minimal, finalized.as_bytes()).unwrap();
+            // Simulate ManifestTransaction::Drop removing the newly created package.json.
+            std::fs::remove_file(&pkg_path).unwrap();
+            Err::<(), LpmError>(LpmError::Registry("damaged tarball".into()))
+        })
+        .await
+        .expect_err("original install error must be returned");
+        assert!(
+            err.to_string().contains("damaged tarball"),
+            "original error must not be masked by a recovery conflict: {err}"
+        );
+        assert!(!pkg_path.exists());
+        assert!(
+            !pending(&root),
+            "recovery directory must be cleaned up after absent-manifest rollback"
+        );
+
+        // Case 2: Process crashes leaving finalized package.json on disk; next scope removes it cleanly.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let crash_err = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            write_manifest(&pkg_path, minimal, finalized.as_bytes()).unwrap();
+            Err::<(), LpmError>(LpmError::Registry("simulated crash".into()))
+        })
+        .await
+        .expect_err("simulated crash error must surface");
+        assert!(crash_err.to_string().contains("simulated crash"));
+        assert!(
+            !pkg_path.exists(),
+            "recovery must delete the originally absent package.json"
+        );
+        assert!(!pending(&root));
+
+        // Case 3: Crash between `create_new` and `write_all` leaves an empty 0-byte file;
+        // recovery must accept empty bytes and delete it instead of wedging.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let empty_crash = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            std::fs::write(&pkg_path, b"").unwrap();
+            Err::<(), LpmError>(LpmError::Registry("power loss before write_all".into()))
+        })
+        .await
+        .expect_err("simulated crash error must surface");
+        assert!(empty_crash.to_string().contains("power loss"));
+        assert!(!pkg_path.exists());
+        assert!(!pending(&root));
+
+        // Case 4: Concurrent creation racing between recovery record persistence and
+        // `open_with(create_new)` must clean up BOTH the record and empty `.lpm/install-recovery`.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let pkg_for_race = pkg_path.clone();
+        let already_exists = scope(&root, root_dir, async {
+            ACTIVE
+                .try_with(|recovery| {
+                    recovery
+                        .lock()
+                        .unwrap()
+                        .create_originally_absent_with_before_open(
+                            &pkg_path,
+                            minimal.as_bytes(),
+                            || {
+                                std::fs::write(&pkg_for_race, "{\"name\":\"concurrent\"}\n")
+                                    .unwrap();
+                            },
+                            || panic!("on_created must not run on AlreadyExists"),
+                        )
+                })
+                .unwrap()
+                .map_err(LpmError::Io)
+        })
+        .await
+        .expect_err("raced package.json must fail with AlreadyExists");
+        assert!(
+            matches!(already_exists, LpmError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(
+            !pending(&root),
+            "empty .lpm/install-recovery must be removed when create_new hits AlreadyExists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pkg_path).unwrap(),
+            "{\"name\":\"concurrent\"}\n"
+        );
+        std::fs::remove_file(&pkg_path).unwrap();
+
+        // Case 4b: Concurrent edit to a newly created package.json during resolution
+        // merges cleanly via `write_manifest_merging_concurrent_edit` on success and leaves
+        // no pending recovery state.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let user_edited_ok =
+            "{\n  \"description\": \"added during resolve\",\n  \"dependencies\": {}\n}\n";
+        let merged_ok = "{\n  \"description\": \"added during resolve\",\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+        scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {})?;
+            std::fs::write(&pkg_path, user_edited_ok)?;
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited_ok,
+                user_edited_ok,
+                Some(merged_ok.as_bytes()),
+                || {},
+            )?;
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .expect("concurrent edit to newly created package.json must merge cleanly");
+        assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), merged_ok);
+        assert!(!pending(&root));
+        std::fs::remove_file(&pkg_path).unwrap();
+
+        // Case 5: Concurrent user edit merged into newly created package.json followed by
+        // install failure must preserve user edits across BOTH ManifestTransaction and recovery.
+        let user_edited = "{\n  \"description\": \"keep me\",\n  \"dependencies\": {}\n}\n";
+        let merged = "{\n  \"description\": \"keep me\",\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let merged_err = scope(&root, root_dir, async {
+            let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
+                &[],
+                &[pkg_path.as_path()],
+                &[],
+            )?;
+            let manifest_written = Arc::new(AtomicBool::new(false));
+            let rebased_original: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            tx.defer_restore_until_written_with_rebase(
+                &pkg_path,
+                Arc::clone(&manifest_written),
+                Arc::clone(&rebased_original),
+            )?;
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {
+                manifest_written.store(true, std::sync::atomic::Ordering::Release);
+            })?;
+            // User edits the newly created package.json concurrently, then finalizer merges it.
+            std::fs::write(&pkg_path, user_edited)?;
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited,
+                user_edited,
+                Some(merged.as_bytes()),
+                || {
+                    *rebased_original.lock().unwrap() = Some(user_edited.as_bytes().to_vec());
+                },
+            )?;
+            // Install fails; tx drops first, then recovery finishes.
+            drop(tx);
+            Err::<(), LpmError>(LpmError::Registry("tarball failed".into()))
+        })
+        .await
+        .expect_err("install failure must surface");
+        assert!(
+            merged_err.to_string().contains("tarball failed"),
+            "must not mask original error with recovery conflict: {merged_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pkg_path).unwrap(),
+            user_edited,
+            "concurrent user edits on newly created package.json must survive rollback"
+        );
+        assert!(!pending(&root));
     }
 }

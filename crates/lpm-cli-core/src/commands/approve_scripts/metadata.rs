@@ -191,10 +191,46 @@ pub(super) fn install_registries<'a>(
     crate::commands::registry_reads::prepare_routed_read_context(registry, dir, &names, json_output)
 }
 
+/// Cross-member provenance lookup key incorporating case-preserving registry
+/// URL normalization plus full route/auth/TLS equivalence from the member's
+/// `RouteTable`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ProvenanceCacheKey {
+    resolved_url: String,
+    resolution_key: std::sync::Arc<lpm_registry::WorkspaceResolutionKey>,
+    artifact: crate::provenance_fetch::ProvenanceArtifactKey,
+}
+
+fn normalize_registry_url_preserving_path_case(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    match reqwest::Url::parse(trimmed) {
+        Ok(parsed) => parsed.as_str().trim_end_matches('/').to_string(),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+fn build_provenance_cache_key(
+    registries: &crate::commands::registry_reads::RoutedReadContext,
+    resolution_key: &std::sync::Arc<lpm_registry::WorkspaceResolutionKey>,
+    artifact: &crate::provenance_fetch::ProvenanceArtifactKey,
+) -> ProvenanceCacheKey {
+    let resolved_url = crate::commands::install::registry_source_url_for(
+        &artifact.0,
+        &registries.route_table,
+        &registries.client,
+    );
+    ProvenanceCacheKey {
+        resolved_url: normalize_registry_url_preserving_path_case(&resolved_url),
+        resolution_key: std::sync::Arc::clone(resolution_key),
+        artifact: artifact.clone(),
+    }
+}
+
 /// Reads provenance for a project's blocked packages from the registries
 /// its install got them from.
 pub(super) struct ProjectProvenance {
     registries: crate::commands::registry_reads::RoutedReadContext,
+    resolution_key: Option<std::sync::Arc<lpm_registry::WorkspaceResolutionKey>>,
     /// The registry the lockfile records for each candidate that came
     /// from one.
     recorded: HashMap<crate::provenance_fetch::ProvenanceArtifactKey, String>,
@@ -216,24 +252,52 @@ impl ProjectProvenance {
         availability: crate::provenance_fetch::AvailabilityMode,
         json_output: bool,
     ) -> Result<Self, LpmError> {
+        Self::prepare_with_lockfile(
+            registry,
+            project_dir,
+            candidates,
+            availability,
+            json_output,
+            None,
+        )
+    }
+
+    pub(super) fn prepare_with_lockfile(
+        registry: &lpm_registry::RegistryClient,
+        project_dir: &Path,
+        candidates: &[BlockedPackage],
+        availability: crate::provenance_fetch::AvailabilityMode,
+        json_output: bool,
+        lockfile: Option<&lpm_lockfile::Lockfile>,
+    ) -> Result<Self, LpmError> {
         let registries = install_registries(
             registry,
             project_dir,
             candidates.iter().map(|package| package.name.as_str()),
             json_output,
         )?;
-        let lockfile = read_lockfile(project_dir, || {
-            crate::commands::install::workspace_lockfile::read_project(project_dir)
-        });
+        let owned_lockfile = if lockfile.is_none() {
+            read_lockfile(project_dir, || {
+                crate::commands::install::workspace_lockfile::read_project(project_dir)
+            })
+        } else {
+            None
+        };
+        let effective_lockfile = lockfile.or(owned_lockfile.as_ref());
         let keys: std::collections::HashSet<_> = candidates.iter().map(artifact_key).collect();
-        let rows = || lockfile.iter().flat_map(|lockfile| &lockfile.packages);
+        let rows = || effective_lockfile.into_iter().flat_map(|lf| &lf.packages);
         let outside_a_registry = installed_from_outside_a_registry(&keys, rows());
         let recorded = recorded_registries(keys, rows());
+        let resolution_key = registries
+            .route_table
+            .workspace_resolution_key()
+            .map(std::sync::Arc::new);
         Ok(Self {
             registries,
+            resolution_key,
             recorded,
             outside_a_registry,
-            lockfile_read: lockfile.is_some(),
+            lockfile_read: effective_lockfile.is_some(),
             availability,
         })
     }
@@ -249,12 +313,23 @@ impl ProjectProvenance {
         policy: &crate::provenance_fetch::VerifyPolicy,
     ) -> Result<HashMap<crate::provenance_fetch::ProvenanceArtifactKey, ProvenanceStatus>, LpmError>
     {
+        let mut cache = HashMap::new();
+        self.fetch_with_cache(packages, policy, &mut cache).await
+    }
+
+    pub(super) async fn fetch_with_cache(
+        &self,
+        packages: impl Iterator<Item = crate::provenance_fetch::ProvenanceArtifactKey>,
+        policy: &crate::provenance_fetch::VerifyPolicy,
+        cache: &mut HashMap<ProvenanceCacheKey, ProvenanceStatus>,
+    ) -> Result<HashMap<crate::provenance_fetch::ProvenanceArtifactKey, ProvenanceStatus>, LpmError>
+    {
         let requested: Vec<_> = packages.collect();
         let (vouched, unchecked) = self.checkable(&requested)?;
         if let Some((_, reason)) = unchecked.into_iter().next() {
             return Err(LpmError::ProvenanceUnavailable(reason));
         }
-        Ok(self.statuses(&vouched, policy).await)
+        Ok(self.statuses_with_cache(&vouched, policy, cache).await)
     }
 
     /// [`Self::fetch`] for a review that asks about each package: one strict
@@ -264,9 +339,22 @@ impl ProjectProvenance {
         packages: impl Iterator<Item = crate::provenance_fetch::ProvenanceArtifactKey>,
         policy: &crate::provenance_fetch::VerifyPolicy,
     ) -> Result<ApprovalProvenance, LpmError> {
+        let mut cache = HashMap::new();
+        self.review_with_cache(packages, policy, &mut cache).await
+    }
+
+    pub(super) async fn review_with_cache(
+        &self,
+        packages: impl Iterator<Item = crate::provenance_fetch::ProvenanceArtifactKey>,
+        policy: &crate::provenance_fetch::VerifyPolicy,
+        cache: &mut HashMap<ProvenanceCacheKey, ProvenanceStatus>,
+    ) -> Result<ApprovalProvenance, LpmError> {
         let requested: Vec<_> = packages.collect();
         let (vouched, unchecked) = self.checkable(&requested)?;
-        Ok((self.statuses(&vouched, policy).await, unchecked))
+        Ok((
+            self.statuses_with_cache(&vouched, policy, cache).await,
+            unchecked,
+        ))
     }
 
     /// The packages a registry can speak for, and those strict availability
@@ -299,18 +387,52 @@ impl ProjectProvenance {
         Ok((vouched, unchecked))
     }
 
-    async fn statuses(
+    async fn statuses_with_cache(
         &self,
         vouched: &[crate::provenance_fetch::ProvenanceArtifactKey],
         policy: &crate::provenance_fetch::VerifyPolicy,
+        cache: &mut HashMap<ProvenanceCacheKey, ProvenanceStatus>,
     ) -> HashMap<crate::provenance_fetch::ProvenanceArtifactKey, ProvenanceStatus> {
-        crate::provenance_fetch::fetch_provenance_for_artifacts(
-            &self.registries.client,
-            &self.registries.route_table,
-            vouched,
-            policy,
-        )
-        .await
+        let mut out = HashMap::with_capacity(vouched.len());
+        let mut to_fetch = Vec::new();
+        let mut to_fetch_keys: Vec<Option<ProvenanceCacheKey>> = Vec::new();
+        let mut pending_cache_keys = std::collections::HashSet::new();
+        let mut pending_uncached = std::collections::HashSet::new();
+
+        for key in vouched {
+            if let Some(resolution_key) = self.resolution_key.as_ref() {
+                let cache_key = build_provenance_cache_key(&self.registries, resolution_key, key);
+                if let Some(cached) = cache.get(&cache_key) {
+                    out.insert(key.clone(), cached.clone());
+                } else if pending_cache_keys.insert(cache_key.clone()) {
+                    to_fetch.push(key.clone());
+                    to_fetch_keys.push(Some(cache_key));
+                }
+            } else if pending_uncached.insert(key.clone()) {
+                to_fetch.push(key.clone());
+                to_fetch_keys.push(None);
+            }
+        }
+
+        if !to_fetch.is_empty() {
+            let fetched = crate::provenance_fetch::fetch_provenance_for_artifacts(
+                &self.registries.client,
+                &self.registries.route_table,
+                &to_fetch,
+                policy,
+            )
+            .await;
+            for (key, cache_key) in to_fetch.into_iter().zip(to_fetch_keys) {
+                if let Some(status) = fetched.get(&key) {
+                    if let Some(cache_key) = cache_key {
+                        cache.insert(cache_key, status.clone());
+                    }
+                    out.insert(key, status.clone());
+                }
+            }
+        }
+
+        out
     }
 }
 
@@ -739,3 +861,91 @@ fn snapshot_status_for_binding(
 ///   [`crate::version_diff::reach_to_json`]). Global entries also gain
 ///   `static_tier`.
 pub const SCHEMA_VERSION: u32 = 4;
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    fn context_for_npmrc(
+        mode: lpm_registry::RouteMode,
+        npmrc_text: &str,
+    ) -> crate::commands::registry_reads::RoutedReadContext {
+        let npmrc = lpm_registry::NpmrcConfig::parse(npmrc_text, "test", &|_| None);
+        let route_table = lpm_registry::RouteTable::new(mode, npmrc).unwrap();
+        let client = lpm_registry::RegistryClient::new()
+            .with_base_url("https://lpm.dev")
+            .with_cache_dir(None);
+        crate::commands::registry_reads::RoutedReadContext {
+            client,
+            route_table,
+        }
+    }
+
+    #[test]
+    fn provenance_cache_key_distinguishes_path_case_auth_mode_and_tls() {
+        let artifact = ("@team/pkg".to_string(), "1.0.0".to_string(), None);
+
+        let upper_path = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://registry.example.com/TeamA/\n",
+        );
+        let lower_path = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://registry.example.com/teama/\n",
+        );
+        let same_upper = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://REGISTRY.EXAMPLE.COM/TeamA/\n",
+        );
+        let with_auth_a = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://registry.example.com/TeamA/\n//registry.example.com/TeamA/:_authToken=tok-a\n",
+        );
+        let with_auth_b = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://registry.example.com/TeamA/\n//registry.example.com/TeamA/:_authToken=tok-b\n",
+        );
+        let proxy_mode = context_for_npmrc(
+            lpm_registry::RouteMode::Proxy,
+            "@team:registry=https://registry.example.com/TeamA/\n",
+        );
+        let insecure_tls = context_for_npmrc(
+            lpm_registry::RouteMode::Direct,
+            "@team:registry=https://registry.example.com/TeamA/\nstrict-ssl=false\n",
+        );
+
+        let key_for = |ctx: &crate::commands::registry_reads::RoutedReadContext| {
+            let rk = std::sync::Arc::new(ctx.route_table.workspace_resolution_key().unwrap());
+            build_provenance_cache_key(ctx, &rk, &artifact)
+        };
+        let k_upper = key_for(&upper_path);
+        let k_lower = key_for(&lower_path);
+        let k_same = key_for(&same_upper);
+        let k_auth_a = key_for(&with_auth_a);
+        let k_auth_b = key_for(&with_auth_b);
+        let k_proxy = key_for(&proxy_mode);
+        let k_tls = key_for(&insecure_tls);
+
+        assert_ne!(k_upper, k_lower, "registry URL paths are case-sensitive");
+        assert_ne!(
+            k_upper, k_auth_a,
+            "authenticated route must not share cache with anonymous route"
+        );
+        assert_ne!(
+            k_auth_a, k_auth_b,
+            "distinct credentials must not share provenance cache"
+        );
+        assert_ne!(
+            k_upper, k_proxy,
+            "distinct route modes must not share provenance cache"
+        );
+        assert_ne!(
+            k_upper, k_tls,
+            "distinct TLS overrides must not share provenance cache"
+        );
+        assert_eq!(
+            k_upper.resolved_url, k_same.resolved_url,
+            "hostname case normalizes while path case stays intact"
+        );
+    }
+}

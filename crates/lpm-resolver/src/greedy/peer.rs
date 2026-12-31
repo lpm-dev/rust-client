@@ -1,4 +1,8 @@
 use super::edge::mark_node_required_closure;
+use super::peer_scope::{
+    find_nearest_compatible_ancestor, hash_provided_peers, optional_requirement_accepts_version,
+    should_bind_out_of_range_declared_root,
+};
 use super::prelude::*;
 use super::state::ResolveState;
 use super::types::{DepBehavior, Edge, NodeId, PeerConflictReport, PeerRequirement};
@@ -44,6 +48,7 @@ use super::version::{
 pub(super) struct PeerResolutionCacheKey {
     canonical: CanonicalKey,
     sorted_parent_peers_hash: [u8; 32],
+    provided_peers_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +109,9 @@ enum PeerDrainOutcome {
         target: NodeId,
         unsatisfied: Vec<(String, String)>,
     },
+    /// The top candidate version itself requires a peer that is still pending
+    /// later in this pass. Defer once so that target peer resolves first.
+    DeferToLaterInPass,
 }
 
 /// Walk `info.versions` newest-first, return the first version that
@@ -322,7 +330,7 @@ fn peer_versions_by_policy_preference<'a>(
         .chain(deprecated_fallback)
 }
 
-fn newest_existing_version_for_requirement(
+pub(super) fn newest_existing_version_for_requirement(
     state: &ResolveState,
     canonical: &CanonicalKey,
     requirement: &PeerRequirement,
@@ -538,14 +546,21 @@ where
     Ok(())
 }
 
-fn record_peer_bindings(
+fn record_peer_bindings_checked(
     state: &mut ResolveState,
     requirements: &[&PeerRequirement],
     chosen: &NpmVersion,
     from_local_override: bool,
     exact_target: Option<NodeId>,
+    info: Option<&CachedPackageInfo>,
 ) {
     for requirement in requirements {
+        if requirement.optional
+            && !optional_requirement_accepts_version(&requirement.range, chosen, info)
+        {
+            state.deferred_optional_peers.push((*requirement).clone());
+            continue;
+        }
         if let Some(target) = exact_target {
             state.record_exact_peer_binding(
                 requirement.consumer,
@@ -564,9 +579,197 @@ fn record_peer_bindings(
     }
 }
 
+fn find_ancestor_provider_for_requirement(
+    state: &mut ResolveState,
+    declared: &AHashMap<String, DeclaredRoot>,
+    requirement: &PeerRequirement,
+    info: Option<&CachedPackageInfo>,
+) -> Option<(NpmVersion, NodeId)> {
+    if requirement.range_overridden || requirement.consumer == 0 {
+        return None;
+    }
+    let effective_info = if requirement.from_local_override {
+        info.and_then(|i| i.local_override_info().or(Some(i)))
+    } else {
+        info
+    };
+    let nodes = &state.nodes;
+    let node_parents = &state.node_parents;
+    let local_override_nodes = &state.local_override_nodes;
+    let scratch = &mut state.ancestor_bfs_scratch;
+    let node_count = nodes.len();
+    find_nearest_compatible_ancestor(
+        scratch,
+        node_count,
+        0,
+        requirement.consumer as usize,
+        |u, visit| {
+            if let Some(parents) = node_parents.get(u) {
+                for &p in parents {
+                    visit(p as usize);
+                }
+            }
+        },
+        |anc| {
+            if anc == 0 {
+                let target = declared
+                    .get(&requirement.peer_name)
+                    .map(|root| root.node)
+                    .or_else(|| {
+                        state
+                            .peer_bindings
+                            .get(&0)
+                            .and_then(|map| map.get(&requirement.peer_name).copied())
+                    })?;
+                let node = &nodes[target as usize];
+                let matches = node.canonical == requirement.canonical
+                    && local_override_nodes.contains(&target) == requirement.from_local_override
+                    && node.self_platform_compatible
+                    && effective_info.map_or_else(
+                        || requirement.range.satisfies(&node.version),
+                        |info| info.range_satisfies(&requirement.range, &node.version),
+                    );
+                return matches.then_some((target, &node.version));
+            }
+            let mut best: Option<(NodeId, &NpmVersion)> = None;
+            for (local, target) in &nodes[anc].children {
+                if local != &requirement.peer_name {
+                    continue;
+                }
+                let node = &nodes[*target as usize];
+                let matches = node.canonical == requirement.canonical
+                    && local_override_nodes.contains(target) == requirement.from_local_override
+                    && node.self_platform_compatible
+                    && effective_info.map_or_else(
+                        || requirement.range.satisfies(&node.version),
+                        |info| info.range_satisfies(&requirement.range, &node.version),
+                    );
+                if matches
+                    && best.is_none_or(|(best_id, best_ver)| {
+                        (&node.version, std::cmp::Reverse(*target))
+                            > (best_ver, std::cmp::Reverse(best_id))
+                    })
+                {
+                    best = Some((*target, &node.version));
+                }
+            }
+            best
+        },
+    )
+    .map(|(target, version)| (version, target))
+}
+
+fn existing_version_satisfying_all_required(
+    state: &ResolveState,
+    canonical: &CanonicalKey,
+    requirements: &[&PeerRequirement],
+    from_local_override: bool,
+    info: Option<&CachedPackageInfo>,
+) -> Option<(NpmVersion, NodeId)> {
+    let nodes = state.resolved.get(canonical)?;
+    let effective_info = if from_local_override {
+        info.and_then(|i| i.local_override_info().or(Some(i)))
+    } else {
+        info
+    };
+    nodes
+        .iter()
+        .filter(|(version, target)| {
+            state.local_override_nodes.contains(target) == from_local_override
+                && state.nodes[*target as usize].self_platform_compatible
+                && requirements
+                    .iter()
+                    .filter(|r| !r.optional)
+                    .all(|requirement| {
+                        effective_info.map_or_else(
+                            || requirement.range.satisfies(version),
+                            |info| info.range_satisfies(&requirement.range, version),
+                        )
+                    })
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(version, target)| (version.clone(), *target))
+}
+
+type ProvidedPeersMap = AHashMap<String, (String, NpmVersion)>;
+
+fn build_provided_peers(
+    state: &ResolveState,
+    declared: &AHashMap<String, DeclaredRoot>,
+    peer_target_canonicals: &AHashSet<CanonicalKey>,
+) -> ProvidedPeersMap {
+    let mut provided: ProvidedPeersMap = AHashMap::with_capacity(
+        declared.len() + state.ambient_peer_providers.len() + peer_target_canonicals.len(),
+    );
+    // In a workspace union run, packages from one importer must never steer
+    // peer selection for another importer that does not reach them; only
+    // union-wide agreed `declared` roots apply there.
+    if state.union_declarations.is_none() {
+        // Lowest precedence: single-version existing non-local-override nodes
+        // that are referenced as peers somewhere in the graph.
+        for canonical in peer_target_canonicals {
+            let Some(entries) = state.resolved.get(canonical) else {
+                continue;
+            };
+            let mut single: Option<&NpmVersion> = None;
+            let mut multiple = false;
+            for (version, id) in entries {
+                if state.local_override_nodes.contains(id)
+                    || !state.nodes[*id as usize].self_platform_compatible
+                {
+                    continue;
+                }
+                match single {
+                    None => single = Some(version),
+                    Some(prev) if prev != version => {
+                        multiple = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !multiple && let Some(version) = single {
+                let name = canonical.as_canonical_cow().into_owned();
+                provided.insert(name.clone(), (name, version.clone()));
+            }
+        }
+        // Medium precedence: established ambient peer providers.
+        for ((canonical, from_local), (version, _)) in &state.ambient_peer_providers {
+            if *from_local {
+                continue;
+            }
+            let name = canonical.as_canonical_cow().into_owned();
+            provided.insert(name.clone(), (name, version.clone()));
+        }
+    }
+    // Highest precedence: project-declared roots (including aliases).
+    for (local, root) in declared {
+        provided.insert(local.clone(), (root.package.clone(), root.version.clone()));
+    }
+    provided
+}
+
+fn compute_provided_hash_excluding(provided: &ProvidedPeersMap, excluded: &str) -> [u8; 32] {
+    hash_provided_peers(
+        provided
+            .iter()
+            .filter(|(local, (pkg, _))| local.as_str() != excluded && pkg.as_str() != excluded)
+            .map(|(local, (pkg, ver))| (local.as_str(), pkg.as_str(), ver)),
+    )
+}
+
+#[cfg(test)]
 pub(super) fn peer_resolution_cache_key(
     canonical: &CanonicalKey,
     reqs: &[&PeerRequirement],
+) -> PeerResolutionCacheKey {
+    peer_resolution_cache_key_with_provided(canonical, reqs, [0u8; 32])
+}
+
+pub(super) fn peer_resolution_cache_key_with_provided(
+    canonical: &CanonicalKey,
+    reqs: &[&PeerRequirement],
+    provided_peers_hash: [u8; 32],
 ) -> PeerResolutionCacheKey {
     let mut parent_peers: Vec<(&str, &str, bool, bool)> = Vec::with_capacity(reqs.len());
     for req in reqs {
@@ -604,6 +807,7 @@ pub(super) fn peer_resolution_cache_key(
     PeerResolutionCacheKey {
         canonical: canonical.clone(),
         sorted_parent_peers_hash,
+        provided_peers_hash,
     }
 }
 
@@ -717,6 +921,9 @@ pub(super) fn pick_peer_prefetch_candidates_from(
             || picked_set.contains(&req.canonical)
             || cached_canonicals.contains_key(&req.canonical)
             || inflight_canonicals.contains(&req.canonical)
+            || state
+                .ambient_peer_providers
+                .contains_key(&(req.canonical.clone(), req.from_local_override))
             || root_provides_peer(state, None, req)
         {
             continue;
@@ -724,6 +931,7 @@ pub(super) fn pick_peer_prefetch_candidates_from(
         let satisfied = state.resolved.get(&req.canonical).is_some_and(|nodes| {
             nodes.iter().any(|(version, target)| {
                 state.local_override_nodes.contains(target) == req.from_local_override
+                    && state.nodes[*target as usize].self_platform_compatible
                     && req.range.satisfies(version)
             })
         });
@@ -770,10 +978,21 @@ where
     }
     let mut canonicals: Vec<CanonicalKey> = grouped.keys().cloned().collect();
     canonicals.sort_by(CanonicalKey::cmp_display);
+    let mut pending_queue: VecDeque<CanonicalKey> = canonicals.into_iter().collect();
+    let mut in_queue: AHashSet<CanonicalKey> = pending_queue.iter().cloned().collect();
+    let mut deferred_this_pass: AHashSet<CanonicalKey> = AHashSet::new();
+    let mut overrides_applied: AHashSet<CanonicalKey> = AHashSet::new();
+
     let declared = declared_roots(state);
+    let mut peer_target_canonicals: AHashSet<CanonicalKey> = in_queue.clone();
+    for req in &state.recorded_peer_requirements {
+        peer_target_canonicals.insert(req.canonical.clone());
+    }
+    let mut provided_peers = build_provided_peers(state, &declared, &peer_target_canonicals);
 
     let mut synthesized: Vec<Edge> = Vec::new();
-    for canonical in canonicals {
+    while let Some(canonical) = pending_queue.pop_front() {
+        in_queue.remove(&canonical);
         state.peer_work_stats.record_group();
         let mut reqs_owned = grouped.remove(&canonical).expect("just collected key");
         // Requirements arrive in the order their consumers committed, which
@@ -788,9 +1007,14 @@ where
                 .then_with(|| left.range.raw().cmp(right.range.raw()))
                 .then_with(|| left.optional.cmp(&right.optional))
         });
-        apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
-        if reqs_owned.is_empty() {
-            continue;
+        if overrides_applied.insert(canonical.clone()) {
+            apply_peer_overrides(state, &canonical, &mut reqs_owned, &mut fetch_manifest).await?;
+            if reqs_owned.is_empty() {
+                continue;
+            }
+            state
+                .recorded_peer_requirements
+                .extend(reqs_owned.iter().cloned());
         }
         let any_host_materializable = reqs_owned
             .iter()
@@ -812,11 +1036,14 @@ where
         } else {
             None
         };
-        let mut reqs = Vec::with_capacity(reqs_owned.len());
+
+        let canonical_name = canonical.as_canonical_cow().into_owned();
+        let mut reqs: Vec<&PeerRequirement> = Vec::with_capacity(reqs_owned.len());
         for requirement in &reqs_owned {
-            if let Some((chosen, target)) = newest_existing_version_for_requirement(
+            // 1. Nearest compatible ancestor (including declared project root when compatible).
+            if let Some((_chosen, target)) = find_ancestor_provider_for_requirement(
                 state,
-                &canonical,
+                &declared,
                 requirement,
                 info.as_deref(),
             ) {
@@ -826,218 +1053,818 @@ where
                 if state.nodes[requirement.consumer as usize].host_materializable {
                     super::edge::promote_host_materializable_closure(state, target);
                 }
-                record_peer_bindings(
-                    state,
-                    &[requirement],
-                    &chosen,
-                    requirement.from_local_override,
-                    Some(target),
+                state.record_exact_peer_binding(
+                    requirement.consumer,
+                    requirement.peer_name.clone(),
+                    target,
                 );
-            } else {
-                reqs.push(requirement);
+                continue;
             }
-        }
-        if reqs.is_empty() {
-            state.peer_work_stats.record_already_satisfied_group();
-            continue;
-        }
-        reqs.retain(|requirement| !root_self_provides_peer(state, requirement));
-        if reqs.is_empty() {
-            state.peer_work_stats.record_already_satisfied_group();
-            continue;
-        }
-
-        // The project declares the peer's package itself, so its consumers use
-        // that copy, as pnpm and Bun bind a peer to the provider in scope; one
-        // out of range is the unmet-peer check's to report, not a second copy
-        // to install.
-        if !declared.is_empty() {
-            let providers = reqs
-                .iter()
-                .map(|requirement| {
-                    (!requirement.optional)
-                        .then(|| declared_provider(state, &declared, requirement))
-                        .flatten()
-                })
-                .collect::<Vec<_>>();
-            if providers.iter().any(Option::is_some) {
-                let mut remaining = Vec::with_capacity(reqs.len());
-                for (requirement, provider) in reqs.into_iter().zip(providers) {
-                    let Some(target) = provider else {
-                        remaining.push(requirement);
-                        continue;
-                    };
+            // 2. Project itself provides the peer.
+            if root_self_provides_peer(state, requirement) {
+                continue;
+            }
+            // 3. Project-declared root (handles consumer-0 or detached nodes, plus out-of-range declared roots).
+            if let Some(target) = declared_provider(state, &declared, requirement) {
+                let target_ver = state.nodes[target as usize].version.clone();
+                let effective_info = if requirement.from_local_override {
+                    info.as_deref()
+                        .and_then(|i| i.local_override_info().or(Some(i)))
+                } else {
+                    info.as_deref()
+                };
+                let declared_satisfies = effective_info.map_or_else(
+                    || requirement.range.satisfies(&target_ver),
+                    |info| info.range_satisfies(&requirement.range, &target_ver),
+                );
+                if declared_satisfies {
                     if !requirement.optional {
                         mark_node_required_closure(state, target);
                     }
                     if state.nodes[requirement.consumer as usize].host_materializable {
                         super::edge::promote_host_materializable_closure(state, target);
                     }
-                    let chosen = state.nodes[target as usize].version.clone();
+                    state.record_exact_peer_binding(
+                        requirement.consumer,
+                        requirement.peer_name.clone(),
+                        target,
+                    );
+                    continue;
+                }
+                // Declared root is out of range: if another existing copy in the
+                // graph satisfies this requirement, prefer the compatible copy.
+                if let Some((_chosen, existing_target)) = newest_existing_version_for_requirement(
+                    state,
+                    &canonical,
+                    requirement,
+                    info.as_deref(),
+                ) {
+                    if !requirement.optional {
+                        mark_node_required_closure(state, existing_target);
+                    }
+                    if state.nodes[requirement.consumer as usize].host_materializable {
+                        super::edge::promote_host_materializable_closure(state, existing_target);
+                    }
+                    state.record_exact_peer_binding(
+                        requirement.consumer,
+                        requirement.peer_name.clone(),
+                        existing_target,
+                    );
+                    continue;
+                }
+                if !requirement.optional
+                    && should_bind_out_of_range_declared_root(
+                        requirement.optional,
+                        requirement.range_overridden,
+                        &requirement.peer_name,
+                        &canonical_name,
+                    )
+                {
+                    mark_node_required_closure(state, target);
+                    if state.nodes[requirement.consumer as usize].host_materializable {
+                        super::edge::promote_host_materializable_closure(state, target);
+                    }
                     tracing::debug!(
                         "peer {} of {} bound to the declared {} @ {}",
                         requirement.peer_name,
                         state.nodes[requirement.consumer as usize].canonical,
                         canonical,
-                        chosen,
+                        target_ver,
                     );
-                    record_peer_bindings(
-                        state,
-                        &[requirement],
-                        &chosen,
-                        requirement.from_local_override,
-                        Some(target),
+                    state.record_exact_peer_binding(
+                        requirement.consumer,
+                        requirement.peer_name.clone(),
+                        target,
                     );
-                }
-                reqs = remaining;
-                if reqs.is_empty() {
-                    state.peer_work_stats.record_already_satisfied_group();
                     continue;
                 }
+                // Out-of-range optional peer with declared root stays in `reqs`
+                // so a required override/synthesis in the same group can satisfy
+                // it; if the group ends up optional-only, non-aliased optional
+                // peers fall back to the declared root there.
             }
+            reqs.push(requirement);
         }
 
-        for from_local_override in [false, true] {
-            let sub_reqs: Vec<&PeerRequirement> = reqs
+        if reqs.is_empty() {
+            state.peer_work_stats.record_already_satisfied_group();
+            continue;
+        }
+
+        let mut defer_group = false;
+        let mut deferred_reqs: Vec<PeerRequirement> = Vec::new();
+        let is_union = state.union_declarations.is_some();
+        for (pass_idx, from_local_override) in [false, true].into_iter().enumerate() {
+            let raw_sub_reqs: Vec<&PeerRequirement> = reqs
                 .iter()
                 .copied()
                 .filter(|r| r.from_local_override == from_local_override)
                 .collect();
-            if sub_reqs.is_empty() {
+            if raw_sub_reqs.is_empty() {
                 continue;
             }
-            let any_pending_host_materializable = sub_reqs
+
+            // Partition consumer-0 aliased own peers (`"my-react": "npm:react@^18"`)
+            // into their own per-alias subgroups separate from canonical
+            // `"react"` requirements so an aliased own peer never collides with
+            // canonical peer consumers in the same pass. Canonical subgroups run
+            // BEFORE aliased subgroups so a canonical deferral never runs after
+            // already synthesizing an aliased subgroup, and only deferred /
+            // unvisited subgroups are ever requeued.
+            let (aliased_own_reqs, canonical_reqs): (Vec<&PeerRequirement>, Vec<&PeerRequirement>) =
+                raw_sub_reqs
+                    .into_iter()
+                    .partition(|r| r.consumer == 0 && r.peer_name != canonical_name);
+
+            let mut sub_groups: Vec<Vec<&PeerRequirement>> = Vec::new();
+
+            // Partition overridden canonical peer requirements into separate
+            // sub-groups whenever (a) normal requirements include a required
+            // peer, (b) an ambient singleton already exists for this canonical,
+            // or (c) multiple distinct scoped override ranges target the same
+            // peer, so scoped overrides (`plugin>core-peer: 1.0.0`) always
+            // resolve their explicit target instead of colliding with normal
+            // peers, an existing ambient singleton, or each other. When normal
+            // requirements are optional-only with a single override range and
+            // no ambient singleton yet, keep them grouped so optional consumers
+            // can bind.
+            let has_ambient_singleton = !is_union
+                && state
+                    .ambient_peer_providers
+                    .contains_key(&(canonical.clone(), from_local_override));
+            let has_overridden = canonical_reqs.iter().any(|r| r.range_overridden);
+            let has_normal_required = canonical_reqs
                 .iter()
-                .any(|requirement| state.nodes[requirement.consumer as usize].host_materializable);
-            let outcome = match classify_peer_group(
-                state,
-                &canonical,
-                &sub_reqs,
-                from_local_override,
-                auto_install_peers,
-                &declared,
-                &mut fetch_manifest,
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) if !any_pending_host_materializable => {
-                    tracing::debug!(
-                        "ignoring unresolvable peer {canonical} needed only by non-materializable consumer(s): {error}"
+                .any(|r| !r.range_overridden && !r.optional);
+            let has_normal_provider = declared.contains_key(&canonical_name)
+                || has_ambient_singleton
+                || has_normal_required;
+            let distinct_override_ranges = if has_overridden {
+                let mut seen: AHashSet<&str> = AHashSet::new();
+                for req in canonical_reqs.iter().filter(|r| r.range_overridden) {
+                    seen.insert(req.range.raw());
+                }
+                seen.len()
+            } else {
+                0
+            };
+            if !canonical_reqs.is_empty() {
+                if has_overridden
+                    && (has_normal_required
+                        || has_ambient_singleton
+                        || distinct_override_ranges > 1)
+                {
+                    let (overridden_reqs, normal_reqs): (
+                        Vec<&PeerRequirement>,
+                        Vec<&PeerRequirement>,
+                    ) = canonical_reqs.into_iter().partition(|r| r.range_overridden);
+                    if !normal_reqs.is_empty() {
+                        sub_groups.push(normal_reqs);
+                    }
+                    // Group overridden requirements by their exact raw range
+                    // (deterministic order) so two distinct scoped overrides on
+                    // the same peer never conflict with each other.
+                    let mut by_range: std::collections::BTreeMap<&str, Vec<&PeerRequirement>> =
+                        std::collections::BTreeMap::new();
+                    for req in overridden_reqs {
+                        by_range.entry(req.range.raw()).or_default().push(req);
+                    }
+                    for (_, grp) in by_range {
+                        sub_groups.push(grp);
+                    }
+                } else {
+                    sub_groups.push(canonical_reqs);
+                }
+            }
+            if !aliased_own_reqs.is_empty() {
+                let mut by_alias: std::collections::BTreeMap<&str, Vec<&PeerRequirement>> =
+                    std::collections::BTreeMap::new();
+                for req in aliased_own_reqs {
+                    by_alias
+                        .entry(req.peer_name.as_str())
+                        .or_default()
+                        .push(req);
+                }
+                for (_, grp) in by_alias {
+                    sub_groups.push(grp);
+                }
+            }
+
+            let mut sub_iter = sub_groups.into_iter();
+            while let Some(sub_reqs) = sub_iter.next() {
+                let any_required = sub_reqs.iter().any(|r| !r.optional);
+                let only_aliased_own_peers = !sub_reqs.is_empty()
+                    && sub_reqs
+                        .iter()
+                        .all(|r| r.consumer == 0 && r.peer_name != canonical_name);
+                let all_required_overridden = any_required
+                    && sub_reqs
+                        .iter()
+                        .filter(|r| !r.optional)
+                        .all(|r| r.range_overridden);
+                let any_pending_host_materializable = sub_reqs.iter().any(|requirement| {
+                    state.nodes[requirement.consumer as usize].host_materializable
+                });
+
+                // Group-level ambient singleton guard (standalone, non-overridden
+                // canonical requirements only): if a previously synthesized root-level
+                // ambient provider has materialized for `(canonical, from_local_override)`,
+                // reuse it for non-overridden canonical requirements while letting
+                // explicitly overridden or aliased own peer requirements resolve
+                // their own range.
+                if !is_union
+                    && !all_required_overridden
+                    && !only_aliased_own_peers
+                    && let Some((ambient_ver, maybe_target)) = state
+                        .ambient_peer_providers
+                        .get(&(canonical.clone(), from_local_override))
+                        .cloned()
+                    && let Some(target) = maybe_target
+                        .filter(|id| state.nodes[*id as usize].self_platform_compatible)
+                        .or_else(|| {
+                            state.resolved.get(&canonical).and_then(|nodes| {
+                                nodes
+                                    .iter()
+                                    .find(|(v, id)| {
+                                        v == &ambient_ver
+                                            && state.local_override_nodes.contains(id)
+                                                == from_local_override
+                                            && state.nodes[*id as usize].self_platform_compatible
+                                    })
+                                    .map(|(_, id)| *id)
+                            })
+                        })
+                {
+                    if any_required {
+                        mark_node_required_closure(state, target);
+                    }
+                    if any_pending_host_materializable {
+                        super::edge::promote_host_materializable_closure(state, target);
+                    }
+                    let effective_info = if from_local_override {
+                        info.as_deref()
+                            .and_then(|i| i.local_override_info().or(Some(i)))
+                    } else {
+                        info.as_deref()
+                    };
+                    let unsatisfied: Vec<(String, String)> = sub_reqs
+                        .iter()
+                        .filter(|req| {
+                            !req.optional
+                                && !effective_info.map_or_else(
+                                    || req.range.satisfies(&ambient_ver),
+                                    |info| info.range_satisfies(&req.range, &ambient_ver),
+                                )
+                        })
+                        .map(|req| peer_conflict_consumer_entry(state, req))
+                        .collect();
+                    record_peer_bindings_checked(
+                        state,
+                        &sub_reqs,
+                        &ambient_ver,
+                        from_local_override,
+                        Some(target),
+                        effective_info,
                     );
+                    if !unsatisfied.is_empty() {
+                        tracing::warn!(
+                            "peer dependency mismatch: ambient {} @ {} reused for {} unsatisfied required consumer(s): {}",
+                            canonical,
+                            ambient_ver,
+                            unsatisfied.len(),
+                            unsatisfied
+                                .iter()
+                                .map(|(c, r)| format!("{c} wants {r}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        );
+                        state.peer_conflicts.push(PeerConflictReport {
+                            canonical: canonical.to_string(),
+                            chosen_version: ambient_ver.to_string(),
+                            unsatisfied_consumers: unsatisfied,
+                        });
+                    }
+                    state.peer_work_stats.record_already_satisfied_group();
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
 
-            match outcome {
-                PeerDrainOutcome::SkippedOptOut => {
-                    if state.union_declarations.is_none() && !from_local_override {
-                        for requirement in &sub_reqs {
-                            if requirement.range_overridden {
-                                continue;
+                // Optional-only group (or auto_install_peers == false): bind any
+                // existing range-compatible version, fall back to non-aliased
+                // declared root in standalone mode, and park unbound optional peers
+                // in `deferred_optional_peers` for post-fixed-point re-binding.
+                // When `auto_install_peers == false`, never promote a private
+                // transitive copy to root for consumer 0's own `peerDependencies`.
+                if !any_required || !auto_install_peers {
+                    state.peer_work_stats.record_classified_group();
+                    for requirement in &sub_reqs {
+                        if !auto_install_peers && requirement.consumer == 0 {
+                            continue;
+                        }
+                        if let Some((_chosen, target)) = newest_existing_version_for_requirement(
+                            state,
+                            &canonical,
+                            requirement,
+                            info.as_deref(),
+                        ) {
+                            if !requirement.optional {
+                                mark_node_required_closure(state, target);
                             }
-                            if let Some(target) = declared_provider(state, &declared, requirement) {
-                                let chosen = state.nodes[target as usize].version.clone();
-                                if state.nodes[requirement.consumer as usize].host_materializable {
-                                    super::edge::promote_host_materializable_closure(state, target);
-                                }
-                                record_peer_bindings(
-                                    state,
-                                    &[requirement],
-                                    &chosen,
-                                    false,
-                                    Some(target),
-                                );
+                            if state.nodes[requirement.consumer as usize].host_materializable {
+                                super::edge::promote_host_materializable_closure(state, target);
                             }
+                            state.record_exact_peer_binding(
+                                requirement.consumer,
+                                requirement.peer_name.clone(),
+                                target,
+                            );
+                        } else if !is_union
+                            && !from_local_override
+                            && should_bind_out_of_range_declared_root(
+                                requirement.optional,
+                                requirement.range_overridden,
+                                &requirement.peer_name,
+                                &canonical_name,
+                            )
+                            && let Some(target) = declared_provider(state, &declared, requirement)
+                        {
+                            if state.nodes[requirement.consumer as usize].host_materializable {
+                                super::edge::promote_host_materializable_closure(state, target);
+                            }
+                            state.record_exact_peer_binding(
+                                requirement.consumer,
+                                requirement.peer_name.clone(),
+                                target,
+                            );
+                            if requirement.optional {
+                                state.deferred_optional_peers.push((*requirement).clone());
+                            }
+                        } else if requirement.optional {
+                            state.deferred_optional_peers.push((*requirement).clone());
                         }
                     }
                     state.peer_work_stats.record_skipped_opt_out_group();
                     continue;
                 }
-                PeerDrainOutcome::Synthesize { chosen } => {
-                    record_peer_bindings(state, &sub_reqs, &chosen, from_local_override, None);
-                    synthesize_ambient_edge(
+
+                // In a workspace union run, per-requirement existing versions still
+                // satisfy individual importers' consumers before union-wide fallback,
+                // preserving union-expansion semantics for conflicting importers.
+                let sub_reqs: Vec<&PeerRequirement> = if is_union {
+                    let mut remaining = Vec::with_capacity(sub_reqs.len());
+                    for requirement in sub_reqs {
+                        if let Some((_chosen, target)) = newest_existing_version_for_requirement(
+                            state,
+                            &canonical,
+                            requirement,
+                            info.as_deref(),
+                        ) {
+                            if !requirement.optional {
+                                mark_node_required_closure(state, target);
+                            }
+                            if state.nodes[requirement.consumer as usize].host_materializable {
+                                super::edge::promote_host_materializable_closure(state, target);
+                            }
+                            state.record_exact_peer_binding(
+                                requirement.consumer,
+                                requirement.peer_name.clone(),
+                                target,
+                            );
+                        } else {
+                            remaining.push(requirement);
+                        }
+                    }
+                    if remaining.is_empty() {
+                        state.peer_work_stats.record_already_satisfied_group();
+                        continue;
+                    }
+                    if !remaining.iter().any(|r| !r.optional) {
+                        for requirement in remaining {
+                            if requirement.optional {
+                                state.deferred_optional_peers.push(requirement.clone());
+                            }
+                        }
+                        state.peer_work_stats.record_skipped_opt_out_group();
+                        continue;
+                    }
+                    remaining
+                } else {
+                    sub_reqs
+                };
+
+                // Required group (`auto_install_peers == true`): first check if ONE
+                // existing compatible node satisfies ALL required consumers. Do NOT
+                // promote a private transitive copy into `ambient_peer_providers`,
+                // UNLESS consumer 0 (the project's own non-aliased required peer)
+                // is being linked at root under the canonical name, in which case
+                // it acts as a root-level provider for downstream peer passes.
+                let has_canonical_own_required_peer = sub_reqs
+                    .iter()
+                    .any(|r| r.consumer == 0 && !r.optional && r.peer_name == canonical_name);
+                if !is_union
+                    && let Some((chosen, target)) = existing_version_satisfying_all_required(
                         state,
                         &canonical,
-                        &chosen,
-                        sub_reqs.len(),
-                        any_pending_host_materializable,
+                        &sub_reqs,
                         from_local_override,
-                        &mut synthesized,
-                    );
-                    state.peer_work_stats.record_synthesized_edge();
-                }
-                PeerDrainOutcome::BestEffortSynthesize {
-                    chosen,
-                    unsatisfied,
-                } => {
-                    let (satisfied_consumer_count, required_consumer_count) =
-                        required_peer_consumer_counts(&sub_reqs, &chosen);
-                    record_peer_bindings(state, &sub_reqs, &chosen, from_local_override, None);
-                    synthesize_ambient_edge(
-                        state,
-                        &canonical,
-                        &chosen,
-                        sub_reqs.len(),
-                        any_pending_host_materializable,
-                        from_local_override,
-                        &mut synthesized,
-                    );
-                    state.peer_work_stats.record_synthesized_edge();
-                    tracing::warn!(
-                        "ambient peer-install best-effort: {} @ {} satisfies {} of {} required consumer(s); \
-                         unsatisfied: {}",
-                        canonical,
-                        chosen,
-                        satisfied_consumer_count,
-                        required_consumer_count,
-                        unsatisfied
-                            .iter()
-                            .map(|(c, r)| format!("{c} wants {r}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    );
-                    state.peer_conflicts.push(PeerConflictReport {
-                        canonical: canonical.to_string(),
-                        chosen_version: chosen.to_string(),
-                        unsatisfied_consumers: unsatisfied,
-                    });
-                }
-                PeerDrainOutcome::ReuseExistingUnsatisfied {
-                    chosen,
-                    target,
-                    unsatisfied,
-                } => {
+                        info.as_deref(),
+                    )
+                {
                     mark_node_required_closure(state, target);
                     if any_pending_host_materializable {
                         super::edge::promote_host_materializable_closure(state, target);
                     }
-                    record_peer_bindings(
+                    let effective_info = if from_local_override {
+                        info.as_deref()
+                            .and_then(|i| i.local_override_info().or(Some(i)))
+                    } else {
+                        info.as_deref()
+                    };
+                    record_peer_bindings_checked(
                         state,
                         &sub_reqs,
                         &chosen,
                         from_local_override,
                         Some(target),
+                        effective_info,
                     );
-                    tracing::warn!(
-                        "peer dependency mismatch: {} @ {} reused for {} unsatisfied required consumer(s): {}",
-                        canonical,
-                        chosen,
-                        unsatisfied.len(),
-                        unsatisfied
+                    if has_canonical_own_required_peer && !all_required_overridden {
+                        state.ambient_peer_providers.insert(
+                            (canonical.clone(), from_local_override),
+                            (chosen.clone(), Some(target)),
+                        );
+                    }
+                    if !from_local_override
+                        && !only_aliased_own_peers
+                        && !declared.contains_key(&canonical_name)
+                    {
+                        provided_peers
+                            .insert(canonical_name.clone(), (canonical_name.clone(), chosen));
+                    }
+                    state.peer_work_stats.record_already_satisfied_group();
+                    continue;
+                }
+
+                // If existing compatible copies in the graph satisfy some or all
+                // required consumers:
+                // - When every required consumer matches an existing copy, bind
+                //   all of them without synthesizing a new ambient install.
+                // - When only a subset matches AND no single version in `info`
+                //   satisfies all required consumers (e.g. `holder17 -> rx@17` +
+                //   `plugin-a(rx ^17)` + `helper(rx ^18)`), bind the already-
+                //   matched consumers to their compatible existing copies so only
+                //   the truly unmatched consumers synthesize an ambient peer.
+                let mut sub_reqs = sub_reqs;
+                if !is_union {
+                    let existing_matches: Vec<(&PeerRequirement, Option<NodeId>)> = sub_reqs
+                        .iter()
+                        .map(|&requirement| {
+                            let matched = newest_existing_version_for_requirement(
+                                state,
+                                &canonical,
+                                requirement,
+                                info.as_deref(),
+                            )
+                            .map(|(_, target)| target);
+                            (requirement, matched)
+                        })
+                        .collect();
+                    let all_required_matched = existing_matches
+                        .iter()
+                        .all(|(req, matched)| req.optional || matched.is_some());
+                    let any_required_matched = existing_matches
+                        .iter()
+                        .any(|(req, matched)| !req.optional && matched.is_some());
+                    let peel_matched_for_disjoint_group = if !all_required_matched
+                        && any_required_matched
+                    {
+                        let check_info = match info.as_ref() {
+                            Some(cached) => Some(Arc::clone(cached)),
+                            None => {
+                                fetch_peer_manifest(state, canonical.clone(), &mut fetch_manifest)
+                                    .await
+                                    .ok()
+                            }
+                        };
+                        check_info.as_deref().is_some_and(|pkg_info| {
+                            let eff = if from_local_override {
+                                pkg_info.local_override_info().unwrap_or(pkg_info)
+                            } else {
+                                pkg_info
+                            };
+                            !eff.versions.iter().any(|ver| {
+                                sub_reqs
+                                    .iter()
+                                    .filter(|r| !r.optional)
+                                    .all(|r| eff.range_satisfies(&r.range, ver))
+                            })
+                        })
+                    } else {
+                        false
+                    };
+                    if all_required_matched || peel_matched_for_disjoint_group {
+                        let mut remaining = Vec::new();
+                        for (requirement, matched) in existing_matches {
+                            if let Some(target) = matched {
+                                if !requirement.optional {
+                                    mark_node_required_closure(state, target);
+                                }
+                                if state.nodes[requirement.consumer as usize].host_materializable {
+                                    super::edge::promote_host_materializable_closure(state, target);
+                                }
+                                state.record_exact_peer_binding(
+                                    requirement.consumer,
+                                    requirement.peer_name.clone(),
+                                    target,
+                                );
+                                if requirement.consumer == 0
+                                    && !requirement.optional
+                                    && !requirement.range_overridden
+                                    && requirement.peer_name == canonical_name
+                                {
+                                    let chosen_ver = state.nodes[target as usize].version.clone();
+                                    state.ambient_peer_providers.insert(
+                                        (canonical.clone(), from_local_override),
+                                        (chosen_ver.clone(), Some(target)),
+                                    );
+                                    if !from_local_override
+                                        && !declared.contains_key(&canonical_name)
+                                    {
+                                        provided_peers.insert(
+                                            canonical_name.clone(),
+                                            (canonical_name.clone(), chosen_ver),
+                                        );
+                                    }
+                                }
+                            } else if all_required_matched {
+                                if requirement.optional {
+                                    state.deferred_optional_peers.push(requirement.clone());
+                                }
+                            } else {
+                                remaining.push(requirement);
+                            }
+                        }
+                        if all_required_matched {
+                            state.peer_work_stats.record_already_satisfied_group();
+                            continue;
+                        }
+                        sub_reqs = remaining;
+                    }
+                }
+
+                // If every consumer in this group is consumer 0 requesting the same
+                // aliased local name (e.g. `"my-react": "npm:react@^18"`), synthesize
+                // the ambient root under that alias rather than linking an undeclared
+                // canonical root `node_modules/react`.
+                let aliased_own_peer_local: Option<&str> = {
+                    let first_alias = sub_reqs
+                        .first()
+                        .filter(|r| r.consumer == 0 && r.peer_name != canonical_name)
+                        .map(|r| r.peer_name.as_str());
+                    first_alias.filter(|alias| {
+                        sub_reqs
                             .iter()
-                            .map(|(c, r)| format!("{c} wants {r}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    );
-                    state.peer_conflicts.push(PeerConflictReport {
-                        canonical: canonical.to_string(),
-                        chosen_version: chosen.to_string(),
-                        unsatisfied_consumers: unsatisfied,
-                    });
+                            .all(|r| r.consumer == 0 && r.peer_name == *alias)
+                    })
+                };
+                // A scoped override subgroup must never overwrite the project's
+                // normal root resolution (or another scoped override root slot
+                // claimed in this or an earlier pass) regardless of async edge
+                // completion order.
+                let claimed_override_root = state.scoped_override_root_claims.contains(&canonical);
+                let scoped_override_secondary = all_required_overridden
+                    && (has_normal_provider || claimed_override_root)
+                    && !sub_reqs.iter().any(|r| r.consumer == 0);
+
+                let can_defer = !is_union
+                    && !from_local_override
+                    && !all_required_overridden
+                    && !deferred_this_pass.contains(&canonical);
+                let (outcome, classified_info) = match classify_peer_group(
+                    state,
+                    &canonical,
+                    &canonical_name,
+                    &sub_reqs,
+                    from_local_override,
+                    auto_install_peers,
+                    &provided_peers,
+                    can_defer,
+                    &in_queue,
+                    &mut fetch_manifest,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) if !any_pending_host_materializable => {
+                        tracing::debug!(
+                            "ignoring unresolvable peer {canonical} needed only by non-materializable consumer(s): {error}"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+
+                let effective_info = classified_info.as_deref().or(info.as_deref()).map(|i| {
+                    if from_local_override {
+                        i.local_override_info().unwrap_or(i)
+                    } else {
+                        i
+                    }
+                });
+
+                match outcome {
+                    PeerDrainOutcome::DeferToLaterInPass => {
+                        defer_group = true;
+                        deferred_reqs.extend(sub_reqs.into_iter().cloned());
+                        for remaining_grp in sub_iter {
+                            deferred_reqs.extend(remaining_grp.into_iter().cloned());
+                        }
+                        if pass_idx == 0 {
+                            deferred_reqs.extend(
+                                reqs.iter()
+                                    .copied()
+                                    .filter(|r| r.from_local_override)
+                                    .cloned(),
+                            );
+                        }
+                        break;
+                    }
+                    PeerDrainOutcome::SkippedOptOut => {
+                        for requirement in &sub_reqs {
+                            if requirement.optional {
+                                state.deferred_optional_peers.push((*requirement).clone());
+                            }
+                        }
+                        state.peer_work_stats.record_skipped_opt_out_group();
+                        continue;
+                    }
+                    PeerDrainOutcome::Synthesize { chosen } => {
+                        record_peer_bindings_checked(
+                            state,
+                            &sub_reqs,
+                            &chosen,
+                            from_local_override,
+                            None,
+                            effective_info,
+                        );
+                        if !is_union && !all_required_overridden && !only_aliased_own_peers {
+                            if state.scoped_override_root_claims.remove(&canonical) {
+                                demote_scoped_override_root_slot(state, &canonical_name);
+                            }
+                            state.ambient_peer_providers.insert(
+                                (canonical.clone(), from_local_override),
+                                (chosen.clone(), None),
+                            );
+                            if !from_local_override && !declared.contains_key(&canonical_name) {
+                                provided_peers.insert(
+                                    canonical_name.clone(),
+                                    (canonical_name.clone(), chosen.clone()),
+                                );
+                            }
+                        }
+                        if all_required_overridden
+                            && !scoped_override_secondary
+                            && !only_aliased_own_peers
+                            && !sub_reqs.iter().any(|r| r.consumer == 0)
+                        {
+                            state.scoped_override_root_claims.insert(canonical.clone());
+                        }
+                        synthesize_ambient_edge(
+                            state,
+                            &canonical,
+                            &chosen,
+                            aliased_own_peer_local,
+                            scoped_override_secondary,
+                            sub_reqs.len(),
+                            any_pending_host_materializable,
+                            from_local_override,
+                            &mut synthesized,
+                        );
+                        state.peer_work_stats.record_synthesized_edge();
+                    }
+                    PeerDrainOutcome::BestEffortSynthesize {
+                        chosen,
+                        unsatisfied,
+                    } => {
+                        let (satisfied_consumer_count, required_consumer_count) =
+                            required_peer_consumer_counts(&sub_reqs, &chosen);
+                        record_peer_bindings_checked(
+                            state,
+                            &sub_reqs,
+                            &chosen,
+                            from_local_override,
+                            None,
+                            effective_info,
+                        );
+                        if !is_union && !all_required_overridden && !only_aliased_own_peers {
+                            if state.scoped_override_root_claims.remove(&canonical) {
+                                demote_scoped_override_root_slot(state, &canonical_name);
+                            }
+                            state.ambient_peer_providers.insert(
+                                (canonical.clone(), from_local_override),
+                                (chosen.clone(), None),
+                            );
+                            if !from_local_override && !declared.contains_key(&canonical_name) {
+                                provided_peers.insert(
+                                    canonical_name.clone(),
+                                    (canonical_name.clone(), chosen.clone()),
+                                );
+                            }
+                        }
+                        if all_required_overridden
+                            && !scoped_override_secondary
+                            && !only_aliased_own_peers
+                            && !sub_reqs.iter().any(|r| r.consumer == 0)
+                        {
+                            state.scoped_override_root_claims.insert(canonical.clone());
+                        }
+                        synthesize_ambient_edge(
+                            state,
+                            &canonical,
+                            &chosen,
+                            aliased_own_peer_local,
+                            scoped_override_secondary,
+                            sub_reqs.len(),
+                            any_pending_host_materializable,
+                            from_local_override,
+                            &mut synthesized,
+                        );
+                        state.peer_work_stats.record_synthesized_edge();
+                        tracing::warn!(
+                            "ambient peer-install best-effort: {} @ {} satisfies {} of {} required consumer(s); \
+                             unsatisfied: {}",
+                            canonical,
+                            chosen,
+                            satisfied_consumer_count,
+                            required_consumer_count,
+                            unsatisfied
+                                .iter()
+                                .map(|(c, r)| format!("{c} wants {r}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        );
+                        state.peer_conflicts.push(PeerConflictReport {
+                            canonical: canonical.to_string(),
+                            chosen_version: chosen.to_string(),
+                            unsatisfied_consumers: unsatisfied,
+                        });
+                    }
+                    PeerDrainOutcome::ReuseExistingUnsatisfied {
+                        chosen,
+                        target,
+                        unsatisfied,
+                    } => {
+                        mark_node_required_closure(state, target);
+                        if any_pending_host_materializable {
+                            super::edge::promote_host_materializable_closure(state, target);
+                        }
+                        record_peer_bindings_checked(
+                            state,
+                            &sub_reqs,
+                            &chosen,
+                            from_local_override,
+                            Some(target),
+                            effective_info,
+                        );
+                        if !is_union && !all_required_overridden && !only_aliased_own_peers {
+                            state.ambient_peer_providers.insert(
+                                (canonical.clone(), from_local_override),
+                                (chosen.clone(), Some(target)),
+                            );
+                            if !from_local_override && !declared.contains_key(&canonical_name) {
+                                provided_peers.insert(
+                                    canonical_name.clone(),
+                                    (canonical_name.clone(), chosen.clone()),
+                                );
+                            }
+                        }
+                        tracing::warn!(
+                            "peer dependency mismatch: {} @ {} reused for {} unsatisfied required consumer(s): {}",
+                            canonical,
+                            chosen,
+                            unsatisfied.len(),
+                            unsatisfied
+                                .iter()
+                                .map(|(c, r)| format!("{c} wants {r}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        );
+                        state.peer_conflicts.push(PeerConflictReport {
+                            canonical: canonical.to_string(),
+                            chosen_version: chosen.to_string(),
+                            unsatisfied_consumers: unsatisfied,
+                        });
+                    }
                 }
             }
+            if defer_group {
+                break;
+            }
+        }
+        if defer_group {
+            deferred_this_pass.insert(canonical.clone());
+            grouped.insert(canonical.clone(), deferred_reqs);
+            in_queue.insert(canonical.clone());
+            pending_queue.push_back(canonical);
         }
     }
 
@@ -1045,13 +1872,87 @@ where
     Ok(synthesized)
 }
 
+/// Post-fixed-point deferred optional peer re-binding.
+///
+/// Re-checks optional peers that were left unbound (or bound to an out-of-range
+/// declared fallback) during earlier passes against providers that entered the
+/// graph later. Never synthesizes new packages or triggers network I/O.
+pub(super) fn rebind_deferred_optional_peers(
+    state: &mut ResolveState,
+    cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+) {
+    let mut deferred = std::mem::take(&mut state.deferred_optional_peers);
+    if deferred.is_empty() {
+        return;
+    }
+    deferred.sort_by(|left, right| {
+        let left_consumer = &state.nodes[left.consumer as usize];
+        let right_consumer = &state.nodes[right.consumer as usize];
+        CanonicalKey::cmp_display(&left_consumer.canonical, &right_consumer.canonical)
+            .then_with(|| left_consumer.version.cmp(&right_consumer.version))
+            .then_with(|| left.peer_name.cmp(&right.peer_name))
+            .then_with(|| left.range.raw().cmp(right.range.raw()))
+    });
+    let declared = declared_roots(state);
+    for requirement in deferred {
+        if state.removed_peers.contains(&(
+            lpm_common::ResolutionNodeId::new(requirement.consumer),
+            requirement.peer_name.clone(),
+        )) || root_self_provides_peer(state, &requirement)
+        {
+            continue;
+        }
+        let info = cache.get(&requirement.canonical).map(Arc::as_ref);
+        let effective_info = if requirement.from_local_override {
+            info.and_then(|i| i.local_override_info().or(Some(i)))
+        } else {
+            info
+        };
+        // Skip if already bound to a range-compatible target.
+        if let Some(&existing_target) = state
+            .peer_bindings
+            .get(&requirement.consumer)
+            .and_then(|b| b.get(&requirement.peer_name))
+        {
+            let existing_ver = &state.nodes[existing_target as usize].version;
+            if optional_requirement_accepts_version(
+                &requirement.range,
+                existing_ver,
+                effective_info,
+            ) {
+                continue;
+            }
+        }
+        // Try nearest compatible ancestor first, then any existing compatible version in graph.
+        let found = find_ancestor_provider_for_requirement(state, &declared, &requirement, info)
+            .or_else(|| {
+                newest_existing_version_for_requirement(
+                    state,
+                    &requirement.canonical,
+                    &requirement,
+                    info,
+                )
+            });
+        if let Some((_chosen, target)) = found {
+            if state.nodes[requirement.consumer as usize].host_materializable {
+                super::edge::promote_host_materializable_closure(state, target);
+            }
+            state.record_exact_peer_binding(
+                requirement.consumer,
+                requirement.peer_name.clone(),
+                target,
+            );
+        }
+    }
+}
+
 /// A copy of a package the project declares, which its dependencies' peers
 /// bind to.
 pub(super) struct DeclaredRoot {
-    node: NodeId,
+    pub(super) node: NodeId,
     /// The package the declaration names, which an alias's local name doesn't.
-    package: String,
-    version: NpmVersion,
+    pub(super) package: String,
+    pub(super) version: NpmVersion,
 }
 
 /// The project's own declarations a peer binds to, by local name: the first
@@ -1137,7 +2038,7 @@ pub(super) fn declared_roots(state: &ResolveState) -> AHashMap<String, DeclaredR
 /// The copy the project declares under the name `requirement`'s consumer
 /// gives its peer, when it is that same package. A peer range an override
 /// set is the override's to provide.
-fn declared_provider(
+pub(super) fn declared_provider(
     state: &ResolveState,
     declared: &AHashMap<String, DeclaredRoot>,
     requirement: &PeerRequirement,
@@ -1152,7 +2053,7 @@ fn declared_provider(
 /// Whether the project's copy will provide `requirement`'s peer, so the drain
 /// needs no manifest for it. `declared` comes from [`declared_roots`] once
 /// the root dependencies are resolved; before that, the manifest decides.
-fn root_self_provides_peer(state: &ResolveState, requirement: &PeerRequirement) -> bool {
+pub(super) fn root_self_provides_peer(state: &ResolveState, requirement: &PeerRequirement) -> bool {
     if requirement.range_overridden || state.union_declarations.is_some() {
         return false;
     }
@@ -1232,6 +2133,33 @@ pub(super) fn peers_accept_provided<'a, 'p>(
     })
 }
 
+/// Move an earlier consumer-scoped override's public root child entry off
+/// `canonical_name` to an internal secondary slot so a newly arriving normal
+/// peer provider can claim the public root resolution for `canonical_name`.
+/// Never demotes a declared root dependency slot.
+fn demote_scoped_override_root_slot(state: &mut ResolveState, canonical_name: &str) {
+    if state.root_deps.contains_key(canonical_name)
+        && !state.undeclared_root_names.contains(canonical_name)
+        && !state.ambient_only_root_names.contains(canonical_name)
+    {
+        return;
+    }
+    let mut demoted_names = Vec::new();
+    if let Some(root) = state.nodes.first_mut() {
+        for (local, node_id) in &mut root.children {
+            if local == canonical_name {
+                let internal =
+                    format!("__lpm_scoped_peer_override__:{canonical_name}@node-{node_id}");
+                *local = internal.clone();
+                demoted_names.push(internal);
+            }
+        }
+    }
+    for name in demoted_names {
+        state.synthesized_ambient_peer_roots.insert(name);
+    }
+}
+
 /// Push a single ambient root-scoped Edge for the chosen peer version
 /// and record the canonical on `state.ambient_peer_installs`. Shared
 /// between the strict-satisfies-all path and the best-effort
@@ -1241,6 +2169,8 @@ fn synthesize_ambient_edge(
     state: &mut ResolveState,
     canonical: &CanonicalKey,
     chosen: &NpmVersion,
+    ambient_local_name: Option<&str>,
+    scoped_override_secondary: bool,
     consumer_count: usize,
     host_materializable: bool,
     from_local_override: bool,
@@ -1248,28 +2178,39 @@ fn synthesize_ambient_edge(
 ) {
     let exact_range = NpmRange::exact(chosen.clone());
     let canonical_name = canonical.to_string();
-    // Peer synthesis follows the declared-edge drain. An absent declaration must
-    // not acquire the peer's selection, even when the names are equal.
-    if state.root_deps.contains_key(&canonical_name)
-        && !state.nodes[0]
-            .children
-            .iter()
-            .any(|(local, _)| local == &canonical_name)
-    {
-        state.ambient_only_root_names.insert(canonical_name.clone());
+    let local_name = if scoped_override_secondary {
+        format!("__lpm_scoped_peer_override__:{canonical_name}@{chosen}")
+    } else {
+        ambient_local_name.map_or_else(|| canonical_name.clone(), str::to_owned)
+    };
+    if !scoped_override_secondary {
+        // Peer synthesis follows the declared-edge drain. An absent declaration must
+        // not acquire the peer's selection, even when the names are equal.
+        if state.root_deps.contains_key(&local_name)
+            && !state.nodes[0]
+                .children
+                .iter()
+                .any(|(local, _)| local == &local_name)
+        {
+            state.ambient_only_root_names.insert(local_name.clone());
+        }
+        if local_name != canonical_name {
+            state
+                .root_aliases
+                .entry(local_name.clone())
+                .or_insert_with(|| canonical_name.clone());
+        }
     }
     if !host_materializable {
         state
             .non_materializable_ambient_roots
-            .insert(canonical_name.clone());
+            .insert(local_name.clone());
     } else {
-        state
-            .non_materializable_ambient_roots
-            .remove(&canonical_name);
+        state.non_materializable_ambient_roots.remove(&local_name);
     }
     out.push(Edge {
         parent: 0,
-        local_name: canonical_name.clone(),
+        local_name: local_name.clone(),
         canonical: canonical.clone(),
         range: exact_range,
         behavior: DepBehavior {
@@ -1280,8 +2221,10 @@ fn synthesize_ambient_edge(
     });
     state
         .synthesized_ambient_peer_roots
-        .insert(canonical_name.clone());
-    state.ambient_peer_installs.push(canonical_name);
+        .insert(local_name.clone());
+    if !scoped_override_secondary && !state.ambient_peer_installs.iter().any(|n| n == &local_name) {
+        state.ambient_peer_installs.push(local_name);
+    }
     tracing::debug!(
         "ambient-install: {} @ {} (consumers: {})",
         canonical,
@@ -1297,12 +2240,15 @@ fn synthesize_ambient_edge(
 async fn classify_peer_group<F, Fut>(
     state: &mut ResolveState,
     canonical: &CanonicalKey,
+    canonical_name: &str,
     reqs: &[&PeerRequirement],
     from_local_override: bool,
     auto_install_peers: bool,
-    declared: &AHashMap<String, DeclaredRoot>,
+    provided_peers: &ProvidedPeersMap,
+    can_defer: bool,
+    in_queue: &AHashSet<CanonicalKey>,
     fetch_manifest: &mut F,
-) -> Result<PeerDrainOutcome, ResolveError>
+) -> Result<(PeerDrainOutcome, Option<Arc<CachedPackageInfo>>), ResolveError>
 where
     F: FnMut(CanonicalKey) -> Fut,
     Fut: std::future::Future<Output = Result<Arc<CachedPackageInfo>, ResolveError>>,
@@ -1313,17 +2259,22 @@ where
     // `auto_install_peers = false`.
     let any_required = reqs.iter().any(|r| !r.optional);
     if !any_required || !auto_install_peers {
-        return Ok(PeerDrainOutcome::SkippedOptOut);
+        return Ok((PeerDrainOutcome::SkippedOptOut, None));
     }
 
-    let cache_key = peer_resolution_cache_key(canonical, reqs);
-    let cached_outcome = state
-        .peer_resolution_cache
-        .get(&cache_key)
-        .map(|cached| cached.value().to_outcome(state, reqs));
-    if let Some(outcome) = cached_outcome {
-        state.peer_work_stats.record_resolution_cache_hit();
-        return Ok(outcome);
+    let mut cache_key: Option<PeerResolutionCacheKey> = None;
+    if !can_defer || in_queue.is_empty() {
+        let provided_peers_hash = compute_provided_hash_excluding(provided_peers, canonical_name);
+        let key = peer_resolution_cache_key_with_provided(canonical, reqs, provided_peers_hash);
+        let cached_outcome = state
+            .peer_resolution_cache
+            .get(&key)
+            .map(|cached| cached.value().to_outcome(state, reqs));
+        if let Some(outcome) = cached_outcome {
+            state.peer_work_stats.record_resolution_cache_hit();
+            return Ok((outcome, None));
+        }
+        cache_key = Some(key);
     }
     state.peer_work_stats.record_resolution_cache_miss();
 
@@ -1339,19 +2290,6 @@ where
     } else {
         &state.policy
     };
-    let verdicts = PeerRangeVerdicts::default();
-    let compatible = |version: &NpmVersion| {
-        peers_accept_provided(
-            info,
-            version,
-            |name| {
-                declared
-                    .get(name)
-                    .map(|root| (root.package.as_str(), &root.version))
-            },
-            &verdicts,
-        )
-    };
     let any = |_: &NpmVersion| true;
     let required: Vec<&PeerRequirement> = if reqs.iter().any(|requirement| requirement.optional) {
         reqs.iter()
@@ -1361,8 +2299,56 @@ where
     } else {
         Vec::new()
     };
+
+    // Dependency-order deferral: if the top candidate itself has a required
+    // peer still pending later in this pass (e.g. `react-dom` or `a-dom`
+    // needing `react` or `z-core`), defer once so the target peer resolves first.
+    if can_defer && !in_queue.is_empty() {
+        let probe_reqs = if !required.is_empty() {
+            required.as_slice()
+        } else {
+            reqs
+        };
+        if let Some(top) =
+            find_version_satisfying_all(canonical, info, probe_reqs, effective_policy, &any)
+            && crate::effective_deps::effective_peer_dependencies(info, &top)
+                .into_iter()
+                .flatten()
+                .any(|peer| {
+                    if peer.optional {
+                        return false;
+                    }
+                    let target_name = peer.alias.unwrap_or(peer.name);
+                    let target_key = CanonicalKey::from_dep_name(target_name);
+                    target_key != *canonical
+                        && !provided_peers.contains_key(peer.name)
+                        && in_queue.contains(&target_key)
+                })
+        {
+            return Ok((PeerDrainOutcome::DeferToLaterInPass, Some(fetched_info)));
+        }
+    }
+
+    let cache_key = cache_key.unwrap_or_else(|| {
+        let provided_peers_hash = compute_provided_hash_excluding(provided_peers, canonical_name);
+        peer_resolution_cache_key_with_provided(canonical, reqs, provided_peers_hash)
+    });
+
+    let verdicts = PeerRangeVerdicts::default();
+    let compatible = |version: &NpmVersion| {
+        peers_accept_provided(
+            info,
+            version,
+            |name| {
+                provided_peers
+                    .get(name)
+                    .map(|(pkg, ver)| (pkg.as_str(), ver))
+            },
+            &verdicts,
+        )
+    };
     let mut tiers: Vec<(VersionFilter<'_>, &[&PeerRequirement])> = Vec::with_capacity(4);
-    if !declared.is_empty() && !from_local_override {
+    if !provided_peers.is_empty() && !from_local_override {
         tiers.push((&compatible, reqs));
         if !required.is_empty() {
             tiers.push((&compatible, &required));
@@ -1382,6 +2368,28 @@ where
             .map(|ranges| ranked_workspace_picks(canonical, info, ranges, effective_policy))
             .unwrap_or_default()
     };
+    if let Some((missing_req, missing_ver)) = reqs.iter().find_map(|requirement| {
+        (!requirement.optional).then_some(())?;
+        super::version::missing_enforced_locked_version(
+            canonical,
+            info,
+            &requirement.range,
+            effective_policy,
+        )
+        .map(|ver| (*requirement, ver))
+    }) {
+        let consumer_canonical = state
+            .nodes
+            .get(missing_req.consumer as usize)
+            .map_or_else(|| "project root".to_string(), |n| n.canonical.to_string());
+        return Err(super::policy::missing_locked_peer_version_error(
+            canonical,
+            &missing_req.range,
+            info,
+            missing_ver,
+            consumer_canonical,
+        ));
+    }
     let chosen = tiers.into_iter().find_map(|(accept, reqs)| {
         workspace_picks
             .iter()
@@ -1402,7 +2410,7 @@ where
         state
             .peer_resolution_cache
             .insert(cache_key, CachedPeerResolution::Synthesize { chosen });
-        return Ok(outcome);
+        return Ok((outcome, Some(fetched_info)));
     }
     if let Some((chosen, unsatisfied_idx)) =
         find_version_satisfying_most(canonical, info, reqs, effective_policy)
@@ -1416,7 +2424,7 @@ where
             cache_key,
             CachedPeerResolution::BestEffortSynthesize { chosen },
         );
-        return Ok(outcome);
+        return Ok((outcome, Some(fetched_info)));
     }
     if let Some((chosen, target)) = state.resolved.get(canonical).and_then(|nodes| {
         nodes
@@ -1433,11 +2441,14 @@ where
             .filter_map(|(i, r)| (!r.optional).then_some(i))
             .collect();
         let unsatisfied = unsatisfied_required_consumers_at_indices(state, reqs, required_indices);
-        return Ok(PeerDrainOutcome::ReuseExistingUnsatisfied {
-            chosen,
-            target,
-            unsatisfied,
-        });
+        return Ok((
+            PeerDrainOutcome::ReuseExistingUnsatisfied {
+                chosen,
+                target,
+                unsatisfied,
+            },
+            Some(fetched_info),
+        ));
     }
     // Truly irreconcilable: no platform-compatible version satisfies
     // any required consumer's range and no provider exists in the graph.

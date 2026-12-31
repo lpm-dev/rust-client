@@ -1,11 +1,13 @@
 use super::cache::{
-    CacheContext, CacheStoreRequest, CompletedTaskCacheIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, complete_task_cache_identity, prepare_cache_context_with_config,
-    resolve_task_dependency_identities, try_cache_hit_with_context, try_cache_store_with_context,
-    watch_task,
+    CacheContext, CacheLookupOutcome, CacheStoreRequest, CompletedTaskCacheIdentity,
+    WorkspaceCacheContract, WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    complete_task_cache_identity, prepare_cache_context_with_config,
+    record_uncached_outputs_for_task, resolve_task_dependency_identities,
+    try_cache_hit_with_context, try_cache_store_with_context, watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv, failure_tail_from_error,
+    TaskCacheNotice, TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv,
+    emit_output_conflict_notice, emit_untracked_outputs_notice, failure_tail_from_error,
     format_rerun_command, format_run_failure_detail, print_captured_stderr, print_json_summary,
     print_results_summary, print_task_result, print_task_stdout, task_failure,
 };
@@ -71,8 +73,11 @@ pub(super) fn run_tasks_sequential(
                 failure_tail: None,
                 rerun_command: None,
                 rerun_argv: None,
+                cache_notice: TaskCacheNotice::default(),
             });
-            print_task_result(results.last().unwrap());
+            if !json_output {
+                print_task_result(results.last().unwrap());
+            }
             failed_tasks.insert(script.clone());
             continue;
         }
@@ -108,8 +113,11 @@ pub(super) fn run_tasks_sequential(
                 failure_tail: None,
                 rerun_command: None,
                 rerun_argv: None,
+                cache_notice: TaskCacheNotice::default(),
             });
-            print_task_result(results.last().unwrap());
+            if !json_output {
+                print_task_result(results.last().unwrap());
+            }
             continue;
         }
 
@@ -127,47 +135,66 @@ pub(super) fn run_tasks_sequential(
                 bin_hint,
                 lpm_config,
                 session.clone(),
+                json_output,
             )?,
             None => None,
         };
         let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
-        let cache_hit = cache_context
+        let mut cache_notice = TaskCacheNotice {
+            warnings: cache_context
+                .as_ref()
+                .map_or_else(Vec::new, CacheContext::unmatched_input_warnings),
+            ..TaskCacheNotice::default()
+        };
+        let cache_lookup = cache_context
             .as_ref()
             .map(|context| try_cache_hit_with_context(project_dir, context))
-            .transpose()?
-            .flatten();
-        if let Some(hit) = cache_hit {
-            if !hit.stdout.is_empty() {
-                print_task_stdout(&hit.stdout, json_output);
+            .transpose()?;
+        match cache_lookup {
+            Some(CacheLookupOutcome::Hit(hit)) => {
+                emit_untracked_outputs_notice(script, &hit.untracked_outputs, json_output);
+                cache_notice.untracked_outputs = hit.untracked_outputs;
+                if !hit.stdout.is_empty() {
+                    print_task_stdout(&hit.stdout, json_output)?;
+                }
+                if !hit.stderr.is_empty() {
+                    print_captured_stderr(&hit.stderr);
+                }
+                results.push(TaskResult {
+                    name: script.clone(),
+                    success: true,
+                    exit_code: None,
+                    phase: None,
+                    duration: start.elapsed(),
+                    cached: true,
+                    skipped: false,
+                    failure_tail: None,
+                    rerun_command: None,
+                    rerun_argv: None,
+                    cache_notice,
+                });
+                let context = cache_context.as_ref().ok_or_else(|| {
+                    LpmError::Task(format!("cache context missing for task '{script}'"))
+                })?;
+                if let Some(identity) = complete_task_cache_identity(
+                    project_dir,
+                    script,
+                    context,
+                    &hit.meta.folders_without_env_project,
+                ) {
+                    cache_identities.insert(script.clone(), identity);
+                }
+                if !json_output {
+                    print_task_result(results.last().unwrap());
+                }
+                continue;
             }
-            if !hit.stderr.is_empty() {
-                print_captured_stderr(&hit.stderr);
+            Some(CacheLookupOutcome::Conflict(paths)) => {
+                emit_output_conflict_notice(script, &paths, json_output);
+                cache_notice.cache_miss_reason = Some("output_conflict".to_string());
+                cache_notice.conflict_outputs = paths;
             }
-            results.push(TaskResult {
-                name: script.clone(),
-                success: true,
-                exit_code: None,
-                phase: None,
-                duration: start.elapsed(),
-                cached: true,
-                skipped: false,
-                failure_tail: None,
-                rerun_command: None,
-                rerun_argv: None,
-            });
-            let context = cache_context.as_ref().ok_or_else(|| {
-                LpmError::Task(format!("cache context missing for task '{script}'"))
-            })?;
-            if let Some(identity) = complete_task_cache_identity(
-                project_dir,
-                script,
-                context,
-                &hit.meta.folders_without_env_project,
-            ) {
-                cache_identities.insert(script.clone(), identity);
-            }
-            print_task_result(results.last().unwrap());
-            continue;
+            Some(CacheLookupOutcome::Miss) | None => {}
         }
 
         if stop.is_some_and(ExecutionSignals::is_stopped) {
@@ -182,19 +209,25 @@ pub(super) fn run_tasks_sequential(
                 failure_tail: None,
                 rerun_command: None,
                 rerun_argv: None,
+                cache_notice: TaskCacheNotice::default(),
             });
-            print_task_result(results.last().unwrap());
+            if !json_output {
+                print_task_result(results.last().unwrap());
+            }
             failed_tasks.insert(script.clone());
             continue;
         }
 
-        install_ui::phase_untrusted(&format!(
-            "Running {}",
-            lpm_common::sanitize_terminal_inline(script)
-        ));
+        if !json_output {
+            install_ui::phase_untrusted(&format!(
+                "Running {}",
+                lpm_common::sanitize_terminal_inline(script)
+            ));
+        }
 
         let caching_enabled = cache_context.is_some();
         let task_marker = caching_enabled.then(watch_task).transpose()?;
+        let pre_outputs = capture_pre_execution_outputs_for_task(project_dir, script, lpm_config);
         let task_start = std::time::Instant::now();
 
         // Resolve command: lpm.json task command > package.json script
@@ -211,9 +244,10 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if !captured.stdout_truncated
+                    if !captured.output_truncated()
                         && let (Some(context), Some(task)) = (&cache_context, &task_marker)
-                        && let Some(identity) = try_cache_store_with_context(
+                    {
+                        let outcome = try_cache_store_with_context(
                             CacheStoreRequest {
                                 task,
                                 project_dir,
@@ -225,15 +259,36 @@ pub(super) fn run_tasks_sequential(
                                 duration_ms,
                                 stdout: &captured.stdout,
                                 stderr: &captured.stderr,
+                                pre_outputs: &pre_outputs,
+                                json_output,
                             },
                             context,
-                        )
-                    {
-                        cache_identities.insert(script.clone(), identity);
+                        );
+                        cache_notice.warnings.extend(outcome.warnings);
+                        if let Some(identity) = outcome.identity {
+                            cache_identities.insert(script.clone(), identity);
+                        }
+                    } else {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            script,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                     }
                     Ok(())
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    record_uncached_outputs_for_task(
+                        project_dir,
+                        script,
+                        lpm_config,
+                        &pre_outputs,
+                        task_marker.as_ref(),
+                    );
+                    Err(e)
+                }
             }
         } else if caching_enabled {
             match run_task_captured_with_reserved_stdout(
@@ -248,9 +303,10 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if !captured.stdout_truncated
+                    if !captured.output_truncated()
                         && let (Some(context), Some(task)) = (&cache_context, &task_marker)
-                        && let Some(identity) = try_cache_store_with_context(
+                    {
+                        let outcome = try_cache_store_with_context(
                             CacheStoreRequest {
                                 task,
                                 project_dir,
@@ -262,18 +318,39 @@ pub(super) fn run_tasks_sequential(
                                 duration_ms,
                                 stdout: &captured.stdout,
                                 stderr: &captured.stderr,
+                                pre_outputs: &pre_outputs,
+                                json_output,
                             },
                             context,
-                        )
-                    {
-                        cache_identities.insert(script.clone(), identity);
+                        );
+                        cache_notice.warnings.extend(outcome.warnings);
+                        if let Some(identity) = outcome.identity {
+                            cache_identities.insert(script.clone(), identity);
+                        }
+                    } else {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            script,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                     }
                     Ok(())
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    record_uncached_outputs_for_task(
+                        project_dir,
+                        script,
+                        lpm_config,
+                        &pre_outputs,
+                        task_marker.as_ref(),
+                    );
+                    Err(e)
+                }
             }
         } else {
-            run_task(
+            let res = run_task(
                 project_dir,
                 script,
                 extra_args,
@@ -281,7 +358,15 @@ pub(super) fn run_tasks_sequential(
                 tasks,
                 bin_hint,
                 lpm_config,
-            )
+            );
+            record_uncached_outputs_for_task(
+                project_dir,
+                script,
+                lpm_config,
+                &pre_outputs,
+                task_marker.as_ref(),
+            );
+            res
         };
 
         env_access.check()?;
@@ -298,8 +383,14 @@ pub(super) fn run_tasks_sequential(
                     failure_tail: None,
                     rerun_command: None,
                     rerun_argv: None,
+                    cache_notice,
                 });
-                print_task_result(results.last().unwrap());
+                if !json_output {
+                    print_task_result(results.last().unwrap());
+                }
+            }
+            Err(error @ LpmError::EnvNotFound(_)) => {
+                return Err(error);
             }
             Err(error) => {
                 let (exit_code, phase) = task_failure(&error);
@@ -308,11 +399,13 @@ pub(super) fn run_tasks_sequential(
                     if lpm_runner::script::is_hidden_script_name(script) {
                         (None, None)
                     } else {
-                        let argv = build_rerun_argv(None, script, env_mode, extra_args);
+                        let argv = build_rerun_argv(None, script, env_mode, no_cache, extra_args);
                         let cmd = format_rerun_command(&argv);
                         (Some(cmd), Some(argv))
                     };
-                install_ui::detail_line(format_run_failure_detail(script, &error));
+                if !json_output {
+                    install_ui::detail_line(format_run_failure_detail(script, &error));
+                }
                 results.push(TaskResult {
                     name: script.clone(),
                     success: false,
@@ -324,8 +417,11 @@ pub(super) fn run_tasks_sequential(
                     failure_tail,
                     rerun_command,
                     rerun_argv,
+                    cache_notice,
                 });
-                print_task_result(results.last().unwrap());
+                if !json_output {
+                    print_task_result(results.last().unwrap());
+                }
                 failed_tasks.insert(script.clone());
 
                 if !continue_on_error {
@@ -342,8 +438,11 @@ pub(super) fn run_tasks_sequential(
                             failure_tail: None,
                             rerun_command: None,
                             rerun_argv: None,
+                            cache_notice: TaskCacheNotice::default(),
                         });
-                        print_task_result(results.last().unwrap());
+                        if !json_output {
+                            print_task_result(results.last().unwrap());
+                        }
                     }
                     // Don't early-return with the raw script error — fall
                     // through to the aggregate failure-count exit path so
@@ -355,7 +454,9 @@ pub(super) fn run_tasks_sequential(
     }
 
     env_access.check()?;
-    print_results_summary(&results, total_start.elapsed());
+    if !json_output {
+        print_results_summary(&results, total_start.elapsed());
+    }
 
     if output_policy.report_json {
         print_json_summary(&results, total_start.elapsed())?;

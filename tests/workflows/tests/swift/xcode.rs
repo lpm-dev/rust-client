@@ -203,3 +203,159 @@ async fn xcode_install_resolves_a_workspace_containing_a_nested_project() {
     );
     assert!(!project.file_exists("Packages/LPMDependencies/Package.swift"));
 }
+
+#[tokio::test]
+async fn failed_first_xcode_install_removes_only_the_wrapper_state_it_created() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = TempProject::without_package_json();
+    write_xcode_project(&project, "", "MyApp");
+    let original_pbx = project.read_file("MyApp.xcodeproj/project.pbxproj");
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["unused"], 1);
+    command
+        .env("LPM_TEST_SWIFT_RESOLVE_CREATE_BUILD_DIR", "1")
+        .env(
+            "LPM_TEST_SWIFT_RESOLVE_STDERR",
+            "error: package lpmdev.acme_swift-logger is unsigned",
+        )
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .assert()
+        .failure();
+
+    assert_eq!(
+        project.read_file("MyApp.xcodeproj/project.pbxproj"),
+        original_pbx
+    );
+    assert!(
+        !project.path().join("Packages").exists(),
+        "failed first Xcode install must remove the newly created Packages/ wrapper and .build/.swiftpm trees"
+    );
+}
+
+#[tokio::test]
+async fn xcode_rollback_preserves_preexisting_wrapper_configuration_and_user_files() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = TempProject::without_package_json();
+    write_xcode_project(&project, "", "MyApp");
+    project.write_file("Packages/UserLocal/README.md", "keep user package\n");
+    project.write_file(
+        "Packages/LPMDependencies/.build/keep.txt",
+        "preexisting build\n",
+    );
+    let original_pbx = project.read_file("MyApp.xcodeproj/project.pbxproj");
+    configure_existing_registry(&project, &mock.url());
+
+    let mut command = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut command, &project, &["unused"], 1);
+    command
+        .env("LPM_TEST_SWIFT_RESOLVE_CREATE_BUILD_DIR", "1")
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .assert()
+        .failure();
+
+    assert_eq!(
+        project.read_file("MyApp.xcodeproj/project.pbxproj"),
+        original_pbx
+    );
+    assert_eq!(
+        project.read_file("Packages/UserLocal/README.md"),
+        "keep user package\n",
+        "pre-existing sibling packages under Packages/ must be preserved"
+    );
+    assert_eq!(
+        project.read_file("Packages/LPMDependencies/.build/keep.txt"),
+        "preexisting build\n",
+        "pre-existing .build directory must be preserved"
+    );
+    assert!(
+        !project
+            .path()
+            .join("Packages/LPMDependencies/.swiftpm")
+            .exists(),
+        "newly created .swiftpm directory must be removed on rollback"
+    );
+}
+
+#[tokio::test]
+async fn xcode_install_reports_xcode_app_target_in_json_and_human_output() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = TempProject::without_package_json();
+    write_xcode_project(&project, "", "MyApp");
+    configure_existing_registry(&project, &mock.url());
+
+    let mut json_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut json_cmd, &project, &["unused"], 0);
+    let json_out = json_cmd
+        .args(["install", "--yes", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run Xcode JSON install");
+    assert!(json_out.status.success(), "{}", combined_output(&json_out));
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json["target"], "MyApp", "{json}");
+    assert_eq!(json["packages"][0]["target"], "MyApp", "{json}");
+    assert_eq!(json["xcode_target"], "MyApp", "{json}");
+
+    let project_human = TempProject::without_package_json();
+    write_xcode_project(&project_human, "", "MyApp");
+    configure_existing_registry(&project_human, &mock.url());
+    let mut human_cmd = lpm_with_registry(&project_human, &mock.url());
+    configure_fake_swift(&mut human_cmd, &project_human, &["unused"], 0);
+    let human_out = human_cmd
+        .args(["install", "--yes", SWIFT_PACKAGE])
+        .output()
+        .expect("run Xcode human install");
+    let combined = combined_output(&human_out);
+    assert!(human_out.status.success(), "{combined}");
+    assert!(
+        combined.contains("Added SwiftLogger to target MyApp"),
+        "Xcode human output must report the app target, not LPMDependencies:\n{combined}"
+    );
+}
+
+#[tokio::test]
+async fn xcode_workspace_uninstall_removes_dependency_from_nested_project_wrapper() {
+    let mock = MockRegistry::start().await;
+    mount_swift_package(&mock).await;
+    let project = TempProject::without_package_json();
+    write_xcode_project(&project, "App", "MyApp");
+    project.write_file(
+        "Custom.xcworkspace/contents.xcworkspacedata",
+        r#"<Workspace version="1.0"><FileRef location="group:App/MyApp.xcodeproj"/></Workspace>"#,
+    );
+    configure_existing_registry(&project, &mock.url());
+    let lock = "Custom.xcworkspace/xcshareddata/swiftpm/Package.resolved";
+
+    let mut install_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut install_cmd, &project, &["unused"], 0);
+    install_cmd
+        .env("LPM_TEST_XCODE_LOCKFILE", project.path().join(lock))
+        .args(["install", "--yes", SWIFT_PACKAGE])
+        .assert()
+        .success();
+    let wrapper_path = "App/Packages/LPMDependencies/Package.swift";
+    assert!(
+        project
+            .read_file(wrapper_path)
+            .contains("lpmdev.acme_swift-logger")
+    );
+
+    let mut uninstall_cmd = lpm_with_registry(&project, &mock.url());
+    configure_fake_swift(&mut uninstall_cmd, &project, &["unused"], 0);
+    let out = uninstall_cmd
+        .args(["uninstall", "--json", SWIFT_PACKAGE])
+        .output()
+        .expect("run uninstall from workspace root");
+    assert!(out.status.success(), "{}", combined_output(&out));
+    assert!(
+        !project
+            .read_file(wrapper_path)
+            .contains("lpmdev.acme_swift-logger"),
+        "nested Xcode wrapper must have the dependency removed:\n{}",
+        project.read_file(wrapper_path)
+    );
+}

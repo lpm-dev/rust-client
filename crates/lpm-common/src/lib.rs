@@ -34,6 +34,7 @@ pub mod override_selector;
 pub mod own_thread;
 #[cfg(windows)]
 pub mod owner_only;
+pub mod package_import_method;
 pub mod package_instance;
 pub mod package_name;
 #[cfg(unix)]
@@ -86,14 +87,15 @@ pub use bounded_read::current_uid;
 pub use bounded_read::permissions_are_owner_only;
 pub use bounded_read::{
     BoundedReadError, CONFIG_FILE_SIZE_CAP_BYTES, FileIdentity, NPMRC_FILE_SIZE_CAP_BYTES,
-    TLS_MATERIAL_AGGREGATE_CAP_BYTES, TLS_MATERIAL_FILE_SIZE_CAP_BYTES, link_count, open_nofollow,
-    open_regular_file_nonblocking, read_file_capped, read_file_capped_from_open_file,
-    read_file_capped_nofollow, read_file_capped_unlinked, read_file_prefix,
-    read_opened_file_capped, read_regular_file_capped_with_metadata, read_stream_capped,
-    read_stream_prefix, read_text_file_capped, read_text_file_capped_from_open_file,
-    read_text_file_capped_from_open_file_with_known_size, read_text_file_capped_nofollow,
-    read_text_file_capped_nofollow_with_metadata, read_text_file_capped_with_metadata,
-    read_text_regular_file_capped_with_metadata, rename_entry_with_retry,
+    TLS_MATERIAL_AGGREGATE_CAP_BYTES, TLS_MATERIAL_FILE_SIZE_CAP_BYTES, is_same_open_file,
+    link_count, open_nofollow, open_regular_file_nonblocking, read_file_capped,
+    read_file_capped_from_open_file, read_file_capped_nofollow, read_file_capped_unlinked,
+    read_file_prefix, read_opened_file_capped, read_regular_file_capped_with_metadata,
+    read_stream_capped, read_stream_prefix, read_text_file_capped,
+    read_text_file_capped_from_open_file, read_text_file_capped_from_open_file_with_known_size,
+    read_text_file_capped_nofollow, read_text_file_capped_nofollow_with_metadata,
+    read_text_file_capped_with_metadata, read_text_regular_file_capped_with_metadata,
+    rename_entry_with_retry,
 };
 #[cfg(windows)]
 pub use bounded_read::{
@@ -132,24 +134,56 @@ pub use error::{
     ENV_HIDDEN_REVEAL_UNAVAILABLE, ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE,
     ENV_HIDDEN_WEAKEN_REFUSED, ENV_PAYLOAD_CHANGED, ENV_SOURCE_CHANGED,
     ENV_WRITE_VALIDATION_FAILED, EngineMismatchErrorContext, EnvBrokerErrorContext,
-    EnvHiddenErrorContext, EnvWriteValidationErrorContext, EnvWriteValidationProblem, LpmError,
-    NpmFirewallBlockSource, NpmFirewallBlockedErrorContext, NpmFirewallBlockedPackage,
-    NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry, ResolutionErrorContext,
-    ResolutionFailureKind, SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
+    EnvHiddenErrorContext, EnvNotFoundContext, EnvWriteValidationErrorContext,
+    EnvWriteValidationProblem, FmtPrettierConfigConflictContext, LpmError,
+    ManagedPolicyDeniedContext, NpmFirewallBlockSource, NpmFirewallBlockedErrorContext,
+    NpmFirewallBlockedPackage, NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry,
+    ReleaseAgeUnverifiableContext, ResolutionErrorContext, ResolutionFailureKind,
+    SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
     SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
+/// Optimal string alignment (restricted Damerau-Levenshtein) edit distance
+/// between two strings, treating adjacent character transpositions as a single edit.
+pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, ensure_owner_only_dir,
     ensure_owner_only_state_dir, ensure_owner_only_state_dir_from_env, ensure_owner_only_store_dir,
     ensure_owner_only_store_dir_from_env, open_global_directory, open_or_create_global_directory,
 };
-pub use integrity::{Integrity, IntegrityHasher, SriComparison, compare_sri};
+pub use integrity::{Integrity, IntegrityHasher, Sri, SriComparison, compare_sri};
 pub use json_edit::{JsonDocument, JsonEditError};
 pub use local_target::{LocalScheme, LocalTarget};
 pub use lpm_json::{
     LpmJsonAndLocalState, LpmJsonFileState, LpmJsonMutation, LpmJsonTransactionError,
-    LpmJsonWithLocalState, read_lpm_json_with_local_state, read_project_local_state,
-    update_lpm_json, update_lpm_json_with_local_state,
+    LpmJsonUpdateSnapshot, LpmJsonWithLocalState, read_lpm_json_with_local_state,
+    read_project_local_state, restore_lpm_json_if_unchanged, update_lpm_json,
+    update_lpm_json_with_local_state, update_lpm_json_with_snapshot,
 };
 #[cfg(unix)]
 pub use npmrc::npmrc_is_private_user_group;
@@ -161,6 +195,10 @@ pub use npmrc::{
     npmrc_layer_permissions_safe_for_routing, parse_npmrc_ini_settings, push_npmrc_diagnostic,
 };
 pub use override_selector::{split_override_selector_segments, split_yarn_resolution_segments};
+pub use package_import_method::{
+    ENV_PACKAGE_IMPORT_METHOD, PACKAGE_IMPORT_METHOD_KEY, PACKAGE_IMPORT_METHOD_VALUES,
+    PackageImportMethod,
+};
 pub use package_instance::{PackageInstanceId, ResolutionNodeId, artifact_binding_id};
 pub use package_name::PackageName;
 #[cfg(windows)]
@@ -179,12 +217,18 @@ pub use paths::{
     parent_install_lock_environment, project_install_lock, project_publish_lock,
     runs_inside_an_install, try_acquire_capability_exclusive_lock, try_acquire_exclusive_lock,
     try_acquire_existing_single_file_shared_lock, try_acquire_single_file_exclusive_lock_from_file,
-    try_with_exclusive_lock, try_with_project_exclusive_lock_async, try_with_shared_lock,
-    with_capability_exclusive_lock, with_exclusive_lock, with_exclusive_lock_async,
-    with_project_exclusive_lock, with_project_exclusive_lock_async, with_project_shared_lock,
-    with_project_shared_lock_async, with_shared_lock, with_shared_lock_async,
+    try_with_exclusive_lock, try_with_project_exclusive_lock,
+    try_with_project_exclusive_lock_async, try_with_shared_lock,
+    try_with_shared_lock_readonly_fallback, with_capability_exclusive_lock, with_exclusive_lock,
+    with_exclusive_lock_async, with_project_exclusive_lock, with_project_exclusive_lock_async,
+    with_project_shared_lock, with_project_shared_lock_async, with_shared_lock,
+    with_shared_lock_async, with_shared_lock_async_readonly_fallback,
+    with_shared_lock_readonly_fallback,
 };
-pub use paths::{is_windows_reserved_component, plain_drive_path};
+pub use paths::{
+    is_safe_node_modules_entry_name, is_valid_hoisted_rel_path, is_windows_reserved_component,
+    plain_drive_path,
+};
 pub use peer::PeerEdge;
 pub use policy_types::{
     DEFAULT_MIN_RELEASE_AGE_SECS, ENV_V2_OBJECT_INTEGRITY, NpmFirewallPolicyAction,
@@ -197,7 +241,7 @@ pub use project_state::{
     is_project_state_name, keep_existing_lpm_home_ignored, keep_existing_project_state_ignored,
     keep_lpm_home_ignored, keep_lpm_home_ignored_in, keep_lpm_home_private,
     keep_lpm_home_private_in, keep_state_dir_ignored_or_warn, project_package_dirs,
-    project_state_dir, remove_project_state_file_nofollow,
+    project_state_dir, remove_project_state_file_nofollow, try_remove_project_state_file_nofollow,
 };
 pub use provenance::{
     EnforceMode, EnforceModeSource, LockedProvenance, ProvenanceSnapshot, ProvenanceStatus,
@@ -213,9 +257,10 @@ pub use symlink::{
     remove_path_entry, remove_path_entry_counting_freed_bytes, remove_symlink_or_junction_entry,
 };
 pub use terminal::{
-    TerminalEscapeStripper, is_terminal_control, sanitize_for_terminal, sanitize_server_text,
-    sanitize_terminal_inline, sanitize_terminal_multiline, strip_terminal_escapes,
-    untrusted_text_for_redaction,
+    TerminalEscapeStripper, is_terminal_control, sanitize_for_terminal,
+    sanitize_prefixed_task_output_line, sanitize_server_text, sanitize_task_output_block,
+    sanitize_task_output_line, sanitize_terminal_inline, sanitize_terminal_multiline,
+    strip_terminal_escapes, untrusted_text_for_redaction,
 };
 pub use timestamp::Timestamp;
 pub use utf8_bom::{strip_utf8_bom_bytes, strip_utf8_bom_str};
@@ -228,6 +273,30 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://lpm.dev";
 
 /// Default npm upstream registry URL.
 pub const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
+
+/// Returns whether a host string names the public npm registry
+/// (`registry.npmjs.org`, `registry.npmjs.com`, or `registry.yarnpkg.com`),
+/// case-insensitively and with at most one trailing FQDN dot.
+pub fn is_public_npm_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let canonical = lower.strip_suffix('.').unwrap_or(&lower);
+    matches!(
+        canonical,
+        "registry.npmjs.org" | "registry.npmjs.com" | "registry.yarnpkg.com"
+    )
+}
+
+/// Returns whether a URL points to the public npm registry origin over HTTPS
+/// on port 443 (explicit or implicit).
+pub fn is_public_npm_origin(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || parsed.port_or_known_default() != Some(443) {
+        return false;
+    }
+    parsed.host_str().is_some_and(is_public_npm_host)
+}
 
 /// The path of the vault's OIDC exchange on a registry.
 pub const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";

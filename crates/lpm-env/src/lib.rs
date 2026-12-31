@@ -45,7 +45,10 @@ pub use example::generate as generate_env_example;
 pub use inheritance::{EnvDefinition, EnvironmentsConfig, list_environments, resolve_chain};
 pub use names::{CasingConflict, EnvName, align_declared_casing};
 pub use personal::{PersonalOverrideLayer, PersonalOverrideOrigins, apply_personal_overrides};
-pub use print::{DotenvQuotes, PrintFormat, format_env, is_valid_env_var_name};
+pub use print::{
+    DotenvQuotes, PrintFormat, describe_invalid_env_var_name, format_env, is_valid_env_var_name,
+    try_format_env,
+};
 pub use resolver::{EnvSource, ResolvedEnv, extract_mode_from_env_path};
 pub use schema::{
     CiStorage, EmptyPolicy, EnvSchema, EnvVarRule, EqualityCondition, PresenceCondition,
@@ -62,6 +65,7 @@ pub use stored::{
 };
 pub use unknown_fields::{
     UnknownField, first_unknown_definition_field, first_unknown_schema_field,
+    format_unknown_key_serde_error, nearest_known_config_key, parse_unknown_key_serde_error,
 };
 pub use validate::{EnvValidator, ValidationError, ValidationErrorKind, validate, validate_schema};
 

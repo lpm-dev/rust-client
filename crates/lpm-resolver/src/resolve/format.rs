@@ -238,6 +238,21 @@ pub(super) fn format_solution(
                 .collect();
             let peers = peer_bindings.into_iter().map(|(peer, _)| peer).collect();
 
+            let (publish_time_evidence, packument_modified) = cache
+                .get(&key)
+                .map(|info| {
+                    let effective_info = if is_local_override {
+                        info.local_override_info().unwrap_or(info.as_ref())
+                    } else {
+                        info.as_ref()
+                    };
+                    (
+                        policy.publish_time_evidence_for_cached(effective_info, &ver_str),
+                        effective_info.modified.clone(),
+                    )
+                })
+                .unwrap_or_default();
+
             Ok(ResolvedPackage::from_parts(
                 resolution_ids[&package],
                 package,
@@ -253,7 +268,9 @@ pub(super) fn format_solution(
                 platform,
                 node_engine,
                 false,
-            ))
+            )
+            .with_publish_time_evidence(publish_time_evidence)
+            .with_packument_modified(packument_modified))
         })
         .collect::<Result<_, ResolveError>>()?;
     mark_optional_reachability(&mut resolved, root_dependencies, &root_resolutions);
@@ -407,10 +424,12 @@ pub(crate) fn mark_optional_reachability(
 
     let mut required = vec![false; packages.len()];
     let mut queue = VecDeque::new();
-    for local_name in root_dependencies.dependencies.keys() {
-        if root_dependencies.is_optional(local_name) {
-            continue;
-        }
+    for local_name in root_dependencies
+        .dependencies
+        .keys()
+        .filter(|name| !root_dependencies.is_optional(name))
+        .chain(root_dependencies.own_peers.keys())
+    {
         if let Some(root) = root_resolutions.get(local_name)
             && let Some(&idx) = by_id.get(&root.target)
             && !required[idx]
@@ -427,6 +446,20 @@ pub(crate) fn mark_optional_reachability(
                 continue;
             }
             let Some(&target) = package.dependency_targets.get(local_name) else {
+                continue;
+            };
+            if let Some(&next_idx) = by_id.get(&target)
+                && !required[next_idx]
+            {
+                required[next_idx] = true;
+                queue.push_back(next_idx);
+            }
+        }
+        for peer in package.peers.iter() {
+            if peer.optional {
+                continue;
+            }
+            let Some(&target) = package.peer_targets.get(&peer.local_name) else {
                 continue;
             };
             if let Some(&next_idx) = by_id.get(&target)

@@ -77,15 +77,14 @@ pub(in crate::commands::config) fn parse_trust_policy_value(
 
 pub(in crate::commands::config) fn announce_trust_policy_set(value: &str, json_output: bool) {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                TRUST_POLICY_KEY: value,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            TRUST_POLICY_KEY: value,
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set trust-policy = {}",
             install_ui::bold(value),
@@ -170,16 +169,15 @@ pub(in crate::commands::config) async fn run_trust_policy_ignore_after_wizard(
     .await?;
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY: ignore_after_secs.unwrap_or(0),
-                "formatted": formatted,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY: ignore_after_secs.unwrap_or(0),
+            "formatted": formatted,
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set trust-policy-ignore-after = {}",
             install_ui::bold(&formatted),

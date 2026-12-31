@@ -1,9 +1,11 @@
 use super::cache::{
     CompletedTaskCacheIdentity, TaskDependencyIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, is_task_cached_with_config,
+    WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    is_task_cached_with_config, record_uncached_outputs_for_task,
 };
 use super::format::{
-    TaskResult, TaskRunReport, format_run_failure_detail, format_workspace_member_scripts_header,
+    TaskCacheNotice, TaskResult, TaskRunReport, format_run_failure_detail,
+    format_workspace_member_scripts_header,
 };
 use super::parallel::{TaskStart, run_tasks_parallel};
 use super::runtime::{
@@ -63,18 +65,416 @@ fn empty_task_config() -> &'static HashMap<String, lpm_runner::lpm_json::TaskCon
     EMPTY.get_or_init(HashMap::new)
 }
 
+fn annotate_workspace_env_error(member_name: &str, err: LpmError) -> LpmError {
+    match err {
+        LpmError::EnvNotFound(mut ctx) => {
+            ctx.message = format!("workspace package `{member_name}`: {}", ctx.message);
+            LpmError::EnvNotFound(ctx)
+        }
+        other => other,
+    }
+}
+
+fn prevalidate_root_configured_env_file(
+    workspace_root: &Path,
+    requested_env: &str,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<lpm_env::ResolvedEnv, LpmError> {
+    let root_resolved =
+        lpm_runner::dotenv::resolve_project_environment(Some(requested_env), root_lpm_config)?;
+    let mut root_cache = lpm_runner::dotenv::DotenvFileCache::default();
+    lpm_runner::dotenv::prevalidate_resolved_environment(
+        workspace_root,
+        &root_resolved,
+        Some(requested_env),
+        root_lpm_config,
+        Some(true),
+        &mut root_cache,
+    )?;
+    Ok(root_resolved)
+}
+
+/// Validate root configured files for `requested_env` (even under `--allow-missing-env`)
+/// and, when `check_existence` is true, confirm that at least one workspace member or
+/// the workspace root recognizes `requested_env`. Used by direct member runs when
+/// `tasks.<name>.env` was inherited from the workspace root `lpm.json`.
+pub(super) fn validate_workspace_root_inherited_env(
+    workspace_root: &Path,
+    requested_env: &str,
+    check_existence: bool,
+) -> Result<(), LpmError> {
+    let root_lpm_config = super::read_workspace_root_tasks_config(workspace_root)?;
+    let root_resolved = prevalidate_root_configured_env_file(
+        workspace_root,
+        requested_env,
+        root_lpm_config.as_ref(),
+    )?;
+    if !check_existence {
+        return Ok(());
+    }
+    if lpm_runner::dotenv::project_knows_environment(
+        workspace_root,
+        &root_resolved,
+        root_lpm_config.as_ref(),
+    )? {
+        return Ok(());
+    }
+    let workspace = lpm_workspace::discover_workspace(workspace_root)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let mut member_configs = Vec::new();
+    if let Some(ws) = &workspace {
+        for member in &ws.members {
+            let member_config = lpm_runner::lpm_json::read_lpm_json(&member.path)
+                .ok()
+                .flatten();
+            let resolved = lpm_runner::dotenv::resolve_project_environment(
+                Some(requested_env),
+                member_config.as_ref(),
+            )?;
+            let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+            if lpm_runner::dotenv::prevalidate_resolved_environment(
+                &member.path,
+                &resolved,
+                Some(requested_env),
+                member_config.as_ref(),
+                Some(true),
+                &mut cache,
+            )
+            .is_ok()
+                && lpm_runner::dotenv::project_knows_environment(
+                    &member.path,
+                    &resolved,
+                    member_config.as_ref(),
+                )?
+            {
+                return Ok(());
+            }
+            member_configs.push((&member.path, member_config));
+        }
+    }
+    let mut available = std::collections::BTreeSet::new();
+    available.extend(lpm_runner::dotenv::available_environments_for_project(
+        workspace_root,
+        requested_env,
+        root_lpm_config.as_ref(),
+    )?);
+    for (member_dir, member_config) in &member_configs {
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config.as_ref(),
+        )?);
+    }
+    Err(lpm_runner::dotenv::build_env_not_found_error(
+        requested_env,
+        available.into_iter().collect(),
+    ))
+}
+
+fn ensure_workspace_knows_env(
+    requested_env: &str,
+    workspace: &lpm_workspace::Workspace,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable_indices: &[usize],
+) -> Result<(), LpmError> {
+    // 1. Validate root mappings/chains BEFORE counting the root as knowing `requested_env`.
+    let root_resolved =
+        prevalidate_root_configured_env_file(&workspace.root, requested_env, root_lpm_config)?;
+    if lpm_runner::dotenv::project_knows_environment(
+        &workspace.root,
+        &root_resolved,
+        root_lpm_config,
+    )? {
+        return Ok(());
+    }
+
+    // 2. Check selected runnable members using their already-loaded configs.
+    let runnable_set: HashSet<usize> = runnable_indices.iter().copied().collect();
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        let resolved =
+            lpm_runner::dotenv::resolve_project_environment(Some(requested_env), member_config)?;
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        if lpm_runner::dotenv::prevalidate_resolved_environment(
+            member_dir,
+            &resolved,
+            Some(requested_env),
+            member_config,
+            Some(true),
+            &mut cache,
+        )
+        .is_ok()
+            && lpm_runner::dotenv::project_knows_environment(member_dir, &resolved, member_config)?
+        {
+            return Ok(());
+        }
+    }
+
+    // 3. Check remaining (unaffected/filtered-out) workspace members so `--affected`
+    //    or `--filter` on a member without `.env.<name>` succeeds when another
+    //    workspace member owns that environment.
+    let mut extra_member_configs: Vec<(usize, Option<lpm_runner::lpm_json::LpmJsonConfig>)> =
+        Vec::new();
+    for (idx, member) in ws_graph.members.iter().enumerate() {
+        if runnable_set.contains(&idx) {
+            continue;
+        }
+        let member_config = lpm_runner::lpm_json::read_lpm_json(&member.path)
+            .ok()
+            .flatten();
+        let resolved = lpm_runner::dotenv::resolve_project_environment(
+            Some(requested_env),
+            member_config.as_ref(),
+        )?;
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        if lpm_runner::dotenv::prevalidate_resolved_environment(
+            &member.path,
+            &resolved,
+            Some(requested_env),
+            member_config.as_ref(),
+            Some(true),
+            &mut cache,
+        )
+        .is_ok()
+            && lpm_runner::dotenv::project_knows_environment(
+                &member.path,
+                &resolved,
+                member_config.as_ref(),
+            )?
+        {
+            return Ok(());
+        }
+        extra_member_configs.push((idx, member_config));
+    }
+
+    // Collect available environments across the root and all workspace members.
+    let mut available = std::collections::BTreeSet::new();
+    available.extend(lpm_runner::dotenv::available_environments_for_project(
+        &workspace.root,
+        requested_env,
+        root_lpm_config,
+    )?);
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config,
+        )?);
+    }
+    for (idx, member_config) in &extra_member_configs {
+        let member_dir = &ws_graph.members[*idx].path;
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config.as_ref(),
+        )?);
+    }
+    Err(lpm_runner::dotenv::build_env_not_found_error(
+        requested_env,
+        available.into_iter().collect(),
+    ))
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct WorkspacePrevalidationKey {
+    storage_key: String,
+    file_path: Option<String>,
+    requested_label: Option<String>,
+    inherited_outer: bool,
+    workspace_scoped: bool,
+}
+
+fn prevalidate_workspace_environments(
+    workspace: &lpm_workspace::Workspace,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable_indices: &[usize],
+    env_mode: Option<&str>,
+) -> Result<Option<lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs>, LpmError> {
+    if runnable_indices.is_empty() {
+        return Ok(None);
+    }
+    if lpm_runner::dotenv::is_cron_env_preloaded() {
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            &workspace.root,
+            env_mode,
+            root_lpm_config,
+        )?;
+        let preloaded_matches = match env_mode {
+            None => lpm_runner::dotenv::cron_preloaded_env_for_project(&workspace.root).is_some(),
+            Some(m) => lpm_runner::dotenv::cron_preloaded_env_matching_explicit(
+                &workspace.root,
+                m,
+                root_lpm_config,
+            )
+            .is_some(),
+        };
+        if preloaded_matches {
+            return Ok(None);
+        }
+    }
+
+    let global_allow_missing = lpm_runner::dotenv::allow_missing_env();
+    let mut workspace_scoped_checks: Vec<(String, PathBuf, String, bool)> = Vec::new();
+    let mut member_strict_checks: Vec<(usize, lpm_runner::script::ScriptEnvPrevalidationTarget)> =
+        Vec::new();
+
+    // Pass 1: Validate EVERY runnable member's explicitly configured env files BEFORE
+    // running workspace-wide discovery, so a member's missing configured file error
+    // (`missing_file`, `config_key`, member name) is always surfaced deterministically
+    // regardless of member sort order.
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_name = &ws_graph.members[idx].name;
+        let Some(plan) = &member_task_plans[idx] else {
+            continue;
+        };
+        let member_config = plan.config.lpm_config.as_ref();
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        let mut checked_envs: HashSet<WorkspacePrevalidationKey> = HashSet::new();
+        for task_name in plan.task_levels.iter().flatten() {
+            let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+                member_dir,
+                task_name,
+                env_mode,
+                member_config,
+            )?;
+            let inherited_root_task_env = env_mode
+                .is_none()
+                .then(|| {
+                    let member_set_env = member_config
+                        .and_then(|cfg| cfg.task_fields_set.get(task_name))
+                        .is_some_and(|fields| fields.env);
+                    if member_set_env {
+                        None
+                    } else {
+                        root_lpm_config
+                            .and_then(|root| root.tasks.get(task_name))
+                            .and_then(|task| task.env.as_deref())
+                    }
+                })
+                .flatten();
+            let workspace_scoped_env = env_mode.or(inherited_root_task_env);
+            let key = WorkspacePrevalidationKey {
+                storage_key: target.resolved.storage_key.clone(),
+                file_path: target.resolved.file_path.clone(),
+                requested_label: target.requested_label.clone(),
+                inherited_outer: target.inherited_outer,
+                workspace_scoped: workspace_scoped_env.is_some(),
+            };
+            if !checked_envs.insert(key) {
+                continue;
+            }
+            // Enforce configured file existence on this member (even with `--allow-missing-env`).
+            lpm_runner::dotenv::prevalidate_resolved_environment(
+                member_dir,
+                &target.resolved,
+                target.requested_label.as_deref(),
+                member_config,
+                Some(true),
+                &mut cache,
+            )
+            .map_err(|err| annotate_workspace_env_error(member_name, err))?;
+
+            if let Some(ws_env_name) = workspace_scoped_env {
+                let needs_allowance = !target.resolved.implicit_default
+                    && target.resolved.storage_key != lpm_env::DEFAULT_ENVIRONMENT;
+                workspace_scoped_checks.push((
+                    ws_env_name.to_owned(),
+                    member_dir.clone(),
+                    target.resolved.storage_key,
+                    needs_allowance,
+                ));
+            } else {
+                member_strict_checks.push((idx, target));
+            }
+        }
+    }
+
+    // Pass 2: Validate root configured files unconditionally (even under `--allow-missing-env`),
+    // then verify workspace-wide env existence and member-own env existence.
+    let mut verified_workspace_envs: HashSet<String> = HashSet::new();
+    let mut allowed_member_envs: Vec<(PathBuf, String)> = Vec::new();
+    for (ws_env_name, member_dir, storage_key, needs_allowance) in workspace_scoped_checks {
+        if verified_workspace_envs.insert(ws_env_name.clone()) {
+            if global_allow_missing {
+                let _ = prevalidate_root_configured_env_file(
+                    &workspace.root,
+                    &ws_env_name,
+                    root_lpm_config,
+                )?;
+            } else {
+                ensure_workspace_knows_env(
+                    &ws_env_name,
+                    workspace,
+                    root_lpm_config,
+                    ws_graph,
+                    member_task_plans,
+                    runnable_indices,
+                )?;
+            }
+        }
+        if !global_allow_missing && needs_allowance {
+            allowed_member_envs.push((member_dir, storage_key));
+        }
+    }
+
+    for (idx, target) in member_strict_checks {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_name = &ws_graph.members[idx].name;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            member_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            member_config,
+            target.inherited_outer.then_some(true),
+            &mut cache,
+        )
+        .map_err(|err| annotate_workspace_env_error(member_name, err))?;
+    }
+
+    if allowed_member_envs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs::allow(allowed_member_envs),
+        ))
+    }
+}
+
 fn load_workspace_member_task_config(
     workspace: &lpm_workspace::Workspace,
     root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     member_dir: &Path,
     package_scripts: HashMap<String, String>,
 ) -> Result<WorkspaceMemberTaskConfig, LpmError> {
-    let member_lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
-        LpmError::Task(format!(
-            "failed to read {}: {error}",
-            member_dir.join("lpm.json").display()
-        ))
-    })?;
+    let member_lpm_config = match lpm_runner::lpm_json::read_lpm_json_detailed(member_dir) {
+        Ok(cfg) => cfg,
+        Err(
+            err @ (lpm_runner::lpm_json::ConfigReadError::UnknownKey { .. }
+            | lpm_runner::lpm_json::ConfigReadError::InvalidCacheEnv { .. }),
+        ) => return Err(err.into_lpm_error()),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to read {}: {error}",
+                member_dir.join("lpm.json").display()
+            )));
+        }
+    };
     let lpm_config = if let Some(root_cfg) = root_lpm_config
         && !lpm_workspace::is_same_directory(&workspace.root, member_dir)
     {
@@ -453,10 +853,20 @@ fn resolve_workspace_dependency_identities(
                 let source_identity = source_identities
                     .entry(upstream_idx)
                     .or_insert_with(|| {
-                        CompletedTaskCacheIdentity::from_package_source(
+                        match CompletedTaskCacheIdentity::from_package_source(
                             &workspace_graph.members[upstream_idx].path,
-                        )
-                        .ok()
+                        ) {
+                            Ok(identity) => Some(identity),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "could not capture source identity for workspace dependency '{}': {error}; disabling cache for dependent tasks",
+                                    lpm_common::sanitize_terminal_inline(
+                                        &workspace_graph.members[upstream_idx].name
+                                    )
+                                );
+                                None
+                            }
+                        }
                     })
                     .as_ref()
                     .map(Arc::clone);
@@ -564,14 +974,16 @@ pub async fn run_workspace(
         })?;
 
     let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
-    let levels = ws_graph
-        .topological_levels()
-        .map_err(|e| LpmError::Workspace(e.to_string()))?;
-    let workspace_concurrency = crate::workspace_concurrency_config::resolve_workspace_concurrency(
-        &workspace.root,
-        workspace_concurrency,
-    )?
-    .get();
+    let cli_workspace_concurrency = workspace_concurrency;
+    let (resolved_concurrency, concurrency_explicit) =
+        crate::workspace_concurrency_config::resolve_workspace_concurrency_with_explicit(
+            &workspace.root,
+            cli_workspace_concurrency,
+        )?;
+    let mut workspace_concurrency = resolved_concurrency.get();
+    if parallel && !concurrency_explicit {
+        workspace_concurrency = workspace_concurrency.max(2);
+    }
 
     let target_set = crate::workspace_select::select_workspace_target_set(
         &ws_graph,
@@ -603,7 +1015,11 @@ pub async fn run_workspace(
     if target_set.is_empty() {
         // Surface the bare-filter migration hint when a name-like filter
         // would have matched under the old substring behavior.
-        let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+        let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+            filters,
+            filter_prod,
+            workspace.root_package.name.as_deref(),
+        );
 
         if fail_if_no_match {
             let base_msg = "no workspace packages matched the filter (--fail-if-no-match)";
@@ -709,6 +1125,16 @@ pub async fn run_workspace(
         }
     }
     let runnable_members: Vec<bool> = member_task_plans.iter().map(Option::is_some).collect();
+    let mut selected_seeds = target_set.clone();
+    for (idx, is_runnable) in runnable_members.iter().enumerate() {
+        if *is_runnable {
+            selected_seeds.insert(idx);
+        }
+    }
+    let selected_members = ws_graph.bridge_closure(&selected_seeds);
+    let levels = ws_graph
+        .topological_levels_for_subset(&selected_members)
+        .map_err(|e| LpmError::Workspace(e.to_string()))?;
     let mut member_runtime_hints = vec![Arc::clone(&root_hint); ws_graph.members.len()];
     let mut node_versions = crate::engine_check::path_node_versions();
     let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
@@ -718,12 +1144,23 @@ pub async fn run_workspace(
         std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
     > = None;
     let mut cached_root_selectors: Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>> = None;
-    for idx in levels
+    let runnable_indices: Vec<usize> = levels
         .iter()
         .flatten()
         .copied()
         .filter(|idx| runnable_members[*idx])
-    {
+        .collect();
+
+    let _workspace_allow_missing_guard = prevalidate_workspace_environments(
+        &workspace,
+        root_lpm_config.as_ref(),
+        &ws_graph,
+        &member_task_plans,
+        &runnable_indices,
+        env_mode,
+    )?;
+
+    for idx in runnable_indices {
         let member_dir = &ws_graph.members[idx].path;
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
         let member_has_local_lock = member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
@@ -811,6 +1248,7 @@ pub async fn run_workspace(
     }
     let start = std::time::Instant::now();
     let succeeded = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
     let failed_flag = AtomicBool::new(false);
     let mut completed_task_identities: Vec<
         Option<HashMap<String, Arc<CompletedTaskCacheIdentity>>>,
@@ -826,10 +1264,20 @@ pub async fn run_workspace(
     let stale_consumers: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let injected_copies: Arc<Mutex<super::sync_injected::RefreshReport>> = Arc::default();
     let mut failed_task_summaries: Vec<serde_json::Value> = Vec::new();
+    let mut untracked_outputs: Vec<String> = Vec::new();
+    let mut output_conflicts: Vec<serde_json::Value> = Vec::new();
+    let mut warnings: Vec<serde_json::Value> = Vec::new();
 
     if total > 0 {
-        let runnable_dag = (workspace_concurrency > 1)
-            .then(|| RunnableWorkspaceDag::from_graph(&ws_graph, &runnable_members));
+        let runnable_dag = (workspace_concurrency > 1).then(|| {
+            workspace_member_dag_for_subset(
+                &ws_graph,
+                &member_task_plans,
+                &runnable_members,
+                &selected_members,
+                parallel,
+            )
+        });
         if runnable_dag
             .as_ref()
             .is_none_or(RunnableWorkspaceDag::is_linear_chain)
@@ -917,11 +1365,20 @@ pub async fn run_workspace(
                     &report,
                     refreshed || refresh_skipped,
                     env_mode,
+                    no_cache,
                     extra_args,
+                );
+                collect_workspace_cache_notices(
+                    &ws_graph.members[idx].name,
+                    &report,
+                    &mut untracked_outputs,
+                    &mut output_conflicts,
+                    &mut warnings,
                 );
                 if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    failed.fetch_add(1, Ordering::Relaxed);
                     failed_flag.store(true, Ordering::Relaxed);
                 }
             }
@@ -1036,12 +1493,21 @@ pub async fn run_workspace(
                         &report,
                         refreshed || refresh_skipped,
                         env_mode,
+                        no_cache,
                         extra_args,
+                    );
+                    collect_workspace_cache_notices(
+                        &ws_graph.members[idx].name,
+                        &report,
+                        &mut untracked_outputs,
+                        &mut output_conflicts,
+                        &mut warnings,
                     );
                     if report.is_successful() && refreshed {
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
                     } else {
+                        failed.fetch_add(1, Ordering::Relaxed);
                         failed_flag.store(true, Ordering::Relaxed);
                         false
                     }
@@ -1053,6 +1519,7 @@ pub async fn run_workspace(
     let summary = WorkspaceRunSummary {
         total,
         succeeded: succeeded.load(Ordering::Relaxed),
+        failed: failed.load(Ordering::Relaxed),
         has_failed: failed_flag.load(Ordering::Relaxed),
         interrupted: signals.is_stopped(),
         elapsed: start.elapsed(),
@@ -1062,6 +1529,9 @@ pub async fn run_workspace(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         ),
+        untracked_outputs,
+        output_conflicts,
+        warnings,
     };
     finalize_workspace_run(summary, json_output, signals.check(), |json| {
         let rendered = serde_json::to_string_pretty(json).map_err(|error| {
@@ -1078,11 +1548,51 @@ pub async fn run_workspace(
 struct WorkspaceRunSummary {
     total: usize,
     succeeded: usize,
+    failed: usize,
     has_failed: bool,
     interrupted: bool,
     elapsed: std::time::Duration,
     failed_tasks: Vec<serde_json::Value>,
     injected_copies: super::sync_injected::RefreshReport,
+    untracked_outputs: Vec<String>,
+    output_conflicts: Vec<serde_json::Value>,
+    warnings: Vec<serde_json::Value>,
+}
+
+fn collect_workspace_cache_notices(
+    member_name: &str,
+    report: &TaskRunReport,
+    untracked_outputs: &mut Vec<String>,
+    output_conflicts: &mut Vec<serde_json::Value>,
+    warnings: &mut Vec<serde_json::Value>,
+) {
+    for result in report.results() {
+        if !result.cache_notice.untracked_outputs.is_empty() {
+            untracked_outputs.extend(result.cache_notice.untracked_outputs.iter().cloned());
+            warnings.push(serde_json::json!({
+                "code": "untracked_outputs",
+                "package": member_name,
+                "task": result.name,
+                "paths": result.cache_notice.untracked_outputs,
+            }));
+        }
+        if let Some(reason) = &result.cache_notice.cache_miss_reason {
+            output_conflicts.push(serde_json::json!({
+                "package": member_name,
+                "task": result.name,
+                "cache_hit": false,
+                "cache_miss_reason": reason,
+                "conflict_outputs": result.cache_notice.conflict_outputs,
+            }));
+        }
+        for warning in &result.cache_notice.warnings {
+            let mut item = warning.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("package".to_string(), serde_json::json!(member_name));
+            }
+            warnings.push(item);
+        }
+    }
 }
 
 fn finalize_workspace_run(
@@ -1116,6 +1626,19 @@ fn finalize_workspace_run(
         if !summary.injected_copies.is_empty() {
             json["injected_copies"] = summary.injected_copies.to_json();
         }
+        if !summary.untracked_outputs.is_empty() {
+            summary.untracked_outputs.sort_unstable();
+            summary.untracked_outputs.dedup();
+            json["untracked_outputs"] = serde_json::json!(summary.untracked_outputs);
+        }
+        if !summary.output_conflicts.is_empty() {
+            json["cache_hit"] = serde_json::json!(false);
+            json["cache_miss_reason"] = serde_json::json!("output_conflict");
+            json["output_conflicts"] = serde_json::Value::Array(summary.output_conflicts);
+        }
+        if !summary.warnings.is_empty() {
+            json["warnings"] = serde_json::Value::Array(summary.warnings);
+        }
         let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
             lpm_runner::shell::active_child_env_policy(),
         );
@@ -1125,12 +1648,21 @@ fn finalize_workspace_run(
         lpm_common::secret_mask::mask_json_values_only(&mut json);
         emit_json(&json)?;
     } else if !interrupted {
-        install_ui::done_untrusted(&format!(
-            "{} packages, {} succeeded ({:.1}s)",
-            summary.total,
-            summary.succeeded,
-            summary.elapsed.as_secs_f64()
-        ));
+        if summary.has_failed {
+            install_ui::failed_untrusted(&format_workspace_failure_summary(
+                summary.total,
+                summary.succeeded,
+                summary.failed,
+                summary.elapsed,
+            ));
+        } else {
+            install_ui::done_untrusted(&format!(
+                "{} packages, {} succeeded ({:.1}s)",
+                summary.total,
+                summary.succeeded,
+                summary.elapsed.as_secs_f64()
+            ));
+        }
     }
 
     signal_result?;
@@ -1138,6 +1670,26 @@ fn finalize_workspace_run(
         Err(LpmError::ExitCode(1))
     } else {
         Ok(())
+    }
+}
+
+fn format_workspace_failure_summary(
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    elapsed: std::time::Duration,
+) -> String {
+    let skipped = total.saturating_sub(succeeded.saturating_add(failed));
+    if skipped > 0 {
+        format!(
+            "{total} packages, {succeeded} succeeded, {failed} failed, {skipped} skipped ({:.1}s)",
+            elapsed.as_secs_f64()
+        )
+    } else {
+        format!(
+            "{total} packages, {succeeded} succeeded, {failed} failed ({:.1}s)",
+            elapsed.as_secs_f64()
+        )
     }
 }
 
@@ -1205,6 +1757,7 @@ fn collect_failed_task_summaries(
     report: &TaskRunReport,
     refreshed: bool,
     env_mode: Option<&str>,
+    no_cache: bool,
     extra_args: &[String],
 ) {
     let mut added_any = false;
@@ -1219,6 +1772,7 @@ fn collect_failed_task_summaries(
                     Some(member_name),
                     &result.name,
                     env_mode,
+                    no_cache,
                     extra_args,
                 );
                 let rerun_command = super::format::format_rerun_command(&rerun_argv);
@@ -1304,6 +1858,8 @@ fn run_workspace_package(
             Some(&member_task_config.package_scripts),
         )
     {
+        let pre_outputs =
+            capture_pre_execution_outputs_for_task(member_dir, &scripts[0], lpm_config);
         let start = std::time::Instant::now();
         let (success, exit_code, phase, failure_tail) = match run_task(
             member_dir,
@@ -1314,8 +1870,25 @@ fn run_workspace_package(
             bin_hint,
             lpm_config,
         ) {
-            Ok(()) => (true, None, None, None),
+            Ok(()) => {
+                record_uncached_outputs_for_task(
+                    member_dir,
+                    &scripts[0],
+                    lpm_config,
+                    &pre_outputs,
+                    None,
+                );
+                (true, None, None, None)
+            }
+            Err(e @ LpmError::EnvNotFound(_)) => return Err(e),
             Err(e) => {
+                record_uncached_outputs_for_task(
+                    member_dir,
+                    &scripts[0],
+                    lpm_config,
+                    &pre_outputs,
+                    None,
+                );
                 let (code, phase) = super::format::task_failure(&e);
                 let tail = super::format::failure_tail_from_error(&e);
                 install_ui::detail_line(format_run_failure_detail(member_name, e));
@@ -1327,6 +1900,7 @@ fn run_workspace_package(
                 Some(member_name),
                 &scripts[0],
                 env_mode,
+                no_cache,
                 extra_args,
             );
             let cmd = super::format::format_rerun_command(&argv);
@@ -1345,6 +1919,7 @@ fn run_workspace_package(
             failure_tail,
             rerun_command,
             rerun_argv,
+            cache_notice: TaskCacheNotice::default(),
         }]));
     }
 
@@ -1416,6 +1991,63 @@ fn run_workspace_package(
 /// through non-runnable intermediate members so a runnable member starts as
 /// soon as its own runnable ancestors finish without expanding transitive
 /// bridges into quadratic edge lists.
+#[cfg(test)]
+fn workspace_member_dag(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable: &[bool],
+    parallel: bool,
+) -> RunnableWorkspaceDag {
+    let all: HashSet<usize> = (0..ws_graph.members.len()).collect();
+    workspace_member_dag_for_subset(ws_graph, member_task_plans, runnable, &all, parallel)
+}
+
+fn workspace_member_dag_for_subset(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable: &[bool],
+    selected: &HashSet<usize>,
+    parallel: bool,
+) -> RunnableWorkspaceDag {
+    if !parallel {
+        let subset_edges: Vec<Vec<usize>> = ws_graph
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(idx, deps)| {
+                if selected.contains(&idx) {
+                    deps.iter()
+                        .copied()
+                        .filter(|dep| selected.contains(dep))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        return RunnableWorkspaceDag::from_edges(&subset_edges, runnable);
+    }
+    let edges: Vec<Vec<usize>> = member_task_plans
+        .iter()
+        .map(|plan| {
+            let Some(plan) = plan.as_ref() else {
+                return Vec::new();
+            };
+            let mut deps: Vec<usize> = plan
+                .direct_workspace_task_dependencies
+                .values()
+                .flatten()
+                .map(|dep| dep.member_idx)
+                .filter(|dep| selected.contains(dep))
+                .collect();
+            deps.sort_unstable();
+            deps.dedup();
+            deps
+        })
+        .collect();
+    RunnableWorkspaceDag::from_edges(&edges, runnable)
+}
+
 struct RunnableWorkspaceDag {
     runnable: Vec<bool>,
     remaining_deps: Vec<usize>,
@@ -1423,10 +2055,6 @@ struct RunnableWorkspaceDag {
 }
 
 impl RunnableWorkspaceDag {
-    fn from_graph(ws_graph: &lpm_task::graph::WorkspaceGraph, runnable: &[bool]) -> Self {
-        Self::from_edges(&ws_graph.edges, runnable)
-    }
-
     fn from_edges(edges: &[Vec<usize>], runnable: &[bool]) -> Self {
         let count = edges.len();
         let mut remaining_deps = vec![0usize; count];
@@ -1888,11 +2516,15 @@ mod tests {
             WorkspaceRunSummary {
                 total: 3,
                 succeeded: 1,
+                failed: 0,
                 has_failed: false,
                 interrupted: true,
                 elapsed: std::time::Duration::from_millis(42),
                 failed_tasks: Vec::new(),
                 injected_copies: super::super::sync_injected::RefreshReport::default(),
+                untracked_outputs: Vec::new(),
+                output_conflicts: Vec::new(),
+                warnings: Vec::new(),
             },
             true,
             Err(LpmError::ExitCode(130)),
@@ -1911,5 +2543,94 @@ mod tests {
         assert_eq!(json["packages"], 3);
         assert_eq!(json["succeeded"], 1);
         assert_eq!(json["duration_ms"], 42);
+    }
+
+    #[test]
+    fn parallel_workspace_dag_runs_dependent_members_concurrently_without_caret_task_dep() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("packages/lib")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            ws_dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("packages/lib/package.json"),
+            r#"{"name":"lib","version":"1.0.0","scripts":{"dev":"echo lib","build":"echo lib"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("packages/app/package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"},"scripts":{"dev":"echo app","build":"echo app"}}"#,
+        )
+        .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(ws_dir.path())
+            .unwrap()
+            .unwrap();
+        let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+        let target_set: HashSet<usize> = (0..ws_graph.members.len()).collect();
+        let scripts_per_member: Vec<HashMap<String, String>> = workspace
+            .members
+            .iter()
+            .map(|m| m.package.scripts.clone())
+            .collect();
+
+        let dev_plans = build_workspace_task_schedule(
+            &workspace,
+            None,
+            &ws_graph,
+            scripts_per_member.clone(),
+            &target_set,
+            &["dev".to_string()],
+        )
+        .unwrap();
+        let runnable: Vec<bool> = dev_plans.iter().map(Option::is_some).collect();
+
+        let serial_dag = workspace_member_dag(&ws_graph, &dev_plans, &runnable, false);
+        assert!(
+            serial_dag.is_linear_chain(),
+            "without --parallel, app must still wait for lib"
+        );
+
+        let parallel_dag = workspace_member_dag(&ws_graph, &dev_plans, &runnable, true);
+        assert!(
+            !parallel_dag.is_linear_chain(),
+            "with --parallel and no ^dev dependency, lib and app must start concurrently"
+        );
+
+        let root_build_cfg: lpm_runner::lpm_json::LpmJsonConfig =
+            serde_json::from_str(r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#).unwrap();
+        let build_plans = build_workspace_task_schedule(
+            &workspace,
+            Some(&root_build_cfg),
+            &ws_graph,
+            scripts_per_member,
+            &target_set,
+            &["build".to_string()],
+        )
+        .unwrap();
+        let build_runnable: Vec<bool> = build_plans.iter().map(Option::is_some).collect();
+        let parallel_build_dag =
+            workspace_member_dag(&ws_graph, &build_plans, &build_runnable, true);
+        assert!(
+            parallel_build_dag.is_linear_chain(),
+            "with --parallel and explicit ^build dependency, app must still wait for lib"
+        );
+    }
+
+    #[test]
+    fn workspace_failure_summary_counts_failed_and_unstarted_skipped_separately() {
+        let fail_fast =
+            format_workspace_failure_summary(5, 1, 1, std::time::Duration::from_millis(1200));
+        assert_eq!(
+            fail_fast,
+            "5 packages, 1 succeeded, 1 failed, 3 skipped (1.2s)"
+        );
+
+        let all_ran =
+            format_workspace_failure_summary(3, 1, 2, std::time::Duration::from_millis(500));
+        assert_eq!(all_ran, "3 packages, 1 succeeded, 2 failed (0.5s)");
     }
 }

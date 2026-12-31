@@ -1,0 +1,10 @@
+---
+source: crates/lpm-cli/tests/cron_contract.rs
+expression: normalized_refused
+---
+{
+  "schema_version": 1,
+  "success": false,
+  "error": "cron error: script `reprot` not found in package.json under [project_root]",
+  "error_code": "cron.target_invalid"
+}

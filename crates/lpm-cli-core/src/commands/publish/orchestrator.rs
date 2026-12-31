@@ -11,9 +11,10 @@ use super::output::{
 #[cfg(test)]
 use super::prepare::read_publish_manifest;
 use super::prepare::{
-    PublishSource, prepare_publish_project_from_manifest, read_publish_manifest_from_source,
-    validate_lpm_registry_body_size, validate_lpm_registry_file_count,
-    validate_lpm_registry_tarball_size, validate_publish_tarball_size,
+    PublishSource, prepare_publish_project_from_manifest_with_options,
+    read_publish_manifest_from_source, validate_lpm_registry_body_size,
+    validate_lpm_registry_file_count, validate_lpm_registry_tarball_size,
+    validate_publish_tarball_size,
 };
 use super::provenance::{
     ProvenanceRequest, load_provenance_request_file, materialize_provenance_request,
@@ -78,6 +79,7 @@ struct NpmFilePreflightInput<'a> {
     package_json_name: &'a str,
     version: &'a str,
     version_data: &'a serde_json::Value,
+    source_bin_string: Option<&'a str>,
     tarball_data: &'a std::sync::Arc<Vec<u8>>,
     tarball_hashes: &'a std::sync::Arc<publish_common::TarballHashes>,
     rewritten_tarballs: &'a HashMap<String, publish_common::RewrittenTarball>,
@@ -390,6 +392,7 @@ pub(crate) const TARGETS_FAILED: &str = "one or more publish targets failed";
 pub(crate) struct PublishExecutionReport {
     pub(crate) success: bool,
     pub(crate) results: Vec<serde_json::Value>,
+    pub(crate) warnings: Vec<String>,
     json_output: bool,
     any_upload_failed: bool,
     publication_failure: Option<PublicationFailure>,
@@ -397,10 +400,11 @@ pub(crate) struct PublishExecutionReport {
 }
 
 impl PublishExecutionReport {
-    fn successful(json_output: bool) -> Self {
+    fn successful_with_warnings(json_output: bool, warnings: Vec<String>) -> Self {
         Self {
             success: true,
             results: Vec::new(),
+            warnings,
             json_output,
             any_upload_failed: false,
             publication_failure: None,
@@ -723,6 +727,7 @@ pub(crate) fn plan_publish_intent(
         cli_github,
         cli_gitlab,
         cli_registry,
+        false,
     )
 }
 
@@ -735,6 +740,7 @@ pub(crate) fn plan_publish_intent_from_source(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    allow_ts_exports: bool,
 ) -> Result<PublishIntent, LpmError> {
     let manifest =
         super::prepare::select_publish_projection(read_publish_manifest_from_source(source)?)?;
@@ -746,6 +752,7 @@ pub(crate) fn plan_publish_intent_from_source(
         cli_github,
         cli_gitlab,
         cli_registry,
+        allow_ts_exports,
     )
 }
 
@@ -758,6 +765,7 @@ fn publish_intent_from_manifest(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    allow_ts_exports: bool,
 ) -> Result<PublishIntent, LpmError> {
     let (targets, target_names) = resolve_publish_targets(
         manifest,
@@ -787,22 +795,13 @@ fn publish_intent_from_manifest(
     })?;
     let (projected_manifest_fingerprint, projected_pkg) =
         projected_manifest_fingerprint(manifest, workspace)?;
-    let lpm_config_path = manifest.package_json_path.parent().map_or_else(
-        || PathBuf::from("lpm.config.json"),
-        |p| p.join("lpm.config.json"),
-    );
-    let has_lpm_config = super::prepare::read_optional_lpm_config_from_source_root(
-        &manifest.package_json_parent,
-        &lpm_config_path,
-    )?
-    .is_some();
-    if !has_lpm_config {
-        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
-            &projected_pkg,
-            &manifest.name,
-            "publish",
-        )?;
-    }
+    let _ = crate::commands::manifest_projection::validate_executable_ts_entrypoints_in_dir(
+        &projected_pkg,
+        manifest.package_json_path.parent(),
+        &manifest.name,
+        "publish",
+        allow_ts_exports,
+    )?;
     Ok(PublishIntent {
         project_directory_identity:
             crate::commands::publish_common::DirectoryIdentity::from_directory(
@@ -830,6 +829,7 @@ pub(super) fn validate_publish_intent(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    allow_ts_exports: bool,
 ) -> Result<(), LpmError> {
     let actual = publish_intent_from_manifest(
         manifest,
@@ -839,6 +839,7 @@ pub(super) fn validate_publish_intent(
         cli_github,
         cli_gitlab,
         cli_registry,
+        allow_ts_exports,
     )?;
     if actual != *expected {
         let subject = if actual.package_manifest_fingerprint
@@ -863,8 +864,15 @@ fn projected_manifest_fingerprint(
 ) -> Result<([u8; 32], serde_json::Value), LpmError> {
     let source = manifest.package_json_content.as_bytes();
     let mut projected = manifest.pkg_json.clone();
-    let ws_rewritten =
-        publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)?;
+    let package_dir = manifest
+        .package_json_path
+        .parent()
+        .unwrap_or(&workspace.root);
+    let ws_rewritten = publish_common::rewrite_workspace_deps_in_package_json_value(
+        &mut projected,
+        workspace,
+        package_dir,
+    )?;
     let cfg_projected = crate::commands::manifest_projection::apply_publish_config_projection(
         &mut projected,
         "publish",
@@ -948,6 +956,7 @@ pub async fn run(
     json_output: bool,
     min_score: Option<u32>,
     allow_secrets: bool,
+    allow_ts_exports: bool,
     cli_npm: bool,
     cli_lpm: bool,
     cli_github: bool,
@@ -1017,6 +1026,7 @@ pub async fn run(
             json_output,
             min_score,
             allow_secrets,
+            allow_ts_exports,
             cli_npm,
             cli_lpm,
             cli_github,
@@ -1029,27 +1039,66 @@ pub async fn run(
         )
         .await
     };
-    let lock_directory = open_publish_lock_directory(&transaction_root)?;
-    let publication_lock_directory = lock_directory.try_clone()?;
-    with_publish_install_lock(lock_directory, check_only, async {
-        let prepared = prepare.await?;
-        if check_only {
-            execute_prepared(client, prepared).await
-        } else {
+    if check_only || (dry_run && ignore_scripts) {
+        let lock_directory = open_publish_lock_directory_readonly_fallback(&transaction_root)?;
+        lpm_common::paths::with_project_shared_lock_async_readonly_fallback(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            async {
+                let prepared = prepare.await?;
+                execute_prepared(client, prepared).await
+            },
+        )
+        .await
+    } else if dry_run {
+        let lock_directory =
+            open_publish_lock_directory_exclusive_readonly_fallback(&transaction_root)?;
+        lpm_common::paths::with_project_exclusive_lock_async_readonly_fallback(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            async {
+                let prepared = prepare.await?;
+                execute_prepared(client, prepared).await
+            },
+        )
+        .await
+    } else {
+        let lock_directory = open_publish_lock_directory(&transaction_root)?;
+        let publication_lock_directory = lock_directory.try_clone()?;
+        with_publish_install_lock(lock_directory, false, async {
+            let prepared = prepare.await?;
             with_publish_publication_lock(
                 publication_lock_directory,
                 execute_prepared(client, prepared),
             )
             .await
-        }
-    })
-    .await
+        })
+        .await
+    }
 }
 
 fn open_publish_lock_directory(
     transaction_root: &PublishTransactionRoot,
 ) -> Result<lpm_common::ProjectLockDirectory, LpmError> {
     lpm_common::ProjectLockDirectory::open_or_create(
+        &transaction_root.directory,
+        transaction_root.path(),
+    )
+}
+
+fn open_publish_lock_directory_readonly_fallback(
+    transaction_root: &PublishTransactionRoot,
+) -> Result<Option<lpm_common::ProjectLockDirectory>, LpmError> {
+    lpm_common::ProjectLockDirectory::open_or_create_readonly_fallback(
+        &transaction_root.directory,
+        transaction_root.path(),
+    )
+}
+
+fn open_publish_lock_directory_exclusive_readonly_fallback(
+    transaction_root: &PublishTransactionRoot,
+) -> Result<Option<lpm_common::ProjectLockDirectory>, LpmError> {
+    lpm_common::ProjectLockDirectory::open_or_create_exclusive_readonly_fallback(
         &transaction_root.directory,
         transaction_root.path(),
     )
@@ -1161,6 +1210,7 @@ pub(crate) async fn prepare_with_workspace_lock_held(
     json_output: bool,
     min_score: Option<u32>,
     allow_secrets: bool,
+    allow_ts_exports: bool,
     cli_npm: bool,
     cli_lpm: bool,
     cli_github: bool,
@@ -1201,6 +1251,7 @@ pub(crate) async fn prepare_with_workspace_lock_held(
         json_output,
         min_score,
         allow_secrets,
+        allow_ts_exports,
         cli_npm,
         cli_lpm,
         cli_github,
@@ -1249,6 +1300,7 @@ pub(crate) async fn prepare_intent_with_workspace_lock_held(
     json_output: bool,
     min_score: Option<u32>,
     allow_secrets: bool,
+    allow_ts_exports: bool,
     cli_npm: bool,
     cli_lpm: bool,
     cli_github: bool,
@@ -1268,6 +1320,7 @@ pub(crate) async fn prepare_intent_with_workspace_lock_held(
         cli_github,
         cli_gitlab,
         cli_registry,
+        allow_ts_exports,
     )?;
     prepare_publish_manifest_with_workspace_lock_held(
         project_dir,
@@ -1282,6 +1335,7 @@ pub(crate) async fn prepare_intent_with_workspace_lock_held(
         json_output,
         min_score,
         allow_secrets,
+        allow_ts_exports,
         cli_npm,
         cli_lpm,
         cli_github,
@@ -1307,6 +1361,7 @@ pub(crate) fn validate_intent_with_workspace_lock_held(
     cli_github: bool,
     cli_gitlab: bool,
     cli_registry: Option<&str>,
+    allow_ts_exports: bool,
 ) -> Result<(), LpmError> {
     validate_publish_intent(
         project_dir,
@@ -1318,6 +1373,7 @@ pub(crate) fn validate_intent_with_workspace_lock_held(
         cli_github,
         cli_gitlab,
         cli_registry,
+        allow_ts_exports,
     )
 }
 
@@ -1335,6 +1391,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
     json_output: bool,
     min_score: Option<u32>,
     allow_secrets: bool,
+    allow_ts_exports: bool,
     cli_npm: bool,
     cli_lpm: bool,
     cli_github: bool,
@@ -1446,13 +1503,16 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         swift_manifest,
         quality_collector,
         package_json_bytes,
-    } = prepare_publish_project_from_manifest(
+        warnings: project_warnings,
+    } = prepare_publish_project_from_manifest_with_options(
         publish_manifest,
         workspace,
         &validated_skills,
         !allow_secrets,
+        targets_lpm,
+        allow_ts_exports,
     )?;
-    let source_config_warnings = match &lpm_config {
+    let mut source_config_warnings = match &lpm_config {
         Some(document) => super::source_config::check_source_config(
             document,
             &tarball_files,
@@ -1461,6 +1521,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         )?,
         None => Vec::new(),
     };
+    source_config_warnings.extend(project_warnings);
     if !json_output {
         for warning in &source_config_warnings {
             install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
@@ -1537,6 +1598,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         &version,
         readme.as_deref(),
         &tarball_hashes,
+        &tarball_files,
     );
     let precomputed_npm_artifacts = precompute_file_provenance_artifacts(NpmFilePreflightInput {
         provenance_request: &provenance_request,
@@ -1545,6 +1607,7 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         package_json_name: &name,
         version: &version,
         version_data: &version_data,
+        source_bin_string: pkg_json.get("bin").and_then(serde_json::Value::as_str),
         tarball_data: &tarball_data,
         tarball_hashes: &tarball_hashes,
         rewritten_tarballs: &rewritten_tarballs,
@@ -1682,6 +1745,12 @@ async fn prepare_publish_manifest_with_workspace_lock_held(
         publish_lifecycle: None,
         publish_lifecycle_dir: project_dir.to_path_buf(),
     })
+}
+
+impl PreparedPublish {
+    pub(crate) fn warnings(&self) -> &[String] {
+        &self.source_config_warnings
+    }
 }
 
 pub(crate) async fn execute_prepared(
@@ -1910,7 +1979,10 @@ async fn execute_prepared_inner(
             print_npm_targets(&targets, &npm_targets);
             print_tarball_contents(&tarball_files);
         }
-        return Ok(PublishExecutionReport::successful(json_output));
+        return Ok(PublishExecutionReport::successful_with_warnings(
+            json_output,
+            source_config_warnings,
+        ));
     }
 
     let lpm_source = LpmTargetSource {
@@ -2054,6 +2126,10 @@ async fn execute_prepared_inner(
             });
             if !source_config_warnings.is_empty() {
                 json["warnings"] = serde_json::json!(source_config_warnings);
+                json["warning_details"] =
+                    serde_json::json!(crate::commands::publish_common::structured_warning_details(
+                        &source_config_warnings
+                    ));
             }
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else if emit_summary {
@@ -2074,7 +2150,10 @@ async fn execute_prepared_inner(
             print_dry_run_summary(&summary);
             print_tarball_contents(&tarball_files);
         }
-        return Ok(PublishExecutionReport::successful(json_output));
+        return Ok(PublishExecutionReport::successful_with_warnings(
+            json_output,
+            source_config_warnings,
+        ));
     }
 
     // Prompt before a real human-facing publish unless explicitly confirmed.
@@ -2441,6 +2520,9 @@ async fn execute_prepared_inner(
                                 npm_name: npm_name_str,
                                 version: &version,
                                 base_version_data: &version_data,
+                                source_bin_string: pkg_json
+                                    .get("bin")
+                                    .and_then(serde_json::Value::as_str),
                                 final_tarball_hashes: std::sync::Arc::clone(final_tarball.hashes),
                                 provenance_context: provenance_context.as_ref(),
                                 target_label: display,
@@ -2661,6 +2743,13 @@ async fn execute_prepared_inner(
             "success": !command_failed,
             "results": results.iter().map(publish_result_json).collect::<Vec<_>>(),
         });
+        if !source_config_warnings.is_empty() {
+            json["warnings"] = serde_json::json!(source_config_warnings);
+            json["warning_details"] =
+                serde_json::json!(crate::commands::publish_common::structured_warning_details(
+                    &source_config_warnings
+                ));
+        }
         if let Some(error) = &lifecycle_error {
             json["lifecycle_error"] = serde_json::Value::String(error.message.clone());
             json["retry_warning"] = serde_json::Value::String(
@@ -2711,6 +2800,7 @@ async fn execute_prepared_inner(
     Ok(PublishExecutionReport {
         success: !command_failed,
         results: results.iter().map(publish_result_json).collect(),
+        warnings: source_config_warnings,
         json_output,
         any_upload_failed: any_failed,
         publication_failure,
@@ -3107,6 +3197,7 @@ async fn precompute_file_provenance_artifacts(
             npm_name,
             version: input.version,
             base_version_data: input.version_data,
+            source_bin_string: input.source_bin_string,
             final_tarball_hashes: std::sync::Arc::clone(tarball.hashes),
             provenance_context: Some(&provenance),
             target_label: target.display_name(),
@@ -3136,7 +3227,7 @@ fn resolve_npm_compatible_publish_endpoint(
     let npm_config = publish_config.and_then(|config| config.npm.as_ref());
     let registry_url = match target {
         PublishTarget::Lpm => return Ok(None),
-        PublishTarget::Npm => publish_npm::resolve_npm_registry(npm_config),
+        PublishTarget::Npm => publish_npm::resolve_npm_registry(npm_config)?,
         PublishTarget::GitHub => "https://npm.pkg.github.com".to_string(),
         PublishTarget::GitLab => {
             let gitlab_config = publish_config.and_then(|config| config.gitlab.as_ref());
@@ -3579,9 +3670,9 @@ async fn resolve_npm_target_credential(
         }),
         PublishTarget::Custom(url) => Ok(ResolvedNpmTargetCredential {
             token: npm_auth::custom_registry_token(url).ok_or_else(|| {
-                let safe_origin = crate::install_ui::safe_url_origin(url);
+                let registry = npm_auth::sanitized_registry_url(url);
                 LpmError::CredentialRequired(format!(
-                    "no token found for {safe_origin}. Run `lpm login --login-registry <configured-registry-url> --token <token>`."
+                    "no token found for {registry}. Run `lpm login --login-registry {registry} --token <token>`."
                 ))
             })?,
             auth_source: None,

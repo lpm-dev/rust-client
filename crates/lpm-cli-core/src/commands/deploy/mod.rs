@@ -40,7 +40,7 @@ use copy::{retarget_internal_node_modules_symlinks, select_member_source, write_
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
 use manifest_rewrite::{
-    apply_dependency_selection_to_deploy_manifest, plan_workspace_dependency_closure,
+    apply_dependency_selection_to_deploy_manifest_in_closure, plan_workspace_dependency_closure,
     write_workspace_dependency_closure,
 };
 use paths::{read_member_name, resolve_deploy_target};
@@ -105,6 +105,7 @@ fn refuse_a_migrated_workspace(member_dir: &std::path::Path) -> Result<(), LpmEr
 /// copy, manifest rewrite, and install pipeline at the deploy output dir.
 ///
 /// JSON output is one deploy summary after the installation succeeds.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // matches the install/uninstall surface for consistency
 pub async fn run(
     client: &RegistryClient,
@@ -120,6 +121,89 @@ pub async fn run(
     dry_run: bool,
     allow_secrets: bool,
     json_output: bool,
+) -> Result<(), LpmError> {
+    run_with_committed_approvals(
+        client,
+        cwd,
+        output_dir,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        force,
+        dev,
+        no_optional,
+        dry_run,
+        allow_secrets,
+        json_output,
+        None,
+    )
+    .await
+}
+
+fn validate_deploy_committed_approvals(
+    cwd: &Path,
+    workspace: &lpm_workspace::Workspace,
+    member_dir: &Path,
+    scope: &mut crate::security_approval::CommittedApprovalScope,
+) -> Result<(), LpmError> {
+    if !scope.explicit_cli_opt_in {
+        return Ok(());
+    }
+    match crate::security_approval::validate_committed_approvals_for_scope(member_dir, scope) {
+        Ok(_) => Ok(()),
+        Err(member_err) => {
+            if scope.expected_manifest_hash.is_some()
+                && lpm_workspace::is_same_directory(&workspace.root, cwd)
+                && !lpm_workspace::is_same_directory(&workspace.root, member_dir)
+            {
+                let member_dirs: Vec<(String, PathBuf)> = workspace
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let rel = member
+                            .path
+                            .strip_prefix(&workspace.root)
+                            .ok()?
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if rel.is_empty() || rel == "." {
+                            return None;
+                        }
+                        Some((rel, member.path.clone()))
+                    })
+                    .collect();
+                if crate::security_approval::validate_workspace_committed_approvals_for_scope(
+                    &workspace.root,
+                    &member_dirs,
+                    scope,
+                )
+                .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            Err(member_err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_committed_approvals(
+    client: &RegistryClient,
+    cwd: &Path,
+    output_dir: &Path,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    force: bool,
+    dev: bool,
+    no_optional: bool,
+    dry_run: bool,
+    allow_secrets: bool,
+    json_output: bool,
+    mut committed_scope: Option<crate::security_approval::CommittedApprovalScope>,
 ) -> Result<(), LpmError> {
     let start = Instant::now();
     let dependency_mode = if dev {
@@ -159,7 +243,21 @@ pub async fn run(
     let closure = plan_workspace_dependency_closure(
         &plan.output_dir,
         cwd,
-        &member_name,
+        &plan.member_dir,
+        dependency_mode,
+        no_optional,
+        secrets.as_mut(),
+    )?;
+    if let Some(scope) = committed_scope.as_mut() {
+        validate_deploy_committed_approvals(cwd, closure.workspace(), &plan.member_dir, scope)?;
+    }
+    let provider_source_dirs = closure.provider_source_dirs();
+    let member_copied_files = member.copied_rel_paths();
+    let patch_plan = lockfile_prune::preflight_deploy_patches(
+        closure.workspace(),
+        &plan.member_dir,
+        &provider_source_dirs,
+        &member_copied_files,
         dependency_mode,
         no_optional,
         secrets.as_mut(),
@@ -167,12 +265,14 @@ pub async fn run(
     if let Some(secrets) = &secrets {
         secrets.refuse_findings(cwd, json_output)?;
     }
+    let mut deploy_warnings: Vec<String> = member.warnings().to_vec();
+    deploy_warnings.extend(closure.warnings());
 
     if dry_run {
         // Dry-run: validation succeeded, but write nothing. Surface the
         // resolved plan so the user knows what would happen.
         if json_output {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "success": true,
                 "dry_run": true,
                 "member": member_name,
@@ -181,11 +281,20 @@ pub async fn run(
                 "dependency_mode": dependency_mode.label(),
                 "optional_dependencies": !no_optional,
             });
+            if !deploy_warnings.is_empty() {
+                payload["warnings"] = serde_json::json!(deploy_warnings);
+                payload["warning_details"] = serde_json::json!(
+                    crate::commands::publish_common::structured_warning_details(&deploy_warnings)
+                );
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&payload).unwrap_or_default()
             );
         } else {
+            for warning in &deploy_warnings {
+                install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+            }
             install_ui::phase_line(materialize_message);
             deploy_detail_colored(
                 "output:",
@@ -216,13 +325,20 @@ pub async fn run(
         None,
         None,
     )?;
+    let source_workspace_auto_install_peers =
+        lpm_workspace::find_workspace_location_with_package(&plan.member_dir)
+            .ok()
+            .flatten()
+            .filter(|(location, _)| location.undeclared_project.is_none())
+            .and_then(|(_, root_pkg)| root_pkg.lpm.and_then(|lpm| lpm.auto_install_peers));
 
     let deploy_progress = (!json_output).then(|| install_ui::spin_line(materialize_message));
+    let output_existed_before = plan.output_dir.exists();
 
     // validate_output_dir has already proven this path is outside the source
     // workspace, so force-clearing here preserves a clean snapshot without
     // risking source files.
-    if force && plan.output_dir.exists() {
+    if force && output_existed_before {
         paths::remove_output(&plan.output_dir).map_err(|e| {
             LpmError::Io(std::io::Error::new(
                 e.kind(),
@@ -235,207 +351,316 @@ pub async fn run(
     }
     let output = paths::Output::prepare(&plan.output_dir)?;
 
-    let copy_stats = write_member_source(&member, &plan.output_dir)?;
-    output.verify()?;
+    let deploy_result: Result<_, LpmError> = async {
+        lpm_common::project_state::ensure_project_state_dir(&plan.output_dir).map_err(|e| {
+            LpmError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "deploy: failed to prepare state directory under {}: {e}",
+                    plan.output_dir.display()
+                ),
+            ))
+        })?;
 
-    let mut selection_stats = apply_dependency_selection_to_deploy_manifest(
-        &plan.output_dir,
-        dependency_mode,
-        no_optional,
-    )?;
-    manifest_rewrite::preserve_deploy_resolution_mode_in_manifest(
-        &plan.output_dir,
-        source_resolution_mode,
-    )?;
+        let copy_stats = write_member_source(&member, &plan.output_dir)?;
+        output.verify()?;
+
+        let mut selection_stats = apply_dependency_selection_to_deploy_manifest_in_closure(
+            &plan.output_dir,
+            &closure,
+            dependency_mode,
+            no_optional,
+        )?;
+        manifest_rewrite::preserve_deploy_resolution_mode_in_manifest(
+            &plan.output_dir,
+            source_resolution_mode,
+        )?;
+        manifest_rewrite::preserve_deploy_auto_install_peers_in_manifest(
+            &plan.output_dir,
+            source_workspace_auto_install_peers,
+        )?;
+
+        let (
+            workspace_members_copied,
+            workspace_spec_rewrites,
+            workspace_copy_stats,
+            workspace_selection_stats,
+        ) = write_workspace_dependency_closure(&closure, &plan.output_dir, no_optional)?;
+        selection_stats.add(&workspace_selection_stats);
+
+        lockfile_prune::write_deploy_patches_to_output(&patch_plan, &plan.output_dir)?;
+        let trusted_prune = lockfile_prune::prune_omitted_trusted_dependencies_in_output(
+            &plan.output_dir,
+            patch_plan.deployed_packages(),
+            patch_plan.stripped_only_dep_names(),
+        )?;
+        let trusted_dependencies_override = trusted_prune
+            .changed
+            .then_some(trusted_prune.pruned_trusted);
+        if trusted_dependencies_override.is_some()
+            && let Some(scope) = committed_scope.as_mut()
+            && scope.explicit_cli_opt_in
+        {
+            let pruned_summary =
+                crate::security_approval::inspect_project_committed_approvals(&plan.output_dir)?;
+            let mut validated = scope
+                .prevalidated_workspace_dirs
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            let member_canon = std::fs::canonicalize(&plan.member_dir)
+                .unwrap_or_else(|_| plan.member_dir.clone());
+            validated.insert(member_canon, pruned_summary.manifest_hash);
+            scope.prevalidated_workspace_dirs = Some(std::sync::Arc::new(validated));
+        }
+
+        let pruned_lockfile = lockfile_prune::write_pruned_deploy_lockfile_with_overrides(
+            &plan.member_dir,
+            &provider_source_dirs,
+            &plan.output_dir,
+            Some(&expanded_root_overrides),
+            Some(closure.workspace()),
+            patch_plan.source_lockfile(),
+        )?;
+        let pruned_lockfile_packages = pruned_lockfile
+            .as_ref()
+            .map_or(0, |pruned| pruned.package_count);
+        let deploy_frozen_mode = if pruned_lockfile
+            .as_ref()
+            .is_some_and(|pruned| pruned.strict_frozen)
+        {
+            crate::commands::install::FrozenLockfileMode::Always
+        } else {
+            crate::commands::install::FrozenLockfileMode::Never
+        };
+        let deploy_dedupe_options = if matches!(
+            deploy_frozen_mode,
+            crate::commands::install::FrozenLockfileMode::Never
+        ) {
+            pruned_lockfile
+                .as_ref()
+                .and_then(|pruned| pruned.preferred_versions.clone())
+                .map(
+                    |preferred_versions| crate::commands::install::DedupeInstallOptions {
+                        bypass_lockfile_reuse: false,
+                        reuse_fresh_lockfile: false,
+                        pin_unchanged_locked_roots: false,
+                        is_update: false,
+                        preferred_versions: Some(preferred_versions),
+                        output_mode: crate::commands::install::InstallOutputMode::Full,
+                        captured_lockfile: None,
+                        updated_lockfile: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                            false,
+                        )),
+                        linked_node_modules: std::sync::Arc::new(
+                            std::sync::atomic::AtomicBool::new(false),
+                        ),
+                    },
+                )
+        } else {
+            None
+        };
+        output.verify()?;
+
+        let target_set: Vec<String> = vec![plan.output_dir.display().to_string()];
+        let firewall_bypass_report =
+            std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
+
+        let install_fut = crate::commands::install::run_with_options_with_lpm_root(
+            client,
+            &plan.output_dir,
+            json_output,
+            false, // offline
+            deploy_frozen_mode,
+            false, // force — don't force re-link, the output dir is fresh
+            false, // allow_new — deploy should not bypass minimumReleaseAge
+            false, // strict_integrity — deploy uses lockfile, integrity is recorded
+            false, // no_engine_strict
+            None,  // strict_peer_dependencies_override
+            None,  // linker_override
+            crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+            false, // no_security_summary — keep findings visible in CI
+            false, // auto_build — build is a separate concern
+            Some(&target_set),
+            None, // direct_versions_out: deploy does not finalize placeholders
+            None, // requested_add_count: deploy is not an add-path install
+            None, // script_policy_override: `lpm deploy` does not expose policy flags
+            None, // advisor_override: `lpm deploy` does not expose `--advisor`
+            None, // min_release_age_override: use install defaults
+            &[],
+            crate::provenance_fetch::DriftIgnorePolicy::default(),
+            crate::provenance_fetch::resolve_verify_policy_no_cli(),
+            crate::commands::install::InstallOmitPolicy {
+                dev: false,
+                optional: no_optional,
+            },
+            false, // strict_sandbox
+            false, // no_sandbox
+            false, // verbose: internal pipeline, no user-facing Done footer
+            false, // audit_after_install: internal pipeline never runs audit
+            false, // timing: deploy does not expose install's --timing flag
+            &[],
+            !json_output, // JSON belongs to the single deploy summary
+            false,        // reserve_stdout: deploy owns no stdio protocol channel
+            Some(crate::commands::install::InstallCallerContext {
+                route_table: Some(crate::commands::install::load_install_route_table(
+                    &plan.member_dir,
+                    client,
+                )?),
+                policy_project_dir: Some(&plan.member_dir),
+                expected_root: None,
+                integrity_source: crate::commands::install::IntegritySource::Detect,
+                firewall_bypass_root: Some(cwd),
+                firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
+                manifest_finalizer: None,
+                skip_root_lifecycle: false,
+                dedupe_options: deploy_dedupe_options,
+                resolution_mode_override: Some(source_resolution_mode),
+                before_cutoff_nanos: None,
+                extra_declared_deps: lpm_workspace::read_package_json(
+                    &plan.member_dir.join("package.json"),
+                )
+                .ok()
+                .map(|pkg| {
+                    pkg.dependencies
+                        .keys()
+                        .chain(pkg.dev_dependencies.keys())
+                        .chain(pkg.optional_dependencies.keys())
+                        .chain(pkg.peer_dependencies.keys())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+                suppress_phantom_warning: false,
+                trusted_dependencies_override,
+                allow_unused_patch_selectors: patch_plan.speculative_selectors().clone(),
+                dedupe_identical_overlapping_range_patches: patch_plan.is_lockfile_less(),
+            }),
+            lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
+        );
+        let completion = if let Some(scope) = committed_scope.take() {
+            crate::security_approval::scope_committed_approval_options(scope, install_fut).await?
+        } else {
+            install_fut.await?
+        };
+        let firewall_bypassed = firewall_bypass_report.take();
+
+        output.verify()?;
+        lockfile_prune::prune_unused_speculative_root_patches_after_deploy_install(
+            &plan.output_dir,
+            &patch_plan,
+            &member_copied_files,
+        )?;
+        lockfile_prune::verify_deployed_registry_pins_match_pruned(
+            pruned_lockfile.as_ref(),
+            &plan.output_dir,
+        )?;
+        let internal_symlinks_retargeted =
+            retarget_internal_node_modules_symlinks(&plan.output_dir)?;
+        output.verify()?;
+        let state_ignore = lpm_common::project_state_dir(&plan.output_dir)
+            .join(lpm_common::project_state::PROJECT_STATE_IGNORE_FILE);
+        lpm_common::write_file_atomic_with_options(
+            &state_ignore,
+            lpm_common::project_state::DEPLOY_OUTPUT_STATE_IGNORE.as_bytes(),
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
+        )
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "deploy: failed to write {}, which lets git commit the output's dependencies: {error}",
+                    state_ignore.display()
+                ),
+            ))
+        })?;
+        let tree = OutputTree::read(&plan.output_dir)?;
+        let output_ignore = plan
+            .output_dir
+            .join(lpm_common::project_state::PROJECT_STATE_IGNORE_FILE);
+        lpm_common::write_file_atomic_with_options(
+            &output_ignore,
+            tree.take_backs().as_bytes(),
+            lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
+        )
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "deploy: failed to write {}, which keeps git's rules outside the output from leaving out what the deploy wrote: {error}",
+                    output_ignore.display()
+                ),
+            ))
+        })?;
+        output.verify()?;
+        let blocked_scripts: Vec<(String, String)> =
+            lpm_cli_install::build_state::read_build_state(&plan.output_dir)
+                .map(|state| {
+                    state
+                        .blocked_packages
+                        .into_iter()
+                        .map(|pkg| (pkg.name, pkg.version))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        Ok((
+            copy_stats,
+            selection_stats,
+            workspace_members_copied,
+            workspace_spec_rewrites,
+            workspace_copy_stats,
+            pruned_lockfile_packages,
+            internal_symlinks_retargeted,
+            tree.dependency_ignore_files,
+            firewall_bypassed,
+            blocked_scripts,
+            completion,
+        ))
+    }
+    .await;
 
     let (
+        copy_stats,
+        selection_stats,
         workspace_members_copied,
         workspace_spec_rewrites,
         workspace_copy_stats,
-        workspace_selection_stats,
-    ) = write_workspace_dependency_closure(&closure, &plan.output_dir, no_optional)?;
-    selection_stats.add(&workspace_selection_stats);
-
-    let provider_source_dirs = closure.provider_source_dirs();
-    let pruned_lockfile = lockfile_prune::write_pruned_deploy_lockfile_with_overrides(
-        &plan.member_dir,
-        &provider_source_dirs,
-        &plan.output_dir,
-        Some(&expanded_root_overrides),
-    )?;
-    let pruned_lockfile_packages = pruned_lockfile
-        .as_ref()
-        .map_or(0, |pruned| pruned.package_count);
-    let deploy_frozen_mode = if pruned_lockfile
-        .as_ref()
-        .is_some_and(|pruned| pruned.strict_frozen)
-    {
-        crate::commands::install::FrozenLockfileMode::Always
-    } else {
-        crate::commands::install::FrozenLockfileMode::Never
+        pruned_lockfile_packages,
+        internal_symlinks_retargeted,
+        dependency_ignore_files,
+        firewall_bypassed,
+        blocked_scripts,
+        completion,
+    ) = match deploy_result {
+        Ok(values) => values,
+        Err(err) => {
+            drop(deploy_progress);
+            let cleanup_note = match output.verify() {
+                Ok(()) => {
+                    let cleanup = if !output_existed_before {
+                        paths::remove_output(&plan.output_dir)
+                    } else {
+                        paths::clear_output_contents(&plan.output_dir)
+                    };
+                    cleanup.err().map(|cleanup_err| {
+                        format!(
+                            "failed to clean partial deploy output at {}: {cleanup_err}",
+                            plan.output_dir.display()
+                        )
+                    })
+                }
+                Err(verify_err) => Some(format!(
+                    "skipped cleanup because partial deploy output at {} changed: {verify_err}",
+                    plan.output_dir.display()
+                )),
+            };
+            return Err(match cleanup_note {
+                Some(note) => crate::commands::npmrc::report_note(err.with_note(note)),
+                None => err,
+            });
+        }
     };
-    let deploy_dedupe_options = if matches!(
-        deploy_frozen_mode,
-        crate::commands::install::FrozenLockfileMode::Never
-    ) {
-        pruned_lockfile
-            .as_ref()
-            .and_then(|pruned| pruned.preferred_versions.clone())
-            .map(
-                |preferred_versions| crate::commands::install::DedupeInstallOptions {
-                    bypass_lockfile_reuse: false,
-                    reuse_fresh_lockfile: false,
-                    pin_unchanged_locked_roots: false,
-                    is_update: false,
-                    preferred_versions: Some(preferred_versions),
-                    output_mode: crate::commands::install::InstallOutputMode::Full,
-                    captured_lockfile: None,
-                    updated_lockfile: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                        false,
-                    )),
-                    linked_node_modules: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                        false,
-                    )),
-                },
-            )
-    } else {
-        None
-    };
-    output.verify()?;
-
-    let target_set: Vec<String> = vec![plan.output_dir.display().to_string()];
-    let firewall_bypass_report =
-        std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
-
-    let completion = crate::commands::install::run_with_options_with_lpm_root(
-        client,
-        &plan.output_dir,
-        json_output,
-        false, // offline
-        deploy_frozen_mode,
-        false, // force — don't force re-link, the output dir is fresh
-        false, // allow_new — deploy should not bypass minimumReleaseAge
-        false, // strict_integrity — deploy uses lockfile, integrity is recorded
-        false, // no_engine_strict
-        None,  // strict_peer_dependencies_override
-        None,  // linker_override
-        crate::lpm_skills_config::LpmSkillsPreference::Disabled,
-        false, // no_security_summary — keep findings visible in CI
-        false, // auto_build — build is a separate concern
-        Some(&target_set),
-        None, // direct_versions_out: deploy does not finalize placeholders
-        None, // requested_add_count: deploy is not an add-path install
-        None, // script_policy_override: `lpm deploy` does not expose policy flags
-        None, // advisor_override: `lpm deploy` does not expose `--advisor`
-        None, // min_release_age_override: use install defaults
-        &[],
-        // drift-ignore: deploy captures an already-resolved tree;
-        // drift is an orthogonal gate. Deploy inherits the same
-        // default "enforce"; the output dir carries whatever
-        // trustedDependencies the project defined, so legitimately
-        // identical identities pass normally.
-        crate::provenance_fetch::DriftIgnorePolicy::default(),
-        // verify-policy: `lpm deploy` does not surface its own
-        // `--unverified-provenance{,-all}` flags. Honors the
-        // operator-persistent posture chain (env + `[sigstore]
-        // verify` config) for uniformity with `lpm install`.
-        crate::provenance_fetch::resolve_verify_policy_no_cli(),
-        crate::commands::install::InstallOmitPolicy {
-            dev: false,
-            optional: no_optional,
-        },
-        // `lpm deploy` does not surface its own
-        // sandbox-mode flags. CI deployers can still flip strict
-        // via `LPM_STRICT_SANDBOX=1`; the env tier of the chain
-        // inside `rebuild::run` honors that.
-        false, // strict_sandbox
-        false, // no_sandbox
-        false, // verbose: internal pipeline, no user-facing Done footer
-        false, // audit_after_install: internal pipeline never runs audit
-        false, // timing: deploy does not expose install's --timing flag
-        &[],
-        !json_output, // JSON belongs to the single deploy summary
-        false,        // reserve_stdout: deploy owns no stdio protocol channel
-        Some(crate::commands::install::InstallCallerContext {
-            route_table: Some(crate::commands::install::load_install_route_table(
-                &plan.member_dir,
-                client,
-            )?),
-            policy_project_dir: None,
-            expected_root: None,
-            integrity_source: crate::commands::install::IntegritySource::Detect,
-            firewall_bypass_root: Some(cwd),
-            firewall_bypass_report: Some(std::sync::Arc::clone(&firewall_bypass_report)),
-            manifest_finalizer: None,
-            skip_root_lifecycle: false,
-            dedupe_options: deploy_dedupe_options,
-            resolution_mode_override: Some(source_resolution_mode),
-            before_cutoff_nanos: None,
-            extra_declared_deps: lpm_workspace::read_package_json(
-                &plan.member_dir.join("package.json"),
-            )
-            .ok()
-            .map(|pkg| {
-                pkg.dependencies
-                    .keys()
-                    .chain(pkg.dev_dependencies.keys())
-                    .chain(pkg.optional_dependencies.keys())
-                    .chain(pkg.peer_dependencies.keys())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default(),
-        }),
-        lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
-    )
-    .await?;
-    let firewall_bypassed = firewall_bypass_report.take();
-
-    output.verify()?;
-    lockfile_prune::verify_deployed_registry_pins_match_pruned(
-        pruned_lockfile.as_ref(),
-        &plan.output_dir,
-    )?;
-    let internal_symlinks_retargeted = retarget_internal_node_modules_symlinks(&plan.output_dir)?;
-    output.verify()?;
-    // The output's `.lpm` holds its package store and workspace sources,
-    // which travel with it, as git commits it too.
-    let state_ignore = lpm_common::project_state_dir(&plan.output_dir)
-        .join(lpm_common::project_state::PROJECT_STATE_IGNORE_FILE);
-    lpm_common::write_file_atomic_with_options(
-        &state_ignore,
-        lpm_common::project_state::DEPLOY_OUTPUT_STATE_IGNORE.as_bytes(),
-        lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
-    )
-    .map_err(|error| {
-        LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!(
-                "deploy: failed to write {}, which lets git commit the output's dependencies: {error}",
-                state_ignore.display()
-            ),
-        ))
-    })?;
-    let tree = OutputTree::read(&plan.output_dir)?;
-    let output_ignore = plan
-        .output_dir
-        .join(lpm_common::project_state::PROJECT_STATE_IGNORE_FILE);
-    lpm_common::write_file_atomic_with_options(
-        &output_ignore,
-        tree.take_backs().as_bytes(),
-        lpm_common::AtomicWriteOptions::new().unix_mode(0o644),
-    )
-    .map_err(|error| {
-        LpmError::Io(std::io::Error::new(
-            error.kind(),
-            format!(
-                "deploy: failed to write {}, which keeps git's rules outside the output from leaving out what the deploy wrote: {error}",
-                output_ignore.display()
-            ),
-        ))
-    })?;
-    output.verify()?;
-    let dependency_ignore_files = tree.dependency_ignore_files;
     drop(deploy_progress);
     completion.into_result(lpm_common::PoolAttributionRetry::SameCommand)?;
 
@@ -478,11 +703,31 @@ pub async fn run(
         if let Some(security) = firewall_bypassed.security_json() {
             payload["security"] = security;
         }
+        if !blocked_scripts.is_empty() {
+            payload["blocked_scripts"] = serde_json::json!(
+                blocked_scripts
+                    .iter()
+                    .map(|(name, version)| serde_json::json!({
+                        "name": name,
+                        "version": version,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !deploy_warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(deploy_warnings);
+            payload["warning_details"] = serde_json::json!(
+                crate::commands::publish_common::structured_warning_details(&deploy_warnings)
+            );
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else {
+        for warning in &deploy_warnings {
+            install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+        }
         deploy_detail_colored(
             "output:",
             install_ui::yellow(&plan.output_dir.display().to_string()),
@@ -508,6 +753,18 @@ pub async fn run(
             install_ui::status_ok(&internal_symlinks_retargeted.to_string()),
         );
         deploy_detail_colored("node_modules installed:", install_ui::status_ok("yes"));
+        if !blocked_scripts.is_empty() {
+            let names: Vec<String> = blocked_scripts
+                .iter()
+                .map(|(name, version)| format!("{name}@{version}"))
+                .collect();
+            install_ui::warn_line(crate::install_ui::terminal_line!(
+                "{} {} skipped unapproved lifecycle scripts ({}); approve them in the workspace member with `lpm approve-scripts` (or pass `--trust-committed-approvals` in CI)",
+                install_ui::status_ok(&blocked_scripts.len().to_string()),
+                install_ui::packages_word(blocked_scripts.len()),
+                &lpm_common::sanitize_terminal_inline(&names.join(", "))
+            ));
+        }
         if !dependency_ignore_files.is_empty() {
             let directories: Vec<String> = dependency_ignore_files
                 .iter()

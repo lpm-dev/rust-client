@@ -387,7 +387,21 @@ pub enum ReplayableRequestError<E> {
     UnsupportedRedirectScheme,
     CrossOriginBodyReplay,
     OutOfScopeBodyReplay,
+    /// A redirect targeted a different origin when the caller requested
+    /// same-origin-only redirects.
+    CrossOriginRedirect,
     UrlCredentials,
+}
+
+/// Whether replayable redirects may cross origins.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub enum RedirectOriginPolicy {
+    /// Follow cross-origin redirects for body-less requests (stripping
+    /// credentials) while still blocking cross-origin body replays.
+    #[default]
+    AllowCrossOrigin,
+    /// Refuse every cross-origin redirect before contacting the redirect target.
+    SameOriginOnly,
 }
 
 impl<E> ReplayableRequestError<E> {
@@ -435,6 +449,7 @@ impl<E: fmt::Display> fmt::Display for ReplayableRequestError<E> {
             }
             Self::CrossOriginBodyReplay => formatter
                 .write_str("refused cross-origin redirect that would replay a request body"),
+            Self::CrossOriginRedirect => formatter.write_str("refused cross-origin HTTP redirect"),
             Self::OutOfScopeBodyReplay => formatter.write_str(
                 "refused redirect outside the registry path that would replay a request body",
             ),
@@ -459,6 +474,7 @@ where
             | Self::CleartextNonLoopback
             | Self::UnsupportedRedirectScheme
             | Self::CrossOriginBodyReplay
+            | Self::CrossOriginRedirect
             | Self::OutOfScopeBodyReplay
             | Self::UrlCredentials => None,
         }
@@ -484,6 +500,27 @@ pub async fn send_with_replayable_redirects_and_authorization_scope<P>(
     request: reqwest::Request,
     replayable_body: Option<&ReplayableRequestBody>,
     authorization_allowed: Option<&(dyn Fn(&reqwest::Url) -> bool + Send + Sync)>,
+) -> Result<reqwest::Response, ReplayableRequestError<P::Error>>
+where
+    P: ReplayableHttpClientProvider + ?Sized,
+{
+    send_with_replayable_redirects_with_policy(
+        provider,
+        request,
+        replayable_body,
+        authorization_allowed,
+        RedirectOriginPolicy::AllowCrossOrigin,
+    )
+    .await
+}
+
+/// Re-check credential scope, body scope, and origin policy at every redirect hop.
+pub async fn send_with_replayable_redirects_with_policy<P>(
+    provider: &P,
+    request: reqwest::Request,
+    replayable_body: Option<&ReplayableRequestBody>,
+    authorization_allowed: Option<&(dyn Fn(&reqwest::Url) -> bool + Send + Sync)>,
+    origin_policy: RedirectOriginPolicy,
 ) -> Result<reqwest::Response, ReplayableRequestError<P::Error>>
 where
     P: ReplayableHttpClientProvider + ?Sized,
@@ -604,6 +641,9 @@ where
             });
         }
         let next_is_same_origin = same_origin(&url, &next_url);
+        if origin_policy == RedirectOriginPolicy::SameOriginOnly && !next_is_same_origin {
+            return Err(ReplayableRequestError::CrossOriginRedirect);
+        }
         if next_has_body && !next_is_same_origin {
             return Err(ReplayableRequestError::CrossOriginBodyReplay);
         }
@@ -737,6 +777,14 @@ pub enum ResponseBodyError {
     DeclaredTooLarge { declared: u64, cap: usize },
     StreamedTooLarge { cap: usize },
     Read(reqwest::Error),
+}
+
+impl ResponseBodyError {
+    /// Return whether this failure represents a transient mid-stream transport
+    /// or decode error that is safe to retry for an idempotent GET request.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Read(error) if is_transient_reqwest_error(error))
+    }
 }
 
 impl fmt::Display for ResponseBodyError {
@@ -878,6 +926,28 @@ impl PreconfiguredTlsConfig {
     /// Build a reusable TLS configuration trusting only the supplied DER roots.
     pub fn trusting_only<'a>(roots: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, String> {
         let mut store = rustls::RootCertStore::empty();
+        for (index, der) in roots.into_iter().enumerate() {
+            store
+                .add(rustls::pki_types::CertificateDer::from(der))
+                .map_err(|error| {
+                    format!("certificate #{} rejected by rustls: {error}", index + 1)
+                })?;
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(PreconfiguredTlsConfigInner {
+                store: std::sync::Arc::new(store),
+                h2: std::sync::OnceLock::new(),
+                h1: std::sync::OnceLock::new(),
+            }),
+        })
+    }
+
+    /// Build a reusable TLS configuration trusting the bundled Mozilla roots
+    /// plus the supplied additive DER roots.
+    pub fn trusting_bundled_plus<'a>(
+        roots: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, String> {
+        let mut store = (*bundled_root_cert_store()).clone();
         for (index, der) in roots.into_iter().enumerate() {
             store
                 .add(rustls::pki_types::CertificateDer::from(der))
@@ -1230,6 +1300,19 @@ pub fn client_builder_trusting_only(
     )
 }
 
+/// Build an asynchronous reqwest client with the workspace redirect policy
+/// that trusts the [bundled root certificates](bundled_root_certificates)
+/// plus the supplied additive `roots`.
+pub fn client_builder_trusting_bundled_plus(
+    roots: impl IntoIterator<Item = reqwest::Certificate>,
+) -> reqwest::ClientBuilder {
+    apply_nested_session_proxy(
+        reqwest::Client::builder()
+            .redirect(redirect_policy(DEFAULT_REDIRECT_LIMIT))
+            .tls_certs_only(bundled_root_certificates().chain(roots)),
+    )
+}
+
 /// Build a blocking reqwest client with the workspace redirect policy,
 /// trusting the [bundled root certificates](bundled_root_certificates).
 #[cfg(feature = "blocking")]
@@ -1423,6 +1506,294 @@ fn refusal_message(error: &reqwest::Error) -> Option<&'static str> {
         source = current.source();
     }
     None
+}
+
+/// Default total attempt budget for transient HTTP retries (1 initial + 3 retries).
+pub const DEFAULT_TRANSIENT_HTTP_ATTEMPTS: usize = 4;
+
+const TRANSIENT_BACKOFF_BASE_MS: u64 = 200;
+const TRANSIENT_BACKOFF_MAX_MS: u64 = 2_000;
+const MAX_RETRY_AFTER_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Default total elapsed wall-clock budget for wall-clock-bounded transient
+/// HTTP metadata/update checks so background checks stay within their timeout.
+pub const DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED: std::time::Duration =
+    std::time::Duration::from_secs(12);
+/// Default cumulative sleep/backoff budget for [`retry_transient_http`] so
+/// large artifact downloads that transfer slowly and drop mid-stream still get
+/// their full retry attempts without unbounded backoff waits.
+const DEFAULT_TRANSIENT_HTTP_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Outcome of a single attempt passed to [`retry_transient_http`].
+pub enum TransientHttpOutcome<T, E> {
+    /// Attempt succeeded.
+    Done(T),
+    /// Attempt failed permanently (do not retry).
+    Permanent(E),
+    /// Attempt failed transiently and may be retried, optionally honoring a
+    /// bounded server-provided `Retry-After` delay.
+    Retry {
+        error: E,
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+fn is_permanent_dns_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("temporary failure in name resolution")
+        || lower.contains("eai_again")
+        || lower.contains("try again")
+    {
+        return false;
+    }
+    lower.contains("nodename nor servname provided")
+        || lower.contains("name or service not known")
+        || lower.contains("name does not resolve")
+        || lower.contains("name has no usable address")
+        || lower.contains("non-recoverable error")
+        || lower.contains("non-recoverable failure in name resolution")
+        || lower.contains("no address associated with hostname")
+        || lower.contains("no such host")
+        || lower.contains("nxdomain")
+}
+
+fn is_fast_fail_connect_or_dns_error(error: &reqwest::Error) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = next {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+            )
+        {
+            return true;
+        }
+        if is_permanent_dns_message(&current.to_string()) {
+            return true;
+        }
+        next = match current.downcast_ref::<std::io::Error>() {
+            Some(io) => io
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static)),
+            None => current.source(),
+        };
+    }
+    false
+}
+
+/// Return whether a reqwest error (connect, timeout, transport drop, or
+/// mid-stream body read error) is transient and safe to retry for an
+/// idempotent GET request. Fast-fails `ConnectionRefused` and DNS lookup
+/// failures so unreachable or dead local endpoints fail immediately.
+pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    if error.is_builder()
+        || error.is_redirect()
+        || is_permanent_tls_failure(error)
+        || refusal_message(error).is_some()
+        || is_fast_fail_connect_or_dns_error(error)
+    {
+        return false;
+    }
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
+}
+
+/// Return whether an HTTP status and headers indicate a transient error worth
+/// retrying. Retries 408, 5xx, and 429 except when `x-ratelimit-remaining: 0`
+/// indicates an exhausted hourly GitHub quota.
+pub fn is_transient_http_status(status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
+    let code = status.as_u16();
+    if code == 408 || (500..=599).contains(&code) {
+        return true;
+    }
+    if code == 429 {
+        let github_quota_exhausted = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "0");
+        return !github_quota_exhausted;
+    }
+    false
+}
+
+/// Parse a numeric `Retry-After` header into a bounded duration.
+pub fn bounded_retry_after(headers: &HeaderMap) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(std::time::Duration::from_secs(secs).min(MAX_RETRY_AFTER_DELAY))
+}
+
+fn transient_backoff_delay(
+    attempt_index: usize,
+    retry_after: Option<std::time::Duration>,
+) -> std::time::Duration {
+    static JITTER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(delay) = retry_after {
+        return delay.min(MAX_RETRY_AFTER_DELAY);
+    }
+    let exp = TRANSIENT_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << attempt_index.min(4))
+        .min(TRANSIENT_BACKOFF_MAX_MS);
+    // Use microsecond clock resolution mixed with an atomic counter so jitter
+    // remains non-zero on platforms whose wall clock has microsecond granularity.
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    let seq = JITTER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mixed = micros
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(seq.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add((attempt_index as u64).wrapping_mul(37));
+    let mixed = mixed ^ (mixed >> 30);
+    let jitter_window = (exp / 2).max(1);
+    let jitter = mixed % jitter_window;
+    std::time::Duration::from_millis(exp.saturating_add(jitter))
+}
+
+/// Run an idempotent HTTP operation with bounded exponential backoff + jitter
+/// on transient transport, mid-stream EOF, 408, non-quota-exhausted 429, and
+/// 5xx failures (up to [`DEFAULT_TRANSIENT_HTTP_ATTEMPTS`] total attempts).
+///
+/// Counts only cumulative retry backoff sleep time against the budget so large
+/// artifact downloads (Node, Bun, plugins, self-update) that transfer slowly
+/// before dropping mid-stream still receive their full retry attempts. For
+/// wall-clock-bounded metadata/update checks, use
+/// [`retry_transient_http_bounded`].
+pub async fn retry_transient_http<T, E, F, Fut>(mut op: F) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TransientHttpOutcome<T, E>>,
+{
+    retry_transient_http_with_backoff_budget(
+        DEFAULT_TRANSIENT_HTTP_ATTEMPTS,
+        DEFAULT_TRANSIENT_HTTP_MAX_BACKOFF,
+        transient_backoff_delay,
+        &mut op,
+    )
+    .await
+}
+
+/// Variant of [`retry_transient_http`] that also caps total wall-clock elapsed
+/// time (including attempt durations) to `max_elapsed`, suitable for bounded
+/// background metadata or update checks.
+pub async fn retry_transient_http_bounded<T, E, F, Fut>(
+    max_elapsed: std::time::Duration,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TransientHttpOutcome<T, E>>,
+{
+    retry_transient_http_with_budget(
+        DEFAULT_TRANSIENT_HTTP_ATTEMPTS,
+        max_elapsed,
+        transient_backoff_delay,
+        &mut op,
+    )
+    .await
+}
+
+/// Variant of [`retry_transient_http`] with configurable attempt cap and delay
+/// function, primarily for deterministic unit tests.
+pub async fn retry_transient_http_with<T, E, F, Fut, D>(
+    max_attempts: usize,
+    delay_fn: D,
+    op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TransientHttpOutcome<T, E>>,
+    D: FnMut(usize, Option<std::time::Duration>) -> std::time::Duration,
+{
+    retry_transient_http_with_backoff_budget(
+        max_attempts,
+        DEFAULT_TRANSIENT_HTTP_MAX_BACKOFF,
+        delay_fn,
+        op,
+    )
+    .await
+}
+
+async fn retry_transient_http_with_backoff_budget<T, E, F, Fut, D>(
+    max_attempts: usize,
+    max_backoff: std::time::Duration,
+    mut delay_fn: D,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TransientHttpOutcome<T, E>>,
+    D: FnMut(usize, Option<std::time::Duration>) -> std::time::Duration,
+{
+    let attempts = max_attempts.max(1);
+    let mut spent_backoff = std::time::Duration::ZERO;
+    for attempt in 0..attempts {
+        match op().await {
+            TransientHttpOutcome::Done(value) => return Ok(value),
+            TransientHttpOutcome::Permanent(error) => return Err(error),
+            TransientHttpOutcome::Retry { error, retry_after } => {
+                if attempt + 1 >= attempts {
+                    return Err(error);
+                }
+                let delay = delay_fn(attempt, retry_after);
+                if spent_backoff.saturating_add(delay) > max_backoff {
+                    return Err(error);
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                    spent_backoff = spent_backoff.saturating_add(delay);
+                }
+            }
+        }
+    }
+    unreachable!("max_attempts is clamped to >= 1")
+}
+
+/// Variant of [`retry_transient_http`] with configurable attempt cap, total
+/// elapsed budget, and delay function.
+pub async fn retry_transient_http_with_budget<T, E, F, Fut, D>(
+    max_attempts: usize,
+    max_elapsed: std::time::Duration,
+    mut delay_fn: D,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TransientHttpOutcome<T, E>>,
+    D: FnMut(usize, Option<std::time::Duration>) -> std::time::Duration,
+{
+    let attempts = max_attempts.max(1);
+    let started = std::time::Instant::now();
+    for attempt in 0..attempts {
+        match op().await {
+            TransientHttpOutcome::Done(value) => return Ok(value),
+            TransientHttpOutcome::Permanent(error) => return Err(error),
+            TransientHttpOutcome::Retry { error, retry_after } => {
+                if attempt + 1 >= attempts {
+                    return Err(error);
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= max_elapsed {
+                    return Err(error);
+                }
+                let remaining = max_elapsed.saturating_sub(elapsed);
+                let delay = delay_fn(attempt, retry_after);
+                if delay >= remaining {
+                    return Err(error);
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    unreachable!("max_attempts is clamped to >= 1")
 }
 
 /// Display a request error without exposing URLs from a downgrade refusal.
@@ -2259,10 +2630,19 @@ fn without_spans(text: &str, mut spans: Vec<std::ops::Range<usize>>) -> std::bor
 
 fn format_reqwest_error_without_url_secrets(error: &reqwest::Error) -> String {
     let mut rendered = error.to_string();
-    if let Some(url) = error.url()
-        && let Some(sanitized) = sanitize_parsed_url_secrets(url)
-    {
-        rendered = rendered.replace(url.as_str(), &sanitized);
+    if let Some(url) = error.url() {
+        if let Some(sanitized) = sanitize_parsed_url_secrets(url) {
+            rendered = rendered.replace(url.as_str(), &sanitized);
+        }
+        if let Some(host) = url.host_str() {
+            let origin = match url.port() {
+                Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                None => format!("{}://{host}", url.scheme()),
+            };
+            if !rendered.contains(&origin) {
+                rendered = format!("{rendered} ({origin})");
+            }
+        }
     }
     redact_urls_in_text(&rendered).into_owned()
 }
@@ -2275,6 +2655,21 @@ impl fmt::Display for ErrorDisplay<'_> {
             formatter.write_str(&format_reqwest_error_without_url_secrets(self.error))
         }
     }
+}
+
+/// Returns `true` when `error` or any error in its source chain is an OS
+/// `ConnectionRefused` I/O error (`ECONNREFUSED` / `WSAECONNREFUSED`).
+pub fn is_connection_refused(error: &reqwest::Error) -> bool {
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>()
+            && io_error.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
 }
 
 /// Render a full error chain while redacting downgrade-refusal URLs and URL secrets.
@@ -2352,6 +2747,40 @@ mod tests {
         let result = async { client.get(&url).send().await?.bytes().await }.await;
 
         assert!(result.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn is_connection_refused_matches_closed_loopback_port_and_not_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!("http://{addr}/ping"))
+            .send()
+            .await
+            .expect_err("closed loopback port should fail");
+        assert!(
+            is_connection_refused(&err),
+            "expected connection refused, got: {}",
+            error_chain(&err)
+        );
+
+        let url = serve_body_in_slow_chunks(2, std::time::Duration::from_millis(600)).await;
+        let timeout_client = artifact_download_client_builder_with(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(100),
+        )
+        .build()
+        .unwrap();
+        let timeout_err = async { timeout_client.get(&url).send().await?.bytes().await }
+            .await
+            .unwrap_err();
+        assert!(!is_connection_refused(&timeout_err));
     }
 
     #[derive(Clone)]
@@ -4776,5 +5205,324 @@ mod permanent_tls_failure_tests {
     fn preconfigured_trusting_only_rejects_malformed_der() {
         let result = PreconfiguredTlsConfig::trusting_only([b"not-valid-der".as_slice()]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn preconfigured_trusting_bundled_plus_adds_roots_and_rejects_malformed_der() {
+        let err = PreconfiguredTlsConfig::trusting_bundled_plus([b"not-valid-der".as_slice()]);
+        assert!(err.is_err());
+
+        let sample_der = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let preconfigured = PreconfiguredTlsConfig::trusting_bundled_plus([sample_der])
+            .expect("bundled plus valid DER builds");
+        assert!(
+            preconfigured.inner.store.len() >= bundled_root_cert_store().len(),
+            "bundled roots must be retained"
+        );
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, false)
+            .build()
+            .expect("h2 bundled+additive client builds");
+        preconfigured
+            .client_builder(DEFAULT_REDIRECT_LIMIT, true)
+            .build()
+            .expect("h1 bundled+additive client builds");
+
+        let cert = reqwest::Certificate::from_der(sample_der).expect("valid DER cert");
+        client_builder_trusting_bundled_plus([cert])
+            .build()
+            .expect("reqwest bundled+additive client builds");
+    }
+
+    #[test]
+    fn transient_http_status_retries_408_5xx_and_non_quota_429_only() {
+        let empty = HeaderMap::new();
+        assert!(is_transient_http_status(
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            &empty
+        ));
+        assert!(is_transient_http_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &empty
+        ));
+        assert!(is_transient_http_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &empty
+        ));
+        assert!(is_transient_http_status(
+            reqwest::StatusCode::BAD_GATEWAY,
+            &empty
+        ));
+        assert!(is_transient_http_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            &empty
+        ));
+        assert!(!is_transient_http_status(
+            reqwest::StatusCode::NOT_FOUND,
+            &empty
+        ));
+        assert!(!is_transient_http_status(
+            reqwest::StatusCode::FORBIDDEN,
+            &empty
+        ));
+        assert!(!is_transient_http_status(
+            reqwest::StatusCode::BAD_REQUEST,
+            &empty
+        ));
+
+        let mut exhausted = HeaderMap::new();
+        exhausted.insert(
+            reqwest::header::HeaderName::from_static("x-ratelimit-remaining"),
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        assert!(!is_transient_http_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &exhausted
+        ));
+    }
+
+    #[test]
+    fn bounded_retry_after_caps_large_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("3600"),
+        );
+        assert_eq!(bounded_retry_after(&headers), Some(MAX_RETRY_AFTER_DELAY));
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("2"),
+        );
+        assert_eq!(
+            bounded_retry_after(&headers),
+            Some(std::time::Duration::from_secs(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_transient_http_recovers_after_transient_failures_and_stops_on_permanent() {
+        let mut calls = 0usize;
+        let result: Result<&str, &str> = retry_transient_http_with(
+            4,
+            |_, _| std::time::Duration::ZERO,
+            || {
+                calls += 1;
+                async move {
+                    if calls < 3 {
+                        TransientHttpOutcome::Retry {
+                            error: "dropped",
+                            retry_after: None,
+                        }
+                    } else {
+                        TransientHttpOutcome::Done("ok")
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, Ok("ok"));
+        assert_eq!(calls, 3);
+
+        let mut perm_calls = 0usize;
+        let perm: Result<&str, &str> = retry_transient_http_with(
+            4,
+            |_, _| std::time::Duration::ZERO,
+            || {
+                perm_calls += 1;
+                async move { TransientHttpOutcome::Permanent("404") }
+            },
+        )
+        .await;
+        assert_eq!(perm, Err("404"));
+        assert_eq!(perm_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_not_classified_as_transient_and_budget_stops_retries() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::Client::new();
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            !is_transient_reqwest_error(&err),
+            "ConnectionRefused must fail fast instead of retrying: {err:?}"
+        );
+
+        let mut calls = 0usize;
+        let res: Result<(), &str> = retry_transient_http_with_budget(
+            4,
+            std::time::Duration::from_millis(50),
+            |_, _| std::time::Duration::from_millis(100),
+            || {
+                calls += 1;
+                async {
+                    TransientHttpOutcome::Retry {
+                        error: "slow-retry",
+                        retry_after: None,
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res, Err("slow-retry"));
+        assert_eq!(
+            calls, 1,
+            "retry whose backoff exceeds remaining elapsed budget must stop immediately"
+        );
+
+        let delays: std::collections::HashSet<u128> = (0..16)
+            .map(|_| transient_backoff_delay(0, None).as_millis())
+            .collect();
+        assert!(
+            delays.len() > 1,
+            "backoff jitter must vary across calls: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn dns_error_classifier_fast_fails_permanent_glibc_musl_and_macos_lookups_but_retries_eai_again()
+     {
+        for temporary in [
+            "dns error: Temporary failure in name resolution",
+            "failed to lookup address information: EAI_AGAIN",
+            "Try again",
+        ] {
+            assert!(
+                !is_permanent_dns_message(temporary),
+                "temporary DNS failure must remain retryable: {temporary}"
+            );
+        }
+
+        for permanent in [
+            "failed to lookup address information: Name or service not known",
+            "nodename nor servname provided, or not known",
+            "failed to lookup address information: Name does not resolve",
+            "failed to lookup address information: Name has no usable address",
+            "failed to lookup address information: Non-recoverable error",
+            "failed to lookup address information: Non-recoverable failure in name resolution",
+            "failed to lookup address information: No address associated with hostname",
+            "lookup invalid.example: no such host",
+        ] {
+            assert!(
+                is_permanent_dns_message(permanent),
+                "permanent DNS failure must fail fast: {permanent}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backoff_budget_retries_slow_artifact_transfers_after_mid_stream_drop() {
+        let mut slow_calls = 0usize;
+        let slow_res: Result<&str, &str> = retry_transient_http_with_backoff_budget(
+            3,
+            std::time::Duration::from_millis(50),
+            |_, _| std::time::Duration::from_millis(5),
+            || {
+                slow_calls += 1;
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    if slow_calls < 2 {
+                        TransientHttpOutcome::Retry {
+                            error: "mid-stream-eof",
+                            retry_after: None,
+                        }
+                    } else {
+                        TransientHttpOutcome::Done("ok")
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(slow_res, Ok("ok"));
+        assert_eq!(slow_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn same_origin_only_policy_refuses_cross_origin_redirect_without_contacting_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct LocalProvider(reqwest::Client);
+        impl ReplayableHttpClientProvider for LocalProvider {
+            type Error = std::convert::Infallible;
+            async fn client_for_url(
+                &self,
+                _url: &reqwest::Url,
+            ) -> Result<reqwest::Client, Self::Error> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let target_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits_bg = std::sync::Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let location = format!("http://127.0.0.1:{}/foreign", target_addr.port());
+        let origin_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let provider = LocalProvider(client.clone());
+        let request = client
+            .get(format!(
+                "http://127.0.0.1:{}/api/cli/revoke",
+                origin_addr.port()
+            ))
+            .build()
+            .unwrap();
+
+        let err = send_with_replayable_redirects_with_policy(
+            &provider,
+            request,
+            None,
+            None,
+            RedirectOriginPolicy::SameOriginOnly,
+        )
+        .await
+        .expect_err("cross-origin redirect must be refused");
+
+        assert!(
+            matches!(err, ReplayableRequestError::CrossOriginRedirect),
+            "expected CrossOriginRedirect, got {err:?}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "cross-origin redirect target must never be contacted"
+        );
+
+        let _ = origin_server.await;
+        target_server.abort();
     }
 }

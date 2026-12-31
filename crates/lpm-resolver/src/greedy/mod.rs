@@ -51,6 +51,7 @@
 //! versions) — measured at ~600-1000 `find_best_version` calls per cold
 //! install on `bench/fixture-large`, each ~µs.
 
+mod dedupe_peers;
 mod deps;
 mod edge;
 mod entry;
@@ -58,6 +59,7 @@ mod fused;
 mod manifest;
 mod metrics;
 mod peer;
+mod peer_scope;
 mod policy;
 mod state;
 #[cfg(test)]
@@ -79,6 +81,10 @@ use crate::provider::CachedPackageInfo;
 use crate::ranges::NpmRange;
 use crate::resolve::ResolveError;
 
+pub use dedupe_peers::{
+    dedupe_peer_dependents_across_importers,
+    dedupe_peer_dependents_across_importers_with_readonly_tail,
+};
 pub use entry::resolve_greedy_with_root_dependencies_options_and_policy;
 pub use fused::{
     SharedMetadataConcurrency, resolve_greedy_fused, resolve_greedy_fused_attempt_roots,
@@ -89,6 +95,7 @@ pub use fused::{
     resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots,
 };
 pub use types::PeerConflictReport;
+pub(crate) use version::missing_enforced_locked_version;
 pub use workspace::{
     WorkspaceResolveOutcome, resolve_greedy_fused_workspace_with_cache_options_and_policy,
     resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events,
@@ -177,6 +184,7 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
                 Self::BlockedByTrustPolicy { version, reason }
             }
             version::VersionPick::BlockedByFirewall(failure) => Self::BlockedByFirewall(failure),
+            version::VersionPick::MissingLockedVersion { .. } => Self::NoSatisfying,
         }
     }
 }

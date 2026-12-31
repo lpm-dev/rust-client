@@ -112,55 +112,158 @@ pub(super) fn check_deps_in_sync(
     let DiagnosticLockfile::Loaded(project) = lockfile else {
         return None;
     };
+    let root_drift = importer_deps_drift(package, project.lockfile.importers.get("."));
+    let mut member_drift_details = Vec::new();
+
+    if project.importer == "."
+        && let Ok(full) = lpm_lockfile::ValidatedLockfile::read_fast(&project.path)
+    {
+        let root_dir = project.path.parent().unwrap_or_else(|| Path::new("."));
+        if full.as_lockfile().has_workspace_projections() {
+            for (importer_key, snapshot) in &full.as_lockfile().importers {
+                if importer_key == "." {
+                    continue;
+                }
+                let member_pkg_path = root_dir.join(importer_key).join("package.json");
+                let member_pkg = match lpm_common::read_text_regular_file_capped_with_metadata(
+                    &member_pkg_path,
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                ) {
+                    Ok((content, _)) => match serde_json::from_str::<lpm_workspace::PackageJson>(
+                        lpm_common::strip_utf8_bom_str(&content),
+                    ) {
+                        Ok(pkg) => pkg,
+                        Err(_) => {
+                            member_drift_details
+                                .push(format!("{importer_key} (invalid package.json)"));
+                            continue;
+                        }
+                    },
+                    Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                        member_drift_details.push(format!("{importer_key} (missing package.json)"));
+                        continue;
+                    }
+                    Err(_) => {
+                        member_drift_details
+                            .push(format!("{importer_key} (unreadable package.json)"));
+                        continue;
+                    }
+                };
+                let changed = changed_dependency_sections(&member_pkg, snapshot);
+                if !changed.is_empty() {
+                    member_drift_details.push(format!("{importer_key} ({})", changed.join(", ")));
+                }
+            }
+        }
+        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(root_dir)
+            && lpm_workspace::is_same_directory(&workspace.root, root_dir)
+        {
+            for member in &workspace.members {
+                let Some(importer_key) = crate::commands::licenses::workspace_member_importer_key(
+                    &workspace.root,
+                    &member.path,
+                ) else {
+                    continue;
+                };
+                if importer_key != "." && !full.as_lockfile().importers.contains_key(&importer_key)
+                {
+                    member_drift_details.push(format!("{importer_key} (missing from lpm.lock)"));
+                }
+            }
+        }
+    }
+
+    if root_drift.is_none() && member_drift_details.is_empty() {
+        Some(Check::pass(
+            &doctor_catalog::DEPS_SYNC_CLEAN,
+            "lockfile matches package.json",
+        ))
+    } else if member_drift_details.is_empty()
+        && let Some(detail) = root_drift
+    {
+        Some(Check::warn(&doctor_catalog::DEPS_SYNC_DRIFT, &detail))
+    } else {
+        let mut all_details = Vec::with_capacity(member_drift_details.len() + 1);
+        if root_drift.is_some() {
+            let root_summary = match project.lockfile.importers.get(".") {
+                Some(snapshot) => {
+                    let changed = changed_dependency_sections(package, snapshot);
+                    if changed.is_empty() {
+                        ". (manifest changed)".to_string()
+                    } else {
+                        format!(". ({})", changed.join(", "))
+                    }
+                }
+                None => ". (missing from lpm.lock)".to_string(),
+            };
+            all_details.push(root_summary);
+        }
+        all_details.extend(member_drift_details);
+        Some(Check::warn(
+            &doctor_catalog::DEPS_SYNC_DRIFT,
+            &format!(
+                "lockfile differs in {} — run: lpm install",
+                all_details.join("; ")
+            ),
+        ))
+    }
+}
+
+fn importer_deps_drift(
+    package: &lpm_workspace::PackageJson,
+    snapshot: Option<&lpm_lockfile::ImporterSnapshot>,
+) -> Option<String> {
     let expected = [
         ("dependencies", &package.dependencies),
         ("devDependencies", &package.dev_dependencies),
         ("optionalDependencies", &package.optional_dependencies),
         ("peerDependencies", &package.peer_dependencies),
     ];
-    let Some(snapshot) = project.lockfile.importers.get(".") else {
+    let Some(snapshot) = snapshot else {
         if expected
             .iter()
             .all(|(_, dependencies)| dependencies.is_empty())
         {
-            return Some(Check::pass(
-                &doctor_catalog::DEPS_SYNC_CLEAN,
-                "lockfile matches package.json",
-            ));
+            return None;
         }
-        return Some(Check::warn(
-            &doctor_catalog::DEPS_SYNC_DRIFT,
-            "lockfile has no direct-dependency importer snapshot — run: lpm install",
-        ));
+        return Some(
+            "lockfile has no direct-dependency importer snapshot — run: lpm install".to_string(),
+        );
     };
+    let changed = changed_dependency_sections(package, snapshot);
+    if changed.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "lockfile importer differs in {} — run: lpm install",
+            changed.join(", ")
+        ))
+    }
+}
+
+fn changed_dependency_sections(
+    package: &lpm_workspace::PackageJson,
+    snapshot: &lpm_lockfile::ImporterSnapshot,
+) -> Vec<&'static str> {
+    let expected = [
+        ("dependencies", &package.dependencies),
+        ("devDependencies", &package.dev_dependencies),
+        ("optionalDependencies", &package.optional_dependencies),
+        ("peerDependencies", &package.peer_dependencies),
+    ];
     let actual = [
         ("dependencies", &snapshot.dependencies),
         ("devDependencies", &snapshot.dev_dependencies),
         ("optionalDependencies", &snapshot.optional_dependencies),
         ("peerDependencies", &snapshot.peer_dependencies),
     ];
-    let changed: Vec<_> = expected
+    expected
         .iter()
         .zip(actual.iter())
         .filter_map(|((name, expected), (_, actual))| {
             (!maps_match(expected, actual)).then_some(*name)
         })
-        .collect();
-
-    if changed.is_empty() {
-        Some(Check::pass(
-            &doctor_catalog::DEPS_SYNC_CLEAN,
-            "lockfile matches package.json",
-        ))
-    } else {
-        Some(Check::warn(
-            &doctor_catalog::DEPS_SYNC_DRIFT,
-            &format!(
-                "lockfile importer differs in {} — run: lpm install",
-                changed.join(", ")
-            ),
-        ))
-    }
+        .collect()
 }
 
 fn maps_match(
@@ -665,5 +768,117 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.error_code(), "lockfile", "{error}");
         assert!(project_dir.join("lpm.lockb").exists());
+    }
+
+    #[test]
+    fn check_deps_in_sync_detects_workspace_member_drift_at_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let member = root.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"ms":"^2.1.3","lodash":"^4.17.21"}}"#,
+        )
+        .unwrap();
+
+        let mut member_lock = structured_peers_lockfile();
+        member_lock.importers.insert(
+            ".".into(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([("ms".into(), "^2.1.3".into())]),
+                ..Default::default()
+            },
+        );
+        let mut ws_lock = structured_peers_lockfile();
+        ws_lock
+            .absorb_importer("packages/app", member_lock)
+            .unwrap();
+        ws_lock.write_all(&root.join("lpm.lock")).unwrap();
+
+        let root_pkg = lpm_workspace::read_package_json(&root.join("package.json")).unwrap();
+        let diag = DiagnosticLockfile::load(root);
+        let check = check_deps_in_sync(&root_pkg, &diag).expect("sync check");
+        assert_eq!(check.code(), doctor_catalog::DEPS_SYNC_DRIFT.code);
+        assert!(
+            check.detail.contains("packages/app"),
+            "drift check should name out-of-sync member: {}",
+            check.detail
+        );
+
+        // Newly added workspace member absent from lpm.lock must also be flagged,
+        // and simultaneous root + member drift must not nest `— run: lpm install`.
+        let new_member = root.join("packages/new-pkg");
+        std::fs::create_dir_all(&new_member).unwrap();
+        std::fs::write(
+            new_member.join("package.json"),
+            r#"{"name":"new-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],"dependencies":{"chalk":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        let updated_root_pkg =
+            lpm_workspace::read_package_json(&root.join("package.json")).unwrap();
+        let updated_check = check_deps_in_sync(&updated_root_pkg, &diag).expect("sync check");
+        assert_eq!(updated_check.code(), doctor_catalog::DEPS_SYNC_DRIFT.code);
+        assert!(
+            updated_check
+                .detail
+                .contains("packages/new-pkg (missing from lpm.lock)"),
+            "expected newly added member missing from lpm.lock: {}",
+            updated_check.detail
+        );
+        assert_eq!(
+            updated_check.detail.matches("run: lpm install").count(),
+            1,
+            "root + member drift must not nest multiple remediation hints: {}",
+            updated_check.detail
+        );
+    }
+
+    #[test]
+    fn check_deps_in_sync_detects_first_workspace_member_missing_from_root_only_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let first_member = root.join("packages/first");
+        std::fs::create_dir_all(&first_member).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            first_member.join("package.json"),
+            r#"{"name":"@ws/first","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Root-only lockfile with no workspace projections yet.
+        let mut root_only_lock = structured_peers_lockfile();
+        root_only_lock
+            .importers
+            .insert(".".into(), lpm_lockfile::ImporterSnapshot::default());
+        root_only_lock.write_all(&root.join("lpm.lock")).unwrap();
+        assert!(!root_only_lock.has_workspace_projections());
+
+        let root_pkg = lpm_workspace::read_package_json(&root.join("package.json")).unwrap();
+        let diag = DiagnosticLockfile::load(root);
+        let check = check_deps_in_sync(&root_pkg, &diag).expect("sync check");
+        assert_eq!(check.code(), doctor_catalog::DEPS_SYNC_DRIFT.code);
+        assert!(
+            check
+                .detail
+                .contains("packages/first (missing from lpm.lock)"),
+            "expected first newly added workspace member to be flagged even on root-only lockfile: {}",
+            check.detail
+        );
     }
 }

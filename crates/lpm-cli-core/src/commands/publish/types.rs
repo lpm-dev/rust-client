@@ -470,9 +470,11 @@ pub(crate) struct PublishProject {
     pub(crate) swift_manifest: Option<serde_json::Value>,
     pub(crate) quality_collector: Option<lpm_security::quality::QualityCollector>,
     pub(crate) package_json_bytes: Option<Vec<u8>>,
+    pub(crate) warnings: Vec<String>,
 }
 
 pub(crate) struct PublishControl {
+    pub(crate) source_path: std::path::PathBuf,
     pub(crate) source_dir: std::sync::Arc<cap_std::fs::Dir>,
     pub(crate) pkg_json: serde_json::Value,
 }
@@ -519,6 +521,7 @@ pub(crate) struct NpmTargetArtifactInput<'a> {
     pub(crate) npm_name: &'a str,
     pub(crate) version: &'a str,
     pub(crate) base_version_data: &'a serde_json::Value,
+    pub(crate) source_bin_string: Option<&'a str>,
     pub(crate) final_tarball_hashes: std::sync::Arc<TarballHashes>,
     pub(crate) provenance_context: Option<&'a ResolvedProvenance>,
     pub(crate) target_label: &'a str,

@@ -30,6 +30,7 @@ const RUNTIME_ENV: &[&str] = &[
     "XCRUN_DB",
     "LPM_PERSONAL_OVERRIDES_MARKER",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
+    "LPM_INTERNAL_INJECTED_NODE_PATH",
     "LPM_PM_SWITCHED",
     "LPM_PM_ON_FAIL",
     "LPM_SESSION_LOG_FILE",
@@ -54,6 +55,8 @@ mod tests {
         assert!(reserved_env_name("LPM_PM_SWITCHED"));
         assert!(reserved_env_name("lpm_pm_switched"));
         assert!(reserved_env_name("LPM_INTERNAL_NESTED_PM_TRANSLATED"));
+        assert!(reserved_env_name("LPM_INTERNAL_INJECTED_NODE_PATH"));
+        assert!(reserved_env_name("lpm_internal_injected_node_path"));
         assert!(reserved_env_name("LPM_SESSION_LOG_FILE"));
         assert!(reserved_env_name("lpm_session_log_file"));
     }

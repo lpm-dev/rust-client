@@ -11,6 +11,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) packages: &'a [InstallPackage],
     pub(super) warnings: &'a [String],
+    pub(super) structured_warnings: &'a [serde_json::Value],
     pub(super) downloaded: usize,
     pub(super) cached: usize,
     pub(super) link_result: &'a LinkResult,
@@ -77,6 +78,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) v2_link_task_timings: V2LinkTaskTimings,
     pub(super) slow_package_timings: &'a SlowPackageTimings,
     pub(super) pre_install_direct_versions: &'a HashMap<String, String>,
+    pub(super) staged_add_names: Option<&'a [String]>,
     pub(super) latest_versions: &'a HashMap<String, String>,
     pub(super) is_add_invocation: bool,
     pub(super) verbose: bool,
@@ -88,6 +90,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         lockfile_path,
         packages,
         warnings,
+        structured_warnings,
         downloaded,
         cached,
         link_result,
@@ -152,6 +155,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         v2_link_task_timings,
         slow_package_timings,
         pre_install_direct_versions,
+        staged_add_names,
         latest_versions,
         is_add_invocation,
         verbose,
@@ -204,6 +208,14 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         let speculative_slow_packages = timing_detail_mode
             .trace()
             .then(|| spec_stats.work.slow_packages().clone());
+        let mut all_warnings: Vec<String> = warnings.to_vec();
+        for detail in structured_warnings {
+            if let Some(msg) = detail.get("message").and_then(serde_json::Value::as_str)
+                && !all_warnings.iter().any(|existing| existing == msg)
+            {
+                all_warnings.push(msg.to_string());
+            }
+        }
         let mut json = serde_json::json!({
                    "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                    "success": true,
@@ -448,11 +460,14 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // documented on `SpeculativeStats`.
                        "speculative": spec_stats.into_json(),
                    },
-                   "warnings": warnings,
+                   "warnings": all_warnings,
                    "errors": [],
                    "peer_conflicts": [],
                    "peer_issues": peer_issues_json_value(&[], &[]),
                });
+        if !structured_warnings.is_empty() {
+            json["warning_details"] = serde_json::Value::Array(structured_warnings.to_vec());
+        }
         json["counts"] = counts;
         json["timing"]["socket_firewall_ms"] = serde_json::json!(socket_verdicts.elapsed_ms());
         json["timing"]["resolve"]["dispatcher"] = metadata_dispatcher.clone();
@@ -800,18 +815,35 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // peer-rule auto-installs collide with their declared positions.
         // Surfacing that warning on every bare install of a typical
         // project would look broken. Silent last-wins instead.
-        let post_direct_versions: HashMap<String, lpm_semver::Version> = packages
-            .iter()
-            .filter(|p| p.is_direct)
-            .filter_map(|p| {
-                lpm_semver::Version::parse(&p.version)
-                    .ok()
-                    .map(|v| (p.name.clone(), v))
-            })
-            .collect();
+        let mut post_direct_versions: HashMap<String, lpm_semver::Version> = HashMap::new();
+        for p in packages.iter().filter(|p| p.is_direct) {
+            let Ok(v) = lpm_semver::Version::parse(&p.version) else {
+                continue;
+            };
+            if let Some(slots) = p
+                .root_link_names
+                .as_deref()
+                .filter(|names| !names.is_empty())
+            {
+                for slot in slots {
+                    post_direct_versions.insert(slot.clone(), v.clone());
+                }
+            } else {
+                post_direct_versions.insert(p.name.clone(), v);
+            }
+        }
         let mut changed_direct: Vec<(String, String)> = Vec::new();
+        let staged_names: HashSet<&str> = staged_add_names
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
         for (name, post_v) in &post_direct_versions {
             let post_str = post_v.to_string();
+            if is_add_invocation && staged_names.contains(name.as_str()) {
+                changed_direct.push((name.clone(), post_str));
+                continue;
+            }
             match pre_install_direct_versions.get(name) {
                 Some(pre_v) if pre_v == &post_str => continue,
                 _ => changed_direct.push((name.clone(), post_str)),
@@ -820,13 +852,22 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         changed_direct.sort();
 
         if !changed_direct.is_empty() {
+            // Only show `(vX available)` when every displayed direct dependency
+            // has a known latest version so users are never misled into reading
+            // unannotated outdated packages as current.
+            let all_have_latest_hint = changed_direct
+                .iter()
+                .all(|(name, _)| latest_versions.contains_key(name));
             eprintln!();
             for (name, version) in &changed_direct {
-                let hint = latest_versions.get(name).and_then(|latest| {
-                    let installed = lpm_semver::Version::parse(version).ok()?;
-                    let candidate = lpm_semver::Version::parse(latest).ok()?;
-                    (candidate > installed).then(|| format!("(v{latest} available)"))
-                });
+                let hint = all_have_latest_hint
+                    .then(|| latest_versions.get(name))
+                    .flatten()
+                    .and_then(|latest| {
+                        let installed = lpm_semver::Version::parse(version).ok()?;
+                        let candidate = lpm_semver::Version::parse(latest).ok()?;
+                        (candidate > installed).then(|| format!("(v{latest} available)"))
+                    });
                 install_ui::plus(name, version, hint.as_deref());
             }
         }

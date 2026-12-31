@@ -380,18 +380,48 @@ pub struct InternalCronTickArgs {
     pub now: Option<i64>,
 }
 
-/// Hidden detached worker spawned by `internal-cron-tick` for each due job.
+/// Hidden detached worker spawned by `internal-cron-tick` for each due job,
+/// or internal script/dispatcher helper spawned by the cron runner.
 #[derive(Args, Debug, Clone)]
 pub struct InternalCronRunArgs {
-    #[arg(long)]
-    pub home: PathBuf,
+    #[arg(long, required_unless_present = "exec_script")]
+    pub home: Option<PathBuf>,
 
-    #[arg(long)]
-    pub id: String,
+    #[arg(long, required_unless_present_any = ["exec_script", "resync_dispatcher"])]
+    pub id: Option<String>,
 
-    #[arg(long)]
-    pub slot: i64,
+    #[arg(long, required_unless_present_any = ["exec_script", "resync_dispatcher"])]
+    pub slot: Option<i64>,
 
     #[arg(long, default_value = "schedule")]
     pub trigger: String,
+
+    /// Internal mode: execute a `package.json` script (with pre/post hooks,
+    /// `npm_*` variables, and `LPM_SCRIPT_CHILD`) bounded by `--boundary`.
+    #[arg(long, hide = true)]
+    pub exec_script: Option<String>,
+
+    /// Working directory for `--exec-script`.
+    #[arg(long, hide = true)]
+    pub project_dir: Option<PathBuf>,
+
+    /// Workspace boundary directory for `--exec-script` binary lookup.
+    #[arg(long, hide = true)]
+    pub boundary: Option<PathBuf>,
+
+    /// Optional workspace member filter for `--exec-script`.
+    #[arg(long, hide = true)]
+    pub filter: Option<String>,
+
+    /// Optional approved environment profile for `--exec-script`.
+    #[arg(long, hide = true)]
+    pub env: Option<String>,
+
+    /// Internal mode: refresh the OS dispatcher without enabling a disabled agent.
+    #[arg(long, hide = true)]
+    pub resync_dispatcher: bool,
+
+    /// Trailing arguments forwarded to `--exec-script`.
+    #[arg(last = true, hide = true)]
+    pub script_args: Vec<String>,
 }

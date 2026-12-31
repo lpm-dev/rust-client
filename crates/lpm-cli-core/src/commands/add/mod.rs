@@ -27,9 +27,11 @@ pub struct AddUpdateOptions {
 }
 
 use crate::commands::install::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
     NpmFirewallMaterializationPackage, SocketMaterialization,
-    begin_prepared_npm_firewall_materialization_preflight,
+    begin_prepared_npm_firewall_materialization_preflight, enforce_materialization_policies,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
+    registry_source_for_route,
 };
 use crate::prompt::prompt_err;
 use crate::{install_ui, output};
@@ -814,7 +816,7 @@ fn reconcile_stale_dependencies(
         serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).map_err(|error| {
             LpmError::PackageJson(format!("failed to parse package.json: {error}"))
         })?;
-    let removed = plan::remove_unchanged_dependencies(&mut manifest, &stale)?;
+    let removed = plan::remove_unchanged_dependencies(&mut manifest, &stale, Some(state))?;
     if !removed.is_empty() {
         let mut body = serde_json::to_vec_pretty(&manifest).map_err(|error| {
             LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
@@ -958,7 +960,7 @@ fn print_file_changes(
 ) {
     let written = file_actions
         .iter()
-        .filter(|(_, _, action)| *action != "skip")
+        .filter(|(_, _, action)| !matches!(*action, "skip" | "kept_conflict"))
         .count();
     let reconciled = stale_changes
         .iter()
@@ -1033,13 +1035,198 @@ struct MultiAddJsonOutput<'a> {
     errors: &'a [String],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EffectiveTailwindVersion {
+    V3,
+    V4,
+    Unknown,
+}
+
+fn parse_tailwind_major(spec: &str) -> Option<u64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits_start = trimmed
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let rest = &trimmed[digits_start..];
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    rest[..digits_end].parse::<u64>().ok()
+}
+
+fn detect_tailwind_version_from_package_json(dir: &Path) -> Option<EffectiveTailwindVersion> {
+    let pkg_json_path = dir.join("package.json");
+    let content =
+        lpm_common::read_text_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+    let dep_spec = |name: &str| -> Option<&str> {
+        doc.get("dependencies")
+            .and_then(|d| d.get(name))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                doc.get("devDependencies")
+                    .and_then(|d| d.get(name))
+                    .and_then(serde_json::Value::as_str)
+            })
+    };
+    if dep_spec("@tailwindcss/postcss").is_some()
+        || dep_spec("@tailwindcss/vite").is_some()
+        || dep_spec("@tailwindcss/cli").is_some()
+    {
+        return Some(EffectiveTailwindVersion::V4);
+    }
+    if let Some(spec) = dep_spec("tailwindcss")
+        && let Some(major) = parse_tailwind_major(spec)
+    {
+        if major >= 4 {
+            return Some(EffectiveTailwindVersion::V4);
+        }
+        if major == 3 {
+            return Some(EffectiveTailwindVersion::V3);
+        }
+    }
+    None
+}
+
+fn detect_tailwind_version_from_css_file(abs_css: &Path) -> Option<EffectiveTailwindVersion> {
+    let bytes = std::fs::read(abs_css).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let has_v4 = text.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("@import ") && t.contains("tailwindcss")
+    });
+    if has_v4 {
+        return Some(EffectiveTailwindVersion::V4);
+    }
+    let has_v3 = text
+        .lines()
+        .any(|line| line.trim().starts_with("@tailwind "));
+    if has_v3 {
+        return Some(EffectiveTailwindVersion::V3);
+    }
+    None
+}
+
+fn has_tailwind_v3_config_file(dir: &Path) -> bool {
+    [
+        "tailwind.config.js",
+        "tailwind.config.cjs",
+        "tailwind.config.mjs",
+        "tailwind.config.ts",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
+}
+
+pub(super) fn detect_effective_tailwind_version(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+    components_json: Option<&slots::ComponentsJson>,
+) -> EffectiveTailwindVersion {
+    // 1. Honor explicit Tailwind major version declared in this project's `package.json`
+    // before falling back to `tailwind.config` (so `tailwindcss@4` is not forced to v3).
+    if let Some(ver) = detect_tailwind_version_from_package_json(project_dir) {
+        return ver;
+    }
+
+    // 2. Locate configured CSS target (including monorepo sibling workspace members
+    // such as `../../packages/ui/src/styles/globals.css`), inspecting BOTH the
+    // owning member's `package.json` and the stylesheet contents.
+    let mut css_owner_root: Option<PathBuf> = None;
+    let mut resolved_css_abs: Option<PathBuf> = None;
+    if let Some(raw_css) = components_json
+        .and_then(|cj| cj.tailwind.as_ref())
+        .and_then(|tw| tw.css.as_deref())
+    {
+        if let Ok(Some((_, abs_css))) =
+            css_inject::resolve_existing_css_target(project_dir, raw_css)
+        {
+            resolved_css_abs = Some(abs_css);
+        } else if let Ok(canonical_project) = project_dir.canonicalize()
+            && let Ok(ws_table) = shadcn::workspace::WorkspaceRoutingTable::build(
+                &canonical_project,
+                workspace_root,
+                components_json,
+                None,
+            )
+            && let Some(ws_css) = ws_table.css_target
+        {
+            css_owner_root = Some(ws_css.member_root);
+            resolved_css_abs = Some(ws_css.abs_path);
+        }
+    }
+
+    if let Some(owner) = css_owner_root.as_deref()
+        && let Some(ver) = detect_tailwind_version_from_package_json(owner)
+    {
+        return ver;
+    }
+
+    if let Some(abs_css) = resolved_css_abs.as_deref()
+        && let Some(ver) = detect_tailwind_version_from_css_file(abs_css)
+    {
+        return ver;
+    }
+
+    // 3. Respect `components.json > tailwind.config`: empty `""` is the Tailwind v4
+    // convention; a non-empty config path indicates v3 when no v4 package/CSS matched.
+    if let Some(raw_config) = components_json
+        .and_then(|cj| cj.tailwind.as_ref())
+        .and_then(|tw| tw.config.as_deref())
+    {
+        if raw_config.trim().is_empty() {
+            return EffectiveTailwindVersion::V4;
+        }
+        return EffectiveTailwindVersion::V3;
+    }
+
+    if has_tailwind_v3_config_file(project_dir)
+        || css_owner_root
+            .as_deref()
+            .is_some_and(has_tailwind_v3_config_file)
+    {
+        return EffectiveTailwindVersion::V3;
+    }
+
+    EffectiveTailwindVersion::Unknown
+}
+
+pub(super) fn compute_effective_official_style(
+    components_json: Option<&slots::ComponentsJson>,
+    tailwind_version: EffectiveTailwindVersion,
+) -> String {
+    let configured = components_json
+        .and_then(|cj| cj.style.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if tailwind_version == EffectiveTailwindVersion::V4
+        && matches!(configured, None | Some("new-york"))
+    {
+        return "new-york-v4".to_string();
+    }
+    configured
+        .unwrap_or(shadcn::fetch::DEFAULT_OFFICIAL_STYLE)
+        .to_string()
+}
+
 pub(super) struct ProjectAddContext {
     pub components_json: Option<slots::ComponentsJson>,
     pub components_json_warning: Option<String>,
     pub add_paths: Option<lpm_cli_config::project_config::AddPathsProjectConfig>,
     pub tsconfig: Option<slots::ResolvedTsconfigPaths>,
     pub framework: String,
+    pub source_root: Option<PathBuf>,
+    pub effective_tailwind_version: EffectiveTailwindVersion,
+    pub effective_official_style: String,
     pub default_js_install_dir: PathBuf,
+    pub workspace_root: Option<PathBuf>,
     pub workspace_matcher: Option<lpm_workspace::WorkspaceMemberMatcher>,
     pub no_skills: bool,
 }
@@ -1048,6 +1235,22 @@ impl ProjectAddContext {
     fn load(
         project_dir: &Path,
         skills: crate::lpm_skills_config::LpmSkillsPreference,
+    ) -> Result<Self, LpmError> {
+        let (components_json, components_json_warning) =
+            slots::load_components_json_for_paths(project_dir);
+        Self::load_with_components(
+            project_dir,
+            skills,
+            components_json,
+            components_json_warning,
+        )
+    }
+
+    fn load_with_components(
+        project_dir: &Path,
+        skills: crate::lpm_skills_config::LpmSkillsPreference,
+        components_json: Option<slots::ComponentsJson>,
+        components_json_warning: Option<String>,
     ) -> Result<Self, LpmError> {
         let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
         let workspace_root = lpm_workspace::find_workspace_root(project_dir)
@@ -1062,10 +1265,18 @@ impl ProjectAddContext {
             None => None,
         };
         let add_paths = load_add_paths_config(project_dir, workspace_root.as_deref())?;
-        let (components_json, components_json_warning) =
-            slots::load_components_json_for_paths(project_dir);
         let tsconfig = slots::load_tsconfig_paths(project_dir, workspace_root.as_deref());
         let framework = detect_framework(project_dir);
+        let source_root =
+            project::detect_source_root_with_dir_check(project_dir, &framework, &|p| p.is_dir())
+                .map(PathBuf::from);
+        let effective_tailwind_version = detect_effective_tailwind_version(
+            project_dir,
+            workspace_root.as_deref(),
+            components_json.as_ref(),
+        );
+        let effective_official_style =
+            compute_effective_official_style(components_json.as_ref(), effective_tailwind_version);
         let fallback = detect_default_install_dir(project_dir, &framework);
         let default_js_install_dir = if add_paths.is_some() || components_json.is_some() {
             slots::resolve_slot_dir_with_tsconfig(
@@ -1086,7 +1297,11 @@ impl ProjectAddContext {
             add_paths,
             tsconfig,
             framework,
+            source_root,
+            effective_tailwind_version,
+            effective_official_style,
             default_js_install_dir,
+            workspace_root,
             workspace_matcher,
             no_skills,
         })
@@ -1161,6 +1376,23 @@ fn load_add_paths_config(
 enum JsonOutputMode {
     Suppress,
     CollectItem,
+}
+
+fn attach_security_warnings(report: &mut serde_json::Value) {
+    let warnings = crate::security_approval::take_security_warnings();
+    if warnings.is_empty() {
+        return;
+    }
+    let values = warnings
+        .into_iter()
+        .map(|warning| serde_json::Value::String(warning.message));
+    match report
+        .get_mut("warnings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(existing) => existing.extend(values),
+        None => report["warnings"] = serde_json::Value::Array(values.collect()),
+    }
 }
 
 fn write_json_stdout(value: &serde_json::Value) -> Result<(), LpmError> {
@@ -1348,8 +1580,11 @@ pub async fn run(
         }
 
         // Strictly validate `components.json` when shadcn targets are present so
-        // syntax or schema errors in `registries` fail clearly.
+        // syntax or schema errors fail clearly, and share one immutable
+        // `ProjectAddContext` across resolution, preview, and delivery.
         let strict_components = slots::load_components_json(project_dir)?;
+        let project_ctx =
+            ProjectAddContext::load_with_components(project_dir, skills, strict_components, None)?;
         let shadcn_targets: Vec<shadcn::ShadcnTarget> = disambiguated
             .iter()
             .filter_map(|item| match item {
@@ -1374,6 +1609,7 @@ pub async fn run(
             let mut query_parts = Vec::with_capacity(native_specs.len());
             for spec in &native_specs {
                 let (requested, _) = split_inline_configuration(spec)?;
+                let _ = parse_add_target(requested)?;
                 req_parts.push(requested.to_string());
                 query_parts.push(spec.split_once('?').map(|(_, q)| q.to_string()));
             }
@@ -1415,9 +1651,13 @@ pub async fn run(
             is_tty,
             dry_run,
         )?;
-        let graph =
-            shadcn::resolve_shadcn_graph(&shadcn_targets, strict_components.as_ref(), &mut trust)
-                .await?;
+        let graph = shadcn::resolve_shadcn_graph_with_style(
+            &shadcn_targets,
+            project_ctx.components_json.as_ref(),
+            Some(&project_ctx.effective_official_style),
+            &mut trust,
+        )
+        .await?;
 
         // Reject mixed npm/lpm + shadcn batches where an npm/lpm target shares
         // a state key with any direct or transitive shadcn item in the graph.
@@ -1437,7 +1677,6 @@ pub async fn run(
         let emit_multi = total_units > 1;
 
         if dry_run {
-            let project_ctx = ProjectAddContext::load(project_dir, skills)?;
             let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
             let firewall_bypass_report =
                 std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
@@ -1468,6 +1707,7 @@ pub async fn run(
             previews.extend(outcome.dry_run_previews);
 
             let mut swift_traversal = SwiftTraversal::default();
+            let mut command_warning_details = Vec::new();
             if let Some(handoff) = outcome.dry_run_handoff {
                 swift_traversal.preview.seed_from_shadcn(handoff);
             }
@@ -1501,11 +1741,17 @@ pub async fn run(
                 }
                 if json_output {
                     command_warnings.extend(swift_traversal.take_warnings());
+                    command_warning_details.extend(swift_traversal.take_warning_details());
                 }
             }
             swift_traversal.preview.ensure_unchanged()?;
             if emit_multi {
-                display::print_multi_dry_run(&mut previews, json_output, command_warnings)?;
+                display::print_multi_dry_run(
+                    &mut previews,
+                    json_output,
+                    command_warnings,
+                    command_warning_details,
+                )?;
             } else {
                 display::print_dry_run(
                     &mut previews,
@@ -1514,6 +1760,7 @@ pub async fn run(
                     None,
                     None,
                     command_warnings,
+                    command_warning_details,
                 )?;
             }
             return Ok(());
@@ -1531,7 +1778,6 @@ pub async fn run(
                 project_dir,
                 async {
                     crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
-                    let project_ctx = ProjectAddContext::load(project_dir, skills)?;
                     let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
                     if !json_output {
                         for w in route_table.npmrc_warnings() {
@@ -1749,6 +1995,7 @@ pub async fn run(
                 }
                 crate::commands::install::attach_lockfile_libc_report(&mut single);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut single);
+                attach_security_warnings(&mut single);
                 write_json_stdout(&single)?;
             } else {
                 let total_files_copied: usize = items
@@ -1791,6 +2038,7 @@ pub async fn run(
                 }
                 crate::commands::install::attach_lockfile_libc_report(&mut output);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+                attach_security_warnings(&mut output);
                 write_json_stdout(&output)?;
             }
             if !all_merge_conflicts.is_empty() {
@@ -1911,6 +2159,7 @@ pub async fn run(
         }
 
         let mut swift_traversal = SwiftTraversal::default();
+        let mut command_warning_details = Vec::new();
         let mut root_previews = Vec::with_capacity(reviewed_multi_specs.len());
         for spec in &reviewed_multi_specs {
             swift_traversal.begin_root_target();
@@ -1942,10 +2191,16 @@ pub async fn run(
             }
             if json_output {
                 command_warnings.extend(swift_traversal.take_warnings());
+                command_warning_details.extend(swift_traversal.take_warning_details());
             }
         }
         swift_traversal.preview.ensure_unchanged()?;
-        display::print_multi_dry_run(&mut root_previews, json_output, command_warnings)?;
+        display::print_multi_dry_run(
+            &mut root_previews,
+            json_output,
+            command_warnings,
+            command_warning_details,
+        )?;
         return Ok(());
     }
 
@@ -2015,6 +2270,7 @@ pub async fn run(
             }
             crate::commands::install::attach_lockfile_libc_report(&mut output);
             crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+            attach_security_warnings(&mut output);
             write_json_stdout(&output)?;
             if !outcome.merge_conflicts.is_empty() {
                 return Err(LpmError::ExitCode(1));
@@ -2191,6 +2447,7 @@ pub async fn run(
         }
         crate::commands::install::attach_lockfile_libc_report(&mut output);
         crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+        attach_security_warnings(&mut output);
         write_json_stdout(&output)?;
         if !all_merge_conflicts.is_empty() {
             return Err(LpmError::ExitCode(1));
@@ -2257,6 +2514,7 @@ async fn run_locked(
     let (target, version_spec, inline_ops) = match request {
         AddRequest::CommandLine(argument) => {
             let (requested, inline_ops) = split_inline_configuration(argument)?;
+            let _ = parse_add_target(requested)?;
             let (target, version_spec) = parse_add_target(&review(requested)?)?;
             (target, version_spec, inline_ops)
         }
@@ -2492,7 +2750,58 @@ async fn run_locked(
     )?;
     let socket_firewall =
         SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
+    let add_policy_package = MaterializationPolicyPackage {
+        name: metadata.name.clone(),
+        version: version.clone(),
+        source: registry_source_for_route(&route_table, client, &target_route_name),
+        resolved_url: ver_meta.tarball_url().map(str::to_string),
+        integrity: Some(integrity.to_string()),
+        registry_signatures: ver_meta
+            .dist
+            .as_ref()
+            .and_then(|d| d.signatures.clone())
+            .unwrap_or_default(),
+        attestations: ver_meta.dist.as_ref().and_then(|d| d.attestations.clone()),
+        published_at: metadata.time.get(&version).cloned(),
+        expected_modified: metadata
+            .modified
+            .clone()
+            .or_else(|| metadata.time.get("modified").cloned()),
+        is_lpm: matches!(target, AddTarget::Lpm(_)),
+        is_direct: true,
+    };
+    let metadata_version_tarballs: HashMap<String, (String, Option<String>)> =
+        if update_options.enabled {
+            metadata
+                .versions
+                .iter()
+                .filter_map(|(ver, meta)| {
+                    let url = meta.tarball_url()?.to_string();
+                    let integ = meta.integrity_or_shasum().map(std::borrow::Cow::into_owned);
+                    Some((ver.clone(), (url, integ)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
     drop(metadata);
+
+    let policy_report = enforce_materialization_policies(
+        std::sync::Arc::new(client.clone_with_config()),
+        &route_table,
+        project_dir,
+        &[add_policy_package],
+        MaterializationPolicyOptions {
+            command: MaterializationCommand::Add,
+            json_output,
+            enforce_release_age: true,
+        },
+    )
+    .await?;
+    for warning in policy_report.warnings {
+        swift_traversal.push_warning(warning);
+    }
+    swift_traversal.push_warning_details(policy_report.warning_details);
 
     if !json_output {
         let download_message = install_ui::TerminalLine::new("Downloading source package ")
@@ -2606,12 +2915,15 @@ async fn run_locked(
         && remembered_install_path.is_none()
         && is_non_interactive
     {
-        return Err(LpmError::SourcePackage(
+        return Err(LpmError::SourcePackage(format!(
             "non-interactive mode (--yes, --json, or non-TTY) requires --path \
              for packages without lpm.config.json: cannot safely default a \
-             target directory for arbitrary source copy"
-                .into(),
-        ));
+             target directory for arbitrary source copy. If you meant to install \
+             '{}' as a dependency instead of copying its source files, run \
+             `lpm install {}`",
+            target.display(),
+            target.display(),
+        )));
     }
 
     let mut source_index = source::ScopedSourceIndex::new(temp_dir.path());
@@ -2922,8 +3234,16 @@ async fn run_locked(
         }
     };
     let skipped = left_out_warning(&target.display(), &version, &source_index.left_out);
-    // With nothing left to copy, the error says why instead.
-    if files.is_empty() {
+    // Allow intentional subtraction of the final tracked selection via `-=` so
+    // stale reconciliation removes only the package's tracked files and deps.
+    let is_final_subtraction = files.is_empty()
+        && has_existing_record
+        && inline_ops
+            .values()
+            .any(|entry| entry.op == lpm_source_config::ConfigOp::Remove);
+    // With nothing left to copy (and not subtracting a previously tracked selection),
+    // the error says why instead.
+    if files.is_empty() && !is_final_subtraction {
         return Err(LpmError::SourcePackage(match skipped {
             Some(skipped) => format!("no files to install: {skipped}"),
             None => "no files to install".into(),
@@ -2989,11 +3309,19 @@ async fn run_locked(
             })
             .is_none()
         && (target_path.is_some() || !remembered_slot_paths.contains_key("components"));
-    let needs_target_dir = has_unslotted_files || components_slot_uses_fallback;
+    let needs_target_dir =
+        target_path.is_some() || has_unslotted_files || components_slot_uses_fallback;
 
     let target_dir = if target_path.is_some() || (ecosystem == "swift" && swift_target.is_some()) {
         resolve_target_dir(project_dir, target_path, ecosystem, framework, swift_target)
     } else if needs_target_dir && !yes && !json_output && is_tty && ecosystem != "swift" {
+        if lpm_config.is_none() {
+            output::info(&format!(
+                "`lpm add` copies source files into your project (to install '{}' as a dependency instead, run `lpm install {}`).",
+                target.display(),
+                target.display(),
+            ));
+        }
         let default_dir = remembered_dir
             .clone()
             .unwrap_or_else(|| default_dir_without_memory.clone());
@@ -3021,14 +3349,49 @@ async fn run_locked(
     } else {
         project_root_canonical.clone()
     };
+    let distinct_non_root_slots: HashSet<lpm_source_config::FileSlot> = file_slots
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|s| slots::DestinationSlot::from(*s) != slots::DestinationSlot::Root)
+        .collect();
+    let multiple_non_root_slots = distinct_non_root_slots.len() > 1;
     let resolve_slot_dir_for = |slot: lpm_source_config::FileSlot| -> PathBuf {
         let dst_slot = slots::DestinationSlot::from(slot);
-        if project_ctx
+        if dst_slot == slots::DestinationSlot::Root {
+            return project_dir.to_path_buf();
+        }
+        // When the package is all-slotted and `--path` was passed explicitly:
+        // - Single non-root slot: deliver directly into `target_dir`.
+        // - Multiple non-root slots: keep slot subdirectories distinct
+        //   (`target_dir/<slot>`) so e.g. `ui/index.ts` and `hooks/index.ts`
+        //   never collide on `target_dir/index.ts`.
+        if target_path.is_some() && !has_unslotted_files {
+            if multiple_non_root_slots {
+                return target_dir.join(dst_slot.as_str());
+            }
+            return target_dir.clone();
+        }
+        // Priority for slotted files:
+        // 1. Explicit `[add.paths]` in `lpm.toml` overrides everything.
+        // 2. On re-add/update without `--path`, `remembered_slot_paths` overrides
+        //    `components.json` so a prior `--path` install stays in place.
+        // 3. `components.json` slot aliases route slotted files (even when `--path`
+        //    is passed for unslotted files on a mixed package).
+        // 4. Explicit `--path` on a mixed package without a slot alias lands in
+        //    `target_dir/<slot>`.
+        // 5. Framework default slot directory.
+        let has_explicit_add_paths = project_ctx
             .add_paths
             .as_ref()
             .and_then(|p| p.get(dst_slot.as_str()))
-            .is_some()
-        {
+            .is_some();
+        let has_components_json_alias = project_ctx
+            .components_json
+            .as_ref()
+            .and_then(|cj| cj.aliases.alias_for_slot(dst_slot))
+            .is_some();
+        if has_explicit_add_paths {
             slots::resolve_slot_dir_with_tsconfig_and_dir_check(
                 project_dir,
                 dst_slot,
@@ -3039,9 +3402,7 @@ async fn run_locked(
                 &target_dir,
                 dir_exists,
             )
-        } else if dst_slot == slots::DestinationSlot::Root {
-            project_dir.to_path_buf()
-        } else if (target_path.is_none() || dst_slot != slots::DestinationSlot::Components)
+        } else if target_path.is_none()
             && let Some(remembered) = remembered_slot_paths.get(dst_slot.as_str())
         {
             if remembered == Path::new(".") {
@@ -3049,6 +3410,19 @@ async fn run_locked(
             } else {
                 project_dir.join(remembered)
             }
+        } else if has_components_json_alias {
+            slots::resolve_slot_dir_with_tsconfig_and_dir_check(
+                project_dir,
+                dst_slot,
+                project_ctx.add_paths.as_ref(),
+                project_ctx.components_json.as_ref(),
+                project_ctx.tsconfig.as_ref(),
+                framework,
+                &target_dir,
+                dir_exists,
+            )
+        } else if target_path.is_some() {
+            target_dir.join(dst_slot.as_str())
         } else {
             slots::resolve_slot_dir_with_tsconfig_and_dir_check(
                 project_dir,
@@ -3849,6 +4223,83 @@ async fn run_locked(
             }
         }
     }
+    // When `--update` needs a 3-way merge base that is absent from `.lpm/added-source-bases/`
+    // (for example, in a freshly cloned checkout), reconstruct the exact recorded
+    // previous version from the registry and accept reconstructed bytes ONLY when
+    // their SHA-256 digest matches the committed `installed_digest`.
+    let mut prepared_content_cache: Vec<Option<(Option<String>, HashSet<String>)>> =
+        vec![None; files.len()];
+    let reconstructed_bases: HashMap<String, Vec<u8>> = if update_options.enabled
+        && !force
+        && update_options.strategy != merge::MergeStrategy::Theirs
+        && let Some(prev_record) = added_sources_state.package(&target.json_name())
+    {
+        let mut needed_digests: HashSet<String> = HashSet::new();
+        for (idx, ((src_rel, _), dest_path)) in files.iter().zip(&planned_destinations).enumerate()
+        {
+            let is_regular = dest_path
+                .symlink_metadata()
+                .is_ok_and(|m| !lpm_common::is_symlink_or_junction(&m) && m.is_file());
+            if !is_regular {
+                continue;
+            }
+            let mp = crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
+            let Some(prev_f) = prev_record.files.get(&mp) else {
+                continue;
+            };
+            let Some(prev_digest) = prev_f.installed_digest.as_deref() else {
+                continue;
+            };
+            let current_digest = crate::added_sources_state::digest_file(dest_path).ok();
+            if current_digest.as_deref() == Some(prev_digest) {
+                continue;
+            }
+            let mut ext_tmp = HashSet::new();
+            let src_path = temp_dir.path().join(src_rel);
+            let prepared = source_content.prepare(
+                &src_path,
+                src_rel,
+                &rewrite_dests[idx],
+                file_is_template[idx],
+                &mut ext_tmp,
+            )?;
+            let incoming_digest = match &prepared {
+                Some(text) => crate::added_sources_state::digest_bytes(text.as_bytes()),
+                None => crate::added_sources_state::digest_file(&src_path)?,
+            };
+            prepared_content_cache[idx] = Some((prepared, ext_tmp));
+            if incoming_digest != prev_digest
+                && merge::read_cached_base(&project_root_canonical, prev_digest).is_none()
+            {
+                needed_digests.insert(prev_digest.to_string());
+            }
+        }
+        if needed_digests.is_empty() {
+            HashMap::new()
+        } else {
+            reconstruct_verified_previous_npm_bases(
+                client,
+                &route_table,
+                &target,
+                project_dir,
+                project_ctx,
+                prev_record,
+                &metadata_version_tarballs,
+                &target_dir,
+                &buyer_alias,
+                &slot_buyer_aliases,
+                &slot_root_prefixes,
+                &target_root_prefix,
+                &fallback_prefix_rewriter,
+                &needed_digests,
+                dry_run,
+            )
+            .await
+        }
+    } else {
+        HashMap::new()
+    };
+
     if dry_run {
         let preview_recorded_install_path = if !needs_target_dir {
             remembered_install_path.clone()
@@ -3892,6 +4343,8 @@ async fn run_locked(
             &planned_destinations,
             &source_content,
             force,
+            yes,
+            json_output,
             &target,
             &version,
             no_install_deps,
@@ -3900,6 +4353,7 @@ async fn run_locked(
             preview_recorded_install_path,
             preview_recorded_slot_paths,
             update_options,
+            &reconstructed_bases,
             &mut swift_traversal.preview,
         )?;
         if ecosystem == "swift" {
@@ -3924,10 +4378,13 @@ async fn run_locked(
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;
-            let warnings = if json_output {
-                swift_traversal.take_warnings()
+            let (warnings, warning_details) = if json_output {
+                (
+                    swift_traversal.take_warnings(),
+                    swift_traversal.take_warning_details(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             display::print_dry_run(
                 &mut swift_traversal.preview.packages,
@@ -3936,6 +4393,7 @@ async fn run_locked(
                 socket_firewall_json,
                 firewall_bypass_report.take().security_json(),
                 warnings,
+                warning_details,
             )?;
             return Ok(RunLockedOutcome {
                 completion: crate::commands::install::InstallCompletion::confirmed(),
@@ -4294,15 +4752,21 @@ async fn run_locked(
         let src_path = temp_dir.path().join(src_rel);
 
         // A file kept because of a conflict leaves its imports out of the
-        // notice: they never reach the project.
-        let mut file_imports = HashSet::new();
-        let content = source_content.prepare(
-            &src_path,
-            src_rel,
-            rewrite_dest,
-            is_template,
-            &mut file_imports,
-        )?;
+        // notice: they never reach the project. Reuse any content already
+        // prepared during base reconstruction so each file is prepared at most once.
+        let (content, file_imports) = if let Some(cached) = prepared_content_cache[idx].take() {
+            cached
+        } else {
+            let mut imports = HashSet::new();
+            let prepared = source_content.prepare(
+                &src_path,
+                src_rel,
+                rewrite_dest,
+                is_template,
+                &mut imports,
+            )?;
+            (prepared, imports)
+        };
         let final_content = content.as_deref();
 
         let dest_existed = dest_path.exists();
@@ -4483,6 +4947,7 @@ async fn run_locked(
                 }
                 if let Some(base_bytes) =
                     merge::read_cached_base(&project_root_canonical, prev_digest)
+                        .or_else(|| reconstructed_bases.get(prev_digest).cloned())
                 {
                     if let (Some(ours_bytes), Some(theirs_bytes)) = (ours_opt, theirs_opt) {
                         match merge::three_way_merge(
@@ -4545,22 +5010,10 @@ async fn run_locked(
                                         force_overwrite_binary = true;
                                     }
                                     merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
-                                        let warning = format!(
-                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                        return Err(LpmError::SourcePackage(format!(
+                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
                                             display_dest
-                                        );
-                                        if !json_output {
-                                            output::warn(&warning);
-                                        }
-                                        swift_traversal.push_warning(warning);
-                                        had_unmerged_missing_base = true;
-                                        skipped += 1;
-                                        if let Some(previous) = previous_file.as_ref() {
-                                            tracked_files
-                                                .push((prev_manifest_path, previous.clone()));
-                                        }
-                                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
-                                        continue;
+                                        )));
                                     }
                                 }
                             }
@@ -4571,21 +5024,10 @@ async fn run_locked(
                                 force_overwrite_binary = true;
                             }
                             merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
-                                let warning = format!(
-                                    "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                return Err(LpmError::SourcePackage(format!(
+                                    "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
                                     display_dest
-                                );
-                                if !json_output {
-                                    output::warn(&warning);
-                                }
-                                swift_traversal.push_warning(warning);
-                                had_unmerged_missing_base = true;
-                                skipped += 1;
-                                if let Some(previous) = previous_file.as_ref() {
-                                    tracked_files.push((prev_manifest_path, previous.clone()));
-                                }
-                                file_actions.push((src_rel.as_str(), display_dest, "skip"));
-                                continue;
+                                )));
                             }
                         }
                     }
@@ -4600,21 +5042,10 @@ async fn run_locked(
                             }
                         }
                         merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
-                            let warning = format!(
-                                "cannot 3-way merge '{}' (cached base unavailable); skipped — re-run with --update --theirs or --force to take upstream",
+                            return Err(LpmError::SourcePackage(format!(
+                                "cannot 3-way merge '{}' (verified base for previous version is unavailable); re-run with --update --theirs or --force to take upstream",
                                 display_dest
-                            );
-                            if !json_output {
-                                output::warn(&warning);
-                            }
-                            swift_traversal.push_warning(warning);
-                            had_unmerged_missing_base = true;
-                            skipped += 1;
-                            if let Some(previous) = previous_file.as_ref() {
-                                tracked_files.push((prev_manifest_path, previous.clone()));
-                            }
-                            file_actions.push((src_rel.as_str(), display_dest, "skip"));
-                            continue;
+                            )));
                         }
                     }
                 }
@@ -4630,14 +5061,32 @@ async fn run_locked(
                 )?;
                 match action {
                     ConflictAction::Unchanged | ConflictAction::Skip => {
-                        if matches!(action, ConflictAction::Unchanged) {
+                        let is_kept_conflict = matches!(action, ConflictAction::Skip);
+                        if !is_kept_conflict {
                             collected_external_imports.extend(file_imports);
+                        } else {
+                            let warning = format!(
+                                "kept {}: it differs from the package (use --force to overwrite)",
+                                display_dest
+                            );
+                            if !json_output {
+                                output::warn(&warning);
+                            }
+                            swift_traversal.push_warning(warning);
                         }
                         skipped += 1;
                         if let Some(previous) = previous_file.as_ref() {
                             tracked_files.push((prev_manifest_path, previous.clone()));
                         }
-                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                        file_actions.push((
+                            src_rel.as_str(),
+                            display_dest,
+                            if is_kept_conflict {
+                                "kept_conflict"
+                            } else {
+                                "skip"
+                            },
+                        ));
                         continue;
                     }
                     ConflictAction::Overwrite => {
@@ -4873,12 +5322,16 @@ async fn run_locked(
         &mut tracked_files,
     )?;
     if !json_output {
+        let unchanged_only = file_actions
+            .iter()
+            .filter(|(_, _, action)| *action == "skip")
+            .count();
         print_file_changes(
             project_dir,
             &target_dir,
             &file_actions,
             &stale_changes,
-            skipped,
+            unchanged_only,
         );
     }
 
@@ -5075,6 +5528,7 @@ async fn run_locked(
                             spec: requirement.spec,
                             section: requirement.section,
                             inserted: requirement.inserted,
+                            created_section: requirement.created_section,
                         },
                     )
                 })
@@ -5158,70 +5612,82 @@ async fn run_locked(
     } else {
         &version
     };
-    added_sources_state.record_package_delivery(
-        &package_state_key,
-        persisted_version,
-        tracked_files,
-        created_directories,
-        tracked_dependencies,
-        tracked_skill_short,
-        delivered_answers,
-    );
+    let remove_empty_final_subtraction = is_final_subtraction
+        && tracked_files.is_empty()
+        && tracked_dependencies.as_ref().is_none_or(Vec::is_empty)
+        && created_directories.is_empty()
+        && tracked_skill_short.is_none();
+    if remove_empty_final_subtraction {
+        added_sources_state.packages.remove(&package_state_key);
+    } else {
+        added_sources_state.record_package_delivery(
+            &package_state_key,
+            persisted_version,
+            tracked_files,
+            created_directories,
+            tracked_dependencies,
+            tracked_skill_short,
+            delivered_answers,
+        );
+    }
     // Record `installPath` whenever the package uses `target_dir` and either
     // has no `lpm.config.json`, differs from the computed default, or already
     // held a remembered `installPath`.
-    let recorded_install_path = if !needs_target_dir {
-        remembered_install_path.clone()
-    } else if lpm_config.is_none()
-        || target_dir != default_dir_without_memory
-        || remembered_install_path.is_some()
-    {
-        target_root_canonical
-            .strip_prefix(&project_root_canonical)
-            .ok()
-            .map(|p| {
-                if p.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    p.to_path_buf()
-                }
-            })
-    } else {
-        None
-    };
-    let mut recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-    for (slot_name, rel_path) in &remembered_slot_paths {
-        let still_referenced = added_sources_state
-            .package(&package_state_key)
-            .is_some_and(|rec| {
-                rec.files.keys().any(|file_rel| {
-                    if rel_path == Path::new(".") {
-                        true
+    if !remove_empty_final_subtraction {
+        let recorded_install_path = if !needs_target_dir {
+            remembered_install_path.clone()
+        } else if lpm_config.is_none()
+            || target_dir != default_dir_without_memory
+            || remembered_install_path.is_some()
+        {
+            target_root_canonical
+                .strip_prefix(&project_root_canonical)
+                .ok()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
                     } else {
-                        file_rel.starts_with(rel_path)
+                        p.to_path_buf()
                     }
                 })
-            });
-        if still_referenced {
-            recorded_slot_paths.insert(slot_name.clone(), rel_path.clone());
+        } else {
+            None
+        };
+        let mut recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
+            std::collections::BTreeMap::new();
+        for (slot_name, rel_path) in &remembered_slot_paths {
+            let still_referenced =
+                added_sources_state
+                    .package(&package_state_key)
+                    .is_some_and(|rec| {
+                        rec.files.keys().any(|file_rel| {
+                            if rel_path == Path::new(".") {
+                                true
+                            } else {
+                                file_rel.starts_with(rel_path)
+                            }
+                        })
+                    });
+            if still_referenced {
+                recorded_slot_paths.insert(slot_name.clone(), rel_path.clone());
+            }
         }
-    }
-    for (&slot, canonical_slot) in &slot_roots_canonical {
-        if let Ok(rel) = canonical_slot.strip_prefix(&project_root_canonical) {
-            let stored = if rel.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                rel.to_path_buf()
-            };
-            recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+        for (&slot, canonical_slot) in &slot_roots_canonical {
+            if let Ok(rel) = canonical_slot.strip_prefix(&project_root_canonical) {
+                let stored = if rel.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    rel.to_path_buf()
+                };
+                recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+            }
         }
+        added_sources_state.record_package_paths(
+            &package_state_key,
+            recorded_install_path,
+            recorded_slot_paths,
+        );
     }
-    added_sources_state.record_package_paths(
-        &package_state_key,
-        recorded_install_path,
-        recorded_slot_paths,
-    );
     shadcn::adapter::delete_obsolete_backups(
         &project_root_canonical,
         &added_sources_state,
@@ -5245,7 +5711,10 @@ async fn run_locked(
     )?;
 
     let mut materialized_package_skills = false;
-    if !no_skills && let AddTarget::Lpm(pkg) = &target {
+    if !no_skills
+        && !remove_empty_final_subtraction
+        && let AddTarget::Lpm(pkg) = &target
+    {
         let short_name = pkg.short();
         let skills_result = async {
             let response = client.get_skills(&short_name, Some(&version)).await?;
@@ -5378,7 +5847,10 @@ async fn run_locked(
     }
     let mut emitted_item_json = None;
     if json_output && json_mode != JsonOutputMode::Suppress {
-        let item_warnings = swift_traversal.take_warnings();
+        let (item_warnings, item_warning_details) = display::aggregate_warning_details(
+            swift_traversal.take_warnings(),
+            swift_traversal.take_warning_details(),
+        );
         let conflict_errors: Vec<String> = if merge_conflicts.is_empty() {
             Vec::new()
         } else {
@@ -5424,6 +5896,9 @@ async fn run_locked(
         let mut value = serde_json::to_value(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
+        if !item_warning_details.is_empty() {
+            value["warning_details"] = serde_json::Value::Array(item_warning_details);
+        }
         if let Some(msg) = conflict_errors.first() {
             value["error"] = serde_json::json!(msg);
             value["error_code"] = serde_json::json!("merge_conflict");
@@ -5473,6 +5948,200 @@ async fn run_locked(
         needs_skill_reconciliation,
         merge_conflicts,
     })
+}
+
+/// Reconstructs clean upstream base bytes for a previously installed npm/LPM
+/// source package version (e.g. in a fresh Git clone where `.lpm/added-source-bases/`
+/// does not exist) using the recorded version, saved answers, and import/template
+/// transformations. Only returns bytes whose SHA-256 digest matches one of
+/// `needed_digests` (verified against committed `lpm-sources.json`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "base reconstruction mirrors source preparation inputs from the delivery pipeline"
+)]
+async fn reconstruct_verified_previous_npm_bases(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    target: &AddTarget,
+    project_dir: &Path,
+    project_ctx: &ProjectAddContext,
+    prev_record: &crate::added_sources_state::AddedSourceRecord,
+    metadata_version_tarballs: &HashMap<String, (String, Option<String>)>,
+    target_dir: &Path,
+    buyer_alias: &Option<String>,
+    slot_buyer_aliases: &std::collections::BTreeMap<lpm_source_config::FileSlot, String>,
+    slot_root_prefixes: &std::collections::BTreeMap<lpm_source_config::FileSlot, String>,
+    target_root_prefix: &str,
+    fallback_prefix_rewriter: &Option<crate::import_rewriter::CompiledPrefixRewriter>,
+    needed_digests: &HashSet<String>,
+    dry_run: bool,
+) -> HashMap<String, Vec<u8>> {
+    let mut verified = HashMap::new();
+    let Some(prev_version) = prev_record.version.as_deref() else {
+        return verified;
+    };
+    let Some((tarball_url, integrity)) = metadata_version_tarballs.get(prev_version) else {
+        return verified;
+    };
+    let Ok(downloaded) = client
+        .download_tarball_routed(route_table, &target.route_name(), tarball_url)
+        .await
+    else {
+        return verified;
+    };
+    if let Some(expected_integrity) = integrity.as_deref()
+        && downloaded.sri != expected_integrity
+        && lpm_extractor::verify_integrity_file(downloaded.file.path(), expected_integrity).is_err()
+    {
+        return verified;
+    }
+    let Ok(temp_dir) = tempfile::tempdir() else {
+        return verified;
+    };
+    let Ok(extracted_files) =
+        lpm_extractor::extract_tarball_from_file(downloaded.file.path(), temp_dir.path())
+    else {
+        return verified;
+    };
+    if validate_extracted_paths(&extracted_files, temp_dir.path()).is_err() {
+        return verified;
+    }
+
+    let prev_lpm_config = match read_lpm_config(temp_dir.path()) {
+        Ok(cfg) => cfg,
+        Err(_) => return verified,
+    };
+    let mut prev_source_index = source::ScopedSourceIndex::new(temp_dir.path());
+    let mut prev_answers = prev_record.config.clone();
+    if let Some(config) = &prev_lpm_config {
+        let _ = lpm_source_config::resolve_unattended_with_state(
+            config,
+            &mut prev_answers,
+            &prev_record.config,
+            true,
+        );
+    }
+    let prev_selection = prev_lpm_config
+        .as_ref()
+        .map(|cfg| lpm_source_config::Selection::new(cfg, &prev_answers));
+    let prev_rules = prev_lpm_config
+        .as_ref()
+        .and_then(|cfg| cfg.files.as_deref());
+    let (prev_files, prev_file_slots, prev_is_template) = match (prev_rules, &prev_selection) {
+        (Some(rules), Some(sel)) => match filter_config_files(&mut prev_source_index, rules, sel) {
+            Ok(configured) => (
+                configured.files,
+                configured.file_slots,
+                configured.file_is_template,
+            ),
+            Err(_) => return verified,
+        },
+        _ => match collect_source_with_fallback(temp_dir.path(), &mut prev_source_index.left_out) {
+            Ok(collected) => {
+                let len = collected.len();
+                (collected, vec![None; len], vec![false; len])
+            }
+            Err(_) => return verified,
+        },
+    };
+
+    let prev_author_alias = prev_lpm_config
+        .as_ref()
+        .and_then(|cfg| cfg.import_alias.as_deref())
+        .and_then(lpm_source_config::import_alias_prefix);
+    let prev_uses_slots = prev_file_slots.iter().any(Option::is_some);
+    let prev_has_unslotted = prev_file_slots.iter().any(Option::is_none);
+
+    let prev_rewrite_dests: Vec<String> = prev_files
+        .iter()
+        .zip(&prev_file_slots)
+        .map(|((_, dest), slot)| {
+            if !prev_uses_slots {
+                return dest.clone();
+            }
+            let prefix = match slot {
+                Some(s) => slot_root_prefixes.get(s).map_or("", String::as_str),
+                None => target_root_prefix,
+            };
+            if prefix.is_empty() {
+                dest.clone()
+            } else {
+                format!("{prefix}{dest}")
+            }
+        })
+        .collect();
+    let prev_dest_buyer_aliases_map: HashMap<&str, (&str, &str)> = if prev_uses_slots {
+        prev_rewrite_dests
+            .iter()
+            .zip(&prev_file_slots)
+            .filter_map(|(rd, slot)| match slot {
+                Some(s) => {
+                    let alias = slot_buyer_aliases.get(s).map(String::as_str)?;
+                    let root = slot_root_prefixes.get(s).map_or("", String::as_str);
+                    Some((rd.as_str(), (alias, root)))
+                }
+                None => {
+                    let alias = buyer_alias.as_deref()?;
+                    Some((rd.as_str(), (alias, target_root_prefix)))
+                }
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let prev_src_to_dest: HashMap<&str, &str> = prev_files
+        .iter()
+        .enumerate()
+        .map(|(i, (src, _))| (src.as_str(), prev_rewrite_dests[i].as_str()))
+        .collect();
+    let prev_dest_files: HashSet<&str> = prev_rewrite_dests.iter().map(String::as_str).collect();
+    let prev_source_content = plan::SourceContent {
+        configured: prev_lpm_config.is_some(),
+        author_alias: prev_author_alias.as_deref(),
+        buyer_alias: if prev_uses_slots {
+            None
+        } else {
+            buyer_alias.as_deref()
+        },
+        src_to_dest: &prev_src_to_dest,
+        dest_files: &prev_dest_files,
+        dest_buyer_aliases: prev_uses_slots.then_some(&prev_dest_buyer_aliases_map),
+        unslotted_dest_prefix: (prev_uses_slots
+            && prev_has_unslotted
+            && !target_root_prefix.is_empty())
+        .then_some(target_root_prefix),
+        fallback_prefix_rewriter: fallback_prefix_rewriter.as_ref(),
+        selection: prev_selection.as_ref(),
+    };
+
+    let canonical_project = project_dir.canonicalize().ok();
+    let _ = (project_ctx, target_dir);
+    for (idx, (src_rel, _)) in prev_files.iter().enumerate() {
+        let src_path = temp_dir.path().join(src_rel);
+        let mut ext_tmp = HashSet::new();
+        let bytes = match prev_source_content.prepare(
+            &src_path,
+            src_rel,
+            &prev_rewrite_dests[idx],
+            prev_is_template[idx],
+            &mut ext_tmp,
+        ) {
+            Ok(Some(text)) => text.into_bytes(),
+            Ok(None) => match merge::read_bounded_text_file(&src_path) {
+                Some(b) => b,
+                None => continue,
+            },
+            Err(_) => continue,
+        };
+        let digest = crate::added_sources_state::digest_bytes(&bytes);
+        if needed_digests.contains(&digest) {
+            if !dry_run && let Some(canon) = canonical_project.as_deref() {
+                let _ = merge::write_cached_base(canon, &bytes);
+            }
+            verified.insert(digest, bytes);
+        }
+    }
+    verified
 }
 
 #[cfg(test)]
@@ -5536,6 +6205,81 @@ mod tests {
         assert_eq!(
             unportable_name_reason("secret.").as_deref(),
             Some("it ends in a dot or a space, which Windows drops")
+        );
+    }
+
+    #[test]
+    fn detect_effective_tailwind_version_honors_v4_pkg_empty_config_and_monorepo_css_owner() {
+        // 1. Installed tailwindcss@^4 wins over a non-empty tailwind.config entry.
+        let v4_with_config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            v4_with_config.path().join("package.json"),
+            r#"{"name":"app","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+        )
+        .unwrap();
+        let cj_with_cfg = slots::ComponentsJson {
+            tailwind: Some(slots::ComponentsTailwind {
+                config: Some("tailwind.config.ts".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_effective_tailwind_version(v4_with_config.path(), None, Some(&cj_with_cfg)),
+            EffectiveTailwindVersion::V4
+        );
+
+        // 2. Empty `tailwind.config: ""` without a package.json tailwind entry resolves to v4.
+        let empty_cfg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            empty_cfg.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let cj_empty_cfg = slots::ComponentsJson {
+            tailwind: Some(slots::ComponentsTailwind {
+                config: Some(String::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_effective_tailwind_version(empty_cfg.path(), None, Some(&cj_empty_cfg)),
+            EffectiveTailwindVersion::V4
+        );
+
+        // 3. Monorepo where only `packages/ui` declares `tailwindcss@^4` and hosts the CSS file.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+        )
+        .unwrap();
+        let app_dir = ws.path().join("apps/web");
+        let ui_dir = ws.path().join("packages/ui");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(ui_dir.join("src/styles")).unwrap();
+        std::fs::write(app_dir.join("package.json"), r#"{"name":"web"}"#).unwrap();
+        std::fs::write(
+            ui_dir.join("package.json"),
+            r#"{"name":"@workspace/ui","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ui_dir.join("src/styles/globals.css"),
+            "/* stylesheet owned by packages/ui */\n",
+        )
+        .unwrap();
+        let cj_mono = slots::ComponentsJson {
+            tailwind: Some(slots::ComponentsTailwind {
+                css: Some("../../packages/ui/src/styles/globals.css".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_effective_tailwind_version(&app_dir, Some(ws.path()), Some(&cj_mono)),
+            EffectiveTailwindVersion::V4
         );
     }
 }

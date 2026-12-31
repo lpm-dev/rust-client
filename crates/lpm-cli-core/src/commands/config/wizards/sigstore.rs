@@ -316,15 +316,14 @@ pub(in crate::commands::config) fn announce_sigstore_set(
     json_output: bool,
 ) {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                "sigstore": { (key): value },
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            "sigstore": { (key): value },
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set [sigstore] {} = {}",
             key,

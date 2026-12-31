@@ -453,7 +453,7 @@ fn a_refresh_keeps_a_consumers_no_strict_peer_dependencies_install_working() {
     let project = workspace_with(SYNC_BUILD);
     project.write_file(
         "packages/lib/package.json",
-        r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "peerDependencies": { "missing-peer": "^1.0.0" }, "scripts": { "build": "node build.js" } }"#,
+        r#"{ "name": "@fixture/lib", "version": "1.0.0", "main": "index.js", "peerDependencies": { "missing-peer": "^1.0.0" }, "lpm": { "autoInstallPeers": false }, "scripts": { "build": "node build.js" } }"#,
     );
     project.write_file(
         "packages/app/package.json",

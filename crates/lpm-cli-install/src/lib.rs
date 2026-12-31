@@ -14,6 +14,7 @@ pub mod before_config;
 pub mod build_state;
 pub mod engine_check;
 pub mod engine_strict_config;
+pub mod global_trust_scope;
 pub mod install;
 pub mod install_recovery;
 pub mod install_state;

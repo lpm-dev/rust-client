@@ -516,6 +516,7 @@ const ROOT_REMOVED_PEERS_TABLE: u32 = 1 << 4;
 const META_VERSION: u32 = 1 << 0;
 const META_RESOLVED_WITH: u32 = 1 << 1;
 const META_AUTO_ISOLATED: u32 = 1 << 2;
+const META_SCOPED_PEERS: u32 = 1 << 3;
 
 const PKG_INSTANCE_ID: u32 = 1 << 0;
 const PKG_NAME: u32 = 1 << 1;
@@ -608,6 +609,9 @@ const IMP_SUB_REMOVED_PEERS: u32 = 1 << 17;
 const IMP_RESOLUTION_MODE: u32 = 1 << 18;
 const IMP_ALLOW_UNUSED_PATCHES: u32 = 1 << 19;
 const IMP_SUB_PNPM_OVERRIDES: u32 = 1 << 20;
+const IMP_OPTIONAL_PEER_DEPS: u32 = 1 << 21;
+const IMP_DEDUPE_PEER_DEPENDENTS: u32 = 1 << 22;
+const IMP_SCOPED_PEERS: u32 = 1 << 23;
 
 #[derive(Clone, Copy)]
 enum ImporterMapField {
@@ -947,6 +951,7 @@ impl ParserState {
                     lockfile_version: 0,
                     resolved_with: None,
                     auto_isolated_peer_conflicts: false,
+                    scoped_peers: false,
                 },
                 importers: BTreeMap::new(),
                 patches: LockfilePatches::new(),
@@ -1607,6 +1612,11 @@ impl ParserState {
                         cursor.parse_bool_value()?;
                     Some(())
                 }
+                "scoped-peers" => {
+                    mark_bit(seen, META_SCOPED_PEERS)?;
+                    self.lockfile.metadata.scoped_peers = cursor.parse_bool_value()?;
+                    Some(())
+                }
                 _ => None,
             },
             Section::RootAliases => {
@@ -1916,6 +1926,16 @@ impl ParserState {
                         imp.snapshot.auto_install_peers = Some(cursor.parse_bool_value()?);
                         Some(())
                     }
+                    "optional-peer-dependencies" => {
+                        mark_bit(&mut imp.seen, IMP_OPTIONAL_PEER_DEPS)?;
+                        imp.snapshot.optional_peer_dependencies = cursor.parse_str_array_value()?;
+                        Some(())
+                    }
+                    "dedupe-peer-dependents" => {
+                        mark_bit(&mut imp.seen, IMP_DEDUPE_PEER_DEPENDENTS)?;
+                        imp.snapshot.dedupe_peer_dependents = Some(cursor.parse_bool_value()?);
+                        Some(())
+                    }
                     "workspace-root-peer-providers-fingerprint" => {
                         mark_bit(&mut imp.seen, IMP_WS_ROOT_PROVIDERS_FP)?;
                         imp.snapshot.workspace_root_peer_providers_fingerprint =
@@ -1935,6 +1955,11 @@ impl ParserState {
                     "auto-isolated-peer-conflicts" => {
                         mark_bit(&mut imp.seen, IMP_AUTO_ISOLATED)?;
                         imp.snapshot.auto_isolated_peer_conflicts = cursor.parse_bool_value()?;
+                        Some(())
+                    }
+                    "scoped-peers" => {
+                        mark_bit(&mut imp.seen, IMP_SCOPED_PEERS)?;
+                        imp.snapshot.scoped_peers = cursor.parse_bool_value()?;
                         Some(())
                     }
                     _ => None,
@@ -2188,6 +2213,7 @@ mod tests {
                     "^2.3.0".to_string(),
                 )]),
                 peer_dependencies: BTreeMap::from([("react".to_string(), ">=18".to_string())]),
+                optional_peer_dependencies: vec!["react-dom".to_string()],
                 lpm_overrides: BTreeMap::from([("lodash".to_string(), "4.17.21".to_string())]),
                 overrides: BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
                 resolutions: BTreeMap::from([("bar".to_string(), "2.0.0".to_string())]),
@@ -2202,6 +2228,7 @@ mod tests {
                 package_extensions_fingerprint: Some("sha256-ext".to_string()),
                 resolution_mode: Some("lowest-direct".to_string()),
                 auto_install_peers: Some(false),
+                dedupe_peer_dependents: Some(false),
                 workspace_root_peer_providers_fingerprint: Some("sha256-wrpp".to_string()),
                 locked_packages: vec!["sha256:0001".to_string(), "sha256:0002".to_string()],
                 root_aliases: BTreeMap::from([("my-react".to_string(), "react".to_string())]),
@@ -2277,6 +2304,7 @@ mod tests {
                     vec!["legacy-peer".to_string()],
                 )]),
                 auto_isolated_peer_conflicts: true,
+                scoped_peers: true,
             },
         );
         // Also cover an importer with only child tables (no `[importers."..."]` scalar header).

@@ -140,6 +140,8 @@ pub struct AdvisorSession {
     model_version: String,
 }
 
+const ADVISOR_FALLBACK_SUFFIX: &str = "install continues using built-in script classification; unapproved scripts remain blocked for review.";
+
 pub enum ResolvedAdvisor {
     Active(String, Provider),
     Inactive(Option<String>),
@@ -178,7 +180,7 @@ impl AdvisorSession {
                     json_output,
                     &format!(
                         "triage-advisor = \"{slug}\" is not a known provider; \
-                     install continues without advisor (portable L1-3)."
+                         {ADVISOR_FALLBACK_SUFFIX}"
                     ),
                 );
                 return Self::none(Some(slug.to_string()));
@@ -193,7 +195,7 @@ impl AdvisorSession {
                     json_output,
                     &format!(
                         "triage-advisor = \"{slug}\" not available on this machine; \
-                     install continues without advisor (portable L1-3)."
+                         {ADVISOR_FALLBACK_SUFFIX}"
                     ),
                 );
                 return Self::degraded(slug.to_string());
@@ -223,7 +225,7 @@ impl AdvisorSession {
                         json_output,
                         &format!(
                             "triage-advisor = \"{slug}\" is configured but not ready ({msg}); \
-                         install continues without advisor (portable L1-3)."
+                             {ADVISOR_FALLBACK_SUFFIX}"
                         ),
                     );
                     Self::degraded(slug.to_string())
@@ -265,7 +267,7 @@ impl AdvisorSession {
                 json_output,
                 &format!(
                     "triage-advisor = \"{slug}\" is not a known provider; \
-                     install continues without advisor (portable L1-3)."
+                     {ADVISOR_FALLBACK_SUFFIX}"
                 ),
             );
             return ResolvedAdvisor::Inactive(Some(slug.to_string()));
@@ -391,7 +393,7 @@ impl AdvisorSession {
                 json_output,
                 &format!(
                     "triage-advisor = \"{slug}\" not available on this machine; \
-                     install continues without advisor (portable L1-3)."
+                     {ADVISOR_FALLBACK_SUFFIX}"
                 ),
             );
             self.adapter = None;
@@ -513,7 +515,7 @@ impl AdvisorSession {
                                         json_output,
                                         &format!(
                                             "triage-advisor = \"{slug}\" is configured but not ready ({msg}); \
-                                             install continues without advisor (portable L1-3)."
+                                             {ADVISOR_FALLBACK_SUFFIX}"
                                         ),
                                     );
                                 }
@@ -1833,5 +1835,13 @@ mod tests {
         .await;
         assert!(session.is_active());
         assert_eq!(session.approvals().len(), 2);
+    }
+
+    #[test]
+    fn advisor_unavailability_explains_the_remaining_script_review_policy() {
+        assert!(!ADVISOR_FALLBACK_SUFFIX.contains("L1-3"));
+        assert!(!ADVISOR_FALLBACK_SUFFIX.contains("portable"));
+        assert!(ADVISOR_FALLBACK_SUFFIX.contains("built-in script classification"));
+        assert!(ADVISOR_FALLBACK_SUFFIX.contains("blocked for review"));
     }
 }

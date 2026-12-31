@@ -183,9 +183,9 @@ impl<'de> serde::Deserialize<'de> for LenientBool {
     }
 }
 
-struct LenientDepKeys(Vec<String>);
+struct LenientDepEntries(Vec<(String, Option<String>)>);
 
-impl<'de> serde::Deserialize<'de> for LenientDepKeys {
+impl<'de> serde::Deserialize<'de> for LenientDepEntries {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -193,7 +193,7 @@ impl<'de> serde::Deserialize<'de> for LenientDepKeys {
         struct Visitor;
 
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = LenientDepKeys;
+            type Value = LenientDepEntries;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a dependency map or non-object value")
@@ -203,40 +203,40 @@ impl<'de> serde::Deserialize<'de> for LenientDepKeys {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let mut keys = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
                 while let Some(key) = map.next_key::<String>()? {
-                    map.next_value::<LenientSkip>()?;
-                    keys.push(key);
+                    let spec = map.next_value::<LenientOptString>()?.0;
+                    entries.push((key, spec));
                 }
-                Ok(LenientDepKeys(keys))
+                Ok(LenientDepEntries(entries))
             }
 
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -244,7 +244,7 @@ impl<'de> serde::Deserialize<'de> for LenientDepKeys {
                 A: serde::de::SeqAccess<'de>,
             {
                 while seq.next_element::<LenientSkip>()?.is_some() {}
-                Ok(LenientDepKeys(Vec::new()))
+                Ok(LenientDepEntries(Vec::new()))
             }
         }
 
@@ -252,10 +252,168 @@ impl<'de> serde::Deserialize<'de> for LenientDepKeys {
     }
 }
 
+struct LenientOptString(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for LenientOptString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LenientOptString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or any JSONC value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientOptString(Some(v)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_entry::<LenientSkip, LenientSkip>()?.is_some() {}
+                Ok(LenientOptString(None))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct LenientStringOrList(Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for LenientStringOrList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LenientStringOrList;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string, string array, or any JSONC value")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(vec![v.to_owned()]))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(vec![v]))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<LenientOptString>()? {
+                    if let Some(s) = item.0 {
+                        out.push(s);
+                    }
+                }
+                Ok(LenientStringOrList(out))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientStringOrList(Vec::new()))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_entry::<LenientSkip, LenientSkip>()?.is_some() {}
+                Ok(LenientStringOrList(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Platform selectors (`os` / `cpu`) recorded on a `bun.lock` package entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BunPackagePlatform {
+    pub os: Vec<String>,
+    pub cpu: Vec<String>,
+}
+
+impl BunPackagePlatform {
+    pub fn is_platform_specific(&self) -> bool {
+        !self.os.is_empty() || !self.cpu.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct BunMetadata {
-    dependencies: Vec<String>,
-    optional_dependencies: Vec<String>,
+    dependencies: Vec<(String, Option<String>)>,
+    optional_dependencies: Vec<(String, Option<String>)>,
+    os: Vec<String>,
+    cpu: Vec<String>,
     is_optional: bool,
     is_dev: bool,
 }
@@ -296,10 +454,16 @@ impl<'de> serde::Deserialize<'de> for BunTupleElement {
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "dependencies" => {
-                            meta.dependencies = map.next_value::<LenientDepKeys>()?.0;
+                            meta.dependencies = map.next_value::<LenientDepEntries>()?.0;
                         }
                         "optionalDependencies" => {
-                            meta.optional_dependencies = map.next_value::<LenientDepKeys>()?.0;
+                            meta.optional_dependencies = map.next_value::<LenientDepEntries>()?.0;
+                        }
+                        "os" => {
+                            meta.os = map.next_value::<LenientStringOrList>()?.0;
+                        }
+                        "cpu" => {
+                            meta.cpu = map.next_value::<LenientStringOrList>()?.0;
                         }
                         "optional" => meta.is_optional = map.next_value::<LenientBool>()?.0,
                         "dev" => meta.is_dev = map.next_value::<LenientBool>()?.0,
@@ -421,12 +585,111 @@ impl<'de> serde::Deserialize<'de> for BunPackageValue {
     }
 }
 
+/// One decoded Bun lockfile snapshot including direct per-importer pins and
+/// `(name, version)`-keyed platform constraints.
+#[derive(Debug)]
+pub struct ParsedBunLockfile {
+    pub packages: Vec<MigratedPackage>,
+    pub direct_pins: crate::DirectImporterPins,
+    pub platform_constraints: std::collections::BTreeMap<(String, String), BunPackagePlatform>,
+}
+
+#[derive(Default)]
+struct BunWorkspaceEntry {
+    name: Option<String>,
+    dependencies: Vec<(String, Option<String>)>,
+    dev_dependencies: Vec<(String, Option<String>)>,
+    optional_dependencies: Vec<(String, Option<String>)>,
+}
+
+impl<'de> serde::Deserialize<'de> for BunWorkspaceEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BunWorkspaceEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Bun workspace entry")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = BunWorkspaceEntry::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            out.name = map
+                                .next_value::<LenientStringOrList>()?
+                                .0
+                                .into_iter()
+                                .next();
+                        }
+                        "dependencies" => {
+                            out.dependencies = map.next_value::<LenientDepEntries>()?.0;
+                        }
+                        "devDependencies" => {
+                            out.dev_dependencies = map.next_value::<LenientDepEntries>()?.0;
+                        }
+                        "optionalDependencies" => {
+                            out.optional_dependencies = map.next_value::<LenientDepEntries>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<LenientSkip>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BunWorkspaceEntry::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<LenientSkip>()?.is_some() {}
+                Ok(BunWorkspaceEntry::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// Parse a Bun text lockfile with comments and trailing commas.
 pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
+    parse_json_str_with_metadata(content).map(|parsed| parsed.packages)
+}
+
+/// Single-pass bounded parser for `bun.lock` returning packages, direct
+/// per-importer pins keyed by local dependency name, and `(name, version)`
+/// platform constraints.
+pub fn parse_json_str_with_metadata(content: &str) -> Result<ParsedBunLockfile, LpmError> {
     type Packages = BoundedMap<OrderedMap<String, BunPackageValue>, MAX_PACKAGES>;
+    type Workspaces = BoundedMap<OrderedMap<String, BunWorkspaceEntry>, MAX_PACKAGES>;
     struct LockfileVisitor;
     impl<'de> serde::de::Visitor<'de> for LockfileVisitor {
-        type Value = Option<Packages>;
+        type Value = (Option<Workspaces>, Option<Packages>);
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a Bun lockfile object")
@@ -436,25 +699,33 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
+            let mut workspaces = None;
             let mut packages = None;
             while let Some(key) = map.next_key::<String>()? {
-                if key == "packages" {
-                    if packages.is_some() {
-                        return Err(serde::de::Error::duplicate_field("packages"));
+                match key.as_str() {
+                    "workspaces" => {
+                        workspaces = map.next_value::<Option<Workspaces>>()?;
                     }
-                    packages = Some(map.next_value()?);
-                } else {
-                    map.next_value::<LenientSkip>()?;
+                    "packages" => {
+                        if packages.is_some() {
+                            return Err(serde::de::Error::duplicate_field("packages"));
+                        }
+                        packages = Some(map.next_value()?);
+                    }
+                    _ => {
+                        map.next_value::<LenientSkip>()?;
+                    }
                 }
             }
-            Ok(packages)
+            Ok((workspaces, packages))
         }
     }
 
     let mut deserializer = serde_json_lenient::Deserializer::from_str(content);
-    let lockfile = serde::Deserializer::deserialize_map(&mut deserializer, LockfileVisitor)
-        .and_then(|packages| deserializer.end().map(|()| packages))
-        .map_err(|e| LpmError::Migrate(format!("failed to parse bun.lock: {e}")))?;
+    let (workspaces, lockfile) =
+        serde::Deserializer::deserialize_map(&mut deserializer, LockfileVisitor)
+            .and_then(|decoded| deserializer.end().map(|()| decoded))
+            .map_err(|e| LpmError::Migrate(format!("failed to parse bun.lock: {e}")))?;
 
     let packages = lockfile
         .as_ref()
@@ -476,6 +747,7 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
     }
 
     let mut result = Vec::with_capacity(packages.len());
+    let mut platform_constraints = std::collections::BTreeMap::new();
 
     for (key, value) in packages.iter() {
         let arr = match value {
@@ -600,6 +872,19 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
             ));
         }
 
+        if let Some(m) = metadata
+            && (!m.os.is_empty() || !m.cpu.is_empty())
+            && lpm_semver::Version::parse(&version).is_ok()
+        {
+            platform_constraints.insert(
+                (name.clone(), version.clone()),
+                BunPackagePlatform {
+                    os: m.os.clone(),
+                    cpu: m.cpu.clone(),
+                },
+            );
+        }
+
         let is_optional = metadata.is_some_and(|m| m.is_optional);
         let is_dev = metadata.is_some_and(|m| m.is_dev);
 
@@ -617,11 +902,78 @@ pub fn parse_json_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
         });
     }
 
+    let mut direct_pins = crate::DirectImporterPins::new();
+    if let Some(workspaces) = workspaces.as_ref() {
+        for (ws_key, ws_entry) in workspaces.iter() {
+            let mut imp_pins = std::collections::BTreeMap::new();
+            for (dep_name, raw_spec) in ws_entry
+                .dependencies
+                .iter()
+                .chain(ws_entry.dev_dependencies.iter())
+                .chain(ws_entry.optional_dependencies.iter())
+            {
+                if raw_spec
+                    .as_deref()
+                    .is_some_and(|spec| spec.starts_with("workspace:"))
+                {
+                    continue;
+                }
+                // Root workspace dependencies resolve against top-level packages directly;
+                // nested workspace overrides are keyed by the workspace package's declared
+                // `name` (e.g. `"@acme/app/ms"`), falling back to relative path then hoisted root.
+                let found = if ws_key.is_empty() {
+                    version_lookup.get(dep_name)
+                } else {
+                    ws_entry
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .and_then(|ws_name| version_lookup.get(&format!("{ws_name}/{dep_name}")))
+                        .or_else(|| version_lookup.get(&format!("{ws_key}/{dep_name}")))
+                        .or_else(|| version_lookup.get(dep_name))
+                };
+                if let Some(version) = found
+                    && lpm_semver::Version::parse(version).is_ok()
+                {
+                    imp_pins.insert(dep_name.clone(), version.clone());
+                }
+            }
+            if !imp_pins.is_empty() {
+                let normalized = if ws_key.is_empty() {
+                    ".".to_owned()
+                } else {
+                    ws_key.trim_start_matches("./").replace('\\', "/")
+                };
+                direct_pins.insert(normalized, imp_pins);
+            }
+        }
+    }
+
     // Sort for deterministic output
     result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
 
     enforce_package_limit(result.len())?;
-    Ok(result)
+    Ok(ParsedBunLockfile {
+        packages: result,
+        direct_pins,
+        platform_constraints,
+    })
+}
+
+/// Extract per-`(name, version)` `os` / `cpu` platform constraints from a `bun.lock` snapshot.
+pub fn extract_platform_constraints(
+    content: &str,
+) -> std::collections::BTreeMap<(String, String), BunPackagePlatform> {
+    parse_json_str_with_metadata(content)
+        .map(|parsed| parsed.platform_constraints)
+        .unwrap_or_default()
+}
+
+/// Extract direct per-importer locked semver versions from a `bun.lock` snapshot.
+pub fn extract_direct_pins(content: &str) -> crate::DirectImporterPins {
+    parse_json_str_with_metadata(content)
+        .map(|parsed| parsed.direct_pins)
+        .unwrap_or_default()
 }
 
 /// Handle `bun.lockb` (binary format).
@@ -652,6 +1004,18 @@ fn parse_binary_lockfile(
                 error,
             )
         })?;
+    parse_binary_bytes(&input)
+}
+
+/// Parse raw `bun.lockb` binary bytes inside an isolated `0o700` temporary
+/// directory without reading or mutating any files in the project directory.
+pub fn parse_binary_bytes(input: &[u8]) -> Result<Vec<MigratedPackage>, LpmError> {
+    if input.len() as u64 > crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES {
+        return Err(LpmError::Migrate(format!(
+            "Bun lockfile exceeds size limit ({} bytes)",
+            crate::FOREIGN_LOCKFILE_SIZE_CAP_BYTES
+        )));
+    }
     // Bun reads `bun.lockb` from the directory of the path it's given,
     // whatever that path's file name, so the snapshot goes into a directory
     // of its own that only this user can enter. A shared temp directory
@@ -671,10 +1035,9 @@ fn parse_binary_lockfile(
         .create_new(true)
         .open(&snapshot_path)
         .map_err(LpmError::Io)?;
-    snapshot.write_all(&input).map_err(LpmError::Io)?;
+    snapshot.write_all(input).map_err(LpmError::Io)?;
     snapshot.flush().map_err(LpmError::Io)?;
     drop(snapshot);
-    drop(input);
 
     let output = run_bun_converter(&snapshot_path, BUN_CONVERSION_TIMEOUT)?;
     if output.trim_start().starts_with('{') {
@@ -939,18 +1302,27 @@ fn split_name_version(s: &str) -> (String, String) {
 }
 
 fn resolve_bun_dep_list(
-    dep_names: &[String],
+    dep_entries: &[(String, Option<String>)],
     package_key: &str,
     version_lookup: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
-    if dep_names.is_empty() {
+    if dep_entries.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(String, String)> = dep_names
+    let mut out: Vec<(String, String)> = dep_entries
         .iter()
-        .filter_map(|dep_name| {
-            resolve_bun_dependency(package_key, dep_name, version_lookup)
-                .map(|exact_ver| (dep_name.clone(), exact_ver.to_owned()))
+        .filter_map(|(dep_name, raw_spec)| {
+            if raw_spec
+                .as_deref()
+                .is_some_and(|spec| spec.starts_with("workspace:"))
+            {
+                return None;
+            }
+            let exact_ver = resolve_bun_dependency(package_key, dep_name, version_lookup)?;
+            if exact_ver.starts_with("workspace:") || exact_ver.starts_with("root:") {
+                return None;
+            }
+            Some((dep_name.clone(), exact_ver.to_owned()))
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1618,5 +1990,148 @@ mod tests {
                 .unwrap();
             assert_eq!(shared.dependencies, vec!["leaf@1.1.0".to_string()]);
         }
+    }
+
+    #[test]
+    fn bun_workspace_subdeps_normalize_to_serializable_lockfile() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "packages": {{
+    "ws-shared": ["ws-shared@workspace:packages/shared"],
+    "consumer": ["consumer@1.0.0", "", {{ "dependencies": {{ "ws-shared": "workspace:*", "ms": "^2.1.3" }} }}, "{valid_sri}"],
+    "ms": ["ms@2.1.3", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let packages = parse_json_str(&json).unwrap();
+        let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+        lockfile
+            .to_toml()
+            .expect("normalized bun workspace lockfile must serialize cleanly");
+        assert!(skipped.iter().any(|s| s.name == "ws-shared"));
+        let consumer = lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == "consumer")
+            .unwrap();
+        assert_eq!(consumer.dependencies, vec!["ms@2.1.3".to_string()]);
+    }
+
+    #[test]
+    fn bun_extracts_os_and_cpu_platform_constraints_by_name_and_version() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "packages": {{
+    "@esbuild/darwin-arm64": ["@esbuild/darwin-arm64@0.25.0", "", {{ "os": "darwin", "cpu": ["arm64"] }}, "{valid_sri}"],
+    "dual-pkg": ["dual-pkg@1.0.0", "", {{ "os": "linux" }}, "{valid_sri}"],
+    "app/dual-pkg": ["dual-pkg@2.0.0", "", {{}}, "{valid_sri}"],
+    "ms": ["ms@2.1.3", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let platforms = extract_platform_constraints(&json);
+        assert_eq!(platforms.len(), 2);
+        let esbuild = &platforms[&("@esbuild/darwin-arm64".to_string(), "0.25.0".to_string())];
+        assert_eq!(esbuild.os, vec!["darwin".to_string()]);
+        assert_eq!(esbuild.cpu, vec!["arm64".to_string()]);
+        assert!(platforms.contains_key(&("dual-pkg".to_string(), "1.0.0".to_string())));
+        assert!(
+            !platforms.contains_key(&("dual-pkg".to_string(), "2.0.0".to_string())),
+            "multi-version packages must not share platform constraints across versions"
+        );
+    }
+
+    #[test]
+    fn bun_extracts_workspace_direct_pins_by_declared_package_name_and_local_alias() {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "lodash": "^4.17.20",
+        "lodash-v3": "npm:lodash@^3.10.1"
+      }}
+    }},
+    "packages/app": {{
+      "name": "@acme/app",
+      "dependencies": {{
+        "ms": "^2.1.0"
+      }}
+    }}
+  }},
+  "packages": {{
+    "lodash": ["lodash@4.17.20", "", {{}}, "{valid_sri}"],
+    "lodash-v3": ["lodash@3.10.1", "", {{}}, "{valid_sri}"],
+    "ms": ["ms@2.1.3", "", {{}}, "{valid_sri}"],
+    "@acme/app/ms": ["ms@2.1.1", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let parsed = parse_json_str_with_metadata(&json).unwrap();
+        assert_eq!(
+            parsed.direct_pins["."].get("lodash").map(String::as_str),
+            Some("4.17.20")
+        );
+        assert_eq!(
+            parsed.direct_pins["."].get("lodash-v3").map(String::as_str),
+            Some("3.10.1")
+        );
+        assert_eq!(
+            parsed.direct_pins["packages/app"]
+                .get("ms")
+                .map(String::as_str),
+            Some("2.1.1"),
+            "must resolve Bun nested key using workspace package name (`@acme/app/ms`)"
+        );
+    }
+
+    #[test]
+    fn bun_root_workspace_pin_is_not_hijacked_by_same_named_npm_package_and_tolerates_null_workspaces()
+     {
+        let valid_sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let hijack_json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "app",
+      "dependencies": {{
+        "ms": "^2.1.0"
+      }}
+    }}
+  }},
+  "packages": {{
+    "app": ["app@1.0.0", "", {{"dependencies": {{"ms": "1.0.0"}}}}, "{valid_sri}"],
+    "app/ms": ["ms@1.0.0", "", {{}}, "{valid_sri}"],
+    "ms": ["ms@2.1.3", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let parsed = parse_json_str_with_metadata(&hijack_json).unwrap();
+        assert_eq!(
+            parsed.direct_pins["."].get("ms").map(String::as_str),
+            Some("2.1.3"),
+            "root workspace pin must read top-level `ms`, never colliding npm package `app/ms`"
+        );
+
+        let null_ws_json = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": null,
+  "packages": {{
+    "ms": ["ms@2.1.3", "", {{}}, "{valid_sri}"]
+  }}
+}}"#
+        );
+        let null_parsed = parse_json_str_with_metadata(&null_ws_json)
+            .expect("null workspaces field in bun.lock must be tolerated");
+        assert!(null_parsed.packages.iter().any(|p| p.name == "ms"));
     }
 }

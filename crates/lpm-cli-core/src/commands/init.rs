@@ -106,6 +106,7 @@ pub(crate) async fn run(
             command: "lpm init",
             change: "create package.json".into(),
             help: "Run it in an interactive terminal to answer its questions, or pass `--yes` to take the defaults, with `--name` and `--owner` for the package name. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: Some(init_agent_yes_command(options).into_boxed_str()),
         });
     }
 
@@ -152,6 +153,16 @@ pub(crate) async fn run(
         FileWriteStatus::Skipped
     };
     transaction.commit();
+    // Only update `<project_dir>/.gitignore` (never mutate a parent repository's
+    // `.gitignore` outside `project_dir`), and skip if an unanchored ancestor
+    // rule already covers `project_dir/.lpm/`.
+    let gitignore_path = project_dir.join(".gitignore");
+    let gitignore_result =
+        if lpm_cli_install::install::project_lpm_covered_by_gitignore(project_dir) {
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged)
+        } else {
+            lpm_cli_install::install::ensure_gitignore_ignores_lpm(project_dir)
+        };
 
     if options.json_output {
         let json = serde_json::json!({
@@ -169,6 +180,30 @@ pub(crate) async fn run(
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
         install_ui::done("Wrote package.json");
+        match gitignore_result {
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Created) => {
+                install_ui::done("Wrote .gitignore");
+            }
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Updated) => {
+                install_ui::done("Updated .gitignore");
+            }
+            Ok(lpm_cli_install::install::GitignoreUpdateStatus::Unchanged) => {}
+            Ok(
+                lpm_cli_install::install::GitignoreUpdateStatus::SkippedSymlink
+                | lpm_cli_install::install::GitignoreUpdateStatus::SkippedUnsafe,
+            ) => {
+                install_ui::warn_untrusted(&format!(
+                    "skipped updating {} because it is a symlink, hardlink, or not a regular file; add `.lpm/` manually",
+                    gitignore_path.display()
+                ));
+            }
+            Err(err) => {
+                install_ui::warn_untrusted(&format!(
+                    "could not update {} ({err}); add `.lpm/` manually",
+                    gitignore_path.display()
+                ));
+            }
+        }
         if lpm_json_status != FileWriteStatus::Skipped {
             install_ui::done_untrusted(&format!("{} lpm.json", lpm_json_status.human_verb()));
         }
@@ -599,7 +634,12 @@ pub(crate) fn apply_agents_update(
     transaction
         .snapshot_optional_path_with_bytes(&path, update.original.map(String::into_bytes))?;
     transaction.restore_only_if_unchanged(&path, update.updated.as_bytes())?;
-    lpm_common::write_file_atomic(&path, update.updated)?;
+    lpm_common::write_file_atomic(&path, update.updated).map_err(|err| {
+        LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!("{err} at path {}", path.display()),
+        ))
+    })?;
     Ok(())
 }
 
@@ -674,6 +714,29 @@ pub(crate) async fn resolve_owner_default(client: &RegistryClient) -> String {
         .unwrap_or_else(|| DEFAULT_OWNER.to_string())
 }
 
+fn init_agent_yes_command(options: InitOptions<'_>) -> String {
+    let mut parts = vec!["lpm".to_string(), "init".to_string()];
+    if let Some(target) = options.target {
+        match target {
+            InitPackageTargetCli::Lpm => parts.push("--lpm".into()),
+            InitPackageTargetCli::Npm => parts.push("--npm".into()),
+        }
+    }
+    if let Some(name) = options.name {
+        parts.push("--name".into());
+        parts.push(crate::commands::run::format::shell_quote_arg(name));
+    }
+    if let Some(owner) = options.owner {
+        parts.push("--owner".into());
+        parts.push(crate::commands::run::format::shell_quote_arg(owner));
+    }
+    if !options.write_agents {
+        parts.push("--no-agents".into());
+    }
+    parts.push("--yes".into());
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +782,87 @@ mod tests {
         assert!(updated.contains("Install dependencies with `lpm install`."));
         assert!(updated.contains("Add source packages with `lpm add <package>`."));
         assert!(updated.contains("Use `--json` when you need machine-readable output"));
+    }
+
+    #[test]
+    fn init_agent_yes_command_preserves_explicit_options_and_parses_through_clap() {
+        use clap::Parser as _;
+
+        let cases = [
+            (
+                InitOptions {
+                    yes: false,
+                    target: None,
+                    name: None,
+                    default_name: None,
+                    owner: None,
+                    write_agents: true,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: None,
+                    name: None,
+                    default_name: None,
+                    owner: None,
+                    write_agents: false,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --no-agents --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: Some(InitPackageTargetCli::Npm),
+                    name: Some("my-lib"),
+                    default_name: None,
+                    owner: None,
+                    write_agents: true,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --npm --name my-lib --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: Some(InitPackageTargetCli::Lpm),
+                    name: Some("my-lib"),
+                    default_name: None,
+                    owner: Some("acme"),
+                    write_agents: false,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --lpm --name my-lib --owner acme --no-agents --yes",
+            ),
+        ];
+
+        for (options, expected) in cases {
+            let cmd = init_agent_yes_command(options);
+            assert_eq!(cmd, expected);
+            let argv: Vec<&str> = cmd.split_whitespace().collect();
+            let parsed = crate::cli::Cli::try_parse_from(&argv)
+                .unwrap_or_else(|err| panic!("generated command `{cmd}` failed clap parse: {err}"));
+            match parsed.command {
+                Some(crate::cli::Commands::Init(args)) => {
+                    assert!(args.yes, "generated command must pass --yes: {cmd}");
+                    assert_eq!(
+                        args.no_agents, !options.write_agents,
+                        "generated command --no-agents mismatch: {cmd}"
+                    );
+                }
+                _ => panic!("expected Init subcommand for `{cmd}`"),
+            }
+        }
     }
 }

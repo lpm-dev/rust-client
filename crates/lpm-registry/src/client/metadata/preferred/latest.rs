@@ -1,9 +1,15 @@
 use super::*;
 use crate::TimedPreferredMetadata;
 
+/// Delay before firing `/<pkg>/latest` as a hedge while abbreviated packument
+/// history is already in flight. Small/fast packuments finish well under 80 ms,
+/// cutting cold HTTP traffic nearly in half, while large packuments still get
+/// fast `/latest` answers.
+const LATEST_HEDGE_DELAY: Duration = Duration::from_millis(80);
+
 enum Preference<P> {
     History(Box<CachedHistory<P>>),
-    Latest(Box<VersionMetadata>),
+    Latest(Arc<VersionMetadata>),
 }
 
 enum PreferenceProbe<P> {
@@ -60,7 +66,7 @@ fn select_preference<P: MetadataProjection>(
         Preference::History(_) => Selection::CompleteHistory,
         Preference::Latest(manifest) if accepts(&manifest.version) && !manifest.is_deprecated() => {
             let version = manifest.version.clone();
-            match package_metadata_from_version_doc(name, &version, *manifest) {
+            match package_metadata_from_version_doc(name, &version, manifest.as_ref().clone()) {
                 Ok(mut metadata) => {
                     metadata.dist_tags.insert("latest".to_owned(), version);
                     Selection::Ready(Box::new(Selected {
@@ -91,7 +97,7 @@ pub(super) fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
     });
     let valid_integrity = match dist.integrity.as_deref() {
-        Some(value) => lpm_common::Integrity::parse(value).is_ok(),
+        Some(value) => lpm_common::Sri::parse(value).is_ok(),
         None => dist.shasum.as_deref().is_some_and(|value| {
             value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
         }),
@@ -209,7 +215,10 @@ impl RegistryClient {
         crate::timing::record_metadata_request(name);
         let range_owned = range_raw.map(str::to_owned);
         let mut timings = PackageMetadataFetchTimings::default();
+        let complete_key = self.npm_direct_metadata_cache_key(name, access);
         let latest_key = self.npm_latest_metadata_cache_key(name, access);
+        let history_flight_token = metadata_fetch_flight_token(&complete_key);
+        let latest_flight_token = metadata_fetch_flight_token(&latest_key);
         let started = std::time::Instant::now();
         let probe = self
             .probe_preference_cache::<P>(name, access, &latest_key, query)
@@ -247,12 +256,13 @@ impl RegistryClient {
                     }
                     Selection::History => {
                         crate::timing::record_metadata_cache_miss();
-                        self.fetch_npm_preferred_history::<_, true, P>(
+                        self.fetch_npm_preferred_history_with_token::<_, true, P>(
                             name,
                             access,
                             range_owned,
                             accepts,
                             timings,
+                            history_flight_token,
                         )
                         .await
                     }
@@ -269,17 +279,24 @@ impl RegistryClient {
                         .as_ref()
                         .is_some_and(|coverage| coverage.covers(range_owned.as_deref(), &accepts));
                 if has_usable_stale_history_validator {
-                    self.fetch_npm_preferred_history::<_, true, P>(
+                    self.fetch_npm_preferred_history_with_token::<_, true, P>(
                         name,
                         access,
                         range_owned,
                         accepts,
                         timings,
+                        history_flight_token,
                     )
                     .await
                 } else if stale_latest_version.as_deref().is_some_and(&accepts) {
-                    let (latest_result, mut latest_timings) =
-                        self.fetch_latest_leg::<P>(name, access, &latest_key).await;
+                    let (latest_result, mut latest_timings) = self
+                        .fetch_latest_leg_with_token::<P>(
+                            name,
+                            access,
+                            &latest_key,
+                            latest_flight_token,
+                        )
+                        .await;
                     latest_timings.add_attempt(&timings);
                     if let Ok(preference) = latest_result
                         && let Selection::Ready(selected) =
@@ -287,12 +304,13 @@ impl RegistryClient {
                     {
                         return Ok(selected.with_timings(latest_timings));
                     }
-                    self.fetch_npm_preferred_history::<_, true, P>(
+                    self.fetch_npm_preferred_history_with_token::<_, true, P>(
                         name,
                         access,
                         range_owned,
                         accepts,
                         latest_timings,
+                        history_flight_token,
                     )
                     .await
                 } else {
@@ -303,6 +321,8 @@ impl RegistryClient {
                         range_owned,
                         accepts,
                         timings,
+                        history_flight_token,
+                        latest_flight_token,
                     )
                     .await
                 }
@@ -342,6 +362,7 @@ impl RegistryClient {
     {
         let mut timings = PackageMetadataFetchTimings::default();
         let latest_key = self.npm_latest_metadata_cache_key(name, access);
+        let latest_flight_token = metadata_fetch_flight_token(&latest_key);
         let started = std::time::Instant::now();
         let probe = self
             .probe_preference_cache::<P>(name, access, &latest_key, P::Query::default())
@@ -372,8 +393,9 @@ impl RegistryClient {
             }
             PreferenceProbe::Miss { .. } => {}
         }
-        let (latest_result, mut latest_timings) =
-            self.fetch_latest_leg::<P>(name, access, &latest_key).await;
+        let (latest_result, mut latest_timings) = self
+            .fetch_latest_leg_with_token::<P>(name, access, &latest_key, latest_flight_token)
+            .await;
         latest_timings.add_attempt(&timings);
         match latest_result {
             Ok(preference) => match select_preference(name, preference, range_raw, &accepts) {
@@ -390,6 +412,7 @@ impl RegistryClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn race_latest_and_history<P, F>(
         &self,
         name: &str,
@@ -398,6 +421,8 @@ impl RegistryClient {
         range_raw: Option<String>,
         accepts: F,
         timings: PackageMetadataFetchTimings,
+        history_flight_token: MetadataFetchFlightToken,
+        latest_flight_token: MetadataFetchFlightToken,
     ) -> Result<TimedPreferredResolution<P>, LpmError>
     where
         P: MetadataProjection,
@@ -405,18 +430,47 @@ impl RegistryClient {
     {
         let accepts = Arc::new(accepts);
         let history_accepts = Arc::clone(&accepts);
-        let history = self.fetch_npm_preferred_history::<_, true, P>(
+        let history = self.fetch_npm_preferred_history_with_token::<_, true, P>(
             name,
             access,
             range_raw.clone(),
             move |version: &str| history_accepts(version),
             PackageMetadataFetchTimings::default(),
+            history_flight_token,
         );
-        let latest = self.fetch_latest_leg(name, access, latest_key);
-        tokio::pin!(history, latest);
-        // Poll the latest leg first: a request queued behind another request's
-        // history flight then answers from the shared latest document before it
-        // sends a history request of its own.
+        tokio::pin!(history);
+
+        let hedge_delay = tokio::time::sleep(LATEST_HEDGE_DELAY);
+        tokio::pin!(hedge_delay);
+        let early_history_error = tokio::select! {
+            biased;
+            history_outcome = &mut history => {
+                match history_outcome {
+                    Ok(mut fetched) => {
+                        fetched.timings.add_attempt(&timings);
+                        return Ok(fetched);
+                    }
+                    Err(error) => Some(error),
+                }
+            }
+            () = &mut hedge_delay => None,
+        };
+        if let Some(history_error) = early_history_error {
+            let (latest_result, mut latest_timings) = self
+                .fetch_latest_leg_with_token(name, access, latest_key, latest_flight_token)
+                .await;
+            latest_timings.add_attempt(&timings);
+            return match latest_result.map(|preference| {
+                select_preference(name, preference, range_raw.as_deref(), &*accepts)
+            }) {
+                Ok(Selection::Ready(selected)) => Ok(selected.with_timings(latest_timings)),
+                _ => Err(history_error),
+            };
+        }
+
+        let latest =
+            self.fetch_latest_leg_with_token(name, access, latest_key, latest_flight_token);
+        tokio::pin!(latest);
         let (latest_result, latest_timings) = tokio::select! {
             biased;
             latest_outcome = &mut latest => latest_outcome,
@@ -465,7 +519,7 @@ impl RegistryClient {
             return None;
         }
         let complete_key = self.npm_direct_metadata_cache_key(name, access);
-        let path = self.cache_path(&complete_key)?;
+        let path = self.existing_cache_path(&complete_key)?;
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
         tokio::task::spawn_blocking(move || {
             let entry = crate::client::cache::open_metadata_cache_entry(&path)?;
@@ -495,9 +549,11 @@ impl RegistryClient {
             .lookup(latest_key)
             .1
             .map(|entry| Arc::clone(&entry.body));
-        let preferred_path = self.cache_path(&self.npm_preferred_metadata_cache_key(name, access));
-        let complete_path = self.cache_path(&self.npm_direct_metadata_cache_key(name, access));
-        let latest_path = self.cache_path(latest_key);
+        let preferred_path =
+            self.existing_cache_path(&self.npm_preferred_metadata_cache_key(name, access));
+        let complete_path =
+            self.existing_cache_path(&self.npm_direct_metadata_cache_key(name, access));
+        let latest_path = self.existing_cache_path(latest_key);
 
         if preferred_path.is_none() && complete_path.is_none() && latest_path.is_none() {
             if let Some(body) = mem_latest_body {
@@ -517,7 +573,7 @@ impl RegistryClient {
                         .and_then(Result::ok)
                 };
                 if let Some(manifest) = manifest.filter(|manifest| valid_latest(name, manifest)) {
-                    return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
+                    return PreferenceProbe::Hit(Preference::Latest(Arc::new(manifest)));
                 }
             }
             return PreferenceProbe::Miss {
@@ -629,7 +685,7 @@ impl RegistryClient {
                 )
                 && valid_latest(&target_name, &manifest)
             {
-                return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
+                return PreferenceProbe::Hit(Preference::Latest(Arc::new(manifest)));
             }
             let mut stale_latest_version = None;
             if let Some(path) = latest_path
@@ -645,7 +701,7 @@ impl RegistryClient {
                     && valid_latest(&target_name, &manifest)
                 {
                     if is_fresh {
-                        return PreferenceProbe::Hit(Preference::Latest(Box::new(manifest)));
+                        return PreferenceProbe::Hit(Preference::Latest(Arc::new(manifest)));
                     }
                     stale_latest_version = Some(manifest.version);
                 }
@@ -665,34 +721,35 @@ impl RegistryClient {
     }
 
     /// Fetch the latest document after the caller found no usable cache. The flight
-    /// re-checks every preference cache so concurrent requests share one response.
-    async fn fetch_latest_leg<P: MetadataProjection>(
+    /// re-checks preference caches only when another concurrent flight ran.
+    async fn fetch_latest_leg_with_token<P: MetadataProjection>(
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,
         key: &str,
+        flight_token: MetadataFetchFlightToken,
     ) -> (Result<Preference<P>, LpmError>, PackageMetadataFetchTimings) {
         let mut timings = PackageMetadataFetchTimings::default();
-        let _flight = self.history_cache.flight(key).await;
+        let flight = flight_token.lock().await;
+        let _history_flight = self.history_cache.flight(key).await;
         let (generation, _) = self.history_cache.lookup(key);
-        let started = std::time::Instant::now();
-        let probe = self
-            .probe_preference_cache(name, access, key, P::Query::default())
-            .await;
-        timings.cache_read_ms += started.elapsed().as_millis();
-        if let PreferenceProbe::Hit(cached) = probe {
-            timings.cache_hit = true;
-            return (Ok(cached), timings);
+        if flight.should_recheck_disk() {
+            let started = std::time::Instant::now();
+            let probe = self
+                .probe_preference_cache(name, access, key, P::Query::default())
+                .await;
+            timings.cache_read_ms += started.elapsed().as_millis();
+            if let PreferenceProbe::Hit(cached) = probe {
+                timings.cache_hit = true;
+                return (Ok(cached), timings);
+            }
         }
         let rpc_start = std::time::Instant::now();
         let result = self
             .fetch_latest_document(name, access, key, generation, &mut timings)
             .await;
         crate::timing::record_rpc(rpc_start.elapsed());
-        (
-            result.map(|manifest| Preference::Latest(Box::new(manifest))),
-            timings,
-        )
+        (result.map(Preference::Latest), timings)
     }
 
     async fn fetch_latest_document(
@@ -702,11 +759,14 @@ impl RegistryClient {
         key: &str,
         generation: u64,
         timings: &mut PackageMetadataFetchTimings,
-    ) -> Result<VersionMetadata, LpmError> {
+    ) -> Result<Arc<VersionMetadata>, LpmError> {
         let started = std::time::Instant::now();
         let validator = self.read_cache_validator_async(key).await;
         timings.validator_read_ms += started.elapsed().as_millis();
-        let url = format!("{}/{name}/latest", self.npm_registry_url);
+        let url = format!(
+            "{}/latest",
+            super::super::npm_packument_url(&self.npm_registry_url, name)
+        );
         let request = self
             .npm_registry_get(&url, "application/json", access)
             .await?;
@@ -757,9 +817,9 @@ impl RegistryClient {
                             },
                         );
                     }
-                    return Ok(cached.value);
+                    return Ok(Arc::new(cached.value));
                 }
-                return Ok(cached.value);
+                return Ok(Arc::new(cached.value));
             }
             let request = self
                 .npm_registry_get(&url, "application/json", access)
@@ -815,9 +875,9 @@ impl RegistryClient {
         }
         let started = std::time::Instant::now();
         let (manifest, _written) = self
-            .write_metadata_cache_entry_async(
+            .write_metadata_cache_entry_arc_async(
                 key,
-                manifest,
+                Arc::new(manifest),
                 etag.as_deref(),
                 directive,
                 Some(generation),

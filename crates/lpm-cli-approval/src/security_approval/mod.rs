@@ -8,7 +8,10 @@
 
 mod approval;
 pub use approval::check_runtime_sigstore_posture;
+pub use managed_policy::managed_policy_path;
+pub use paths::approved_posture_path;
 mod audit;
+pub mod authority;
 mod committed_approvals;
 mod firewall_bypass;
 mod helpers;
@@ -50,19 +53,25 @@ pub use approval::{
     authorize_persistent_sigstore, authorize_persistent_socket_firewall,
     authorize_persistent_trust_policy, authorize_persistent_trust_policy_exclude_clear,
     authorize_persistent_trust_policy_exclusion, authorize_persistent_trust_policy_ignore_after,
-    authorize_persistent_typosquat_guard, ensure_global_trust_authorized,
-    ensure_global_trust_candidate_authorized_from_trust, ensure_project_policy_authorized,
-    ensure_project_scope_candidate_authorized, ensure_project_trust_candidate_authorized,
+    authorize_persistent_typosquat_guard, authorize_persistent_unverifiable_registries,
+    enforce_managed_package_import_method, enforce_managed_package_import_method_for_config_set,
+    ensure_global_trust_authorized, ensure_global_trust_candidate_authorized_from_trust,
+    ensure_project_policy_authorized, ensure_project_scope_candidate_authorized,
+    ensure_project_trust_candidate_authorized,
     ensure_runtime_install_time_source_analysis_authorized,
     ensure_runtime_install_time_source_analysis_authorized_with_effective,
     ensure_runtime_sigstore_posture, ensure_runtime_sigstore_posture_for_global,
+    ensure_runtime_sigstore_skip_authorized,
     ensure_runtime_trust_policy_excludes_authorized_with_effective,
-    ensure_runtime_typosquat_guard_config_authorized, record_project_scope_candidate_narrowing,
+    ensure_runtime_typosquat_guard_config_authorized,
+    ensure_runtime_typosquat_guard_config_authorized_with_effective, managed_policy_blocks_scope,
+    managed_policy_denied_error, record_project_scope_candidate_narrowing,
     reject_firewall_policies_a_managed_policy_holds, reject_saves_a_managed_policy_holds,
     resolve_runtime_block_exotic_subdeps_with_effective, resolve_runtime_socket_firewall,
     resolve_runtime_socket_firewall_with_effective,
     resolve_runtime_trust_policy_ignore_after_with_effective,
     resolve_runtime_trust_policy_with_effective, tighten_persistent_npm_firewall_policies,
+    verify_project_trust_candidate_authorized,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::{
@@ -70,9 +79,12 @@ pub use approval::{
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
 };
 pub use approval::{
-    preflight_strict_committed_project_approvals,
+    preflight_project_trust_candidate_authorized, preflight_strict_committed_project_approvals,
     record_project_trust_candidate_authorized_from_managed_flow,
     record_strict_committed_project_approvals,
+};
+pub use authority::{
+    AuthorityDecision, AuthorityFloors, MonotonicControl, ReleaseAgeSecs, SandboxAllowDegraded,
 };
 pub use committed_approvals::{
     CommittedApprovalEntry, CommittedApprovalScope, CommittedApprovalsSummary,
@@ -80,14 +92,16 @@ pub use committed_approvals::{
     inspect_project_committed_approvals, inspect_workspace_committed_approvals,
     managed_policy_trusts_committed_approvals, normalize_manifest_hash,
     scope_committed_approval_options, validate_committed_approvals_for_scope,
+    validate_committed_entry_against_locked_packages,
     validate_workspace_committed_approvals_for_scope,
 };
 pub use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
     approve_firewall_bypass_rules, bypass_expired_before_save_error,
     commit_firewall_bypass_rules_if, firewall_bypass_file_exists, load_local_firewall_bypass_rules,
-    local_firewall_bypass_inactive_reason, record_firewall_bypass_refusal,
-    remove_firewall_bypass_rules, rules_kept_changing_error, sort_firewall_bypass_requests,
+    local_firewall_bypass_inactive_reason, local_firewall_bypass_managed_denied_error,
+    record_firewall_bypass_refusal, remove_firewall_bypass_rules, rules_kept_changing_error,
+    sort_firewall_bypass_requests,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use firewall_bypass::{add_firewall_bypass_rules, commit_firewall_bypass_rules};
@@ -102,20 +116,23 @@ pub use managed_policy::{
     ProtectedFirewallMode, install_managed_firewall_protection, remove_managed_firewall_protection,
 };
 pub use managed_policy::{
-    apply_managed_protection_with_privilege, load_managed_protection_status,
-    run_internal_managed_protection,
+    apply_managed_protection_with_privilege, emit_managed_policy_warnings_once,
+    load_managed_protection_status, run_internal_managed_protection,
 };
 #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
 pub use native_auth::macos_local_auth_reason;
 #[allow(unused_imports)]
 pub use paths::security_dir;
-pub use posture::{AuthorizedPostureTransaction, begin_authorized_posture_transaction};
+pub use posture::{
+    AuthorizedPostureTransaction, begin_authorized_posture_transaction, record_security_warning,
+    take_security_warnings,
+};
 #[allow(unused_imports)]
 pub use posture::{
-    load_authorized_posture, load_effective_authorized_posture, load_security_status,
-    persist_authorized_posture,
+    load_authorized_posture, load_effective_authorized_posture,
+    load_effective_authorized_posture_readonly, load_security_status, persist_authorized_posture,
 };
-pub use project_state::authorized_capability_user_bound;
+pub use project_state::{ProjectPolicyStateSnapshot, authorized_capability_user_bound};
 pub use signed_store::repair_security_state;
 pub use signed_store::{
     has_existing_keyring_signed_security_state, has_existing_signed_security_state,
@@ -126,16 +143,20 @@ pub use types::ManagedProtectionAction;
 pub use types::{
     ApprovalScope, ApprovalSource, AuthorizedPosture, AuthorizedPostureView,
     EffectiveAuthorizedPosture, EffectivePostureSources, FirewallBypassStatus,
-    ManagedFirewallBypass, ManagedPolicyStatus, ManagedProtectionChange, ManagedProtectionReport,
-    ManagedProtectionStatus, PostureSourceKind, QuarantinedSecurityState, RuntimeOverride,
-    SecurityRepairReport, SecurityStatus, UnlockGrant, UnlockLimits, UnlockRevocation,
-    UnlockTargetKind,
+    ManagedFirewallBypass, ManagedPolicyFloors, ManagedPolicyStatus, ManagedPolicyWarning,
+    ManagedProtectionChange, ManagedProtectionReport, ManagedProtectionStatus,
+    ManagedTyposquatAllow, PostureSourceKind, QuarantinedSecurityState, RuntimeOverride,
+    SecurityRepairReport, SecurityStatus, SecurityWarning, TrustPolicyStatus, UnlockGrant,
+    UnlockLimits, UnlockRevocation, UnlockTargetKind,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use unlocks::readonly_unlock_dir_loads;
 #[allow(unused_imports)]
 pub use unlocks::{
-    approve_project_runtime_override, ensure_global_unlock, ensure_project_unlock,
-    has_active_project_unlock, list_active_global_unlocks, list_active_project_unlocks,
-    list_active_unlocks, lock_global_scopes_command, lock_project_scopes_command,
+    ReadonlyUnlockSnapshot, approve_project_runtime_override, ensure_global_unlock,
+    ensure_project_unlock, has_active_project_unlock, has_active_project_unlock_readonly,
+    list_active_global_unlocks, list_active_project_unlocks, list_active_unlocks,
+    load_active_unlocks_readonly, lock_global_scopes_command, lock_project_scopes_command,
     project_unlock_a_run_needs, unlock_global_scopes_command, unlock_scopes_command,
 };
 
@@ -258,15 +279,18 @@ mod prelude {
 
     pub(super) use super::approval::{
         approval_required_error, managed_policy_blocks_scope, managed_policy_blocks_scope_direct,
+        managed_policy_blocks_unlock_request,
     };
     pub(super) use super::audit::{
         AuditRecord, append_audit_event, audit_signature_payload, hash_json_value,
         read_audit_log_tail, read_audit_log_tail_with_secret, record_audit_event,
     };
     pub(super) use super::helpers::{
-        ProjectRoot, canonical_global_root, canonical_project_root, format_scope_list,
-        format_unlock_duration, is_automation, normalized_packages, normalized_scopes,
-        project_dir_is_global_install, scope_names, suggested_unlock_command,
+        ProjectRoot, UnlockRetryRequest, canonical_global_root, canonical_project_root,
+        format_min_release_age_arg, format_scope_list, format_unlock_duration, is_automation,
+        normalized_packages, normalized_scopes, project_dir_is_global_install, scope_names,
+        suggested_unlock_command, suggested_unlock_command_for_request,
+        suggested_unlock_command_with_min_age,
     };
     pub(super) use super::managed_policy::{load_managed_policy, managed_policy_error};
     pub(super) use super::native_auth::request_native_approval;
@@ -277,6 +301,7 @@ mod prelude {
     };
     pub(super) use super::posture::{
         load_authorized_posture, load_effective_authorized_posture, persist_authorized_posture,
+        persist_authorized_posture_for_tightening,
     };
     pub(super) use super::project_state::{
         authorized_capability_user_bound, candidate_global_trust_state,
@@ -287,25 +312,27 @@ mod prelude {
         same_global_trust_shape, same_project_policy_shape, unlock_grant_covers_packages,
     };
     pub(super) use super::signed_store::{
-        read_signed_json, sign_payload_value, verify_payload_value,
+        read_signed_json, read_signed_json_readonly, sign_payload_value, verify_payload_value,
         verify_payload_value_with_secret, write_signed_json,
     };
     pub(super) use super::types::{
         ApprovalScope, ApprovalSource, ApprovedGlobalTrustState, ApprovedProjectPolicyState,
         AuditEvent, AuditHead, AuthorizedPosture, AuthorizedPostureView,
         EffectiveAuthorizedPosture, EffectivePostureSources, FirewallBypassStatus,
-        ManagedFirewallBypass, ManagedPolicy, ManagedPolicyStatus, ManagedProtectionChange,
-        ManagedProtectionReport, ManagedProtectionStatus, PostureSourceKind,
+        ManagedFirewallBypass, ManagedPolicy, ManagedPolicyFloors, ManagedPolicyStatus,
+        ManagedPolicyWarning, ManagedProtectionChange, ManagedProtectionReport,
+        ManagedProtectionStatus, ManagedTyposquatAllow, PostureSourceKind,
         QuarantinedSecurityState, RuntimeOverride, SecurityRepairReport, SecurityStatus,
-        SignedAuditEnvelope, SignedEnvelope, StoredUnlockGrant, UnlockGrant, UnlockLimits,
-        UnlockRevocation, UnlockTargetKind,
+        SecurityWarning, SignedAuditEnvelope, SignedEnvelope, StoredUnlockGrant, UnlockGrant,
+        UnlockLimits, UnlockRevocation, UnlockTargetKind,
     };
+    #[cfg(test)]
+    pub(super) use super::unlocks::create_global_unlock_grant;
     pub(super) use super::unlocks::{
-        create_global_unlock_grant, create_global_unlock_grant_for_scopes, create_unlock_grant,
-        create_unlock_grant_for_scopes, ensure_global_unlock, ensure_project_unlock,
-        find_active_project_unlock, has_active_project_unlock, list_active_global_unlocks,
-        list_active_project_unlocks, list_active_unlocks, persist_unlock_grant, prompt_for_unlock,
-        read_active_unlocks,
+        create_global_unlock_grant_for_scopes, create_unlock_grant, create_unlock_grant_for_scopes,
+        ensure_global_unlock, ensure_project_unlock, find_active_project_unlock,
+        has_active_project_unlock, list_active_global_unlocks, list_active_project_unlocks,
+        list_active_unlocks, persist_unlock_grant, prompt_for_unlock, read_active_unlocks,
     };
 
     pub(super) use hmac::{KeyInit, Mac};

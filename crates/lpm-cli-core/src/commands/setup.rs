@@ -327,7 +327,12 @@ pub async fn run(
             "if token retirement completed, the protected file retains recovery state. Rerun `lpm setup ci npmrc` with the same registry",
         )))?;
 
+    let destination_notes =
+        target.user_destination_notes(&registry, super::npmrc::SetupCommand::Ci);
+
     if json_output {
+        let mut json_warnings = destination_notes;
+        json_warnings.extend(ignore_warnings);
         let safe_content = format!(
             "{GENERATED_HEADER}\n{}:_authToken=<redacted>\n{registry_line}\n{GENERATED_END}\n",
             registry.auth_scope()
@@ -344,15 +349,15 @@ pub async fn run(
             "storage_backend": storage_status.backend_json_value(),
             "storage_degraded": storage_status.degraded,
             "note": "JSON redacts the bearer; the protected on-disk .npmrc contains the runtime-resolved literal token for npm-compatible clients.",
-            "warnings": ignore_warnings,
+            "warnings": json_warnings,
         });
         let rendered = serde_json::to_string_pretty(&json)?;
         println!("{rendered}");
     } else {
         install_ui::done("Generated .npmrc");
         hint_line(&npmrc_path.display().to_string());
-        for note in target.user_destination_notes(&registry, super::npmrc::SetupCommand::Ci) {
-            install_ui::phase_untrusted(&note);
+        for note in &destination_notes {
+            install_ui::phase_untrusted(note);
         }
         for warning in &ignore_warnings {
             crate::output::warn(warning);
@@ -508,6 +513,11 @@ pub(crate) fn run_ci_platform(
                     "This build command pulls the env {env} in every deployment environment, so a preview build would need a policy that lets preview builds read {env}. Every push to any branch builds a preview: allow that only if {env} holds nothing more than such builds may read, or leave out --env so each environment pulls the env named after it."
                 ),
             };
+            let target_env_note = if requested_env.is_none() {
+                " The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables."
+            } else {
+                ""
+            };
             (
                 "Vercel OIDC Setup",
                 "vercel.json",
@@ -519,7 +529,7 @@ pub(crate) fn run_ci_platform(
                     "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
                 ),
                 format!(
-                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables. To install private @lpm.dev packages, add a read policy for this project under Settings, Tokens on lpm.dev and set LPM_OIDC_READ_POLICY_ID to its ID in the project's environment variables."
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds}{target_env_note} To install private @lpm.dev packages, add a read policy for this project under Settings, Tokens on lpm.dev and set LPM_OIDC_READ_POLICY_ID to its ID in the project's environment variables."
                 ),
             )
         }

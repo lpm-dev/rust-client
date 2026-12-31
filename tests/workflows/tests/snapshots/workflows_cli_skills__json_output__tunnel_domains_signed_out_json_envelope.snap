@@ -1,0 +1,10 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: envelope
+---
+{
+  "domains": [
+    "lpm.fyi",
+    "lpm.llc"
+  ]
+}

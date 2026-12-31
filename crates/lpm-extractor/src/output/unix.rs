@@ -926,11 +926,16 @@ impl NewFile {
             // POSIX specifies EEXIST for O_CREAT|O_EXCL|O_NOFOLLOW on an
             // existing symlink; classify symlinks as ELOOP so callers still
             // receive LpmError::PathTraversal.
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && let Ok(meta) = stat_at(base, &self.name)
-                && (meta.st_mode & libc::S_IFMT) == libc::S_IFLNK
-            {
-                return path_error(io::Error::from_raw_os_error(libc::ELOOP), &self.path);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                if let Ok(meta) = stat_at(base, &self.name)
+                    && (meta.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    return path_error(io::Error::from_raw_os_error(libc::ELOOP), &self.path);
+                }
+                return LpmError::Archive(format!(
+                    "path collision in tarball (filesystem alias or Unicode normalization conflict): {}",
+                    self.path.display()
+                ));
             }
             path_error(error, &self.path)
         })?;

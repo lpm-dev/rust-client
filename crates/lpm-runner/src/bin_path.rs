@@ -82,6 +82,571 @@ pub fn find_bin_dirs_bounded(
     Ok(bin_dirs)
 }
 
+pub use lpm_common::child_env::LPM_INTERNAL_INJECTED_NODE_PATH_ENV;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedLinkerSetting {
+    Linked,
+    DisablesFallback,
+}
+
+fn parse_linker_setting(raw: &str) -> Option<ParsedLinkerSetting> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("linked") {
+        Some(ParsedLinkerSetting::Linked)
+    } else if trimmed.eq_ignore_ascii_case("isolated")
+        || trimmed.eq_ignore_ascii_case("hoisted")
+        || trimmed.eq_ignore_ascii_case("flat")
+    {
+        Some(ParsedLinkerSetting::DisablesFallback)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct InstallHashFallbackSignals {
+    linker: Option<ParsedLinkerSetting>,
+    strict_hoist: Option<bool>,
+}
+
+fn read_install_hash_fallback_signals(dir: &Path) -> InstallHashFallbackSignals {
+    let mut signals = InstallHashFallbackSignals::default();
+    let Ok(content) = lpm_common::read_text_file_capped(
+        &dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return signals;
+    };
+    for line in content.lines() {
+        match line {
+            "l:isolated" | "l:hoisted" => {
+                signals.linker = Some(ParsedLinkerSetting::DisablesFallback);
+            }
+            "l:linked" => {
+                signals.linker = Some(ParsedLinkerSetting::Linked);
+            }
+            "h:strict" | "h:flat" => {
+                signals.strict_hoist = Some(true);
+            }
+            "h:fallback" => {
+                signals.strict_hoist = Some(false);
+            }
+            _ => {}
+        }
+    }
+    signals
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ManifestFallbackSignals {
+    linker: Option<ParsedLinkerSetting>,
+    strict_hoist: Option<bool>,
+}
+
+fn read_manifest_fallback_signals(dir: &Path) -> ManifestFallbackSignals {
+    let mut signals = ManifestFallbackSignals::default();
+    let Ok(content) = lpm_common::read_text_file_capped(
+        &dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return signals;
+    };
+    let Ok(doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+    else {
+        return signals;
+    };
+    let Some(lpm) = doc.get("lpm").and_then(serde_json::Value::as_object) else {
+        return signals;
+    };
+    signals.strict_hoist = lpm.get("strictHoist").and_then(serde_json::Value::as_bool);
+    if let Some(linker) = lpm.get("linker").and_then(serde_json::Value::as_str) {
+        signals.linker = parse_linker_setting(linker);
+    }
+    signals
+}
+
+fn read_npmrc_hoist_setting(dir: &Path) -> Option<bool> {
+    let npmrc_path = dir.join(".npmrc");
+    let content =
+        lpm_common::read_text_file_capped(&npmrc_path, lpm_common::NPMRC_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let mut warnings = Vec::new();
+    let settings = lpm_common::parse_npmrc_ini_settings(
+        lpm_common::strip_utf8_bom_str(&content),
+        &npmrc_path.display().to_string(),
+        &mut warnings,
+    );
+    let mut hoist_setting = None;
+    for setting in settings {
+        if setting.key.eq_ignore_ascii_case("hoist")
+            && let Some(last) = setting.values.last()
+        {
+            let val = last.value.trim();
+            if val.eq_ignore_ascii_case("false") {
+                hoist_setting = Some(false);
+            } else if val.eq_ignore_ascii_case("true") {
+                hoist_setting = Some(true);
+            }
+        }
+    }
+    hoist_setting
+}
+
+/// Returns `true` when `project_dir` is configured or installed with a linker
+/// mode or strict-hoist policy that forbids hidden fallback resolution
+/// (`isolated`, `hoisted`, `strictHoist: true`, or `.npmrc` `hoist=false`).
+pub fn project_disables_hidden_fallback(project_dir: &Path) -> bool {
+    project_disables_hidden_fallback_with_boundary(project_dir, None)
+}
+
+fn project_disables_hidden_fallback_with_boundary(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+) -> bool {
+    let env_linker =
+        std::env::var_os("LPM_LINKER").and_then(|raw| raw.to_str().and_then(parse_linker_setting));
+    project_disables_hidden_fallback_with_env_and_boundary(project_dir, boundary, env_linker)
+}
+
+fn project_disables_hidden_fallback_with_env_and_boundary(
+    project_dir: &Path,
+    boundary: Option<&Path>,
+    env_linker: Option<ParsedLinkerSetting>,
+) -> bool {
+    if env_linker == Some(ParsedLinkerSetting::DisablesFallback) {
+        return true;
+    }
+
+    let hash_signals = read_install_hash_fallback_signals(project_dir);
+    let linker_before_manifests = env_linker.or(hash_signals.linker);
+    if linker_before_manifests == Some(ParsedLinkerSetting::DisablesFallback) {
+        return true;
+    }
+    if linker_before_manifests.is_some()
+        && let Some(strict) = hash_signals.strict_hoist
+    {
+        return strict;
+    }
+
+    let distinct_boundary = boundary.filter(|root| *root != project_dir);
+    let pkg_signals = read_manifest_fallback_signals(project_dir);
+    let mut root_pkg_signals: Option<ManifestFallbackSignals> = None;
+    let mut load_root_pkg = || -> Option<ManifestFallbackSignals> {
+        if root_pkg_signals.is_none() {
+            root_pkg_signals = distinct_boundary.map(read_manifest_fallback_signals);
+        }
+        root_pkg_signals
+    };
+
+    // Axis 1: effective linker mode (`LPM_LINKER` > install-hash > member package.json > workspace root package.json).
+    let effective_linker = linker_before_manifests
+        .or(pkg_signals.linker)
+        .or_else(|| load_root_pkg().and_then(|s| s.linker));
+    if effective_linker == Some(ParsedLinkerSetting::DisablesFallback) {
+        return true;
+    }
+
+    // Axis 2: effective strict-hoist policy (install-hash `h:strict`/`h:fallback` >
+    // member `lpm.strictHoist` > workspace root `lpm.strictHoist` > `.npmrc` `hoist=false`).
+    let effective_strict = hash_signals
+        .strict_hoist
+        .or(pkg_signals.strict_hoist)
+        .or_else(|| load_root_pkg().and_then(|s| s.strict_hoist));
+    if let Some(strict) = effective_strict {
+        return strict;
+    }
+
+    let npmrc_hoist = read_npmrc_hoist_setting(project_dir)
+        .or_else(|| distinct_boundary.and_then(read_npmrc_hoist_setting));
+    npmrc_hoist == Some(false)
+}
+
+fn collect_hidden_dirs_in_range(
+    start_dir: &Path,
+    boundary: &Path,
+) -> Result<Vec<PathBuf>, lpm_common::LpmError> {
+    if !start_dir.starts_with(boundary) {
+        return Err(lpm_common::LpmError::Internal(format!(
+            "hidden fallback lookup boundary {} is not an ancestor of {}",
+            boundary.display(),
+            start_dir.display()
+        )));
+    }
+
+    let mut hidden_dirs = Vec::new();
+    let mut current = start_dir.to_path_buf();
+    loop {
+        let hidden = current
+            .join("node_modules")
+            .join(".lpm")
+            .join("node_modules");
+        if hidden.is_dir() {
+            hidden_dirs.push(hidden);
+        }
+
+        if current == boundary {
+            break;
+        }
+        if !current.pop() {
+            return Err(lpm_common::LpmError::Internal(format!(
+                "hidden fallback lookup escaped its boundary at {}",
+                boundary.display()
+            )));
+        }
+    }
+
+    Ok(hidden_dirs)
+}
+
+/// Discover `node_modules/.lpm/node_modules` hidden fallback directories from
+/// `start_dir` upward, strictly bounded to the owning workspace root (or
+/// `start_dir` itself for standalone projects, never walking unbounded to `/`).
+///
+/// Checks filesystem existence first and returns empty with zero config reads
+/// when no hidden fallback directories exist, or when `start_dir` uses
+/// `isolated`, `hoisted`, or `strictHoist`.
+pub fn find_hidden_node_modules_dirs(start_dir: &Path) -> Vec<PathBuf> {
+    let boundary = lpm_workspace::find_workspace_location(start_dir)
+        .ok()
+        .flatten()
+        .filter(|loc| loc.undeclared_project.is_none())
+        .map_or_else(|| start_dir.to_path_buf(), |loc| loc.root);
+    find_hidden_node_modules_dirs_bounded(start_dir, &boundary).unwrap_or_default()
+}
+
+/// Discover `node_modules/.lpm/node_modules` hidden fallback directories without
+/// walking above `boundary`.
+///
+/// Checks filesystem existence first and returns empty with zero config reads
+/// when no hidden fallback directories exist, or when `start_dir` (or inherited
+/// `boundary`) uses `isolated`, `hoisted`, or `strictHoist`.
+pub fn find_hidden_node_modules_dirs_bounded(
+    start_dir: &Path,
+    boundary: &Path,
+) -> Result<Vec<PathBuf>, lpm_common::LpmError> {
+    let hidden_dirs = collect_hidden_dirs_in_range(start_dir, boundary)?;
+    if hidden_dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if project_disables_hidden_fallback_with_boundary(start_dir, Some(boundary)) {
+        return Ok(Vec::new());
+    }
+    Ok(hidden_dirs)
+}
+
+/// Append `hidden_dirs` after any `existing` `NODE_PATH` value, deduplicating
+/// entries already present while preserving all existing user entries verbatim
+/// (never dropping non-UTF-8 or custom user entries).
+///
+/// Returns `None` when `hidden_dirs` is empty or every hidden dir is already
+/// present in `existing`.
+pub fn append_hidden_node_modules_to_node_path(
+    hidden_dirs: &[PathBuf],
+    existing: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let (updated, _) = append_hidden_node_modules_tracking_added(hidden_dirs, existing);
+    updated
+}
+
+fn append_hidden_node_modules_tracking_added(
+    hidden_dirs: &[PathBuf],
+    existing: Option<&std::ffi::OsStr>,
+) -> (Option<std::ffi::OsString>, Vec<PathBuf>) {
+    if hidden_dirs.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let seen: Vec<PathBuf> = existing
+        .filter(|val| !val.is_empty())
+        .map(|val| std::env::split_paths(val).collect())
+        .unwrap_or_default();
+
+    let mut to_append: Vec<std::ffi::OsString> = Vec::new();
+    let mut appended_paths: Vec<PathBuf> = Vec::new();
+    for dir in hidden_dirs {
+        if seen.contains(dir) || appended_paths.contains(dir) {
+            continue;
+        }
+        if let Ok(encoded) = std::env::join_paths([dir]) {
+            appended_paths.push(dir.clone());
+            to_append.push(encoded);
+        }
+    }
+
+    if to_append.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let mut result = std::ffi::OsString::new();
+    if let Some(existing) = existing
+        && !existing.is_empty()
+    {
+        result.push(existing);
+    }
+    for entry in to_append {
+        if !result.is_empty() {
+            result.push(separator);
+        }
+        result.push(entry);
+    }
+    (Some(result), appended_paths)
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn node_path_entries_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_ends_with_hidden_node_modules_suffix(path: &Path) -> bool {
+    let mut normals = path.components().rev().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s),
+        _ => None,
+    });
+    let eq_seg = |seg: Option<&std::ffi::OsStr>, expected: &str| -> bool {
+        seg.is_some_and(|s| {
+            if cfg!(windows) {
+                s.to_string_lossy().eq_ignore_ascii_case(expected)
+            } else {
+                s == expected
+            }
+        })
+    };
+    eq_seg(normals.next(), "node_modules")
+        && eq_seg(normals.next(), ".lpm")
+        && eq_seg(normals.next(), "node_modules")
+}
+
+/// Strip entries listed in `outer_injected` from `inherited`, normalizing `.`
+/// and `..` lexically (with canonical fallback only for entries whose lexical
+/// path ends in `node_modules/.lpm/node_modules`, so symlinked aliases like
+/// `/var` vs `/private/var` match without ever stripping a user-created
+/// symlink pointing into the hidden dir). Surviving user entries are preserved
+/// byte-for-byte.
+/// Returns `(stripped_value, removed_any)`.
+pub fn strip_outer_injected_node_path(
+    inherited: Option<&std::ffi::OsStr>,
+    outer_injected: Option<&std::ffi::OsStr>,
+) -> (Option<std::ffi::OsString>, bool) {
+    let Some(inherited) = inherited.filter(|v| !v.is_empty()) else {
+        return (None, false);
+    };
+    let Some(outer_injected) = outer_injected.filter(|v| !v.is_empty()) else {
+        return (Some(inherited.to_os_string()), false);
+    };
+    let outer_entries: Vec<PathBuf> = std::env::split_paths(outer_injected)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if outer_entries.is_empty() {
+        return (Some(inherited.to_os_string()), false);
+    }
+    let mut outer_lex_keys: Vec<PathBuf> = Vec::with_capacity(outer_entries.len());
+    let mut outer_canon_keys: Vec<PathBuf> = Vec::with_capacity(outer_entries.len());
+    for outer in &outer_entries {
+        let lex = normalize_path_lexically(outer);
+        if lex.as_os_str().is_empty() {
+            continue;
+        }
+        if !outer_lex_keys
+            .iter()
+            .any(|k| node_path_entries_match(k, &lex))
+        {
+            outer_lex_keys.push(lex);
+        }
+        if let Ok(canon) = std::fs::canonicalize(outer)
+            && !outer_canon_keys
+                .iter()
+                .any(|k| node_path_entries_match(k, &canon))
+        {
+            outer_canon_keys.push(canon);
+        }
+    }
+    if outer_lex_keys.is_empty() && outer_canon_keys.is_empty() {
+        return (Some(inherited.to_os_string()), false);
+    }
+
+    let inherited_entries: Vec<PathBuf> = std::env::split_paths(inherited).collect();
+    let mut remaining = Vec::with_capacity(inherited_entries.len());
+    let mut removed_any = false;
+    for entry in inherited_entries {
+        let entry_lex = normalize_path_lexically(&entry);
+        let matches = !entry_lex.as_os_str().is_empty()
+            && (outer_lex_keys
+                .iter()
+                .any(|k| node_path_entries_match(k, &entry_lex))
+                || (path_ends_with_hidden_node_modules_suffix(&entry_lex)
+                    && std::fs::canonicalize(&entry).is_ok_and(|canon| {
+                        outer_canon_keys
+                            .iter()
+                            .any(|k| node_path_entries_match(k, &canon))
+                    })));
+        if matches {
+            removed_any = true;
+        } else {
+            remaining.push(entry);
+        }
+    }
+    if !removed_any {
+        return (Some(inherited.to_os_string()), false);
+    }
+    if remaining.is_empty() {
+        return (None, true);
+    }
+    match std::env::join_paths(&remaining) {
+        Ok(joined) => (Some(joined), true),
+        Err(_) => (Some(inherited.to_os_string()), false),
+    }
+}
+
+/// Resolved `NODE_PATH` and outer-injection tracking marker to apply directly
+/// onto a spawned `std::process::Command` without lossy UTF-8 conversion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedChildNodePath {
+    /// `Some(Some(v))` sets `NODE_PATH=v`, `Some(None)` removes `NODE_PATH`,
+    /// and `None` leaves inherited `NODE_PATH` untouched.
+    pub node_path: Option<Option<std::ffi::OsString>>,
+    /// Exact hidden fallback paths added by this invocation, stored in
+    /// [`LPM_INTERNAL_INJECTED_NODE_PATH_ENV`] (or removed when `None`).
+    pub injected_marker: Option<std::ffi::OsString>,
+}
+
+impl ResolvedChildNodePath {
+    pub(crate) fn apply_to_command(&self, command: &mut std::process::Command) {
+        match &self.node_path {
+            Some(Some(value)) => {
+                command.env("NODE_PATH", value);
+            }
+            Some(None) => {
+                command.env_remove("NODE_PATH");
+            }
+            None => {}
+        }
+        match &self.injected_marker {
+            Some(marker) => {
+                command.env(LPM_INTERNAL_INJECTED_NODE_PATH_ENV, marker);
+            }
+            None => {
+                command.env_remove(LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
+            }
+        }
+    }
+}
+
+/// Compute the child `NODE_PATH` update for an explicit list of `hidden_dirs`,
+/// stripping any `outer_injected` paths from `inherited` first so nested LPM
+/// invocations never inherit an outer project's hidden fallback entries.
+pub(crate) fn resolve_node_path_for_hidden_dirs(
+    hidden_dirs: &[PathBuf],
+    inherited: Option<&std::ffi::OsStr>,
+    outer_injected: Option<&std::ffi::OsStr>,
+) -> ResolvedChildNodePath {
+    let (base, stripped_any) = strip_outer_injected_node_path(inherited, outer_injected);
+    let (appended, added_dirs) =
+        append_hidden_node_modules_tracking_added(hidden_dirs, base.as_deref());
+    let injected_marker = (!added_dirs.is_empty())
+        .then(|| std::env::join_paths(&added_dirs).ok())
+        .flatten();
+    let node_path = if let Some(updated) = appended {
+        Some(Some(updated))
+    } else if stripped_any {
+        Some(base)
+    } else {
+        None
+    };
+    ResolvedChildNodePath {
+        node_path,
+        injected_marker,
+    }
+}
+
+/// Build an updated `NODE_PATH` value by appending discovered bounded
+/// `node_modules/.lpm/node_modules` directories (project first, then owning
+/// workspace root) after `existing`.
+pub fn build_node_path_with_hidden_fallback(
+    start_dir: &Path,
+    existing: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let hidden_dirs = find_hidden_node_modules_dirs(start_dir);
+    append_hidden_node_modules_to_node_path(&hidden_dirs, existing)
+}
+
+/// Build an updated `NODE_PATH` value bounded by `boundary`.
+pub fn build_node_path_with_hidden_fallback_bounded(
+    start_dir: &Path,
+    boundary: &Path,
+    existing: Option<&std::ffi::OsStr>,
+) -> Result<Option<std::ffi::OsString>, lpm_common::LpmError> {
+    let hidden_dirs = find_hidden_node_modules_dirs_bounded(start_dir, boundary)?;
+    Ok(append_hidden_node_modules_to_node_path(
+        &hidden_dirs,
+        existing,
+    ))
+}
+
+/// Resolve the effective `NODE_PATH` update for a child command launched in
+/// `cwd`, stripping any outer LPM-injected hidden fallback entries first and
+/// then appending `cwd`'s own bounded hidden fallback directories (if enabled)
+/// after any user-configured `NODE_PATH`.
+pub(crate) fn resolve_child_node_path_for_command(
+    cwd: &Path,
+    boundary: Option<&Path>,
+    remove_envs: &[String],
+    preserve_inherited: bool,
+) -> ResolvedChildNodePath {
+    let removed = remove_envs.iter().any(|k| {
+        if cfg!(windows) {
+            k.eq_ignore_ascii_case("NODE_PATH")
+        } else {
+            k == "NODE_PATH"
+        }
+    });
+    let inherited = if removed || !preserve_inherited {
+        None
+    } else {
+        std::env::var_os("NODE_PATH")
+    };
+    let outer_injected = std::env::var_os(LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
+    let hidden_dirs = match boundary {
+        Some(boundary) => find_hidden_node_modules_dirs_bounded(cwd, boundary).unwrap_or_default(),
+        None => find_hidden_node_modules_dirs(cwd),
+    };
+    resolve_node_path_for_hidden_dirs(
+        &hidden_dirs,
+        inherited.as_deref(),
+        outer_injected.as_deref(),
+    )
+}
+
 /// Check if a directory is a workspace root (has workspaces config).
 fn is_workspace_root(dir: &Path) -> bool {
     // Check pnpm-workspace.yaml
@@ -852,5 +1417,302 @@ mod tests {
         let mut expected = vec![nm_bin];
         expected.extend(inherited_path_entries());
         assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn build_node_path_appends_project_and_workspace_hidden_folders_after_user_value() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_hidden = root.path().join("node_modules/.lpm/node_modules");
+        let member = root.path().join("packages/app");
+        let member_hidden = member.join("node_modules/.lpm/node_modules");
+        fs::create_dir_all(&ws_hidden).unwrap();
+        fs::create_dir_all(&member_hidden).unwrap();
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(member.join("package.json"), "{}").unwrap();
+
+        let user_dir = root.path().join("custom-libs");
+        let existing = std::env::join_paths([&user_dir]).unwrap();
+        let built = build_node_path_with_hidden_fallback(&member, Some(&existing)).unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&built).collect();
+        assert_eq!(
+            entries,
+            vec![user_dir.clone(), member_hidden.clone(), ws_hidden.clone()]
+        );
+
+        // Already present entries are not duplicated.
+        let already = std::env::join_paths([&user_dir, &member_hidden, &ws_hidden]).unwrap();
+        assert_eq!(
+            build_node_path_with_hidden_fallback(&member, Some(&already)),
+            None
+        );
+
+        // Returns None when no hidden fallback directories exist.
+        let empty = tempfile::tempdir().unwrap();
+        fs::write(empty.path().join("package.json"), "{}").unwrap();
+        assert_eq!(
+            build_node_path_with_hidden_fallback(empty.path(), None),
+            None
+        );
+    }
+
+    #[test]
+    fn build_node_path_does_not_escape_standalone_project_to_unrelated_ancestor() {
+        let outer = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outer.path().join("node_modules/.lpm/node_modules")).unwrap();
+        let standalone = outer.path().join("nested/standalone");
+        fs::create_dir_all(&standalone).unwrap();
+        fs::write(standalone.join("package.json"), r#"{"name":"standalone"}"#).unwrap();
+
+        assert_eq!(
+            build_node_path_with_hidden_fallback(&standalone, None),
+            None,
+            "standalone project must not pick up an unrelated ancestor's hidden node_modules"
+        );
+    }
+
+    #[test]
+    fn build_node_path_skips_hidden_fallback_for_isolated_and_strict_hoist_members() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_hidden = root.path().join("node_modules/.lpm/node_modules");
+        let isolated = root.path().join("packages/isolated-app");
+        let strict = root.path().join("packages/strict-app");
+        fs::create_dir_all(&ws_hidden).unwrap();
+        fs::create_dir_all(&isolated).unwrap();
+        fs::create_dir_all(&strict).unwrap();
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            isolated.join("package.json"),
+            r#"{"name":"isolated-app","lpm":{"linker":"isolated"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            strict.join("package.json"),
+            r#"{"name":"strict-app","lpm":{"strictHoist":true}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            build_node_path_with_hidden_fallback(&isolated, None),
+            None,
+            "isolated member must not receive ancestor hidden node_modules"
+        );
+        assert_eq!(
+            build_node_path_with_hidden_fallback(&strict, None),
+            None,
+            "strictHoist member must not receive ancestor hidden node_modules"
+        );
+    }
+
+    #[test]
+    fn strict_hoist_false_and_install_hash_fallback_override_npmrc_hoist_false() {
+        let manifest_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(manifest_dir.path().join("node_modules/.lpm/node_modules")).unwrap();
+        fs::write(manifest_dir.path().join(".npmrc"), "hoist=false\n").unwrap();
+        fs::write(
+            manifest_dir.path().join("package.json"),
+            r#"{"name":"app","lpm":{"strictHoist":false}}"#,
+        )
+        .unwrap();
+        assert!(
+            !project_disables_hidden_fallback_with_env_and_boundary(
+                manifest_dir.path(),
+                None,
+                None,
+            ),
+            "package.json lpm.strictHoist=false must override .npmrc hoist=false"
+        );
+        assert!(
+            build_node_path_with_hidden_fallback(manifest_dir.path(), None).is_some(),
+            "hidden fallback must remain enabled when strictHoist=false overrides .npmrc"
+        );
+
+        let hash_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(hash_dir.path().join("node_modules/.lpm/node_modules")).unwrap();
+        fs::create_dir_all(hash_dir.path().join(".lpm")).unwrap();
+        fs::write(hash_dir.path().join(".npmrc"), "hoist=false\n").unwrap();
+        fs::write(hash_dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        fs::write(
+            hash_dir.path().join(".lpm/install-hash"),
+            "v1\nl:linked\nh:fallback\n",
+        )
+        .unwrap();
+        assert!(
+            !project_disables_hidden_fallback_with_env_and_boundary(hash_dir.path(), None, None),
+            "install-hash h:fallback must override .npmrc hoist=false"
+        );
+    }
+
+    #[test]
+    fn lpm_linker_env_linked_overrides_package_json_isolated_while_keeping_strict_hoist() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"app","lpm":{"linker":"isolated"}}"#,
+        )
+        .unwrap();
+        assert!(project_disables_hidden_fallback_with_env_and_boundary(
+            dir.path(),
+            None,
+            None,
+        ));
+        assert!(
+            !project_disables_hidden_fallback_with_env_and_boundary(
+                dir.path(),
+                None,
+                Some(ParsedLinkerSetting::Linked),
+            ),
+            "LPM_LINKER=linked must override package.json lpm.linker=isolated"
+        );
+
+        // Even with LPM_LINKER=linked, explicit strictHoist: true or .npmrc hoist=false still disables fallback.
+        fs::write(dir.path().join(".npmrc"), "hoist=false\n").unwrap();
+        assert!(
+            project_disables_hidden_fallback_with_env_and_boundary(
+                dir.path(),
+                None,
+                Some(ParsedLinkerSetting::Linked),
+            ),
+            "LPM_LINKER=linked must still respect .npmrc hoist=false"
+        );
+    }
+
+    #[test]
+    fn workspace_root_isolated_linker_is_inherited_by_unconfigured_member() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_hidden = root.path().join("node_modules/.lpm/node_modules");
+        let member = root.path().join("packages/app");
+        fs::create_dir_all(&ws_hidden).unwrap();
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"workspaces":["packages/*"],"lpm":{"linker":"isolated"}}"#,
+        )
+        .unwrap();
+        fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
+
+        assert_eq!(
+            build_node_path_with_hidden_fallback(&member, None),
+            None,
+            "member without explicit linker must inherit workspace root lpm.linker=isolated"
+        );
+    }
+
+    #[test]
+    fn resolve_node_path_strips_outer_injected_and_preserves_user_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = root.path().join("user-lib");
+        let outer_hidden = root.path().join("outer/node_modules/.lpm/node_modules");
+        let inner_hidden = root.path().join("inner/node_modules/.lpm/node_modules");
+
+        let inherited = std::env::join_paths([&user_dir, &outer_hidden]).unwrap();
+        let outer_marker = std::env::join_paths([&outer_hidden]).unwrap();
+
+        // Nested isolated member (no hidden dirs): strips outer_hidden, keeps user_dir.
+        let isolated =
+            resolve_node_path_for_hidden_dirs(&[], Some(&inherited), Some(&outer_marker));
+        assert_eq!(
+            isolated.node_path,
+            Some(Some(std::env::join_paths([&user_dir]).unwrap()))
+        );
+        assert_eq!(isolated.injected_marker, None);
+
+        // Nested isolated member with NO user_dir: removes NODE_PATH entirely.
+        let only_outer =
+            resolve_node_path_for_hidden_dirs(&[], Some(&outer_marker), Some(&outer_marker));
+        assert_eq!(only_outer.node_path, Some(None));
+        assert_eq!(only_outer.injected_marker, None);
+
+        // Nested linked/dlx target: strips outer_hidden, keeps user_dir, appends inner_hidden.
+        let nested_linked = resolve_node_path_for_hidden_dirs(
+            std::slice::from_ref(&inner_hidden),
+            Some(&inherited),
+            Some(&outer_marker),
+        );
+        assert_eq!(
+            nested_linked.node_path,
+            Some(Some(
+                std::env::join_paths([&user_dir, &inner_hidden]).unwrap()
+            ))
+        );
+        assert_eq!(
+            nested_linked.injected_marker,
+            Some(std::env::join_paths([&inner_hidden]).unwrap())
+        );
+
+        // Non-UTF-8 user NODE_PATH entry on Unix is preserved losslessly.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8_user = PathBuf::from(OsStr::from_bytes(b"/custom/\xff/libs"));
+            let raw_inherited = std::env::join_paths([&non_utf8_user, &outer_hidden]).unwrap();
+            let preserved = resolve_node_path_for_hidden_dirs(
+                std::slice::from_ref(&inner_hidden),
+                Some(&raw_inherited),
+                Some(&outer_marker),
+            );
+            let expected = std::env::join_paths([&non_utf8_user, &inner_hidden]).unwrap();
+            assert_eq!(preserved.node_path, Some(Some(expected)));
+        }
+
+        // Wrapper-appended relative `..` segments matching outer_hidden are stripped
+        // while surviving user entries remain untouched byte-for-byte.
+        let wrapper_relative_outer = root.path().join(
+            "outer/packages/linked/node_modules/.bin/../../../../node_modules/.lpm/node_modules",
+        );
+        let user_with_dots = root.path().join("custom/./sub/../keep");
+        let combined_with_wrapper =
+            std::env::join_paths([&user_with_dots, &wrapper_relative_outer]).unwrap();
+        let stripped_wrapper = resolve_node_path_for_hidden_dirs(
+            &[],
+            Some(&combined_with_wrapper),
+            Some(&outer_marker),
+        );
+        assert_eq!(
+            stripped_wrapper.node_path,
+            Some(Some(std::env::join_paths([&user_with_dots]).unwrap())),
+            "lexical `..` wrapper entry must be stripped while user entry stays byte-for-byte intact"
+        );
+        assert_eq!(stripped_wrapper.injected_marker, None);
+
+        // Empty segments in `outer_injected` must never strip `.` from user NODE_PATH.
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let marker_with_empty =
+            std::ffi::OsString::from(format!("{sep}{}", outer_hidden.display()));
+        let dot_and_outer = std::env::join_paths([Path::new("."), outer_hidden.as_path()]).unwrap();
+        let (stripped_dot, removed_dot) =
+            strip_outer_injected_node_path(Some(&dot_and_outer), Some(&marker_with_empty));
+        assert!(removed_dot);
+        assert_eq!(
+            stripped_dot,
+            Some(std::ffi::OsString::from(".")),
+            "empty segment in outer marker must never strip `.` from user NODE_PATH"
+        );
+
+        // A user-created symlink pointing to the hidden dir must NOT be stripped
+        // because its lexical path does not end with `node_modules/.lpm/node_modules`.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&outer_hidden).unwrap();
+            let user_symlink = root.path().join("my-custom-alias");
+            std::os::unix::fs::symlink(&outer_hidden, &user_symlink).unwrap();
+            let with_user_symlink = std::env::join_paths([&user_symlink, &outer_hidden]).unwrap();
+            let (stripped_alias, removed_alias) =
+                strip_outer_injected_node_path(Some(&with_user_symlink), Some(&outer_marker));
+            assert!(removed_alias);
+            assert_eq!(
+                stripped_alias,
+                Some(std::env::join_paths([&user_symlink]).unwrap()),
+                "user-created symlink pointing at hidden dir must not be stripped"
+            );
+        }
     }
 }

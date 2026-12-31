@@ -1,4 +1,7 @@
-use lpm_common::{LpmError, LpmRoot, ObjectIntegrityPolicy, TrustPolicyMode};
+use lpm_common::{
+    LpmError, LpmRoot, ObjectIntegrityPolicy, PACKAGE_IMPORT_METHOD_KEY,
+    PACKAGE_IMPORT_METHOD_VALUES, PackageImportMethod, TrustPolicyMode,
+};
 
 use crate::integrity_config::{INTEGRITY_KEY, INTEGRITY_VALUES, parse_integrity_policy_selection};
 use crate::io::read_config;
@@ -72,6 +75,7 @@ impl GlobalConfig {
         crate::trust_policy_config::read_trust_policy_ignore_after_secs(self)?;
         crate::trust_policy_config::validate_trust_policy_excludes(self)?;
         self.get_block_exotic_subdeps()?;
+        self.get_package_import_method()?;
         if self.get_value("force-security-floor").is_some()
             && self.get_bool("force-security-floor").is_none()
         {
@@ -209,6 +213,20 @@ impl GlobalConfig {
             )));
         };
         parse_integrity_policy_selection(raw).map(Some)
+    }
+
+    pub fn get_package_import_method(&self) -> Result<Option<PackageImportMethod>, LpmError> {
+        let Some(value) = self.get_value(PACKAGE_IMPORT_METHOD_KEY) else {
+            return Ok(None);
+        };
+        let Some(raw) = value.as_str() else {
+            return Err(LpmError::Config(format!(
+                "invalid `{PACKAGE_IMPORT_METHOD_KEY}`; must be one of: {}",
+                PACKAGE_IMPORT_METHOD_VALUES.join(" | ")
+            )));
+        };
+        crate::package_import_method_config::parse_package_import_method(raw, "~/.lpm/config.toml")
+            .map(Some)
     }
 
     /// Get a value that should be an array of strings, returning the

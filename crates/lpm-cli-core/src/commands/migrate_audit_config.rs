@@ -20,13 +20,14 @@ impl PnpmAuditConfigPlan {
     }
 }
 
-/// Build a translation plan from `package.json > pnpm.auditConfig` into `lpm.audit.ignore`.
+/// Build a translation plan from `package.json > pnpm.auditConfig` and
+/// `pnpm-workspace.yaml > auditConfig` into `lpm.audit.ignore`.
 pub(crate) fn build_plan(pkg: &PackageJson) -> PnpmAuditConfigPlan {
     let mut plan = PnpmAuditConfigPlan::default();
-    let Some(pnpm_audit) = pkg.pnpm.as_ref().map(|p| &p.audit_config) else {
+    let Some(pnpm_audit) = pkg.effective_pnpm_audit_config_value() else {
         return plan;
     };
-    let extracted = extract_pnpm_audit_config_ids(pnpm_audit);
+    let extracted = extract_pnpm_audit_config_ids(&pnpm_audit);
     if extracted.is_empty() {
         return plan;
     }
@@ -161,5 +162,25 @@ mod tests {
         assert!(plan.has_blocking_errors());
         assert_eq!(plan.errors.len(), 2);
         assert!(plan.ids_to_apply.is_empty());
+    }
+
+    #[test]
+    fn build_plan_reads_pnpm_workspace_yaml_audit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "auditConfig:\n  ignoreGhsas:\n    - GHSA-1111-2222-3333\n  ignoreCves:\n    - CVE-2026-1234\n",
+        )
+        .unwrap();
+        let mut pkg = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg)
+            .unwrap();
+        let plan = build_plan(&pkg);
+        assert!(!plan.has_blocking_errors(), "{:?}", plan.errors);
+        assert_eq!(
+            plan.ids_to_apply,
+            vec!["GHSA-1111-2222-3333", "CVE-2026-1234"]
+        );
     }
 }

@@ -602,6 +602,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
     let pre_resolve = V2WorkspaceRootPreResolveResult::default();
     let mut workspace_dependencies = Vec::new();
     let no_names = HashSet::new();
+    let no_own_peers = HashMap::new();
     let policy =
         Arc::new(crate::engine_check::prepare_dependency_policy(root.path(), true, true).unwrap());
     let importer_snapshot = lpm_lockfile::ImporterSnapshot::default();
@@ -646,16 +647,19 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         npm_firewall_released_bypasses: Arc::default(),
         socket_firewall: crate::commands::install::socket_firewall::SocketFirewall::Off,
         locked_integrities: None,
+        validated_lockfile: None,
         tarball_prefetch_held: false,
         force: false,
         bypass_lockfile_reuse: false,
         pin_unchanged_locked_roots: false,
+        is_update: false,
         skip_tarball_prefetch: false,
         offline: false,
         omit_policy: Default::default(),
         root_optional_dependency_names: &no_names,
         production_dependency_names: &no_names,
         own_peer_links: &[],
+        own_required_registry_peers: &no_own_peers,
         pubgrub_opt_out,
         auto_install_peers: false,
         resolver_policy: Default::default(),
@@ -667,6 +671,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         auto_isolated_peer_conflicts: false,
         linker_mode: Default::default(),
         strict_integrity: false,
+        verify_registry_signatures: false,
         streaming_fetch: false,
         needs_packages_for_lockfile: false,
         has_patches: false,

@@ -13,10 +13,16 @@ enum HttpRedirectMode {
 }
 
 /// The roots a registry client trusts. CAs from `.npmrc`'s `cafile` or `ca`
-/// replace the bundled roots, as they do for npm.
+/// replace the bundled roots, as they do for npm; `NODE_EXTRA_CA_CERTS`
+/// extends whichever root set is active.
 #[derive(Debug)]
 pub(super) enum TrustedRoots {
     Bundled,
+    BundledPlus {
+        certificates: Vec<reqwest::Certificate>,
+        der_roots: Vec<Vec<u8>>,
+        preconfigured: std::sync::OnceLock<lpm_http::PreconfiguredTlsConfig>,
+    },
     Configured {
         certificates: Vec<reqwest::Certificate>,
         der_roots: Vec<Vec<u8>>,
@@ -25,9 +31,21 @@ pub(super) enum TrustedRoots {
 }
 
 impl TrustedRoots {
+    pub(super) fn extra_cert_count(&self) -> usize {
+        match self {
+            Self::Bundled => 0,
+            Self::BundledPlus { certificates, .. } | Self::Configured { certificates, .. } => {
+                certificates.len()
+            }
+        }
+    }
+
     fn client_builder(&self) -> reqwest::ClientBuilder {
         match self {
             Self::Bundled => lpm_http::client_builder(),
+            Self::BundledPlus { certificates, .. } => {
+                lpm_http::client_builder_trusting_bundled_plus(certificates.iter().cloned())
+            }
             Self::Configured { certificates, .. } => {
                 lpm_http::client_builder_trusting_only(certificates.iter().cloned())
             }
@@ -37,6 +55,18 @@ impl TrustedRoots {
     fn preconfigured_client_builder(&self, http1_only: bool) -> reqwest::ClientBuilder {
         match self {
             Self::Bundled => lpm_http::PreconfiguredTlsConfig::bundled()
+                .client_builder(lpm_http::DEFAULT_REDIRECT_LIMIT, http1_only),
+            Self::BundledPlus {
+                der_roots,
+                preconfigured,
+                ..
+            } => preconfigured
+                .get_or_init(|| {
+                    lpm_http::PreconfiguredTlsConfig::trusting_bundled_plus(
+                        der_roots.iter().map(Vec::as_slice),
+                    )
+                    .expect("DER roots were already validated by rustls in prepare_tls_roots")
+                })
                 .client_builder(lpm_http::DEFAULT_REDIRECT_LIMIT, http1_only),
             Self::Configured {
                 der_roots,
@@ -205,7 +235,7 @@ impl RegistryClient {
     ) -> Result<super::state::LazyTlsClientSet, LpmError> {
         let roots = Self::prepare_tls_roots(tls)?;
         let strict_ssl_false = matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value);
-        let has_extra_roots = !tls.extra_roots.is_empty();
+        let has_extra_roots = !tls.extra_roots.is_empty() || !tls.additive_roots.is_empty();
         let set = super::state::LazyTlsClientSet {
             connect_timeout,
             read_timeout,
@@ -277,7 +307,7 @@ impl RegistryClient {
     ) -> Result<reqwest::ClientBuilder, LpmError> {
         let roots = Self::prepare_tls_roots(tls)?;
         let mut builder = roots.client_builder();
-        if identity.is_some() || !tls.extra_roots.is_empty() {
+        if identity.is_some() || !tls.extra_roots.is_empty() || !tls.additive_roots.is_empty() {
             builder = builder.redirect(lpm_http::same_origin_redirect_policy());
         }
         Ok(Self::apply_tls_settings_parts(
@@ -302,8 +332,8 @@ impl RegistryClient {
     }
 
     fn prepare_tls_roots(tls: &TlsOverrides) -> Result<TrustedRoots, LpmError> {
-        let mut certificates = Vec::with_capacity(tls.extra_roots.len());
-        let mut all_ders = Vec::with_capacity(tls.extra_roots.len());
+        let mut extra_certificates = Vec::with_capacity(tls.extra_roots.len());
+        let mut extra_ders = Vec::with_capacity(tls.extra_roots.len());
         for root in &tls.extra_roots {
             let ders = validate_pem_root(root.pem_bytes.as_ref(), &root.source, root.line)?;
             lpm_http::validate_der_root_certificates(ders.iter().map(Vec::as_slice)).map_err(
@@ -321,16 +351,45 @@ impl RegistryClient {
                         root.source, root.line
                     ))
                 })?;
-                certificates.push(certificate);
-                all_ders.push(der);
+                extra_certificates.push(certificate);
+                extra_ders.push(der);
             }
         }
-        if certificates.is_empty() {
+        let mut additive_certificates = Vec::with_capacity(tls.additive_roots.len());
+        let mut additive_ders = Vec::with_capacity(tls.additive_roots.len());
+        for root in &tls.additive_roots {
+            let prefix = if root.source.starts_with("NODE_EXTRA_CA_CERTS") {
+                root.source.clone()
+            } else {
+                format!("NODE_EXTRA_CA_CERTS ({})", root.source)
+            };
+            let ders =
+                crate::npmrc::validate_pem_root_with_prefix(root.pem_bytes.as_ref(), &prefix)?;
+            lpm_http::validate_der_root_certificates(ders.iter().map(Vec::as_slice)).map_err(
+                |error| LpmError::Cert(format!("{prefix}: failed to parse PEM: {error}")),
+            )?;
+            for der in ders {
+                let certificate = reqwest::Certificate::from_der(&der).map_err(|error| {
+                    LpmError::Cert(format!("{prefix}: failed to parse PEM: {error}"))
+                })?;
+                additive_certificates.push(certificate);
+                additive_ders.push(der);
+            }
+        }
+        if extra_certificates.is_empty() && additive_certificates.is_empty() {
             Ok(TrustedRoots::Bundled)
+        } else if extra_certificates.is_empty() {
+            Ok(TrustedRoots::BundledPlus {
+                certificates: additive_certificates,
+                der_roots: additive_ders,
+                preconfigured: std::sync::OnceLock::new(),
+            })
         } else {
+            extra_certificates.extend(additive_certificates);
+            extra_ders.extend(additive_ders);
             Ok(TrustedRoots::Configured {
-                certificates,
-                der_roots: all_ders,
+                certificates: extra_certificates,
+                der_roots: extra_ders,
                 preconfigured: std::sync::OnceLock::new(),
             })
         }
@@ -350,7 +409,7 @@ impl RegistryClient {
             connect_timeout,
             Some(read_timeout),
             matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value),
-            !tls.extra_roots.is_empty(),
+            !tls.extra_roots.is_empty() || !tls.additive_roots.is_empty(),
             &roots,
             identity,
             transport,
@@ -802,15 +861,30 @@ impl RegistryClient {
         // HttpClients. First-build path falls back to a fresh provider.
         let passphrase = Arc::clone(&self.http.passphrase);
 
-        let global_root_bytes = tls.extra_roots.iter().try_fold(0_u64, |total, root| {
-            total.checked_add(u64::try_from(root.pem_bytes.len()).unwrap_or(u64::MAX))
-        });
+        let additive_only_roots = tls.extra_roots.is_empty() && !tls.additive_roots.is_empty();
+        let tls_material_label = if additive_only_roots {
+            "NODE_EXTRA_CA_CERTS"
+        } else {
+            "npmrc TLS material"
+        };
+        let global_root_bytes = tls
+            .extra_roots
+            .iter()
+            .chain(tls.additive_roots.iter())
+            .try_fold(0_u64, |total, root| {
+                total.checked_add(u64::try_from(root.pem_bytes.len()).unwrap_or(u64::MAX))
+            });
         let global_root_bytes = global_root_bytes
-            .ok_or_else(|| LpmError::Cert("global npmrc TLS material size overflow".to_string()))?;
-        let tls_material_budget = Arc::new(TlsMaterialBudget::new_with_retained_source(
-            global_root_bytes,
-            global_root_bytes,
-        )?);
+            .ok_or_else(|| LpmError::Cert(format!("global {tls_material_label} size overflow")))?;
+        let tls_material_budget = Arc::new(
+            TlsMaterialBudget::new_with_retained_source(global_root_bytes, global_root_bytes)
+                .map_err(|error| match error {
+                    LpmError::Cert(msg) if additive_only_roots => {
+                        LpmError::Cert(msg.replace("npmrc TLS material", "NODE_EXTRA_CA_CERTS"))
+                    }
+                    other => other,
+                })?,
+        );
 
         let global_loaded = match (
             tls.identity_certfile.as_ref(),
@@ -1066,7 +1140,7 @@ impl RegistryClient {
     ) -> Result<RequestDestination, LpmError> {
         let Ok(parsed) = reqwest::Url::parse(url) else {
             return Err(LpmError::Registry(format!(
-                "tarball URL must use HTTPS (got: {}). Pass --insecure to allow HTTP non-localhost.",
+                "tarball URL is not an absolute URL (got: {}). Expected an absolute https:// or http:// URL.",
                 safe_url_for_diagnostic(url)
             )));
         };
@@ -1529,6 +1603,7 @@ impl Default for RegistryClient {
 /// `strict-ssl=false`, a client certificate, or per-origin settings.
 fn tls_settings_apply(tls: &TlsOverrides) -> bool {
     !tls.extra_roots.is_empty()
+        || !tls.additive_roots.is_empty()
         || matches!(tls.strict_ssl.as_ref(), Some(t) if !t.value)
         || tls.identity_certfile.is_some()
         || tls.identity_keyfile.is_some()
@@ -1566,6 +1641,88 @@ mod config_tests {
             RegistryClient::prepare_tls_roots(&TlsOverrides::default()).expect("prepare TLS roots");
 
         assert!(matches!(roots, TrustedRoots::Bundled), "{roots:?}");
+    }
+
+    #[test]
+    fn additive_roots_extend_bundled_and_configured_root_stores() {
+        let cert_a = rcgen::generate_simple_self_signed(vec!["a.internal".to_string()])
+            .expect("generate certificate a");
+        let cert_b = rcgen::generate_simple_self_signed(vec!["b.internal".to_string()])
+            .expect("generate certificate b");
+
+        let additive_only = TlsOverrides {
+            additive_roots: vec![TaggedRoot {
+                pem_bytes: Arc::new(cert_a.cert.pem().into_bytes()),
+                source: "NODE_EXTRA_CA_CERTS (/tmp/a.pem)".to_string(),
+                line: 1,
+            }],
+            ..TlsOverrides::default()
+        };
+        let roots = RegistryClient::prepare_tls_roots(&additive_only).expect("prepare additive");
+        assert!(
+            matches!(&roots, TrustedRoots::BundledPlus { certificates, .. } if certificates.len() == 1),
+            "{roots:?}"
+        );
+        roots
+            .client_builder()
+            .build()
+            .expect("reqwest bundled+additive client builds");
+        roots
+            .preconfigured_client_builder(false)
+            .build()
+            .expect("preconfigured h2 bundled+additive client builds");
+        roots
+            .preconfigured_client_builder(true)
+            .build()
+            .expect("preconfigured h1 bundled+additive client builds");
+
+        let combined = TlsOverrides {
+            extra_roots: vec![TaggedRoot {
+                pem_bytes: Arc::new(cert_b.cert.pem().into_bytes()),
+                source: "test".to_string(),
+                line: 1,
+            }],
+            additive_roots: vec![TaggedRoot {
+                pem_bytes: Arc::new(cert_a.cert.pem().into_bytes()),
+                source: "NODE_EXTRA_CA_CERTS (/tmp/a.pem)".to_string(),
+                line: 1,
+            }],
+            ..TlsOverrides::default()
+        };
+        let combined_roots =
+            RegistryClient::prepare_tls_roots(&combined).expect("prepare combined");
+        assert!(
+            matches!(&combined_roots, TrustedRoots::Configured { certificates, .. } if certificates.len() == 2),
+            "{combined_roots:?}"
+        );
+        assert_ne!(
+            additive_only.workspace_fingerprint().unwrap(),
+            combined.workspace_fingerprint().unwrap()
+        );
+
+        // Oversized additive root aggregate budget error must name NODE_EXTRA_CA_CERTS
+        // without duplicating the `certificate error:` prefix.
+        let huge_additive = TlsOverrides {
+            additive_roots: vec![TaggedRoot {
+                pem_bytes: Arc::new(vec![b'A'; 6 * 1024 * 1024]),
+                source: "NODE_EXTRA_CA_CERTS (/tmp/huge.pem)".to_string(),
+                line: 1,
+            }],
+            ..TlsOverrides::default()
+        };
+        let err = RegistryClient::new()
+            .with_tls_overrides(&huge_additive)
+            .err()
+            .expect("oversized additive roots must exceed aggregate budget");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("NODE_EXTRA_CA_CERTS"),
+            "budget overflow should name NODE_EXTRA_CA_CERTS: {msg}"
+        );
+        assert!(
+            !msg.contains("certificate error: certificate error:"),
+            "budget overflow must not duplicate certificate error prefix: {msg}"
+        );
     }
 
     #[test]

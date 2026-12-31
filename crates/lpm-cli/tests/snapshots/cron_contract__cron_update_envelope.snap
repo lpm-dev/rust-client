@@ -25,5 +25,6 @@ expression: updated
     "enabled": true,
     "created_at": "[ts]",
     "updated_at": "[ts]"
-  }
+  },
+  "warnings": []
 }

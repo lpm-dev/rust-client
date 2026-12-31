@@ -1,6 +1,7 @@
 use super::edge::process_edge_with_preferred;
 use super::manifest::{ensure_manifest, propagate_fetch_error};
-use super::peer::drain_peer_requirements_one_pass;
+use super::peer::{drain_peer_requirements_one_pass, rebind_deferred_optional_peers};
+use super::peer_scope::split_peer_context_nodes;
 use super::prelude::*;
 use super::state::{ResolveState, selected_package_cardinality};
 use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version_for_edge};
@@ -370,6 +371,10 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         if let Some(error) = state.take_required_deferred_failure() {
             return Err(error);
         }
+        rebind_deferred_optional_peers(&mut state, &cache);
+        if state.union_declarations.is_none() {
+            split_peer_context_nodes(&mut state, &cache);
+        }
         // Snapshot the platform-skipped counter before `into_resolved_packages`
         // consumes the state.
         let platform_skipped = state.platform_skipped;
@@ -392,6 +397,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         // (package, raw_key), matching the pubgrub arm's contract for
         // `applied_overrides` ordering on `--json` output.
         let mut applied_overrides = state.overrides.take_hits();
+        let override_warnings = state.overrides.take_warnings();
         let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = state
             .local_override_nodes
             .iter()
@@ -428,6 +434,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         packages,
         cache: Arc::new(cache),
         applied_overrides,
+        override_warnings,
         platform_skipped,
         // Root aliases: populated during seed_root_edges when a root dep
         // declares `npm:target@range`. Empty when no root dep uses alias syntax.

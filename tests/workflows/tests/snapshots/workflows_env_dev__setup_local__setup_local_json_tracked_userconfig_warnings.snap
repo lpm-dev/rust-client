@@ -1,0 +1,20 @@
+---
+source: tests/workflows/tests/harnesses/../setup_local.rs
+expression: envelope
+---
+{
+  "success": true,
+  "npmrc_path": "[USERCONFIG_PATH]",
+  "npmrc_location": "user",
+  "gitignore_path": null,
+  "proxy": false,
+  "scope": "read",
+  "expires_at": "2030-01-02T03:04:05Z",
+  "expiry_days": 14,
+  "gitignore_updated": false,
+  "warnings": [
+    "Git tracks the project's .npmrc, so the token went to npm's user configuration instead. Every project on this machine uses it.",
+    "Add `@lpm.dev:registry=[REGISTRY_URL]/api/registry/` to the tracked .npmrc so other machines route @lpm.dev packages to this registry too.",
+    "NPM_CONFIG_USERCONFIG names this file. Bun reads only ~/.npmrc, so Bun won't use the token."
+  ]
+}

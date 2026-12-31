@@ -1100,7 +1100,8 @@ fn published(stored: lpm_task::cache::StoredCacheEntry) -> lpm_task::cache::Publ
     match stored {
         lpm_task::cache::StoredCacheEntry::Published(published) => published,
         lpm_task::cache::StoredCacheEntry::KeptExisting
-        | lpm_task::cache::StoredCacheEntry::Withdrawn => {
+        | lpm_task::cache::StoredCacheEntry::Withdrawn
+        | lpm_task::cache::StoredCacheEntry::SkippedUnowned(_) => {
             panic!("expected the store to publish the entry")
         }
     }

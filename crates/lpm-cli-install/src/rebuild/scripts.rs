@@ -325,12 +325,7 @@ pub(super) fn read_lifecycle_scripts(
         ))
     })?;
     let mut lifecycle = match manifest.scripts {
-        Some(ParsedScriptsField::NotAnObject) => {
-            return Err(lpm_common::LpmError::Store(format!(
-                "installed manifest {} is malformed: scripts must be an object",
-                pkg_json_path.display()
-            )));
-        }
+        Some(ParsedScriptsField::NotAnObject) | None => HashMap::new(),
         Some(ParsedScriptsField::NonStringPhase(phase)) => {
             return Err(lpm_common::LpmError::Store(format!(
                 "installed manifest {} has a non-string {phase} script",
@@ -338,7 +333,6 @@ pub(super) fn read_lifecycle_scripts(
             )));
         }
         Some(ParsedScriptsField::Phases(phases)) => phases,
-        None => HashMap::new(),
     };
 
     if lpm_security::native_build::scripts_leave_install_to_binding_gyp(
@@ -395,6 +389,9 @@ pub(super) struct ScriptablePackage {
     /// most call sites only care about the boolean and splitting the
     /// read avoids threading [`TrustReason`] through downstream code.
     pub(super) trust_reason: TrustReason,
+    /// True when every reachability path to this package instance in the
+    /// lockfile traverses `optionalDependencies`.
+    pub(super) is_exclusively_optional: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -462,10 +459,116 @@ pub type RebuildPackageIdentity = (
     Option<lpm_common::PackageInstanceId>,
 );
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OptionalBuildFailure {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<lpm_common::PackageInstanceId>,
+    pub script: String,
+    pub reason: String,
+}
+
+impl OptionalBuildFailure {
+    pub fn warning_message(&self) -> String {
+        format!(
+            "Optional dependency {}@{} failed during `{}` ({}) and was skipped",
+            self.name, self.version, self.script, self.reason
+        )
+    }
+
+    pub fn structured_warning_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": "optional_dependency_build_failed",
+            "package": self.name,
+            "version": self.version,
+            "phase": self.script,
+            "reason": self.reason,
+            "message": self.warning_message(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct BuiltPackageSummary {
+    pub(super) name: String,
+    pub(super) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) instance_id: Option<lpm_common::PackageInstanceId>,
+}
+
+impl BuiltPackageSummary {
+    pub(super) fn from_identity(identity: &RebuildPackageIdentity) -> Self {
+        Self {
+            name: identity.0.clone(),
+            version: identity.1.clone(),
+            instance_id: identity.3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct SkippedPackage {
+    pub(super) name: String,
+    pub(super) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) instance_id: Option<lpm_common::PackageInstanceId>,
+    pub(super) reason: &'static str,
+}
+
+impl SkippedPackage {
+    pub(super) fn for_untrusted(pkg: &ScriptablePackage) -> Self {
+        let reason = match pkg.trust_reason {
+            TrustReason::BindingDrift => "binding_drift",
+            TrustReason::BuildDenied => "build_denied",
+            TrustReason::CapabilityNotApproved => "capability_approval_required",
+            TrustReason::SuspendedByForceFloor => "suspended_by_security_floor",
+            _ => "approval_required",
+        };
+        Self {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            instance_id: pkg.instance_id,
+            reason,
+        }
+    }
+
+    pub(super) fn already_built(pkg: &ScriptablePackage) -> Self {
+        Self {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            instance_id: pkg.instance_id,
+            reason: "already_built",
+        }
+    }
+}
+
+/// Structured lifecycle diagnostic warning emitted in `lpm rebuild --json`
+/// (`warnings[]`) and rendered concisely in human mode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct RebuildWarning {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) phase: Option<String>,
+    pub(super) code: &'static str,
+    pub(super) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) posture: Option<&'static str>,
+    pub(super) confidence: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) names: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) remediation: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RebuildRunReport {
     pub covered_packages: Vec<RebuildPackageIdentity>,
     pub built_packages: Vec<RebuildPackageIdentity>,
+    pub optional_failures: Vec<OptionalBuildFailure>,
 }
 
 impl RebuildRunReport {
@@ -476,24 +579,28 @@ impl RebuildRunReport {
     pub fn built_any_packages(&self) -> bool {
         !self.built_packages.is_empty()
     }
+
+    pub fn has_optional_failures(&self) -> bool {
+        !self.optional_failures.is_empty()
+    }
 }
 
-pub(super) fn select_named_packages<'a>(
-    packages: &'a [ScriptablePackage],
+pub(super) fn select_named_package_mask(
+    package_names: &[&str],
     requests: &[String],
-) -> Result<Vec<&'a ScriptablePackage>, lpm_common::LpmError> {
-    let mut names: HashMap<&str, Vec<usize>> = HashMap::with_capacity(packages.len());
+) -> Result<Vec<bool>, lpm_common::LpmError> {
+    let mut names: HashMap<&str, Vec<usize>> = HashMap::with_capacity(package_names.len());
     let mut suffixes: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (index, package) in packages.iter().enumerate() {
-        names.entry(&package.name).or_default().push(index);
-        for (offset, _) in package.name.match_indices('.') {
+    for (index, &package_name) in package_names.iter().enumerate() {
+        names.entry(package_name).or_default().push(index);
+        for (offset, _) in package_name.match_indices('.') {
             suffixes
-                .entry(&package.name[offset + 1..])
+                .entry(&package_name[offset + 1..])
                 .or_default()
-                .insert(&package.name);
+                .insert(package_name);
         }
     }
-    let mut selected = vec![false; packages.len()];
+    let mut selected = vec![false; package_names.len()];
     let mut missing = Vec::new();
     let mut seen = HashSet::with_capacity(requests.len());
     for request in requests {
@@ -531,6 +638,15 @@ pub(super) fn select_named_packages<'a>(
             missing.join(", ")
         )));
     }
+    Ok(selected)
+}
+
+pub(super) fn select_named_packages<'a>(
+    packages: &'a [ScriptablePackage],
+    requests: &[String],
+) -> Result<Vec<&'a ScriptablePackage>, lpm_common::LpmError> {
+    let package_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    let selected = select_named_package_mask(&package_names, requests)?;
     Ok(packages
         .iter()
         .zip(selected)
@@ -571,6 +687,8 @@ pub(super) fn print_approvals_a_dry_run_left(
 /// didn't ask for.
 pub(super) fn rebuild_dry_run_envelope(
     packages: &[&ScriptablePackage],
+    skipped: &[SkippedPackage],
+    warnings: &[RebuildWarning],
     approvals: &[lpm_common::SecurityApprovalRequiredErrorContext],
     force_security_floor: bool,
 ) -> serde_json::Value {
@@ -586,6 +704,9 @@ pub(super) fn rebuild_dry_run_envelope(
                 "trusted": p.is_trusted,
             })
         }).collect::<Vec<_>>(),
+        "skipped_count": skipped.len(),
+        "skipped": skipped,
+        "warnings": warnings,
         "approvals_required": approvals.iter().map(|approval| {
             serde_json::json!({
                 "message": approval.message,
@@ -602,6 +723,9 @@ pub(super) fn rebuild_dry_run_envelope(
 pub(super) fn rebuild_summary_envelope(
     successes: usize,
     failures: &[PackageFailure],
+    built_packages: &[BuiltPackageSummary],
+    skipped: &[SkippedPackage],
+    warnings: &[RebuildWarning],
     force_security_floor: bool,
     build_cache: &BuildCacheMetrics,
 ) -> serde_json::Value {
@@ -610,10 +734,67 @@ pub(super) fn rebuild_summary_envelope(
         "built": successes,
         "failed": failures.len(),
         "failures": failures,
+        "built_packages": built_packages,
+        "skipped_count": skipped.len(),
+        "skipped": skipped,
+        "warnings": warnings,
         "build_cache": build_cache.to_json(),
     });
     crate::security_floor::attach_security_posture(&mut json, force_security_floor);
     json
+}
+
+/// Computes the deterministic sorted list of skipped packages for a rebuild
+/// invocation (standalone or workspace), distinguishing approval-blocked
+/// packages from already-built packages. When `targeted_paths` is `Some`, only
+/// packages in that targeted set (from explicit package names or `--query`)
+/// are reported as skipped.
+pub(super) fn collect_skipped_packages<'a>(
+    candidates: impl IntoIterator<Item = (&'a ScriptablePackage, ScriptPolicy)>,
+    to_build: &[&ScriptablePackage],
+    targeted_paths: Option<&HashSet<&Path>>,
+    force: bool,
+    all: bool,
+    specific_packages_empty: bool,
+) -> Vec<SkippedPackage> {
+    let building_paths: HashSet<&Path> = to_build.iter().map(|p| p.store_path.as_path()).collect();
+    let mut seen_paths: HashSet<&Path> = HashSet::new();
+    let mut skipped = Vec::new();
+    for (pkg, effective_policy) in candidates {
+        if let Some(targets) = targeted_paths
+            && !targets.contains(pkg.store_path.as_path())
+        {
+            continue;
+        }
+        if building_paths.contains(pkg.store_path.as_path())
+            || !seen_paths.insert(pkg.store_path.as_path())
+        {
+            continue;
+        }
+        let trusted_or_allowed = pkg.is_trusted
+            || (effective_policy == ScriptPolicy::Allow
+                && pkg.trust_reason != TrustReason::BuildDenied);
+        if pkg.is_built && !force {
+            skipped.push(SkippedPackage::already_built(pkg));
+        } else if (!trusted_or_allowed && !all && specific_packages_empty)
+            || pkg.trust_reason == TrustReason::BuildDenied
+        {
+            skipped.push(SkippedPackage::for_untrusted(pkg));
+        }
+    }
+    sort_and_dedup_skipped(&mut skipped);
+    skipped
+}
+
+pub(super) fn sort_and_dedup_skipped(skipped: &mut Vec<SkippedPackage>) {
+    skipped.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+            .then_with(|| a.reason.cmp(b.reason))
+    });
+    skipped.dedup();
 }
 
 pub(super) fn rebuild_package_label(pkg: &ScriptablePackage) -> String {
@@ -868,11 +1049,15 @@ pub(super) fn package_build_layers<'a>(
         return vec![packages];
     }
 
-    let selected_by_instance = packages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, package)| package.instance_id.map(|id| (id, index)))
-        .collect::<HashMap<_, _>>();
+    // Retain ALL physical copies per instance ID so multi-location flat-hoisted
+    // copies all participate in topological dependency ordering.
+    let mut selected_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<usize>> =
+        HashMap::new();
+    for (index, package) in packages.iter().enumerate() {
+        if let Some(id) = package.instance_id {
+            selected_by_instance.entry(id).or_default().push(index);
+        }
+    }
     let locked_by_instance = lockfile
         .packages
         .iter()
@@ -919,18 +1104,18 @@ pub(super) fn package_build_layers<'a>(
     > = HashMap::new();
     if !selected_by_instance.is_empty() {
         for (&source_id, locked) in &locked_by_instance {
-            let source_selected = selected_by_instance.get(&source_id).copied();
+            let source_selected = selected_by_instance.get(&source_id);
             for target_id in locked
                 .dependency_targets
                 .values()
                 .chain(locked.peer_targets.values())
                 .copied()
             {
-                if let Some(consumer_index) = source_selected {
+                if let Some(consumer_indices) = source_selected {
                     selected_consumers_by_target_instance
                         .entry(target_id)
                         .or_default()
-                        .push(consumer_index);
+                        .extend(consumer_indices.iter().copied());
                 } else {
                     non_selected_reverse_instance
                         .entry(target_id)
@@ -942,14 +1127,16 @@ pub(super) fn package_build_layers<'a>(
 
         let mut visited_non_selected = HashSet::new();
         let mut stack = Vec::new();
-        for (&dep_id, &dependency_index) in &selected_by_instance {
+        for (&dep_id, dependency_indices) in &selected_by_instance {
             if let Some(direct_consumers) = selected_consumers_by_target_instance.get(&dep_id) {
-                for &consumer_index in direct_consumers {
-                    if dependency_index != consumer_index
-                        && edges.insert((dependency_index, consumer_index))
-                    {
-                        in_degree[consumer_index] += 1;
-                        dependents[dependency_index].push(consumer_index);
+                for &dependency_index in dependency_indices {
+                    for &consumer_index in direct_consumers {
+                        if dependency_index != consumer_index
+                            && edges.insert((dependency_index, consumer_index))
+                        {
+                            in_degree[consumer_index] += 1;
+                            dependents[dependency_index].push(consumer_index);
+                        }
                     }
                 }
             }
@@ -965,17 +1152,43 @@ pub(super) fn package_build_layers<'a>(
                 }
                 if let Some(consumers) = selected_consumers_by_target_instance.get(&intermediate_id)
                 {
-                    for &consumer_index in consumers {
-                        if dependency_index != consumer_index
-                            && edges.insert((dependency_index, consumer_index))
-                        {
-                            in_degree[consumer_index] += 1;
-                            dependents[dependency_index].push(consumer_index);
+                    for &dependency_index in dependency_indices {
+                        for &consumer_index in consumers {
+                            if dependency_index != consumer_index
+                                && edges.insert((dependency_index, consumer_index))
+                            {
+                                in_degree[consumer_index] += 1;
+                                dependents[dependency_index].push(consumer_index);
+                            }
                         }
                     }
                 }
                 if let Some(parents) = non_selected_reverse_instance.get(&intermediate_id) {
                     stack.extend(parents.iter().copied());
+                }
+            }
+        }
+    }
+
+    // Order any nested package directory strictly BEFORE any outer package
+    // directory that contains it in O(N * depth) so parallel rebuild layers
+    // never race pristine restoration on an outer directory while a nested
+    // script runs.
+    let mut indices_by_dir: HashMap<&Path, Vec<usize>> = HashMap::with_capacity(packages.len());
+    for (idx, package) in packages.iter().enumerate() {
+        indices_by_dir
+            .entry(package.store_path.as_path())
+            .or_default()
+            .push(idx);
+    }
+    for (inner_idx, inner_pkg) in packages.iter().enumerate() {
+        for ancestor in inner_pkg.store_path.ancestors().skip(1) {
+            if let Some(outer_indices) = indices_by_dir.get(ancestor) {
+                for &outer_idx in outer_indices {
+                    if inner_idx != outer_idx && edges.insert((inner_idx, outer_idx)) {
+                        in_degree[outer_idx] += 1;
+                        dependents[inner_idx].push(outer_idx);
+                    }
                 }
             }
         }
@@ -1194,14 +1407,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_lifecycle_scripts_rejects_null_scripts_and_uses_last_duplicate_key() {
+    fn read_lifecycle_scripts_treats_non_object_scripts_as_empty_and_uses_last_duplicate_key() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path().join("package.json");
 
         std::fs::write(&pkg, r#"{"name":"a","scripts":null}"#).unwrap();
-        let err = read_lifecycle_scripts(&pkg)
-            .expect_err("explicit scripts: null must be rejected as malformed");
-        assert!(err.to_string().contains("scripts must be an object"));
+        assert_eq!(read_lifecycle_scripts(&pkg).unwrap(), None);
+
+        std::fs::write(&pkg, r#"{"name":"a","scripts":["index.js"]}"#).unwrap();
+        assert_eq!(read_lifecycle_scripts(&pkg).unwrap(), None);
+
+        std::fs::write(&pkg, "[]").unwrap();
+        assert!(read_lifecycle_scripts(&pkg).is_err());
 
         std::fs::write(
             &pkg,
@@ -1309,6 +1526,7 @@ mod tests {
             build_marker_key: None,
             is_trusted: true,
             trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
         };
         let a = make_pkg("consumer-a", id_consumer_a);
         let b = make_pkg("consumer-b", id_consumer_b);
@@ -1329,6 +1547,115 @@ mod tests {
                 .map(|p| p.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["consumer-a", "consumer-b"]
+        );
+    }
+
+    #[test]
+    fn package_build_layers_retains_all_multi_location_copies_and_orders_nested_before_outer() {
+        use lpm_common::PackageInstanceId;
+        use lpm_lockfile::{LockedPackage, Lockfile};
+
+        let id_outer = PackageInstanceId::derive("outer", "1.0.0", "reg", "sha512-outer");
+        let id_other = PackageInstanceId::derive("other", "1.0.0", "reg", "sha512-other");
+        let id_shared = PackageInstanceId::derive("shared", "1.0.0", "reg", "sha512-shared");
+
+        let mut lockfile = Lockfile::new();
+        lockfile.packages.push(LockedPackage {
+            name: "outer".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_outer),
+            dependency_targets: std::collections::BTreeMap::from([("shared".into(), id_shared)]),
+            ..LockedPackage::default()
+        });
+        lockfile.packages.push(LockedPackage {
+            name: "other".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_other),
+            dependency_targets: std::collections::BTreeMap::from([("shared".into(), id_shared)]),
+            ..LockedPackage::default()
+        });
+        lockfile.packages.push(LockedPackage {
+            name: "shared".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_shared),
+            ..LockedPackage::default()
+        });
+
+        let make_pkg = |name: &str, id: PackageInstanceId, path: &str| ScriptablePackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            integrity: Some("sha512-x".into()),
+            instance_id: Some(id),
+            wrapper_id: None,
+            store_path: std::path::PathBuf::from(path),
+            pristine_path: std::path::PathBuf::from(path),
+            source_integrity: "sha512-x".into(),
+            graph_key_digest: None,
+            scripts: HashMap::from([("postinstall".into(), "echo ok".into())]),
+            is_built: false,
+            build_marker_key: None,
+            is_trusted: true,
+            trust_reason: TrustReason::StrictBinding,
+            is_exclusively_optional: false,
+        };
+
+        // Two physical copies of `shared` (same `PackageInstanceId`): one nested
+        // inside `outer`, one nested inside `other`, PLUS an unrelated nested
+        // package `nested-independent` inside `outer` that has no dependency edge
+        // to `outer` yet must still finish before `outer` runs.
+        let id_nested = PackageInstanceId::derive("nested-ind", "1.0.0", "reg", "sha512-n");
+        lockfile.packages.push(LockedPackage {
+            name: "nested-ind".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_nested),
+            ..LockedPackage::default()
+        });
+
+        let outer = make_pkg("outer", id_outer, "/proj/node_modules/outer");
+        let other = make_pkg("other", id_other, "/proj/node_modules/other");
+        let shared_copy_1 = make_pkg(
+            "shared",
+            id_shared,
+            "/proj/node_modules/outer/node_modules/shared",
+        );
+        let shared_copy_2 = make_pkg(
+            "shared",
+            id_shared,
+            "/proj/node_modules/other/node_modules/shared",
+        );
+        let nested_ind = make_pkg(
+            "nested-ind",
+            id_nested,
+            "/proj/node_modules/outer/node_modules/nested-ind",
+        );
+
+        let layers = package_build_layers(
+            vec![&outer, &other, &shared_copy_1, &shared_copy_2, &nested_ind],
+            &lockfile,
+        );
+        assert_eq!(
+            layers.len(),
+            2,
+            "expected inner/dep layer then outer/consumer layer"
+        );
+        let layer0_paths: Vec<&str> = layers[0]
+            .iter()
+            .map(|p| p.store_path.to_str().unwrap())
+            .collect();
+        let layer1_paths: Vec<&str> = layers[1]
+            .iter()
+            .map(|p| p.store_path.to_str().unwrap())
+            .collect();
+        assert!(
+            layer0_paths.contains(&"/proj/node_modules/outer/node_modules/shared")
+                && layer0_paths.contains(&"/proj/node_modules/other/node_modules/shared")
+                && layer0_paths.contains(&"/proj/node_modules/outer/node_modules/nested-ind"),
+            "all multi-location copies and nested packages must run in layer 0: {layer0_paths:?}"
+        );
+        assert!(
+            layer1_paths.contains(&"/proj/node_modules/outer")
+                && layer1_paths.contains(&"/proj/node_modules/other"),
+            "consumers and outer containers must run strictly after layer 0: {layer1_paths:?}"
         );
     }
 }

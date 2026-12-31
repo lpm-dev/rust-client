@@ -2113,3 +2113,123 @@ fn run_reuses_installed_named_lts_from_stale_metadata_without_downloads() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pinning_lts_channel_preserves_channel_spec_and_reports_installed_when_matching_release_present()
+{
+    let project = TempProject::empty(r#"{"name":"channel-pin-status","version":"1.0.0"}"#);
+    seed_installed_node(&project, "22.24.0");
+    write_node_index_cache(
+        &project,
+        r#"[{"version":"v22.24.0","date":"2026-01-01","lts":"Jod"}]"#,
+    );
+
+    let output = lpm(&project)
+        .args(["use", "pin", "node@lts/jod", "--json"])
+        .output()
+        .expect("run lpm use pin node@lts/jod --json");
+    assert!(
+        output.status.success(),
+        "lpm use pin node@lts/jod failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON output");
+    assert_eq!(json["success"], true);
+    assert_eq!(json["installed"], true, "expected installed:true: {json}");
+    assert!(
+        json.get("warning").is_none() || json["warning"].is_null(),
+        "must not emit missing warning when channel is satisfied: {json}"
+    );
+    assert_eq!(json["pinned"]["node"], "lts/jod");
+
+    let lpm_json: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm.json")).expect("parse lpm.json");
+    assert_eq!(lpm_json["runtime"]["node"], "lts/jod");
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_nvmrc_selector_warns_without_recommending_failing_use_command() {
+    let project =
+        TempProject::empty(r#"{"name":"bad-nvmrc","version":"1.0.0","scripts":{"hi":"echo ok"}}"#);
+    project.write_file(".nvmrc", "banana\n");
+
+    let run_out = lpm(&project)
+        .env("LPM_NO_AUTO_INSTALL", "1")
+        .args(["run", "hi"])
+        .output()
+        .expect("run script with invalid .nvmrc");
+    assert!(run_out.status.success());
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        !run_stderr.contains("lpm use node@banana"),
+        "must not recommend invalid command `lpm use node@banana`: {run_stderr}"
+    );
+
+    let doc_out = lpm(&project)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor with invalid .nvmrc");
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(
+        !doc_stdout.contains("lpm use node@banana"),
+        "doctor must not recommend `lpm use node@banana`: {doc_stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pinning_installed_node_records_runtimes_checksum_in_existing_lockfile() {
+    let project = TempProject::empty(r#"{"name":"lock-rt-sync","version":"1.0.0"}"#);
+    seed_installed_node(&project, "22.12.0");
+    let node_dir = managed_node_dir(&project, "22.12.0");
+    let fake_sha = "a".repeat(64);
+    let sidecar = serde_json::json!({
+        "filename": "node-v22.12.0-darwin-arm64.tar.gz",
+        "sha256": fake_sha,
+        "platform_checksums": {
+            "node-v22.12.0-darwin-arm64.tar.gz": fake_sha
+        }
+    });
+    std::fs::write(
+        node_dir.join(".lpm-archive.json"),
+        serde_json::to_string_pretty(&sidecar).unwrap(),
+    )
+    .unwrap();
+
+    // Seed an existing lpm.lock without `[runtimes]`.
+    let lock = lpm_lockfile::Lockfile::new();
+    lock.write_to_file(&project.path().join("lpm.lock"))
+        .expect("write initial lpm.lock");
+
+    let out = lpm(&project)
+        .args(["use", "--pin", "node@22.12.0"])
+        .output()
+        .expect("run lpm use --pin node@22.12.0");
+    assert!(
+        out.status.success(),
+        "pin failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let updated = lpm_lockfile::Lockfile::read_full_for_project(project.path())
+        .expect("read updated lpm.lock");
+    let node_rt = updated
+        .runtimes
+        .get("node")
+        .expect("lpm.lock must now contain [runtimes.node]");
+    assert_eq!(node_rt.version, "22.12.0");
+    assert!(
+        node_rt
+            .checksums
+            .get("node-v22.12.0-darwin-arm64.tar.gz")
+            .is_some_and(|v| v.contains(&fake_sha)),
+        "expected recorded checksum in lpm.lock: {:?}",
+        node_rt.checksums
+    );
+}

@@ -154,7 +154,8 @@ pub(super) fn create_bin_links_v2(
     store: &Store,
     key_map: &KeyMap,
     compatibility_links: &CompatibilityLinks,
-) -> Result<usize, LpmError> {
+    include_hidden_node_path: bool,
+) -> Result<Vec<String>, LpmError> {
     let bin_dir = project_dir.join("node_modules").join(".bin");
     let project_node_modules = project_dir.join("node_modules");
 
@@ -208,9 +209,12 @@ pub(super) fn create_bin_links_v2(
                 continue;
             }
 
-            let bin_config = match lpm_workspace::parse_bin_field(&content) {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
+            let entries = match lpm_workspace::parse_bin_entries_for_dir(
+                &pkg_dir,
+                &content,
+                &v2t.target.name,
+            ) {
+                Ok((_, entries)) => entries,
                 Err(e) => {
                     tracing::debug!(
                         "virtual-store linker: skipping bin links for {}: failed to parse package.json: {e}",
@@ -219,7 +223,6 @@ pub(super) fn create_bin_links_v2(
                     continue;
                 }
             };
-            let entries = bin_config.entries(&v2t.target.name);
             if entries.is_empty() {
                 continue;
             }
@@ -290,6 +293,15 @@ pub(super) fn create_bin_links_v2(
                     }
                 };
                 #[cfg(windows)]
+                if !std::fs::metadata(&bin_target).is_ok_and(|meta| meta.is_file()) {
+                    tracing::warn!(
+                        "virtual-store linker: skipping bin {cmd_name} from {}: bin target {} is not a regular file",
+                        v2t.target.name,
+                        bin_target.display()
+                    );
+                    continue;
+                }
+                #[cfg(windows)]
                 let target = match root_link_names(&v2t.target).first() {
                     Some(root_name) => project_node_modules.join(root_name).join(&bin_rel_path),
                     None => bin_target.clone(),
@@ -312,17 +324,148 @@ pub(super) fn create_bin_links_v2(
 
     if specs.is_empty() {
         clear_bin_dir(project_dir)?;
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
-    emit_bin_specs(&bin_dir, &project_node_modules, specs)
+    let hidden_node_path = include_hidden_node_path
+        .then(|| virtual_store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES));
+    emit_bin_specs(
+        &bin_dir,
+        &project_node_modules,
+        hidden_node_path.as_deref(),
+        specs,
+    )
+}
+
+/// `.bin/` shim creation for the flat `hoisted` layout.
+///
+/// Reads each depth-1 package's `package.json` directly from
+/// `<project>/node_modules/<slot>/package.json` and emits relative shims
+/// pointing directly to `../<slot>/<bin>` (zero `.lpm/` paths). Direct root
+/// dependencies (`target.is_direct`) claim `.bin/<cmd>` names before hoisted
+/// transitives so a transitive dependency can never shadow a direct dep's bin.
+pub(super) fn create_bin_links_flat_hoisted(
+    project_dir: &Path,
+    top_level_slots: &[(&str, &V2Target)],
+) -> Result<Vec<String>, LpmError> {
+    let project_node_modules = project_dir.join("node_modules");
+    let bin_dir = project_node_modules.join(".bin");
+
+    let mut pkg_json_path = PathBuf::with_capacity(256);
+    let mut bin_target = PathBuf::with_capacity(256);
+    let mut specs = Vec::with_capacity(top_level_slots.len());
+    let mut claimed_cmds: HashSet<String> = HashSet::new();
+
+    // Only direct dependencies expose root `node_modules/.bin/` shims, matching
+    // virtual-store and v1 semantics; dependency lifecycle scripts resolve their
+    // own declared transitive binaries via `LifecycleTools`.
+    for &(slot, v2t) in top_level_slots {
+        if !v2t.target.is_direct {
+            continue;
+        }
+        let pkg_dir = project_node_modules.join(slot);
+        pkg_json_path.clear();
+        pkg_json_path.push(&pkg_dir);
+        pkg_json_path.push("package.json");
+
+        let content = match lpm_common::read_file_capped(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+            continue;
+        }
+        let entries = match lpm_workspace::parse_bin_entries_for_dir(
+            &pkg_dir,
+            &content,
+            &v2t.target.name,
+        ) {
+            Ok((_, entries)) => entries,
+            Err(e) => {
+                tracing::debug!(
+                    "flat hoisted linker: skipping bin links for {}: failed to parse package.json: {e}",
+                    v2t.target.name
+                );
+                continue;
+            }
+        };
+        if entries.is_empty() {
+            continue;
+        }
+
+        for (cmd_name, bin_rel_path) in entries {
+            if let Err(reason) = validate_bin_name(&cmd_name, &v2t.target.name) {
+                tracing::warn!(
+                    "flat hoisted linker: rejecting bin \"{cmd_name}\" from {}: {reason}",
+                    v2t.target.name
+                );
+                continue;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let claim_key = cmd_name.to_ascii_lowercase();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let claim_key = cmd_name.clone();
+            if claimed_cmds.contains(&claim_key) {
+                continue;
+            }
+            if let Err(reason) = validate_bin_target_confined(&pkg_dir, &bin_rel_path) {
+                tracing::warn!(
+                    "flat hoisted linker: rejecting bin {cmd_name} from {}: {reason}",
+                    v2t.target.name
+                );
+                continue;
+            }
+            bin_target.clear();
+            bin_target.push(&pkg_dir);
+            bin_target.push(&bin_rel_path);
+            #[cfg(unix)]
+            let unix_invocation = match unix_bin_invocation(&bin_target) {
+                Ok(invocation) => invocation,
+                Err(error) => {
+                    tracing::warn!(
+                        "flat hoisted linker: skipping bin {cmd_name} from {}: {error}",
+                        v2t.target.name
+                    );
+                    continue;
+                }
+            };
+            #[cfg(windows)]
+            if !std::fs::metadata(&bin_target).is_ok_and(|meta| meta.is_file()) {
+                tracing::warn!(
+                    "flat hoisted linker: skipping bin {cmd_name} from {}: bin target {} is not a regular file",
+                    v2t.target.name,
+                    bin_target.display()
+                );
+                continue;
+            }
+            claimed_cmds.insert(claim_key);
+            specs.push(BinLinkSpec {
+                cmd_name,
+                target: bin_target.clone(),
+                needs_project_node_path: false,
+                #[cfg(unix)]
+                unix_invocation,
+            });
+        }
+    }
+
+    if specs.is_empty() {
+        clear_bin_dir(project_dir)?;
+        return Ok(Vec::new());
+    }
+
+    emit_bin_specs(&bin_dir, &project_node_modules, None, specs)
 }
 
 fn emit_bin_specs(
     bin_dir: &Path,
     project_node_modules: &Path,
+    hidden_node_path: Option<&Path>,
     specs: Vec<BinLinkSpec>,
-) -> Result<usize, LpmError> {
+) -> Result<Vec<String>, LpmError> {
     let bin_dir_fresh = ensure_bin_dir(bin_dir)?;
     if !bin_dir_fresh {
         let desired: HashSet<String> = specs
@@ -342,23 +485,28 @@ fn emit_bin_specs(
     }
 
     let mut link_path = PathBuf::with_capacity(bin_dir.as_os_str().len() + 64);
-    let mut count = 0usize;
+    let mut emitted = Vec::with_capacity(specs.len());
     for spec in specs {
         link_path.clear();
         link_path.push(bin_dir);
         link_path.push(&spec.cmd_name);
 
         #[cfg(unix)]
-        {
+        let emitted_name = {
             if spec.needs_project_node_path
                 || !matches!(spec.unix_invocation, UnixBinInvocation::Direct)
             {
                 let project_node_modules =
                     spec.needs_project_node_path.then_some(project_node_modules);
+                let wrapper_hidden_node_path = spec
+                    .needs_project_node_path
+                    .then_some(hidden_node_path)
+                    .flatten();
                 write_unix_bin_wrapper(
                     &link_path,
                     &spec.target,
                     project_node_modules,
+                    wrapper_hidden_node_path,
                     &spec.unix_invocation,
                     bin_dir_fresh,
                 )?;
@@ -370,7 +518,7 @@ fn emit_bin_specs(
                 } else {
                     match std::fs::read_link(&link_path) {
                         Ok(existing) if existing == relative => {
-                            count += 1;
+                            emitted.push(spec.cmd_name);
                             continue;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -380,14 +528,14 @@ fn emit_bin_specs(
                 if create_direct {
                     match std::os::unix::fs::symlink(&relative, &link_path) {
                         Ok(()) => {
-                            count += 1;
+                            emitted.push(spec.cmd_name);
                             continue;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                             if std::fs::read_link(&link_path)
                                 .is_ok_and(|existing| existing == relative)
                             {
-                                count += 1;
+                                emitted.push(spec.cmd_name);
                                 continue;
                             }
                         }
@@ -411,10 +559,11 @@ fn emit_bin_specs(
                     ))
                 })?;
             }
-        }
+            spec.cmd_name
+        };
 
         #[cfg(windows)]
-        {
+        let emitted_name = {
             // Windows: emit a `.cmd` shim that invokes node.exe
             // on the script. Mirrors v1's hoisted/.bin emission.
             // (Junction-style symlinks to script files don't run
@@ -422,25 +571,34 @@ fn emit_bin_specs(
             // path that works on every Windows lpm has shipped
             // on.)
             let node_path = spec.needs_project_node_path.then_some(project_node_modules);
-            let cmd_content =
-                match crate::platform::windows_cmd_shim(bin_dir, &spec.target, node_path) {
-                    Ok(content) => content,
-                    Err(reason) => {
-                        tracing::warn!(
-                            "virtual-store linker: skipping .cmd shim for {}: {reason}",
-                            spec.cmd_name
-                        );
-                        continue;
-                    }
-                };
-            let cmd_path = bin_dir.join(format!("{}.cmd", spec.cmd_name));
+            let shim_hidden_node_path = spec
+                .needs_project_node_path
+                .then_some(hidden_node_path)
+                .flatten();
+            let cmd_content = match crate::platform::windows_cmd_shim_with_hidden(
+                bin_dir,
+                &spec.target,
+                node_path,
+                shim_hidden_node_path,
+            ) {
+                Ok(content) => content,
+                Err(reason) => {
+                    tracing::warn!(
+                        "virtual-store linker: skipping .cmd shim for {}: {reason}",
+                        spec.cmd_name
+                    );
+                    continue;
+                }
+            };
+            let shim_name = format!("{}.cmd", spec.cmd_name);
+            let cmd_path = bin_dir.join(&shim_name);
             let cold_write = if bin_dir_fresh {
                 true
             } else {
                 match lpm_common::read_file_capped(&cmd_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
                 {
                     Ok(existing) if existing == cmd_content.as_bytes() => {
-                        count += 1;
+                        emitted.push(shim_name);
                         continue;
                     }
                     Err(lpm_common::BoundedReadError::NotFound { .. }) => true,
@@ -464,7 +622,7 @@ fn emit_bin_specs(
                                 cmd_path.display()
                             ))
                         })?;
-                        count += 1;
+                        emitted.push(shim_name);
                         continue;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -474,7 +632,7 @@ fn emit_bin_specs(
                         )
                         .is_ok_and(|existing| existing == cmd_content.as_bytes())
                         {
-                            count += 1;
+                            emitted.push(shim_name);
                             continue;
                         }
                         if cmd_path.symlink_metadata().is_ok() {
@@ -497,10 +655,13 @@ fn emit_bin_specs(
                     cmd_path.display()
                 ))
             })?;
-        }
-        count += 1;
+            shim_name
+        };
+        emitted.push(emitted_name);
     }
-    Ok(count)
+    emitted.sort_unstable();
+    emitted.dedup();
+    Ok(emitted)
 }
 
 /// A workspace member a project links, by the name it links it under and
@@ -524,6 +685,7 @@ const WORKSPACE_MEMBER_BINS_RECORD: &str = ".workspace-member-bins";
 /// bin is left out, so a project without any pays one failed open to check
 /// (see [`workspace_member_bins_ready`]).
 const UNBUILT_MEMBER_BINS_RECORD: &str = ".workspace-member-bins-unbuilt";
+pub(super) const WORKSPACE_MEMBER_LINKS_RECORD: &str = ".workspace-member-links";
 
 /// Whether the member bins a project's last linking left out because their
 /// scripts weren't built still have none. `false` once a member has built
@@ -553,6 +715,65 @@ pub fn workspace_member_bins_ready(project_dir: &Path) -> bool {
 /// [`workspace_member_bins_ready`] only for those. One `lstat`.
 pub fn workspace_member_bins_recorded(project_dir: &Path) -> bool {
     std::fs::symlink_metadata(unbuilt_member_bins_record_path(project_dir)).is_ok()
+}
+
+/// Verify that every workspace-member `.bin` shim recorded in
+/// `node_modules/.lpm/.workspace-member-bins` still exists inside a real
+/// `node_modules/.bin` directory and matches its recorded fingerprint
+/// without following symlink targets (so a temporarily cleaned `dist/` in a
+/// linked workspace member keeps its shim intact).
+///
+/// Returns `true` when no `.workspace-member-bins` record exists (single
+/// `lstat`). Fails closed if the record is a symlink/non-regular file, is
+/// unreadable/malformed, `node_modules/.bin` is not a real directory, or any
+/// recorded shim is missing, replaced with a directory, or modified.
+pub fn workspace_member_bin_shims_intact(project_dir: &Path) -> bool {
+    let nm = project_dir.join("node_modules");
+    let state_dir = nm.join(".lpm");
+    let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
+    let meta = match std::fs::symlink_metadata(&record_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !meta.is_file() || lpm_common::is_symlink_or_junction(&meta) {
+        return false;
+    }
+    if !is_real_dir(&state_dir).unwrap_or(false) {
+        return false;
+    }
+    let Ok(content) = lpm_common::read_text_file_capped_nofollow(
+        &record_path,
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((slot, fingerprint)) = line.split_once('\t') else {
+            return false;
+        };
+        if !(fingerprint.starts_with("link:") || fingerprint.starts_with("file:"))
+            || !super::project_store::is_safe_bin_shim_filename(slot)
+            || crate::validate_bin_name(slot.trim_end_matches(".cmd"), slot).is_err()
+        {
+            return false;
+        }
+        entries.push((slot, fingerprint));
+    }
+    if entries.is_empty() {
+        return true;
+    }
+    let bin_dir = nm.join(".bin");
+    if !is_real_dir(&bin_dir).unwrap_or(false) {
+        return false;
+    }
+    entries
+        .into_iter()
+        .all(|(slot, recorded)| shim_fingerprint(&bin_dir.join(slot)).as_deref() == Some(recorded))
 }
 
 /// Links a project's member bins again from its record of those left out,
@@ -830,6 +1051,7 @@ fn write_member_shims(
     let state_dir = project_node_modules.join(".lpm");
     let record_path = state_dir.join(WORKSPACE_MEMBER_BINS_RECORD);
     let state_dir_is_real = is_real_dir(&state_dir)?;
+    reconcile_workspace_member_links(project_node_modules, &state_dir, state_dir_is_real, linked)?;
     record_unbuilt_member_bins(&state_dir, state_dir_is_real, unbuilt, linked)?;
     let previous = if state_dir_is_real {
         read_member_bins_record(&record_path)
@@ -894,6 +1116,92 @@ fn write_member_shims(
         write_member_bins_record(&record_path, &owned)?;
     }
     Ok(owned.len())
+}
+
+fn read_workspace_member_links_record(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(content) =
+        lpm_common::read_text_file_capped_nofollow(path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for line in content.lines() {
+        let Some((name, target)) = line.split_once('\t') else {
+            continue;
+        };
+        if crate::validation::is_safe_node_modules_entry_name(name) && !target.is_empty() {
+            map.insert(name.to_string(), target.to_string());
+        }
+    }
+    map
+}
+
+fn reconcile_workspace_member_links(
+    project_node_modules: &Path,
+    state_dir: &Path,
+    state_dir_is_real: bool,
+    linked: &[&str],
+) -> Result<(), LpmError> {
+    let record_path = state_dir.join(WORKSPACE_MEMBER_LINKS_RECORD);
+    let previous = if state_dir_is_real {
+        read_workspace_member_links_record(&record_path)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let mut current = std::collections::BTreeMap::new();
+    for &link_name in linked {
+        if !crate::validation::is_safe_node_modules_entry_name(link_name)
+            || link_name.contains(['\t', '\n', '\r'])
+        {
+            continue;
+        }
+        let link_path = project_node_modules.join(link_name);
+        if let Ok(raw_target) = std::fs::read_link(&link_path) {
+            let target_str = raw_target.to_string_lossy().into_owned();
+            if !target_str.is_empty() && !target_str.contains(['\n', '\r']) {
+                current.insert(link_name.to_string(), target_str);
+            }
+        }
+    }
+
+    for (old_name, old_target) in &previous {
+        if current.contains_key(old_name) {
+            continue;
+        }
+        let link_path = project_node_modules.join(old_name);
+        if std::fs::read_link(&link_path)
+            .ok()
+            .is_some_and(|raw| raw.to_string_lossy() == old_target.as_str())
+        {
+            remove_node_modules_entry(&link_path, "stale workspace member symlink")?;
+            if old_name.starts_with('@')
+                && let Some(scope_dir) = link_path.parent()
+                && scope_dir != project_node_modules
+            {
+                let _ = std::fs::remove_dir(scope_dir);
+            }
+        }
+    }
+
+    if current == previous {
+        return Ok(());
+    }
+    if current.is_empty() {
+        if state_dir_is_real && !previous.is_empty() {
+            remove_member_bins_record(&record_path)?;
+        }
+        return Ok(());
+    }
+    let mut content = String::new();
+    for (name, target) in &current {
+        content.push_str(name);
+        content.push('\t');
+        content.push_str(target);
+        content.push('\n');
+    }
+    crate::validation::ensure_child_dir(state_dir, "project state")?;
+    lpm_common::write_file_atomic(&record_path, content.as_bytes()).map_err(LpmError::Io)
 }
 
 /// Keep the record of the `unbuilt` member scripts in `state_dir`, or take
@@ -1089,12 +1397,17 @@ fn member_shims(
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
         return left_out;
     }
-    let Ok((name, Some(bin_config))) = lpm_workspace::parse_name_and_bin_field(&content) else {
+    let Ok((name, entries)) =
+        lpm_workspace::parse_bin_entries_for_dir(member.folder, &content, member.link_name)
+    else {
         return left_out;
     };
+    if entries.is_empty() {
+        return left_out;
+    }
     let package_name = name.unwrap_or_else(|| member.link_name.to_string());
     let linked_under_own_name = package_name == member.link_name;
-    for (cmd_name, bin_rel_path) in bin_config.entries(&package_name) {
+    for (cmd_name, bin_rel_path) in entries {
         if let Err(reason) = validate_bin_name(&cmd_name, &package_name) {
             if quiet {
                 left_out = true;
@@ -1313,16 +1626,17 @@ pub fn create_lifecycle_bin_links(
         if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
             continue;
         }
-        let Some(config) = lpm_workspace::parse_bin_field(&content).map_err(|error| {
-            LpmError::Store(format!(
-                "invalid lifecycle tools in {}: {error}",
-                provider.name
-            ))
-        })?
-        else {
+        let (_, mut entries) =
+            lpm_workspace::parse_bin_entries_for_dir(provider.directory, &content, provider.name)
+                .map_err(|error| {
+                LpmError::Store(format!(
+                    "invalid lifecycle tools in {}: {error}",
+                    provider.name
+                ))
+            })?;
+        if entries.is_empty() {
             continue;
-        };
-        let mut entries = config.entries(provider.name);
+        }
         entries.sort_unstable();
         for (name, relative) in entries {
             if names.contains(&name) || provider.except.contains(&name.as_str()) {
@@ -1348,6 +1662,14 @@ pub fn create_lifecycle_bin_links(
                 }
             };
             #[cfg(windows)]
+            if !std::fs::metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                tracing::warn!(
+                    "rejecting lifecycle bin {name}: bin target {} is not a regular file",
+                    target.display()
+                );
+                continue;
+            }
+            #[cfg(windows)]
             if let Err(error) = crate::platform::windows_cmd_shim(bin_dir, &target, None) {
                 tracing::warn!("rejecting lifecycle bin {name}: {error}");
                 continue;
@@ -1371,7 +1693,7 @@ pub fn create_lifecycle_bin_links(
             });
         }
     }
-    emit_bin_specs(bin_dir, bin_dir, specs)?;
+    emit_bin_specs(bin_dir, bin_dir, None, specs)?;
     Ok(bins)
 }
 
@@ -1385,6 +1707,12 @@ fn unix_bin_invocation(target: &Path) -> Result<UnixBinInvocation, LpmError> {
             target.display()
         ))
     })?;
+    if !metadata.is_file() {
+        return Err(LpmError::Store(format!(
+            "bin target {} is not a regular file",
+            target.display()
+        )));
+    }
     if metadata.permissions().mode() & 0o111 != 0 {
         return Ok(UnixBinInvocation::Direct);
     }
@@ -1446,11 +1774,18 @@ fn write_unix_bin_wrapper(
     link_path: &Path,
     target: &Path,
     project_node_modules: Option<&Path>,
+    hidden_node_path: Option<&Path>,
     invocation: &UnixBinInvocation,
     fresh_bin_dir: bool,
 ) -> Result<(), LpmError> {
     let bin_dir = link_path.parent();
-    let content = unix_bin_wrapper_content(bin_dir, target, project_node_modules, invocation);
+    let content = unix_bin_wrapper_content(
+        bin_dir,
+        target,
+        project_node_modules,
+        hidden_node_path,
+        invocation,
+    );
     if fresh_bin_dir {
         match create_unix_bin_wrapper_exclusive(link_path, content.as_bytes()) {
             Ok(()) => return Ok(()),
@@ -1578,6 +1913,7 @@ fn unix_bin_wrapper_content(
     bin_dir: Option<&Path>,
     target: &Path,
     project_node_modules: Option<&Path>,
+    hidden_node_path: Option<&Path>,
     invocation: &UnixBinInvocation,
 ) -> String {
     let relative_target = bin_dir
@@ -1589,7 +1925,16 @@ fn unix_bin_wrapper_content(
             (text.starts_with("../") && !text.starts_with("../../"))
                 || text.contains("/node_modules/.lpm/")
         });
-    let mut content = String::with_capacity(target.as_os_str().len() + 128);
+    let relative_hidden = hidden_node_path.and_then(|hidden| {
+        bin_dir
+            .and_then(|dir| pathdiff::diff_paths(hidden, dir))
+            .filter(|rel| {
+                let text = rel.to_string_lossy();
+                (text.starts_with("../") && !text.starts_with("../../"))
+                    || text.contains("/node_modules/.lpm/")
+            })
+    });
+    let mut content = String::with_capacity(target.as_os_str().len() + 192);
     content.push_str("#!/bin/sh\n");
     if relative_target.is_some() {
         content.push_str(
@@ -1598,12 +1943,33 @@ fn unix_bin_wrapper_content(
     }
     if let Some(project_node_modules) = project_node_modules {
         if relative_target.is_some() {
-            content
-                .push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\n");
+            match (hidden_node_path, relative_hidden.as_deref()) {
+                (Some(_), Some(rel_hidden)) => {
+                    content
+                        .push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:$basedir/\"");
+                    content.push_str(&shell_quote_path(rel_hidden));
+                    content.push_str("\nexport NODE_PATH\n");
+                }
+                (Some(abs_hidden), None) => {
+                    content.push_str("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:\"");
+                    content.push_str(&shell_quote_path(abs_hidden));
+                    content.push_str("\nexport NODE_PATH\n");
+                }
+                (None, _) => {
+                    content.push_str(
+                        "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\n",
+                    );
+                }
+            }
         } else {
             content.push_str("NODE_PATH=");
             content.push_str(&shell_quote_path(project_node_modules));
-            content.push_str("${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\n");
+            content.push_str("${NODE_PATH:+:$NODE_PATH}");
+            if let Some(abs_hidden) = hidden_node_path {
+                content.push(':');
+                content.push_str(&shell_quote_path(abs_hidden));
+            }
+            content.push_str("\nexport NODE_PATH\n");
         }
     }
     let target_expr = match relative_target {
@@ -1645,4 +2011,507 @@ fn shell_quote(value: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+/// Refreshes `.bin/` shims ONLY for the direct dependencies listed in
+/// `rebuilt_packages` (`(root_link_name, pkg_dir)`), reusing the linker's real
+/// bin-shim emitter (including `NODE_PATH` wrappers on shared workspace stores
+/// and Windows, `validate_bin_name`, `validate_bin_target_confined`, and
+/// `windows_cmd_shim` / `validate_cmd_path`).
+///
+/// Never prunes `node_modules/.lpm/` or unrelated `.bin/` shims, never removes
+/// a real directory at `.bin/<cmd>`, and never overwrites an existing shim
+/// whose target belongs to a different still-existing package.
+pub fn reconcile_rebuilt_package_bins(
+    project_dir: &Path,
+    rebuilt_packages: &[(String, PathBuf)],
+    is_shared_workspace_store: bool,
+) -> Result<usize, LpmError> {
+    if rebuilt_packages.is_empty() {
+        return Ok(0);
+    }
+    let project_node_modules = project_dir.join("node_modules");
+    if project_node_modules.symlink_metadata().is_err() {
+        return Ok(0);
+    }
+    crate::validate_project_node_modules(project_dir)?;
+
+    let bin_dir = project_node_modules.join(".bin");
+    let canon_project_nm = project_node_modules
+        .canonicalize()
+        .unwrap_or_else(|_| project_node_modules.clone());
+    let mut sorted_packages: Vec<(&str, &Path)> = rebuilt_packages
+        .iter()
+        .map(|(name, dir)| (name.as_str(), dir.as_path()))
+        .collect();
+    sorted_packages.sort_unstable();
+
+    let mut emitted_names: Vec<String> = Vec::new();
+    let mut linked_count = 0usize;
+    let mut canon_bin_dir: Option<PathBuf> = None;
+
+    for (root_name, pkg_dir) in sorted_packages {
+        let pkg_json_path = pkg_dir.join("package.json");
+        let Ok(content) =
+            lpm_common::read_file_capped(&pkg_json_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+            continue;
+        }
+        let Ok((pkg_name_opt, mut entries)) =
+            lpm_workspace::parse_bin_entries_for_dir(pkg_dir, &content, root_name)
+        else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        entries.sort_unstable();
+        let pkg_name = pkg_name_opt.as_deref().unwrap_or(root_name);
+        let canon_pkg_dir = pkg_dir
+            .canonicalize()
+            .unwrap_or_else(|_| pkg_dir.to_path_buf());
+        let outside_project_nm =
+            is_shared_workspace_store || !canon_pkg_dir.starts_with(&canon_project_nm);
+        #[cfg(windows)]
+        let needs_project_node_path =
+            outside_project_nm || manifest_declares_deps_or_peers(&content);
+        #[cfg(not(windows))]
+        let needs_project_node_path = outside_project_nm;
+
+        for (cmd_name, bin_rel_path) in entries {
+            if let Err(reason) = validate_bin_name(&cmd_name, pkg_name) {
+                tracing::warn!(
+                    "reconcile rebuilt bins: rejecting bin \"{cmd_name}\" from {pkg_name}: {reason}"
+                );
+                continue;
+            }
+            if let Err(reason) = validate_bin_target_confined(pkg_dir, &bin_rel_path) {
+                tracing::warn!(
+                    "reconcile rebuilt bins: rejecting bin {cmd_name} from {pkg_name}: {reason}"
+                );
+                continue;
+            }
+            let bin_target = pkg_dir.join(&bin_rel_path);
+            let Ok(canon_target) = bin_target.canonicalize() else {
+                continue;
+            };
+            if !std::fs::metadata(&canon_target).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let canon_bin_dir = match canon_bin_dir.as_ref() {
+                Some(dir) => dir,
+                None => {
+                    ensure_bin_dir(&bin_dir)?;
+                    let resolved = bin_dir.canonicalize().unwrap_or_else(|_| bin_dir.clone());
+                    canon_bin_dir.insert(resolved)
+                }
+            };
+            #[cfg(windows)]
+            let shim_name = format!("{cmd_name}.cmd");
+            #[cfg(not(windows))]
+            let shim_name = cmd_name.clone();
+            let shim_path = canon_bin_dir.join(&shim_name);
+
+            if let Ok(existing_meta) = shim_path.symlink_metadata() {
+                if existing_meta.is_dir() && !lpm_common::is_symlink_or_junction(&existing_meta) {
+                    tracing::warn!(
+                        "reconcile rebuilt bins: refusing to overwrite real directory at {}",
+                        shim_path.display()
+                    );
+                    continue;
+                }
+                if existing_bin_shim_owned_by_other_package(
+                    canon_bin_dir,
+                    &shim_path,
+                    &existing_meta,
+                    &canon_pkg_dir,
+                ) {
+                    continue;
+                }
+            }
+
+            let hidden_node_path = if needs_project_node_path {
+                canon_pkg_dir
+                    .ancestors()
+                    .find(|ancestor| {
+                        ancestor
+                            .file_name()
+                            .is_some_and(|name| name == std::ffi::OsStr::new(".lpm"))
+                    })
+                    .map(|store_root| {
+                        store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES)
+                    })
+                    .or_else(|| {
+                        Some(
+                            canon_project_nm
+                                .join(".lpm")
+                                .join(super::project_store::PROJECT_HIDDEN_NODE_MODULES),
+                        )
+                    })
+                    .filter(|hidden| hidden.is_dir())
+            } else {
+                None
+            };
+
+            #[cfg(unix)]
+            {
+                let unix_invocation = match unix_bin_invocation(&canon_target) {
+                    Ok(invocation) => invocation,
+                    Err(error) => {
+                        tracing::warn!(
+                            "reconcile rebuilt bins: skipping bin {cmd_name} from {pkg_name}: {error}"
+                        );
+                        continue;
+                    }
+                };
+                if needs_project_node_path || !matches!(unix_invocation, UnixBinInvocation::Direct)
+                {
+                    let project_nm = needs_project_node_path.then_some(canon_project_nm.as_path());
+                    write_unix_bin_wrapper(
+                        &shim_path,
+                        &canon_target,
+                        project_nm,
+                        hidden_node_path.as_deref(),
+                        &unix_invocation,
+                        false,
+                    )?;
+                } else {
+                    let relative = pathdiff::diff_paths(&canon_target, canon_bin_dir)
+                        .unwrap_or_else(|| canon_target.clone());
+                    if std::fs::read_link(&shim_path).is_ok_and(|existing| existing == relative) {
+                        emitted_names.push(shim_name);
+                        linked_count += 1;
+                        continue;
+                    }
+                    if shim_path.symlink_metadata().is_ok() {
+                        remove_node_modules_entry(&shim_path, "stale bin shim")?;
+                    }
+                    std::os::unix::fs::symlink(&relative, &shim_path).map_err(|e| {
+                        LpmError::Store(format!(
+                            "virtual-store linker: failed to create bin shim {} → {}: {e}",
+                            shim_path.display(),
+                            relative.display()
+                        ))
+                    })?;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let through_root_link = project_node_modules.join(root_name).join(&bin_rel_path);
+                let node_path = needs_project_node_path.then_some(project_node_modules.as_path());
+                let cmd_content = match crate::platform::windows_cmd_shim_with_hidden(
+                    &bin_dir,
+                    &through_root_link,
+                    node_path,
+                    hidden_node_path.as_deref(),
+                ) {
+                    Ok(content) => content,
+                    Err(reason) => {
+                        tracing::warn!(
+                            "reconcile rebuilt bins: skipping .cmd shim for {cmd_name}: {reason}"
+                        );
+                        continue;
+                    }
+                };
+                let existing_matches =
+                    lpm_common::read_file_capped(&shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+                        .is_ok_and(|existing| existing == cmd_content.as_bytes());
+                if !existing_matches {
+                    if shim_path.symlink_metadata().is_ok() {
+                        remove_node_modules_entry(&shim_path, "stale .cmd shim")?;
+                    }
+                    std::fs::write(&shim_path, cmd_content).map_err(|e| {
+                        LpmError::Store(format!(
+                            "virtual-store linker: failed to write .cmd shim at {}: {e}",
+                            shim_path.display()
+                        ))
+                    })?;
+                }
+            }
+
+            emitted_names.push(shim_name);
+            linked_count += 1;
+        }
+    }
+
+    if !emitted_names.is_empty() {
+        if let Some(mut manifest) = super::ProjectOwnershipManifest::read_from(project_dir)
+            && let Some(bin_shims) = &mut manifest.bin_shims
+        {
+            let mut changed = false;
+            for name in &emitted_names {
+                if !bin_shims.contains(name) {
+                    bin_shims.push(name.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                bin_shims.sort_unstable();
+                bin_shims.dedup();
+                manifest.write_atomic(project_dir)?;
+            }
+        }
+        if let Some(mut manifest) = super::HoistedV2Manifest::read_from(project_dir)
+            && let Some(bin_shims) = &mut manifest.bin_shims
+        {
+            let mut changed = false;
+            for name in &emitted_names {
+                if !bin_shims.contains(name) {
+                    bin_shims.push(name.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                bin_shims.sort_unstable();
+                bin_shims.dedup();
+                manifest.write_atomic(project_dir)?;
+            }
+        }
+    }
+
+    Ok(linked_count)
+}
+
+#[cfg(windows)]
+fn manifest_declares_deps_or_peers(content: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(content) else {
+        return true;
+    };
+    ["dependencies", "optionalDependencies", "peerDependencies"]
+        .iter()
+        .any(|key| {
+            val.get(*key)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|obj| !obj.is_empty())
+        })
+}
+
+/// Returns `true` if the existing `.bin/<shim>` entry is a symlink or LPM
+/// wrapper whose target either resolves inside one of `omitted_canon_dirs` or
+/// is now dangling (`NotFound`). Returns `false` for real directories, unknown
+/// custom files, or shims pointing into surviving packages.
+pub fn bin_shim_points_into_any_dir(
+    bin_dir: &Path,
+    shim_path: &Path,
+    omitted_canon_dirs: &[PathBuf],
+) -> bool {
+    let Ok(meta) = shim_path.symlink_metadata() else {
+        return false;
+    };
+    if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let target = if meta.file_type().is_symlink() {
+            let Ok(raw) = std::fs::read_link(shim_path) else {
+                return false;
+            };
+            if raw.is_absolute() {
+                raw
+            } else {
+                bin_dir.join(raw)
+            }
+        } else if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = extract_unix_wrapper_target(bin_dir, text) else {
+                return false;
+            };
+            target
+        } else {
+            return false;
+        };
+        match target.canonicalize() {
+            Ok(canon) => omitted_canon_dirs.iter().any(|dir| canon.starts_with(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let target = if lpm_common::is_symlink_or_junction(&meta) {
+            shim_path.to_path_buf()
+        } else if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = extract_windows_cmd_shim_target(bin_dir, text) else {
+                return false;
+            };
+            target
+        } else {
+            return false;
+        };
+        match target.canonicalize() {
+            Ok(canon) => omitted_canon_dirs.iter().any(|dir| canon.starts_with(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn existing_bin_shim_owned_by_other_package(
+    bin_dir: &Path,
+    shim_path: &Path,
+    meta: &std::fs::Metadata,
+    canon_pkg_dir: &Path,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if meta.file_type().is_symlink() {
+            let Ok(raw) = std::fs::read_link(shim_path) else {
+                return false;
+            };
+            let resolved = if raw.is_absolute() {
+                raw
+            } else {
+                bin_dir.join(raw)
+            };
+            return resolved
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return true;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return true;
+            };
+            let Some(target) = extract_unix_wrapper_target(bin_dir, text) else {
+                // Unknown custom file in `.bin/` — preserve it rather than overwriting.
+                return true;
+            };
+            return target
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        if lpm_common::is_symlink_or_junction(meta) {
+            return shim_path
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        if meta.is_file() {
+            let Ok(bytes) =
+                lpm_common::read_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+            else {
+                return true;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return true;
+            };
+            let Some(target) = extract_windows_cmd_shim_target(bin_dir, text) else {
+                return true;
+            };
+            return target
+                .canonicalize()
+                .is_ok_and(|canon| !canon.starts_with(canon_pkg_dir));
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn extract_unix_wrapper_target(bin_dir: &Path, content: &str) -> Option<PathBuf> {
+    let exec_line = content
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("exec "))?;
+    let trimmed = exec_line.strip_suffix(" \"$@\"")?;
+    let quoted_end = trimmed.rfind('\'')?;
+    let prefix = &trimmed[..quoted_end];
+    // Walk backwards to find the opening single quote (skipping escaped `'\''`).
+    let bytes = prefix.as_bytes();
+    let mut idx = bytes.len();
+    let mut open_quote = None;
+    while idx > 0 {
+        idx -= 1;
+        if bytes[idx] == b'\'' {
+            if idx >= 3
+                && bytes[idx - 1] == b'\''
+                && bytes[idx - 2] == b'\\'
+                && bytes[idx - 3] == b'\''
+            {
+                idx -= 3;
+                continue;
+            }
+            open_quote = Some(idx);
+            break;
+        }
+    }
+    let start = open_quote?;
+    let raw_quoted = &prefix[start + 1..];
+    let unquoted = raw_quoted.replace("'\\''", "'");
+    if prefix[..start].ends_with("\"$basedir\"/") {
+        Some(bin_dir.join(unquoted))
+    } else {
+        Some(PathBuf::from(unquoted))
+    }
+}
+
+#[cfg(windows)]
+fn extract_windows_cmd_shim_target(bin_dir: &Path, content: &str) -> Option<PathBuf> {
+    for line in content.lines().rev() {
+        let trimmed = line.trim();
+        let Some(before_args) = trimmed.strip_suffix(" %*") else {
+            continue;
+        };
+        let Some(end_quote) = before_args.rfind('"') else {
+            continue;
+        };
+        let Some(start_quote) = before_args[..end_quote].rfind('"') else {
+            continue;
+        };
+        let target_expr = &before_args[start_quote + 1..end_quote];
+        if let Some(rel) = target_expr.strip_prefix("%dp0%") {
+            return Some(bin_dir.join(rel.trim_start_matches(['\\', '/'])));
+        }
+        return Some(PathBuf::from(target_expr));
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+mod wrapper_target_tests {
+    use super::*;
+
+    #[test]
+    fn extract_unix_wrapper_target_unescapes_single_quotes_in_target_path() {
+        let bin_dir = Path::new("/tmp/project/node_modules/.bin");
+        let rel = "../pkg/it's-a'tool/cli.js";
+        let quoted = shell_quote(rel);
+        let wrapper =
+            format!("#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec \"$basedir\"/{quoted} \"$@\"\n");
+        let extracted = extract_unix_wrapper_target(bin_dir, &wrapper)
+            .expect("wrapper target with single quotes should parse");
+        assert_eq!(extracted, bin_dir.join(rel));
+
+        let abs = "/tmp/it's-quoted/bin/cli'";
+        let abs_wrapper = format!("#!/bin/sh\nexec {} \"$@\"\n", shell_quote(abs));
+        let extracted_abs = extract_unix_wrapper_target(bin_dir, &abs_wrapper)
+            .expect("absolute wrapper target ending in single quote should parse");
+        assert_eq!(extracted_abs, PathBuf::from(abs));
+    }
 }

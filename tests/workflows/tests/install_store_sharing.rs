@@ -386,13 +386,13 @@ async fn a_package_declared_by_shasum_keeps_its_entry_through_a_build_and_the_ne
 }
 
 #[tokio::test]
-async fn isolated_and_hoisted_installs_share_the_same_store_link_entry() {
+async fn isolated_and_linked_installs_share_the_same_store_link_entry() {
     let registry = MockRegistry::start().await;
     registry
         .with_package("shared-mod", "1.0.0", &owned_package("shared-mod", "both"))
         .await;
     let neighbours = Neighbours::new();
-    for project in ["isolated-proj", "hoisted-proj"] {
+    for project in ["isolated-proj", "linked-proj"] {
         neighbours.write(
             project,
             "package.json",
@@ -401,12 +401,12 @@ async fn isolated_and_hoisted_installs_share_the_same_store_link_entry() {
     }
 
     neighbours.install_with("isolated-proj", &registry, &["--linker=isolated"]);
-    neighbours.install_with("hoisted-proj", &registry, &["--linker=hoisted"]);
+    neighbours.install_with("linked-proj", &registry, &["--linker=linked"]);
 
     assert_eq!(
         neighbours.link_key_name("isolated-proj", "shared-mod"),
-        neighbours.link_key_name("hoisted-proj", "shared-mod"),
-        "isolated and hoisted linkers should derive the same v2 graph key"
+        neighbours.link_key_name("linked-proj", "shared-mod"),
+        "isolated and linked virtual-store linkers should derive the same v2 graph key"
     );
 }
 

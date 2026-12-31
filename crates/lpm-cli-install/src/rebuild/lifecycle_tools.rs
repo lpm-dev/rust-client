@@ -51,10 +51,14 @@ impl RegistryPackages {
     }
 
     fn publishes(&self, package: &LinkMeta) -> bool {
+        self.publishes_coords(&package.name, &package.version, &package.source_sri)
+    }
+
+    fn publishes_coords(&self, name: &str, version: &str, source_sri: &str) -> bool {
         self.0.contains(&(
-            package.name.clone(),
-            package.version.clone(),
-            package.source_sri.clone(),
+            name.to_string(),
+            version.to_string(),
+            source_sri.to_string(),
         ))
     }
 }
@@ -483,7 +487,40 @@ struct Provider {
     except: Vec<&'static str>,
 }
 
+/// Pre-parsed flat-hoisted manifest metadata built once per rebuild run from
+/// the explicit `<project_dir>/.lpm/hoisted-v2.json` (never walking ancestors
+/// inside `node_modules/`).
+pub(super) struct FlatHoistedToolIndex {
+    nm_root: PathBuf,
+    meta_by_dir: HashMap<PathBuf, (String, String, String)>,
+}
+
+impl FlatHoistedToolIndex {
+    pub(super) fn for_project(project_dir: &Path) -> Option<Self> {
+        let manifest = lpm_linker::v2::HoistedV2Manifest::read_from(project_dir)?;
+        let nm_root = project_dir.join("node_modules").canonicalize().ok()?;
+        let mut meta_by_dir = HashMap::with_capacity(manifest.entries.len());
+        for entry in manifest.entries {
+            if entry.kind != "cas" || entry.source_sri.is_empty() {
+                continue;
+            }
+            let mut dir = nm_root.clone();
+            for seg in entry.rel_path.split('/') {
+                dir.push(seg);
+            }
+            let key = dir.canonicalize().unwrap_or(dir);
+            meta_by_dir.insert(key, (entry.name, entry.version, entry.source_sri));
+        }
+        Some(Self {
+            nm_root,
+            meta_by_dir,
+        })
+    }
+}
+
 impl LifecycleTools {
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare(
         package_dir: &Path,
         graph_digest: Option<&str>,
@@ -492,6 +529,32 @@ impl LifecycleTools {
         scope: ToolScope<'_>,
         host_tools: Option<&OsStr>,
         workspace_folders: &WorkspaceFolders,
+        flat_index: Option<&FlatHoistedToolIndex>,
+    ) -> Result<Self, String> {
+        Self::prepare_with_lockfile(
+            package_dir,
+            graph_digest,
+            links_root,
+            scratch,
+            scope,
+            host_tools,
+            workspace_folders,
+            flat_index,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_with_lockfile(
+        package_dir: &Path,
+        graph_digest: Option<&str>,
+        links_root: &Path,
+        scratch: &Path,
+        scope: ToolScope<'_>,
+        host_tools: Option<&OsStr>,
+        workspace_folders: &WorkspaceFolders,
+        flat_index: Option<&FlatHoistedToolIndex>,
+        lockfile: Option<&lpm_lockfile::Lockfile>,
     ) -> Result<Self, String> {
         let bin_dir = scratch
             .canonicalize()
@@ -520,6 +583,15 @@ impl LifecycleTools {
                 .any(|tool| tool.command == NODE_GYP),
         };
         let Some(graph_digest) = graph_digest else {
+            if let Some(flat_index) = flat_index {
+                prepare_flat_hoisted_tools(
+                    &mut tools,
+                    package_dir,
+                    flat_index,
+                    &scope,
+                    workspace_folders,
+                )?;
+            }
             tools.offer_node_gyp(may_need_node_gyp, host_tools)?;
             return Ok(tools);
         };
@@ -610,12 +682,27 @@ impl LifecycleTools {
                     }
                     LinkedProvider::Stored { link, entry } => {
                         slot_is_link = link;
-                        let provider = slot.canonicalize().map_err(|error| {
-                            format!(
-                                "cannot resolve lifecycle dependency {}: {error}",
-                                edge.local
-                            )
-                        })?;
+                        let provider = match slot.canonicalize() {
+                            Ok(provider) => provider,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::NotFound
+                                    && is_optional_dependency_slot(
+                                        &directory,
+                                        &metadata.name,
+                                        &metadata.version,
+                                        &edge.local,
+                                        lockfile,
+                                    ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(format!(
+                                    "cannot resolve lifecycle dependency {}: {error}",
+                                    edge.local
+                                ));
+                            }
+                        };
                         let provider_meta = match entry {
                             Some((entry, meta)) if entry == provider => meta,
                             _ => read_graph(&provider, &entry_root)?,
@@ -1094,10 +1181,14 @@ fn tools_from_other_packages(
         ) else {
             continue;
         };
-        let Ok(Some(bins)) = lpm_workspace::parse_bin_field(&content) else {
+        let Ok((_, commands)) =
+            lpm_workspace::parse_bin_entries_for_dir(&slot, &content, &edge.target_name)
+        else {
             continue;
         };
-        let commands = bins.entries(&edge.target_name);
+        if commands.is_empty() {
+            continue;
+        }
         let provider = slot
             .canonicalize()
             .ok()
@@ -1125,6 +1216,62 @@ fn tools_from_other_packages(
         }
     }
     findings
+}
+
+fn is_optional_dependency_slot(
+    pkg_dir: &Path,
+    pkg_name: &str,
+    pkg_version: &str,
+    local_name: &str,
+    lockfile: Option<&lpm_lockfile::Lockfile>,
+) -> bool {
+    let mut lockfile_authoritative = false;
+    if let Some(lockfile) = lockfile {
+        let lockfile_version = lockfile.metadata.lockfile_version;
+        let matching_packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+            .packages
+            .iter()
+            .filter(|lp| lp.name == pkg_name && lp.version == pkg_version)
+            .collect();
+        if !matching_packages.is_empty() {
+            if matching_packages.iter().any(|lp| {
+                (lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES
+                    || (lockfile_version
+                        >= lpm_lockfile::LOCKFILE_VERSION_FLAGGING_OPTIONAL_DEPENDENCY_EDGES
+                        && !lp.optional_dependencies.is_empty()))
+                    && lp.optional_dependencies.iter().any(|s| s == local_name)
+            }) {
+                return true;
+            }
+            if lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_OPTIONAL_DEPENDENCY_EDGES {
+                lockfile_authoritative = true;
+            }
+        }
+    }
+    let manifest_path = pkg_dir.join("package.json");
+    let Ok(bytes) =
+        lpm_common::read_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if !lockfile_authoritative
+        && val
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key(local_name))
+    {
+        return true;
+    }
+    val.get("peerDependenciesMeta")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|meta| meta.get(local_name))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|entry| entry.get("optional"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn read_link_meta(package_dir: &Path) -> Option<LinkMeta> {
@@ -1295,6 +1442,236 @@ fn read_graph(directory: &Path, links_root: &Path) -> Result<LinkMeta, String> {
     Ok(meta)
 }
 
+fn read_declared_dep_names(pkg_dir: &Path) -> Vec<String> {
+    let Ok(raw) = lpm_common::read_text_file_capped_nofollow(
+        &pkg_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        if let Some(obj) = val.get(field).and_then(|v| v.as_object()) {
+            for key in obj.keys() {
+                if lpm_common::is_safe_node_modules_entry_name(key) && !names.contains(key) {
+                    names.push(key.clone());
+                }
+            }
+        }
+    }
+    names.sort_unstable();
+    names
+}
+
+fn read_package_name(pkg_dir: &Path, fallback: &str) -> String {
+    lpm_common::read_text_file_capped_nofollow(
+        &pkg_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()
+    .and_then(|raw| {
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw)).ok()
+    })
+    .and_then(|val| val.get("name").and_then(|v| v.as_str()).map(str::to_string))
+    .unwrap_or_else(|| fallback.to_string())
+}
+
+fn resolve_flat_dep_dir(from_dir: &Path, nm_root: &Path, dep_name: &str) -> Option<PathBuf> {
+    if !lpm_common::is_safe_node_modules_entry_name(dep_name) {
+        return None;
+    }
+    if !from_dir.starts_with(nm_root) {
+        let local = from_dir.join("node_modules").join(dep_name);
+        if local.is_dir() {
+            return local.canonicalize().ok();
+        }
+        let root_fallback = nm_root.join(dep_name);
+        if root_fallback.is_dir() {
+            return root_fallback.canonicalize().ok();
+        }
+        return None;
+    }
+    let mut cur = from_dir;
+    loop {
+        let candidate = if cur == nm_root {
+            nm_root.join(dep_name)
+        } else {
+            cur.join("node_modules").join(dep_name)
+        };
+        if candidate.is_dir() {
+            return candidate.canonicalize().ok();
+        }
+        if cur == nm_root {
+            break;
+        }
+        cur = cur.parent()?;
+        if !cur.starts_with(nm_root) {
+            break;
+        }
+    }
+    None
+}
+
+fn prepare_flat_hoisted_tools(
+    tools: &mut LifecycleTools,
+    package_dir: &Path,
+    flat_index: &FlatHoistedToolIndex,
+    scope: &ToolScope<'_>,
+    workspace_folders: &WorkspaceFolders,
+) -> Result<(), String> {
+    let nm_root = &flat_index.nm_root;
+    let canon_pkg = package_dir.canonicalize().map_err(|e| e.to_string())?;
+    let approved = matches!(scope, ToolScope::Dependencies);
+
+    let mut providers: Vec<Provider> = Vec::new();
+    let mut project_providers: Vec<Provider> = Vec::new();
+    let mut granted_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(canon_pkg.clone());
+    let mut queue: Vec<(PathBuf, bool)> = vec![(canon_pkg.clone(), true)];
+
+    if let ToolScope::GreenTools {
+        registry_packages,
+        project_publishers,
+        scripts,
+    } = scope
+    {
+        let needed = tools_a_run_needs(scripts);
+        for directory in *project_publishers {
+            let Ok(directory) = directory.canonicalize() else {
+                continue;
+            };
+            let Some((name, ver, sri)) = flat_index.meta_by_dir.get(&directory) else {
+                continue;
+            };
+            if !needed.iter().any(|tool| {
+                tool.providers.contains(&name.as_str())
+                    && registry_packages.publishes_coords(name, ver, sri)
+            }) {
+                continue;
+            }
+            project_providers.push(Provider {
+                except: green_commands_of_other_packages(name),
+                name: name.clone(),
+                directory: directory.clone(),
+            });
+            if directory.starts_with(nm_root) {
+                tools.read_dirs.push(directory.clone());
+            }
+            if visited.insert(directory.clone()) {
+                queue.push((directory, false));
+            }
+        }
+    }
+
+    while let Some((dir, is_direct)) = queue.pop() {
+        for dep_name in read_declared_dep_names(&dir) {
+            let Some(dep_dir) = resolve_flat_dep_dir(&dir, nm_root, &dep_name) else {
+                continue;
+            };
+            let inside_nm = dep_dir.starts_with(nm_root);
+            let mut unreadable = false;
+            if inside_nm {
+                tools.read_dirs.push(dep_dir.clone());
+            } else {
+                match workspace_folders.linked_folder_access(&dep_dir, approved) {
+                    Ok((_, names_checked_below)) => {
+                        granted_folders.push((dep_dir.clone(), names_checked_below));
+                    }
+                    Err(reason) => {
+                        tools.withheld_links.push((dep_dir.clone(), reason));
+                        unreadable = true;
+                    }
+                }
+            }
+            if unreadable {
+                continue;
+            }
+            if is_direct {
+                let pkg_name = read_package_name(&dep_dir, &dep_name);
+                let except = match scope {
+                    ToolScope::Dependencies => Some(Vec::new()),
+                    ToolScope::GreenTools {
+                        registry_packages, ..
+                    } => flat_index
+                        .meta_by_dir
+                        .get(&dep_dir)
+                        .is_some_and(|(name, ver, sri)| {
+                            GREEN_TOOLS.iter().any(|tool| {
+                                tool.providers.contains(&name.as_str())
+                                    && registry_packages.publishes_coords(name, ver, sri)
+                            })
+                        })
+                        .then(|| green_commands_of_other_packages(&pkg_name)),
+                };
+                if let Some(except) = except {
+                    providers.push(Provider {
+                        name: pkg_name,
+                        directory: dep_dir.clone(),
+                        except,
+                    });
+                }
+            }
+            if visited.insert(dep_dir.clone()) {
+                queue.push((dep_dir, false));
+            }
+        }
+    }
+
+    if matches!(scope, ToolScope::Dependencies) {
+        let mut bundled_providers = Vec::new();
+        append_bundled_providers(&canon_pkg, &mut bundled_providers);
+        if !bundled_providers.is_empty() {
+            bundled_providers.append(&mut providers);
+            providers = bundled_providers;
+        }
+    }
+    providers.append(&mut project_providers);
+
+    if !providers.is_empty() {
+        let provider_refs = providers
+            .iter()
+            .map(|provider| LifecycleBinProvider {
+                name: &provider.name,
+                directory: &provider.directory,
+                except: &provider.except,
+            })
+            .collect::<Vec<_>>();
+        tools.bins = create_lifecycle_bin_links(&tools.bin_dir, &provider_refs)
+            .map_err(|e| e.to_string())?;
+        tools.read_dirs.push(tools.bin_dir.clone());
+    }
+
+    tools.read_dirs.sort_unstable();
+    tools.read_dirs.dedup();
+    granted_folders.sort_unstable();
+    granted_folders.dedup_by(|left, right| left.0 == right.0);
+    tools.withheld_links.sort_unstable();
+    tools.withheld_links.dedup();
+    tools.workspace_read_dirs = granted_folders
+        .iter()
+        .map(|(dir, names_checked_below)| lpm_sandbox::WorkspaceReadDir {
+            excluded: workspace_folders
+                .nested_in(dir)
+                .into_iter()
+                .filter(|nested| {
+                    granted_folders
+                        .binary_search_by(|(granted, _)| granted.cmp(nested))
+                        .is_err()
+                })
+                .chain(workspace_folders.lpm_home_inside(dir))
+                .collect(),
+            dir: dir.clone(),
+            names_checked_below: names_checked_below.clone(),
+        })
+        .collect();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,6 +1719,7 @@ mod tests {
                 ToolScope::Dependencies,
                 None,
                 &Default::default(),
+                None,
             )
             .unwrap();
             let link_entry_dir = graph_node_modules(&package_dir.canonicalize().unwrap())
@@ -1379,6 +1757,7 @@ mod tests {
             ToolScope::Dependencies,
             None,
             &Default::default(),
+            None,
         )
         .unwrap();
 
@@ -1445,5 +1824,244 @@ mod tests {
 
         let names: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["real-bundled"]);
+    }
+
+    #[test]
+    fn flat_hoisted_tools_support_green_project_publishers_linked_fallback_and_ignore_spoofed_manifests()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let nm = project.join("node_modules");
+        let pkg_dir = nm.join("consumer");
+        let tool_dir = nm.join("node-gyp");
+        let transitive_dir = nm.join("shared-helper");
+        let linked_member = root.path().join("packages/linked-lib");
+        let scratch = root.path().join("scratch");
+        for dir in [
+            &pkg_dir,
+            &tool_dir,
+            &transitive_dir,
+            &linked_member,
+            &scratch,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"linked-lib":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tool_dir.join("package.json"),
+            r#"{"name":"node-gyp","version":"10.0.0","bin":{"node-gyp":"bin.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(tool_dir.join("bin.js"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            transitive_dir.join("package.json"),
+            r#"{"name":"shared-helper","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            linked_member.join("package.json"),
+            r#"{"name":"linked-lib","version":"1.0.0","dependencies":{"shared-helper":"1.0.0"}}"#,
+        )
+        .unwrap();
+        lpm_common::create_dir_symlink_or_junction(&linked_member, &nm.join("linked-lib")).unwrap();
+
+        // Plant a spoofed `.lpm/hoisted-v2.json` inside `node_modules/consumer/`
+        // that must never be trusted when no project-level flat index is provided.
+        std::fs::create_dir_all(pkg_dir.join(".lpm")).unwrap();
+        std::fs::write(
+            pkg_dir.join(".lpm/hoisted-v2.json"),
+            r#"{"schema_version":1,"generation_id":"spoof","entries":[]}"#,
+        )
+        .unwrap();
+        let without_index = LifecycleTools::prepare(
+            &pkg_dir,
+            None,
+            &project,
+            &scratch,
+            ToolScope::Dependencies,
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            without_index.read_dirs.is_empty(),
+            "missing explicit flat index must never walk ancestors for spoofed manifests"
+        );
+
+        let tool_sri = "sha512-node-gyp-sri";
+        lpm_linker::v2::HoistedV2Manifest {
+            schema_version: 1,
+            generation_id: "g1".into(),
+            entries: vec![
+                lpm_linker::v2::HoistedV2Entry {
+                    rel_path: "consumer".into(),
+                    name: "consumer".into(),
+                    version: "1.0.0".into(),
+                    source_sri: "sha512-consumer".into(),
+                    fingerprint: "fp1".into(),
+                    kind: "cas".into(),
+                    link_target: None,
+                    detached: true,
+                    patch_fingerprint: None,
+                    instance_id: None,
+                },
+                lpm_linker::v2::HoistedV2Entry {
+                    rel_path: "node-gyp".into(),
+                    name: "node-gyp".into(),
+                    version: "10.0.0".into(),
+                    source_sri: tool_sri.into(),
+                    fingerprint: "fp2".into(),
+                    kind: "cas".into(),
+                    link_target: None,
+                    detached: true,
+                    patch_fingerprint: None,
+                    instance_id: None,
+                },
+                lpm_linker::v2::HoistedV2Entry {
+                    rel_path: "shared-helper".into(),
+                    name: "shared-helper".into(),
+                    version: "1.0.0".into(),
+                    source_sri: "sha512-helper".into(),
+                    fingerprint: "fp3".into(),
+                    kind: "cas".into(),
+                    link_target: None,
+                    detached: true,
+                    patch_fingerprint: None,
+                    instance_id: None,
+                },
+            ],
+            bin_shims: Some(Vec::new()),
+        }
+        .write_atomic(&project)
+        .unwrap();
+
+        let flat_index = FlatHoistedToolIndex::for_project(&project).expect("flat index");
+
+        // Linked folder outside `node_modules/` resolves its transitive dep from `nm_root`.
+        let resolved = resolve_flat_dep_dir(
+            &linked_member.canonicalize().unwrap(),
+            &nm.canonicalize().unwrap(),
+            "shared-helper",
+        )
+        .expect("linked folder must fall back to project node_modules root");
+        assert_eq!(resolved, transitive_dir.canonicalize().unwrap());
+
+        // `ToolScope::GreenTools` exposes matching `project_publishers` when
+        // the script invokes that tool, and omits them when scripts don't need it.
+        let registry_packages = RegistryPackages::new([(
+            "node-gyp".to_string(),
+            "10.0.0".to_string(),
+            tool_sri.to_string(),
+        )]);
+        let need_gyp = HashMap::from([("install".into(), "node-gyp rebuild".into())]);
+        let publishers = [tool_dir.clone()];
+        let green_scratch = root.path().join("scratch-green");
+        std::fs::create_dir_all(&green_scratch).unwrap();
+        let green_tools = LifecycleTools::prepare(
+            &pkg_dir,
+            None,
+            &project,
+            &green_scratch,
+            ToolScope::GreenTools {
+                registry_packages: &registry_packages,
+                project_publishers: &publishers,
+                scripts: &need_gyp,
+            },
+            None,
+            &Default::default(),
+            Some(&flat_index),
+        )
+        .unwrap();
+        let bin_names: Vec<&str> = green_tools.bins.iter().map(|b| b.name.as_str()).collect();
+        assert!(
+            bin_names.contains(&"node-gyp"),
+            "flat GreenTools must expose matching project_publishers: {bin_names:?}"
+        );
+        assert!(
+            green_tools
+                .read_dirs
+                .contains(&tool_dir.canonicalize().unwrap()),
+            "flat GreenTools must grant read access to project publisher dir"
+        );
+
+        // A package's own direct green-tool dependency (`node-gyp`) must be
+        // exposed under `ToolScope::GreenTools` even when its script invokes
+        // `node install.js` rather than naming `node-gyp` on the command line.
+        let direct_pkg = nm.join("direct-consumer");
+        std::fs::create_dir_all(&direct_pkg).unwrap();
+        std::fs::write(
+            direct_pkg.join("package.json"),
+            r#"{"name":"direct-consumer","version":"1.0.0","dependencies":{"node-gyp":"10.0.0"}}"#,
+        )
+        .unwrap();
+        let node_install_script = HashMap::from([("install".into(), "node install.js".into())]);
+        let direct_scratch = root.path().join("scratch-direct-green");
+        std::fs::create_dir_all(&direct_scratch).unwrap();
+        let direct_green = LifecycleTools::prepare(
+            &direct_pkg,
+            None,
+            &project,
+            &direct_scratch,
+            ToolScope::GreenTools {
+                registry_packages: &registry_packages,
+                project_publishers: &[],
+                scripts: &node_install_script,
+            },
+            None,
+            &Default::default(),
+            Some(&flat_index),
+        )
+        .unwrap();
+        let direct_bins: Vec<&str> = direct_green.bins.iter().map(|b| b.name.as_str()).collect();
+        assert!(
+            direct_bins.contains(&"node-gyp"),
+            "flat GreenTools must expose direct green-tool deps even for `node install.js`: {direct_bins:?}"
+        );
+    }
+
+    #[test]
+    fn optional_dependency_slot_consults_lockfile_before_package_json_for_package_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        // Package manifest itself does NOT list `ext-opt` in optionalDependencies
+        // (it was added via packageExtensions and recorded in lpm.lock).
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"req-dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lockfile.packages.push(lpm_lockfile::LockedPackage {
+            name: "consumer".into(),
+            version: "1.0.0".into(),
+            optional_dependencies: vec!["ext-opt".into()],
+            ..Default::default()
+        });
+
+        assert!(
+            is_optional_dependency_slot(
+                dir.path(),
+                "consumer",
+                "1.0.0",
+                "ext-opt",
+                Some(&lockfile)
+            ),
+            "optional dep recorded in lockfile (e.g. via packageExtensions) must be recognized"
+        );
+        assert!(
+            !is_optional_dependency_slot(
+                dir.path(),
+                "consumer",
+                "1.0.0",
+                "req-dep",
+                Some(&lockfile)
+            ),
+            "required dep missing from lockfile optional_dependencies must still fail closed"
+        );
     }
 }

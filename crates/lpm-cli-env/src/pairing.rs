@@ -239,6 +239,7 @@ fn pair_confirmation_required(help: &'static str) -> LpmError {
         command: "lpm env pair",
         change: "send this account's key to the browser being paired".into(),
         help,
+        agent_command: None,
     }
 }
 

@@ -93,13 +93,40 @@ impl SchedulerBackendKind {
     }
 }
 
+/// Structured warning emitted by cron operations for both human and `--json` output.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CronWarning {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CronWarning {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Whether OS dispatcher sync is permitted to re-enable a disabled user agent.
+///
+/// Explicit user actions (`add`, `resume`, `repair`) enable the agent;
+/// background refreshes (self-update, timezone re-sync, pause/remove/update)
+/// must not turn an agent back on after the user disabled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatcherSyncMode {
+    EnableAndSync,
+    SyncWithoutEnable,
+}
+
 /// Summary of the OS scheduler sync action performed.
 #[derive(Debug, Clone)]
 pub struct DispatcherSyncOutcome {
     pub backend: SchedulerBackendKind,
     pub installed: bool,
     pub executable: PathBuf,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<CronWarning>,
 }
 
 /// Inspection status of the OS dispatcher entry (used by `lpm doctor` and `lpm cron repair`).
@@ -107,6 +134,8 @@ pub struct DispatcherSyncOutcome {
 pub struct DispatcherInspection {
     pub backend: SchedulerBackendKind,
     pub installed: bool,
+    pub disabled: bool,
+    pub desktop_session_unavailable: bool,
     pub registered_exe: Option<PathBuf>,
     #[allow(dead_code)]
     pub linger_disabled: bool,
@@ -208,13 +237,26 @@ pub fn sync_os_dispatcher(
     lpm_home: &Path,
     hints: &WakeHints,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
-    sync_os_dispatcher_with_exe(lpm_home, hints, None)
+    sync_os_dispatcher_with_exe_and_mode(lpm_home, hints, None, DispatcherSyncMode::EnableAndSync)
 }
 
-pub fn sync_os_dispatcher_with_exe(
+pub fn sync_os_dispatcher_without_enable(
+    lpm_home: &Path,
+    hints: &WakeHints,
+) -> Result<DispatcherSyncOutcome, LpmError> {
+    sync_os_dispatcher_with_exe_and_mode(
+        lpm_home,
+        hints,
+        None,
+        DispatcherSyncMode::SyncWithoutEnable,
+    )
+}
+
+pub fn sync_os_dispatcher_with_exe_and_mode(
     lpm_home: &Path,
     hints: &WakeHints,
     preferred_exe: Option<&Path>,
+    mode: DispatcherSyncMode,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     let exe = resolve_stable_exe_with_hint(lpm_home, preferred_exe)?;
     if std::env::var_os("LPM_CRON_SKIP_OS_SYNC").is_some_and(|v| v == "1") {
@@ -226,7 +268,7 @@ pub fn sync_os_dispatcher_with_exe(
         });
     }
 
-    sync_os_dispatcher_platform(lpm_home, &exe, hints)
+    sync_os_dispatcher_platform(lpm_home, &exe, hints, mode)
 }
 
 pub fn inspect_os_dispatcher(lpm_home: &Path) -> DispatcherInspection {
@@ -265,17 +307,45 @@ fn sync_os_dispatcher_platform(
     lpm_home: &Path,
     exe: &Path,
     hints: &WakeHints,
+    mode: DispatcherSyncMode,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     let label = macos_cron_service_label(lpm_home);
     let plist_path = user_service::macos_launch_agent_path(&label)
         .map_err(user_service::UserServiceError::into_cron_error)?;
-    let target = user_service::macos_launchctl_target(&label);
+    let domain = user_service::macos_gui_domain();
+    sync_macos_dispatcher_with_launchctl(
+        Path::new("launchctl"),
+        &domain,
+        &label,
+        &plist_path,
+        lpm_home,
+        exe,
+        hints,
+        mode,
+    )
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[allow(clippy::too_many_arguments)]
+fn sync_macos_dispatcher_with_launchctl(
+    launchctl: &Path,
+    domain: &str,
+    label: &str,
+    plist_path: &Path,
+    lpm_home: &Path,
+    exe: &Path,
+    hints: &WakeHints,
+    mode: DispatcherSyncMode,
+) -> Result<DispatcherSyncOutcome, LpmError> {
+    let target = format!("{domain}/{label}");
 
     if matches!(hints, WakeHints::Empty) {
-        user_service::uninstall_macos_user_agent(Path::new("launchctl"), &target)
-            .map_err(user_service::UserServiceError::into_cron_error)?;
-        if plist_path.exists() {
-            std::fs::remove_file(&plist_path).map_err(LpmError::Io)?;
+        if plist_path.exists() || user_service::macos_service_loaded(launchctl, &target) {
+            user_service::uninstall_macos_user_agent(launchctl, &target)
+                .map_err(user_service::UserServiceError::into_cron_error)?;
+            if plist_path.exists() {
+                std::fs::remove_file(plist_path).map_err(LpmError::Io)?;
+            }
         }
         return Ok(DispatcherSyncOutcome {
             backend: SchedulerBackendKind::Launchd,
@@ -285,6 +355,45 @@ fn sync_os_dispatcher_platform(
         });
     }
 
+    // Verify the Aqua GUI session domain exists BEFORE writing any plist so
+    // headless SSH attempts fail cleanly without leaving stray LaunchAgents.
+    let domain_available = user_service::macos_gui_domain_available(launchctl, domain)
+        .map_err(user_service::UserServiceError::into_cron_error)?;
+    if !domain_available {
+        return Err(LpmError::Cron {
+            code: "cron.desktop_session_required",
+            message: format!(
+                "macOS launchd GUI session `{domain}` is unavailable (for example over headless SSH); run `lpm cron` from a desktop login session, or pass `--paused` to register without loading launchd"
+            ),
+        });
+    }
+
+    // Background refreshes must not switch a user-disabled LaunchAgent back on.
+    if mode == DispatcherSyncMode::SyncWithoutEnable
+        && user_service::macos_service_disabled(launchctl, domain, label)
+    {
+        return Ok(DispatcherSyncOutcome {
+            backend: SchedulerBackendKind::Launchd,
+            installed: false,
+            executable: exe.to_path_buf(),
+            warnings: vec![CronWarning::new(
+                "cron.dispatcher_disabled",
+                format!(
+                    "launchd agent `{label}` is disabled; run `lpm cron repair` to re-enable it"
+                ),
+            )],
+        });
+    }
+
+    let previous_plist = std::fs::read(plist_path).ok();
+    let restore_plist = || {
+        if let Some(ref previous) = previous_plist {
+            let _ = std::fs::write(plist_path, previous);
+        } else if plist_path.exists() {
+            let _ = std::fs::remove_file(plist_path);
+        }
+    };
+
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
     }
@@ -293,20 +402,56 @@ fn sync_os_dispatcher_platform(
     let stdout_log = cron_dir.join("dispatcher.out.log");
     let stderr_log = cron_dir.join("dispatcher.err.log");
 
-    let plist = render_macos_cron_plist(&label, exe, lpm_home, &stdout_log, &stderr_log, hints);
-    std::fs::write(&plist_path, plist).map_err(LpmError::Io)?;
+    let plist = render_macos_cron_plist(label, exe, lpm_home, &stdout_log, &stderr_log, hints);
+    std::fs::write(plist_path, plist).map_err(LpmError::Io)?;
 
-    user_service::run_macos_bootout(Command::new("launchctl").args(["bootout", &target]))
-        .map_err(user_service::UserServiceError::into_cron_error)?;
-    user_service::run_checked(
-        Command::new("launchctl")
+    if mode == DispatcherSyncMode::EnableAndSync
+        && let Err(error) =
+            user_service::run_checked(Command::new(launchctl).args(["enable", &target]))
+    {
+        restore_plist();
+        return Err(error.into_cron_error());
+    }
+
+    if let Err(error) =
+        user_service::run_macos_bootout(Command::new(launchctl).args(["bootout", &target]))
+    {
+        restore_plist();
+        return Err(error.into_cron_error());
+    }
+
+    if let Err(error) = user_service::run_checked(
+        Command::new(launchctl)
             .arg("bootstrap")
-            .arg(user_service::macos_gui_domain())
-            .arg(&plist_path),
-    )
-    .map_err(user_service::UserServiceError::into_cron_error)?;
-    user_service::run_checked(Command::new("launchctl").args(["enable", &target]))
-        .map_err(user_service::UserServiceError::into_cron_error)?;
+            .arg(domain)
+            .arg(plist_path),
+    ) {
+        restore_plist();
+        if previous_plist.is_some() {
+            let _ = user_service::run_checked(
+                Command::new(launchctl)
+                    .arg("bootstrap")
+                    .arg(domain)
+                    .arg(plist_path),
+            );
+        }
+        let cron_err = error.into_cron_error();
+        let sanitized = cron_err
+            .to_string()
+            .replace("Try re-running the command as root for richer errors.", "")
+            .trim()
+            .to_string();
+        return Err(LpmError::Cron {
+            code: "cron.backend_unavailable",
+            message: if mode == DispatcherSyncMode::SyncWithoutEnable {
+                format!(
+                    "{sanitized} (run `lpm cron repair` to re-enable and reload the launchd agent)"
+                )
+            } else {
+                sanitized
+            },
+        });
+    }
 
     Ok(DispatcherSyncOutcome {
         backend: SchedulerBackendKind::Launchd,
@@ -323,17 +468,38 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
         return DispatcherInspection {
             backend: SchedulerBackendKind::Launchd,
             installed: false,
+            disabled: false,
+            desktop_session_unavailable: false,
             registered_exe: None,
             linger_disabled: false,
         };
     };
-    let installed = plist_path.exists();
-    let registered_exe = std::fs::read_to_string(&plist_path)
+    let domain = user_service::macos_gui_domain();
+    inspect_macos_dispatcher_with_launchctl(Path::new("launchctl"), &domain, &label, &plist_path)
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn inspect_macos_dispatcher_with_launchctl(
+    launchctl: &Path,
+    domain: &str,
+    label: &str,
+    plist_path: &Path,
+) -> DispatcherInspection {
+    let target = format!("{domain}/{label}");
+    let installed = user_service::macos_service_loaded(launchctl, &target);
+    let desktop_session_unavailable = !installed
+        && user_service::macos_gui_domain_available(launchctl, domain).is_ok_and(|avail| !avail);
+    let disabled = !installed
+        && !desktop_session_unavailable
+        && user_service::macos_service_disabled(launchctl, domain, label);
+    let registered_exe = std::fs::read_to_string(plist_path)
         .ok()
         .and_then(|content| parse_macos_plist_first_arg(&content));
     DispatcherInspection {
         backend: SchedulerBackendKind::Launchd,
         installed,
+        disabled,
+        desktop_session_unavailable,
         registered_exe,
         linger_disabled: false,
     }
@@ -462,6 +628,7 @@ fn sync_os_dispatcher_platform(
     lpm_home: &Path,
     exe: &Path,
     hints: &WakeHints,
+    _mode: DispatcherSyncMode,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     if linux_systemd_user_available() {
         sync_linux_systemd(lpm_home, exe, hints)
@@ -557,8 +724,11 @@ fn sync_linux_systemd(
     let mut warnings = Vec::new();
     if detect_linux_linger_disabled() {
         let user = std::env::var("USER").unwrap_or_else(|_| "$USER".to_string());
-        warnings.push(format!(
-            "systemd user lingering is disabled; scheduled jobs stop when you log out. Enable it with: `loginctl enable-linger {user}`"
+        warnings.push(CronWarning::new(
+            "cron.linux_linger_disabled",
+            format!(
+                "systemd user lingering is disabled; scheduled jobs stop when you log out. Enable it with: `loginctl enable-linger {user}`"
+            ),
         ));
     }
 
@@ -615,9 +785,10 @@ fn sync_linux_crontab(
         backend: SchedulerBackendKind::Crontab,
         installed: true,
         executable: exe.to_path_buf(),
-        warnings: vec![
-            "systemd --user is unavailable; registered jobs in user crontab fallback".to_string(),
-        ],
+        warnings: vec![CronWarning::new(
+            "cron.linux_crontab_fallback",
+            "systemd --user is unavailable; registered jobs in user crontab fallback",
+        )],
     })
 }
 
@@ -696,6 +867,8 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
         DispatcherInspection {
             backend: SchedulerBackendKind::SystemdUser,
             installed,
+            disabled: false,
+            desktop_session_unavailable: false,
             registered_exe,
             linger_disabled: detect_linux_linger_disabled(),
         }
@@ -710,6 +883,8 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
         DispatcherInspection {
             backend: SchedulerBackendKind::Crontab,
             installed,
+            disabled: false,
+            desktop_session_unavailable: false,
             registered_exe,
             linger_disabled: false,
         }
@@ -929,6 +1104,7 @@ fn sync_os_dispatcher_platform(
     lpm_home: &Path,
     exe: &Path,
     hints: &WakeHints,
+    _mode: DispatcherSyncMode,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     if lpm_cli_approval::privilege::is_elevated_over_a_limited_token() {
         return Err(LpmError::Cron {
@@ -996,6 +1172,8 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
         return DispatcherInspection {
             backend: SchedulerBackendKind::WindowsTaskScheduler,
             installed: false,
+            disabled: false,
+            desktop_session_unavailable: false,
             registered_exe: None,
             linger_disabled: false,
         };
@@ -1015,6 +1193,8 @@ fn inspect_os_dispatcher_platform(lpm_home: &Path) -> DispatcherInspection {
     DispatcherInspection {
         backend: SchedulerBackendKind::WindowsTaskScheduler,
         installed,
+        disabled: false,
+        desktop_session_unavailable: false,
         registered_exe,
         linger_disabled: false,
     }
@@ -1170,6 +1350,7 @@ fn sync_os_dispatcher_platform(
     _lpm_home: &Path,
     _exe: &Path,
     _hints: &WakeHints,
+    _mode: DispatcherSyncMode,
 ) -> Result<DispatcherSyncOutcome, LpmError> {
     Err(LpmError::Cron {
         code: "cron.backend_unavailable",
@@ -1182,6 +1363,8 @@ fn inspect_os_dispatcher_platform(_lpm_home: &Path) -> DispatcherInspection {
     DispatcherInspection {
         backend: SchedulerBackendKind::Unsupported,
         installed: false,
+        disabled: false,
+        desktop_session_unavailable: false,
         registered_exe: None,
         linger_disabled: false,
     }
@@ -1345,5 +1528,337 @@ mod tests {
             &WakeHints::DailyPairs(pairs_48),
         );
         assert!(xml_fallback.contains("<Interval>PT1M</Interval>"));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_launchctl(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("launchctl");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_agent_bootstrap_leaves_no_plist() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let plist_path = dir.path().join("LaunchAgents").join("dev.lpm.cron.plist");
+        let exe = dir.path().join("lpm");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        // 1. Missing GUI domain fails with `cron.desktop_session_required` and writes no plist.
+        let headless_launchctl = write_fake_launchctl(
+            dir.path(),
+            r#"
+case "$1" in
+  print) echo "Could not find domain" >&2; exit 113 ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let err = sync_macos_dispatcher_with_launchctl(
+            &headless_launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+            &home,
+            &exe,
+            &WakeHints::EveryMinute,
+            DispatcherSyncMode::EnableAndSync,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "cron.desktop_session_required");
+        assert!(!plist_path.exists(), "headless failure must leave no plist");
+
+        // 2. When GUI domain exists but `bootstrap` fails, the newly written plist is removed.
+        let failing_bootstrap = write_fake_launchctl(
+            dir.path(),
+            r#"
+case "$1" in
+  print) exit 0 ;;
+  enable) exit 0 ;;
+  bootout) exit 3 ;;
+  bootstrap) echo "Bootstrap failed: 5: Input/output error" >&2; exit 5 ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let err2 = sync_macos_dispatcher_with_launchctl(
+            &failing_bootstrap,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+            &home,
+            &exe,
+            &WakeHints::EveryMinute,
+            DispatcherSyncMode::EnableAndSync,
+        )
+        .unwrap_err();
+        assert_eq!(err2.error_code(), "cron.backend_unavailable");
+        assert!(
+            !plist_path.exists(),
+            "failed bootstrap must remove newly created plist"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_enables_a_disabled_agent_before_loading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let plist_path = dir.path().join("LaunchAgents").join("dev.lpm.cron.plist");
+        let exe = dir.path().join("lpm");
+        std::fs::write(&exe, b"bin").unwrap();
+        let state_file = dir.path().join("disabled.flag");
+        let log_file = dir.path().join("calls.log");
+        std::fs::write(&state_file, b"disabled").unwrap();
+
+        let launchctl = write_fake_launchctl(
+            dir.path(),
+            &format!(
+                r#"
+echo "$*" >> "{log}"
+case "$1" in
+  print)
+    if [ "$2" = "gui/501" ]; then exit 0; fi
+    if [ -f "{state}" ]; then exit 113; fi
+    exit 0
+    ;;
+  print-disabled)
+    if [ -f "{state}" ]; then
+      echo '    "dev.lpm.cron" => disabled'
+    fi
+    exit 0
+    ;;
+  enable)
+    rm -f "{state}"
+    exit 0
+    ;;
+  bootout)
+    exit 0
+    ;;
+  bootstrap)
+    if [ -f "{state}" ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2
+      exit 5
+    fi
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                log = log_file.display(),
+                state = state_file.display(),
+            ),
+        );
+
+        // Before repair: even if a plist file exists on disk, inspection asks launchctl.
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        std::fs::write(&plist_path, b"stale plist").unwrap();
+        let before = inspect_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+        );
+        assert!(!before.installed);
+        assert!(before.disabled);
+
+        // Repair uses `EnableAndSync`: `enable` runs BEFORE `bootout` and `bootstrap`.
+        let outcome = sync_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+            &home,
+            &exe,
+            &WakeHints::EveryMinute,
+            DispatcherSyncMode::EnableAndSync,
+        )
+        .unwrap();
+        assert!(outcome.installed);
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let enable_pos = calls.find("enable gui/501/dev.lpm.cron").unwrap();
+        let bootout_pos = calls.find("bootout gui/501/dev.lpm.cron").unwrap();
+        let bootstrap_pos = calls.find("bootstrap gui/501 ").unwrap();
+        assert!(
+            enable_pos < bootout_pos,
+            "enable must precede bootout: {calls}"
+        );
+        assert!(
+            bootout_pos < bootstrap_pos,
+            "bootout must precede bootstrap: {calls}"
+        );
+
+        let after = inspect_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+        );
+        assert!(after.installed);
+        assert!(!after.disabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_refresh_does_not_enable_a_disabled_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let plist_path = dir.path().join("LaunchAgents").join("dev.lpm.cron.plist");
+        let exe = dir.path().join("lpm");
+        std::fs::write(&exe, b"bin").unwrap();
+        let log_file = dir.path().join("calls.log");
+
+        let launchctl = write_fake_launchctl(
+            dir.path(),
+            &format!(
+                r#"
+echo "$*" >> "{log}"
+case "$1" in
+  print)
+    if [ "$2" = "gui/501" ]; then exit 0; fi
+    exit 113
+    ;;
+  print-disabled)
+    echo '    "dev.lpm.cron" => disabled'
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                log = log_file.display(),
+            ),
+        );
+
+        let outcome = sync_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+            &home,
+            &exe,
+            &WakeHints::EveryMinute,
+            DispatcherSyncMode::SyncWithoutEnable,
+        )
+        .unwrap();
+        assert!(!outcome.installed);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "cron.dispatcher_disabled")
+        );
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !calls.contains("enable "),
+            "background refresh must never enable a disabled agent: {calls}"
+        );
+        assert!(
+            !calls.contains("bootstrap "),
+            "background refresh must not bootstrap a disabled agent: {calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_bootstrap_after_bootout_restores_and_rebootstraps_previous_plist() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let plist_path = dir.path().join("LaunchAgents").join("dev.lpm.cron.plist");
+        let exe = dir.path().join("lpm");
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        let original_plist = b"<plist>previous-valid-plist</plist>";
+        std::fs::write(&plist_path, original_plist).unwrap();
+
+        let log_file = dir.path().join("calls.log");
+        let attempt_file = dir.path().join("bootstrap.attempt");
+        let launchctl = write_fake_launchctl(
+            dir.path(),
+            &format!(
+                r#"
+echo "$*" >> "{log}"
+case "$1" in
+  print)
+    if [ "$2" = "gui/501" ]; then exit 0; fi
+    exit 113
+    ;;
+  print-disabled)
+    exit 0
+    ;;
+  enable|bootout)
+    exit 0
+    ;;
+  bootstrap)
+    if [ ! -f "{attempt}" ]; then
+      touch "{attempt}"
+      echo "Bootstrap failed: 5: Input/output error" >&2
+      exit 5
+    fi
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                log = log_file.display(),
+                attempt = attempt_file.display(),
+            ),
+        );
+
+        let err = sync_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+            &home,
+            &exe,
+            &WakeHints::EveryMinute,
+            DispatcherSyncMode::EnableAndSync,
+        )
+        .expect_err("initial bootstrap failure must return an error");
+        assert!(err.to_string().contains("Bootstrap failed"), "err: {err}");
+        assert_eq!(
+            std::fs::read(&plist_path).unwrap(),
+            original_plist,
+            "previous plist must be restored on bootstrap failure"
+        );
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let bootstrap_count = calls
+            .lines()
+            .filter(|line| line.starts_with("bootstrap gui/501 "))
+            .count();
+        assert_eq!(
+            bootstrap_count, 2,
+            "failed bootstrap after bootout must re-bootstrap the restored previous plist: {calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_inspection_marks_desktop_session_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist_path = dir.path().join("LaunchAgents").join("dev.lpm.cron.plist");
+        let launchctl = write_fake_launchctl(
+            dir.path(),
+            r#"
+case "$1" in
+  print) exit 113 ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        let inspection = inspect_macos_dispatcher_with_launchctl(
+            &launchctl,
+            "gui/501",
+            CRON_SERVICE_LABEL,
+            &plist_path,
+        );
+        assert!(!inspection.installed);
+        assert!(inspection.desktop_session_unavailable);
+        assert!(!inspection.disabled);
     }
 }

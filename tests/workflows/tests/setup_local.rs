@@ -1850,3 +1850,63 @@ async fn setup_local_rejects_expired_replacement_without_removing_recovery_state
             .contains("# LPM pending project token id:")
     );
 }
+
+#[tokio::test]
+async fn setup_local_json_includes_tracked_npmrc_and_userconfig_warnings() {
+    let project = TempProject::empty(r#"{"name":"tracked-local","version":"1.0.0"}"#);
+    project.write_private_file(".npmrc", "fund=false\n");
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "--", ".npmrc"]);
+
+    let mock = MockRegistry::start().await;
+    mock.with_npmrc_token_replace(14, "2030-01-02T03:04:05Z", 1)
+        .await;
+
+    let userconfig = project.home().join("local-custom.npmrc");
+    let output = lpm_with_registry(&project, &mock.url())
+        .env("NPM_CONFIG_USERCONFIG", &userconfig)
+        .args(["setup", "local", "--days", "14", "--json"])
+        .output()
+        .expect("run setup local --json with tracked .npmrc");
+
+    assert!(
+        output.status.success(),
+        "setup local --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{stdout}"));
+    assert_eq!(envelope["success"], serde_json::json!(true));
+    assert_eq!(envelope["npmrc_location"], serde_json::json!("user"));
+    assert_eq!(envelope["gitignore_path"], serde_json::Value::Null);
+    let warnings = envelope["warnings"]
+        .as_array()
+        .expect("warnings must be an array");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("NPM_CONFIG_USERCONFIG"))),
+        "warnings must surface NPM_CONFIG_USERCONFIG note: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Git tracks"))),
+        "warnings must surface tracked-.npmrc note: {warnings:?}"
+    );
+
+    insta::with_settings!({
+        filters => vec![
+            (r"[^\s\x22']+local-custom\.npmrc", "[USERCONFIG_PATH]"),
+            (r"http://127\.0\.0\.1:\d+", "[REGISTRY_URL]"),
+        ],
+    }, {
+        insta::assert_json_snapshot!(
+            "setup_local_json_tracked_userconfig_warnings",
+            envelope
+        );
+    });
+}

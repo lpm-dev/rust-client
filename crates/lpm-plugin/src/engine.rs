@@ -974,35 +974,54 @@ async fn download_tarball(url: &str) -> Result<Vec<u8>, LpmError> {
         .build()
         .map_err(|e| LpmError::Network(format!("failed to create HTTP client: {e}")))?;
 
-    let resp = client
-        .get(url)
-        .header("User-Agent", "lpm-cli")
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to download engine tarball: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
+    lpm_http::retry_transient_http(|| async {
+        let resp = match client.get(url).header("User-Agent", "lpm-cli").send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = LpmError::Network(format!(
+                    "failed to download engine tarball: {}",
+                    lpm_http::display_error(&e)
+                ));
+                return if lpm_http::is_transient_reqwest_error(&e) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: None,
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
+        };
 
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!("failed to download engine tarball from {url}"),
-        });
-    }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let err = LpmError::Http {
+                status: status.as_u16(),
+                message: format!("failed to download engine tarball from {url}"),
+            };
+            return if lpm_http::is_transient_http_status(status, &headers) {
+                lpm_http::TransientHttpOutcome::Retry {
+                    error: err,
+                    retry_after: lpm_http::bounded_retry_after(&headers),
+                }
+            } else {
+                lpm_http::TransientHttpOutcome::Permanent(err)
+            };
+        }
 
-    if let Some(content_length) = resp.content_length()
-        && content_length as usize > MAX_ENGINE_DOWNLOAD_SIZE
-    {
-        return Err(LpmError::Engine(format!(
-            "engine download size ({} bytes) exceeds maximum allowed size ({} bytes)",
-            content_length, MAX_ENGINE_DOWNLOAD_SIZE,
-        )));
-    }
+        if let Some(content_length) = resp.content_length()
+            && content_length as usize > MAX_ENGINE_DOWNLOAD_SIZE
+        {
+            return lpm_http::TransientHttpOutcome::Permanent(LpmError::Engine(format!(
+                "engine download size ({} bytes) exceeds maximum allowed size ({} bytes)",
+                content_length, MAX_ENGINE_DOWNLOAD_SIZE,
+            )));
+        }
 
-    crate::io::read_response(resp, MAX_ENGINE_DOWNLOAD_SIZE, "engine download").await
+        crate::io::read_response_outcome(resp, MAX_ENGINE_DOWNLOAD_SIZE, "engine download").await
+    })
+    .await
 }
 
 pub fn peek_latest_engine_version<'fut>(
@@ -1354,28 +1373,55 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     context: &str,
 ) -> Result<T, LpmError> {
     validate_fetch_url(url, context)?;
-    let resp = client
-        .get(url)
-        .header("User-Agent", "lpm-cli")
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| {
-            LpmError::Network(format!(
-                "failed to fetch {context}: {}",
-                lpm_http::display_error(&e)
-            ))
-        })?;
-    if !resp.status().is_success() {
-        return Err(LpmError::Http {
-            status: resp.status().as_u16(),
-            message: format!("failed to fetch {context} from {url}"),
-        });
-    }
-    let bytes = crate::io::read_response(
-        resp,
-        lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize,
-        context,
+    let bytes = lpm_http::retry_transient_http_bounded(
+        lpm_http::DEFAULT_TRANSIENT_HTTP_MAX_ELAPSED,
+        || async {
+            let resp = match client
+                .get(url)
+                .header("User-Agent", "lpm-cli")
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let err = LpmError::Network(format!(
+                        "failed to fetch {context}: {}",
+                        lpm_http::display_error(&e)
+                    ));
+                    return if lpm_http::is_transient_reqwest_error(&e) {
+                        lpm_http::TransientHttpOutcome::Retry {
+                            error: err,
+                            retry_after: None,
+                        }
+                    } else {
+                        lpm_http::TransientHttpOutcome::Permanent(err)
+                    };
+                }
+            };
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let err = LpmError::Http {
+                    status: status.as_u16(),
+                    message: format!("failed to fetch {context} from {url}"),
+                };
+                return if lpm_http::is_transient_http_status(status, &headers) {
+                    lpm_http::TransientHttpOutcome::Retry {
+                        error: err,
+                        retry_after: lpm_http::bounded_retry_after(&headers),
+                    }
+                } else {
+                    lpm_http::TransientHttpOutcome::Permanent(err)
+                };
+            }
+            crate::io::read_response_outcome(
+                resp,
+                lpm_common::STATE_FILE_SIZE_CAP_BYTES as usize,
+                context,
+            )
+            .await
+        },
     )
     .await?;
     serde_json::from_slice(&bytes)
@@ -2186,7 +2232,11 @@ mod tests {
                 } else {
                     ResponseTemplate::new(500)
                 })
-                .expect(1)
+                .expect(if interrupted {
+                    1
+                } else {
+                    lpm_http::DEFAULT_TRANSIENT_HTTP_ATTEMPTS as u64
+                })
                 .mount(&server)
                 .await;
             let install = install_under_lock_at(

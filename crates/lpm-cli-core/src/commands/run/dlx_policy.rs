@@ -208,7 +208,7 @@ pub(super) fn authorize(
     // External policy programs and custom TLS inputs require a fresh installation.
     // A receipt is never an authorization: every invocation checks the live grants above.
     let reusable = global.get_value("policy").is_none()
-        && !routes.has_tls_overrides()
+        && !routes.has_non_additive_tls_overrides()
         && scripts
             .triage_advisor
             .as_deref()
@@ -225,7 +225,8 @@ pub(super) fn authorize(
         .flatten()
         .map(|(_, pkg)| pkg)
         .or_else(|| {
-            lpm_workspace::find_project_root(project_dir)
+            let home = lpm_common::npm_home_dir();
+            lpm_workspace::find_package_root(project_dir, home.as_deref())
                 .and_then(|root| lpm_workspace::read_package_json(&root.join("package.json")).ok())
         })
         .unwrap_or_default();

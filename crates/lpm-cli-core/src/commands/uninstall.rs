@@ -13,15 +13,19 @@ use std::time::Instant;
 struct UninstallResult {
     removed: Vec<String>,
     not_found: Vec<String>,
+    kept_in_other_sections: BTreeMap<String, Vec<&'static str>>,
 }
 
 struct UninstallBatchResult {
     removed: Vec<String>,
     not_found: Vec<String>,
+    kept_in_other_sections: BTreeMap<String, Vec<&'static str>>,
     removed_versions: HashMap<String, String>,
     orphaned: Vec<PackageVersion>,
     cleaned_empty_dirs: usize,
     freed_bytes: u64,
+    pending_patch_file_deletions: Vec<(PathBuf, PathBuf)>,
+    freshness_snapshots: Vec<PreUninstallFreshness>,
 }
 
 #[derive(Debug, Default)]
@@ -29,6 +33,8 @@ pub(crate) struct CleanupReport {
     orphaned: Vec<PackageVersion>,
     cleaned_empty_dirs: usize,
     freed_bytes: u64,
+    deferred_shared_prune: Option<lpm_linker::v2::DeferredSharedStorePrune>,
+    pending_patch_file_deletions: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -40,6 +46,7 @@ pub(crate) struct PackageVersion {
 fn remove_from_manifest(doc: &mut Value, packages: &[String]) -> UninstallResult {
     let mut removed = Vec::new();
     let mut not_found = Vec::new();
+    let mut kept_in_other_sections: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
 
     for name in packages {
         let mut found = false;
@@ -53,14 +60,34 @@ fn remove_from_manifest(doc: &mut Value, packages: &[String]) -> UninstallResult
             }
         }
 
+        let mut other_sections = Vec::new();
+        for key in &["optionalDependencies", "peerDependencies"] {
+            if doc
+                .get(*key)
+                .and_then(Value::as_object)
+                .is_some_and(|obj| obj.contains_key(name))
+            {
+                other_sections.push(*key);
+            }
+        }
+
         if found {
             removed.push(name.clone());
+            if !other_sections.is_empty() {
+                kept_in_other_sections.insert(name.clone(), other_sections);
+            }
+        } else if !other_sections.is_empty() {
+            kept_in_other_sections.insert(name.clone(), other_sections);
         } else {
             not_found.push(name.clone());
         }
     }
 
-    UninstallResult { removed, not_found }
+    UninstallResult {
+        removed,
+        not_found,
+        kept_in_other_sections,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -122,7 +149,7 @@ pub(crate) fn cleanup_removed_packages(
 ) -> Result<CleanupReport, LpmError> {
     let lockfile = workspace_lockfile::read_project(project_dir).ok();
     let mut manifest_cache = InstalledManifestCache::new(project_dir);
-    cleanup_removed_packages_with_state(
+    let mut report = cleanup_removed_packages_with_state(
         project_dir,
         removed,
         direct_versions,
@@ -131,7 +158,20 @@ pub(crate) fn cleanup_removed_packages(
         &mut manifest_cache,
         true,
         true,
-    )
+    )?;
+    if let Some(shared) = report.deferred_shared_prune.take() {
+        let shared_bytes = lpm_linker::v2::finalize_shared_workspace_store_prune(
+            &shared.workspace_root,
+            &[project_dir.to_path_buf()],
+            &shared.dropped_keys,
+            shared.strict_hoist,
+            true,
+        )?;
+        report.freed_bytes = report.freed_bytes.saturating_add(shared_bytes);
+    }
+    delete_unreferenced_patch_files(&report.pending_patch_file_deletions, None);
+    report.pending_patch_file_deletions.clear();
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,6 +195,28 @@ fn cleanup_removed_packages_with_state(
         lockfile,
         manifest_cache,
     )?;
+    let node_modules = project_dir.join("node_modules");
+    // Without a readable lockfile, we cannot safely prove whether an uninstalled
+    // direct dependency is still required transitively by surviving packages
+    // inside `node_modules/.lpm/<key>/node_modules`, so skip virtual-store
+    // package-key pruning and only drop removed top-level root entries.
+    let mut removed_package_versions: Vec<(String, String)> = if pruned.lockfile_loaded {
+        pruned
+            .removed_packages
+            .iter()
+            .filter(|package| {
+                !pruned
+                    .retained_package_versions
+                    .contains(&(package.name.clone(), package.version.clone()))
+            })
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    removed_package_versions.sort();
+    removed_package_versions.dedup();
+    let pending_patch_file_deletions = pruned.pending_patch_file_deletions;
     let orphaned: Vec<PackageVersion> = pruned
         .removed_packages
         .into_iter()
@@ -167,7 +229,6 @@ fn cleanup_removed_packages_with_state(
 
     invalidate_install_hash_marker(project_dir)?;
 
-    let node_modules = project_dir.join("node_modules");
     let mut freed_bytes = 0u64;
     for name in &pruned.removed_skill_packages {
         freed_bytes = freed_bytes
@@ -183,19 +244,22 @@ fn cleanup_removed_packages_with_state(
         crate::project_fs::open_directory(project_dir, Path::new("node_modules"))?;
     let mut scope_dirs: HashMap<&str, Option<cap_std::fs::Dir>> = HashMap::new();
     let mut gone: Vec<&str> = Vec::with_capacity(removed.len() + orphaned.len());
+    let mut removed_bin_commands: HashSet<String> = HashSet::new();
     for name in removed {
         if pruned.retained_roots.contains(name) {
             continue;
         }
         if let Some(bin_directory) = bin_directory.as_ref() {
-            freed_bytes = freed_bytes.saturating_add(cleanup_bin_shims_for_package(
+            let (shim_bytes, removed_cmds) = cleanup_bin_shims_for_package(
                 bin_directory,
                 &bin_dir,
                 &node_modules,
                 name,
                 manifest_cache,
                 track_freed_bytes,
-            )?);
+            )?;
+            freed_bytes = freed_bytes.saturating_add(shim_bytes);
+            removed_bin_commands.extend(removed_cmds);
         }
         freed_bytes = freed_bytes.saturating_add(remove_node_modules_entry_cached(
             project_dir,
@@ -216,14 +280,16 @@ fn cleanup_removed_packages_with_state(
             continue;
         }
         if let Some(bin_directory) = bin_directory.as_ref() {
-            freed_bytes = freed_bytes.saturating_add(cleanup_bin_shims_for_package(
+            let (shim_bytes, removed_cmds) = cleanup_bin_shims_for_package(
                 bin_directory,
                 &bin_dir,
                 &node_modules,
                 &package.name,
                 manifest_cache,
                 track_freed_bytes,
-            )?);
+            )?;
+            freed_bytes = freed_bytes.saturating_add(shim_bytes);
+            removed_bin_commands.extend(removed_cmds);
         }
         freed_bytes = freed_bytes.saturating_add(remove_node_modules_entry_cached(
             project_dir,
@@ -240,6 +306,45 @@ fn cleanup_removed_packages_with_state(
     drop(node_modules_dir);
     drop(bin_directory);
 
+    let restored_bin_commands = if !removed_bin_commands.is_empty() {
+        restore_remaining_direct_bin_shims(
+            project_dir,
+            &node_modules,
+            &bin_dir,
+            updated_manifest,
+            &removed_bin_commands,
+        )?
+    } else {
+        HashSet::new()
+    };
+
+    let mut permanently_removed_shims: Vec<String> = Vec::new();
+    for cmd in &removed_bin_commands {
+        if restored_bin_commands.contains(cmd) {
+            continue;
+        }
+        permanently_removed_shims.push(cmd.clone());
+        #[cfg(windows)]
+        permanently_removed_shims.push(format!("{cmd}.cmd"));
+    }
+    let removed_pkg_version_refs: Vec<(&str, &str)> = removed_package_versions
+        .iter()
+        .map(|(name, version)| (name.as_str(), version.as_str()))
+        .collect();
+    let permanently_removed_shim_refs: Vec<&str> = permanently_removed_shims
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let (local_store_bytes, deferred_shared_prune) =
+        lpm_linker::v2::update_project_store_after_uninstall(
+            project_dir,
+            &gone,
+            &removed_pkg_version_refs,
+            &permanently_removed_shim_refs,
+            track_freed_bytes,
+        )?;
+    freed_bytes = freed_bytes.saturating_add(local_store_bytes);
+
     for name in gone {
         release_sandbox_identity(project_dir, name);
     }
@@ -250,6 +355,8 @@ fn cleanup_removed_packages_with_state(
         orphaned,
         cleaned_empty_dirs,
         freed_bytes,
+        deferred_shared_prune,
+        pending_patch_file_deletions,
     })
 }
 
@@ -292,42 +399,142 @@ fn cleanup_bin_shims_for_package(
     name: &str,
     manifest_cache: &mut InstalledManifestCache,
     track_freed_bytes: bool,
-) -> Result<u64, LpmError> {
+) -> Result<(u64, Vec<String>), LpmError> {
     let Some(manifest) = manifest_cache.get(name) else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     let Some(bin_config) = manifest.bin.as_ref() else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
 
     let package_name = manifest.name.as_deref().unwrap_or(name);
     let package_dir = node_modules.join(name);
     let mut freed_bytes = 0u64;
+    let mut removed_commands = Vec::new();
     for (cmd_name, script_path) in bin_config.entries(package_name) {
         let Some(shim_path) = safe_bin_shim_path(bin_dir, &cmd_name) else {
             continue;
         };
         let expected_target = package_dir.join(script_path);
-        freed_bytes = freed_bytes.saturating_add(remove_owned_bin_shim(
+        #[allow(unused_mut)]
+        let (mut removed_any, bytes) = remove_owned_bin_shim(
             bin_directory,
             &shim_path,
             &expected_target,
             track_freed_bytes,
-        )?);
+        )?;
+        freed_bytes = freed_bytes.saturating_add(bytes);
 
         #[cfg(windows)]
         {
             let cmd_path = shim_path.with_extension("cmd");
-            freed_bytes = freed_bytes.saturating_add(remove_owned_cmd_shim(
+            let (removed_cmd, cmd_bytes) = remove_owned_cmd_shim(
                 bin_directory,
                 &cmd_path,
                 &expected_target,
                 track_freed_bytes,
-            )?);
+            )?;
+            removed_any |= removed_cmd;
+            freed_bytes = freed_bytes.saturating_add(cmd_bytes);
+        }
+
+        if removed_any {
+            removed_commands.push(cmd_name);
         }
     }
 
-    Ok(freed_bytes)
+    Ok((freed_bytes, removed_commands))
+}
+
+fn restore_remaining_direct_bin_shims(
+    project_dir: &Path,
+    node_modules: &Path,
+    bin_dir: &Path,
+    updated_manifest: Option<&Value>,
+    removed_commands: &HashSet<String>,
+) -> Result<HashSet<String>, LpmError> {
+    let loaded_manifest;
+    let manifest = match updated_manifest {
+        Some(doc) => doc,
+        None => {
+            let content = match lpm_common::read_text_file_capped(
+                &project_dir.join("package.json"),
+                lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+            ) {
+                Ok(content) => content,
+                Err(_) => return Ok(HashSet::new()),
+            };
+            let Ok(doc) = serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&content))
+            else {
+                return Ok(HashSet::new());
+            };
+            loaded_manifest = doc;
+            &loaded_manifest
+        }
+    };
+
+    let mut direct_deps: Vec<String> = Vec::new();
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        if let Some(obj) = manifest.get(section).and_then(Value::as_object) {
+            direct_deps.extend(obj.keys().cloned());
+        }
+    }
+    direct_deps.sort();
+    direct_deps.dedup();
+
+    let mut provider_specs: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+    for dep_name in direct_deps {
+        let pkg_dir = node_modules.join(&dep_name);
+        let manifest_path = pkg_dir.join("package.json");
+        let Ok(content) =
+            lpm_common::read_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+            continue;
+        }
+        let Ok((_, entries)) =
+            lpm_workspace::parse_bin_entries_for_dir(&pkg_dir, &content, &dep_name)
+        else {
+            continue;
+        };
+        let mut provides_removed = false;
+        let mut except = Vec::new();
+        for (cmd, _) in entries {
+            if removed_commands.contains(&cmd) {
+                provides_removed = true;
+            } else {
+                except.push(cmd);
+            }
+        }
+        if provides_removed {
+            provider_specs.push((dep_name, pkg_dir, except));
+        }
+    }
+
+    if provider_specs.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let except_slices: Vec<Vec<&str>> = provider_specs
+        .iter()
+        .map(|(_, _, except)| except.iter().map(String::as_str).collect())
+        .collect();
+    let providers: Vec<lpm_linker::v2::LifecycleBinProvider<'_>> = provider_specs
+        .iter()
+        .zip(except_slices.iter())
+        .map(
+            |((name, dir, _), except)| lpm_linker::v2::LifecycleBinProvider {
+                name: name.as_str(),
+                directory: dir.as_path(),
+                except: except.as_slice(),
+            },
+        )
+        .collect();
+
+    let created = lpm_linker::v2::create_lifecycle_bin_links(bin_dir, &providers)?;
+    Ok(created.into_iter().map(|bin| bin.name).collect())
 }
 
 fn safe_bin_shim_path(bin_dir: &Path, cmd_name: &str) -> Option<PathBuf> {
@@ -402,14 +609,33 @@ fn parse_generated_unix_bin_wrapper(content: &str, bin_dir: &Path) -> Option<Par
             (true, false, 2usize)
         } else if lines.get(1..1 + SYMLINK_BASEDIR_LINES.len()) == Some(SYMLINK_BASEDIR_LINES) {
             let mut idx = 1 + SYMLINK_BASEDIR_LINES.len();
-            let has_node_path = if lines.get(idx).copied()
-                == Some("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"")
-            {
-                if lines.get(idx + 1).copied() != Some("export NODE_PATH") {
-                    return None;
+            let has_node_path = if let Some(node_path_line) = lines.get(idx).copied() {
+                let valid_relative_node_path =
+                    if node_path_line == "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"" {
+                        true
+                    } else if let Some(after) = node_path_line.strip_prefix(
+                        "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:$basedir/\"",
+                    ) {
+                        parse_posix_single_quoted_token(after).is_some_and(|(rel, rest)| {
+                            rest.is_empty() && !rel.is_empty() && !rel.starts_with('/')
+                        })
+                    } else if let Some(after) = node_path_line
+                        .strip_prefix("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}:\"")
+                    {
+                        parse_posix_single_quoted_token(after)
+                            .is_some_and(|(abs, rest)| rest.is_empty() && abs.starts_with('/'))
+                    } else {
+                        false
+                    };
+                if valid_relative_node_path {
+                    if lines.get(idx + 1).copied() != Some("export NODE_PATH") {
+                        return None;
+                    }
+                    idx += 2;
+                    true
+                } else {
+                    false
                 }
-                idx += 2;
-                true
             } else {
                 false
             };
@@ -422,8 +648,16 @@ fn parse_generated_unix_bin_wrapper(content: &str, bin_dir: &Path) -> Option<Par
                 .and_then(|line| line.strip_prefix("NODE_PATH="))
             {
                 let (node_path, tail) = parse_posix_single_quoted_token(after_prefix)?;
+                let valid_tail = if tail == "${NODE_PATH:+:$NODE_PATH}" {
+                    true
+                } else if let Some(after_hidden) = tail.strip_prefix("${NODE_PATH:+:$NODE_PATH}:") {
+                    parse_posix_single_quoted_token(after_hidden)
+                        .is_some_and(|(abs, rest)| rest.is_empty() && abs.starts_with('/'))
+                } else {
+                    false
+                };
                 if !node_path.starts_with('/')
-                    || tail != "${NODE_PATH:+:$NODE_PATH}"
+                    || !valid_tail
                     || lines.get(idx + 1).copied() != Some("export NODE_PATH")
                 {
                     return None;
@@ -565,19 +799,19 @@ fn remove_owned_bin_shim(
     shim_path: &Path,
     expected_target: &Path,
     track_freed_bytes: bool,
-) -> Result<u64, LpmError> {
+) -> Result<(bool, u64), LpmError> {
     let Ok(metadata) = shim_path.symlink_metadata() else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     let Some(expected_canonical) =
         crate::project_fs::canonicalize_with_missing_tail(expected_target)
     else {
-        return Ok(0);
+        return Ok((false, 0));
     };
 
     if metadata.file_type().is_symlink() {
         let Ok(actual_target) = std::fs::read_link(shim_path) else {
-            return Ok(0);
+            return Ok((false, 0));
         };
         let actual_abs = if actual_target.is_absolute() {
             actual_target
@@ -589,15 +823,15 @@ fn remove_owned_bin_shim(
         };
         let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_abs)
         else {
-            return Ok(0);
+            return Ok((false, 0));
         };
         if actual_canonical != expected_canonical {
-            return Ok(0);
+            return Ok((false, 0));
         }
 
         let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
         directory.remove_file_or_symlink(shim_path.file_name().unwrap_or_default())?;
-        return Ok(freed_bytes);
+        return Ok((true, freed_bytes));
     }
 
     #[cfg(unix)]
@@ -605,29 +839,29 @@ fn remove_owned_bin_shim(
         let Ok(content) =
             lpm_common::read_text_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
         else {
-            return Ok(0);
+            return Ok((false, 0));
         };
         let bin_dir = shim_path.parent().unwrap_or_else(|| Path::new(""));
         let Some(wrapper) = parse_generated_unix_bin_wrapper(&content, bin_dir) else {
-            return Ok(0);
+            return Ok((false, 0));
         };
         let Some(actual_canonical) =
             crate::project_fs::canonicalize_with_missing_tail(&wrapper.target)
         else {
-            return Ok(0);
+            return Ok((false, 0));
         };
         if actual_canonical != expected_canonical {
-            return Ok(0);
+            return Ok((false, 0));
         }
         if !wrapper_invocation_matches_target(&wrapper.invocation, &actual_canonical) {
-            return Ok(0);
+            return Ok((false, 0));
         }
         let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
         directory.remove_file(shim_path.file_name().unwrap_or_default())?;
-        return Ok(freed_bytes);
+        return Ok((true, freed_bytes));
     }
 
-    Ok(0)
+    Ok((false, 0))
 }
 
 #[cfg(windows)]
@@ -636,25 +870,25 @@ fn remove_owned_cmd_shim(
     shim_path: &Path,
     expected_target: &Path,
     track_freed_bytes: bool,
-) -> Result<u64, LpmError> {
+) -> Result<(bool, u64), LpmError> {
     let Ok(metadata) = shim_path.symlink_metadata() else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     if !metadata.is_file() {
-        return Ok(0);
+        return Ok((false, 0));
     }
     let Some(expected_canonical) =
         crate::project_fs::canonicalize_with_missing_tail(expected_target)
     else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     let Ok(content) =
         lpm_common::read_text_file_capped(shim_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
     else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     let Some(actual_target) = generated_cmd_shim_target(&content) else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     // Shims name their target relative to their own directory.
     let actual_target = match actual_target.strip_prefix("%dp0%") {
@@ -666,14 +900,14 @@ fn remove_owned_cmd_shim(
     };
     let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_target)
     else {
-        return Ok(0);
+        return Ok((false, 0));
     };
     if actual_canonical != expected_canonical {
-        return Ok(0);
+        return Ok((false, 0));
     }
     let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
     directory.remove_file(shim_path.file_name().unwrap_or_default())?;
-    Ok(freed_bytes)
+    Ok((true, freed_bytes))
 }
 
 /// The target an LPM-written `.cmd` shim runs: one that sets `%dp0%` in
@@ -795,14 +1029,206 @@ fn collect_manifest_section(doc: &Value, section: &str) -> BTreeMap<String, Stri
         .collect()
 }
 
-fn reconcile_importer_dependencies(lockfile: &mut lpm_lockfile::Lockfile, manifest: &Value) {
-    let Some(importer) = lockfile.importers.get_mut(".") else {
+fn catalog_name_from_spec(spec: &str) -> Option<&str> {
+    let suffix = spec.trim().strip_prefix("catalog:")?;
+    let name = suffix.trim();
+    Some(if name.is_empty() { "default" } else { name })
+}
+
+fn record_catalog_ref_from_override(
+    retained: &mut HashSet<(String, String)>,
+    key: &str,
+    val: &str,
+) {
+    if let Some(catalog) = catalog_name_from_spec(val)
+        && let Ok(target) = lpm_resolver::override_selector_target_name(key)
+    {
+        retained.insert((catalog.to_string(), target));
+    } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(val)
+        && let Some(catalog) = catalog_name_from_spec(&alias.range)
+    {
+        retained.insert((catalog.to_string(), alias.target));
+    }
+}
+
+fn record_catalog_refs_from_package_extensions(
+    retained: &mut HashSet<(String, String)>,
+    ext_root: Option<&Value>,
+) {
+    let Some(ext_map) = ext_root.and_then(Value::as_object) else {
         return;
     };
-    importer.dependencies = collect_manifest_section(manifest, "dependencies");
-    importer.dev_dependencies = collect_manifest_section(manifest, "devDependencies");
-    importer.optional_dependencies = collect_manifest_section(manifest, "optionalDependencies");
-    importer.peer_dependencies = collect_manifest_section(manifest, "peerDependencies");
+    for ext_val in ext_map.values() {
+        for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let Some(deps) = ext_val.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for (pkg, spec) in deps {
+                if let Some(spec_str) = spec.as_str() {
+                    if let Some(catalog) = catalog_name_from_spec(spec_str) {
+                        retained.insert((catalog.to_string(), pkg.clone()));
+                    } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec_str)
+                        && let Some(catalog) = catalog_name_from_spec(&alias.range)
+                    {
+                        retained.insert((catalog.to_string(), alias.target));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_override_and_extension_catalog_refs_from_manifest(
+    retained: &mut HashSet<(String, String)>,
+    manifest: &Value,
+) {
+    for override_map in [
+        manifest.get("overrides"),
+        manifest.get("resolutions"),
+        manifest.get("lpm").and_then(|l| l.get("overrides")),
+        manifest.get("pnpm").and_then(|p| p.get("overrides")),
+    ] {
+        let Some(map) = override_map.and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, val) in map {
+            if let Some(val_str) = val.as_str() {
+                record_catalog_ref_from_override(retained, key, val_str);
+            }
+        }
+    }
+    record_catalog_refs_from_package_extensions(
+        retained,
+        manifest.get("lpm").and_then(|l| l.get("packageExtensions")),
+    );
+    record_catalog_refs_from_package_extensions(
+        retained,
+        manifest
+            .get("pnpm")
+            .and_then(|p| p.get("packageExtensions")),
+    );
+}
+
+fn collect_override_and_extension_catalog_refs_from_workspace_root(
+    retained: &mut HashSet<(String, String)>,
+    root_pkg: &lpm_workspace::PackageJson,
+) {
+    for (key, val) in root_pkg
+        .overrides
+        .iter()
+        .chain(root_pkg.resolutions.iter())
+        .chain(
+            root_pkg
+                .lpm
+                .as_ref()
+                .into_iter()
+                .flat_map(|lpm| lpm.overrides.iter()),
+        )
+        .chain(root_pkg.pnpm_overrides_map().iter())
+    {
+        record_catalog_ref_from_override(retained, key, val);
+    }
+    record_catalog_refs_from_package_extensions(retained, root_pkg.pnpm_package_extensions_value());
+    if let Some(lpm) = root_pkg.lpm.as_ref() {
+        record_catalog_refs_from_package_extensions(retained, lpm.package_extensions.as_ref());
+        record_catalog_refs_from_package_extensions(
+            retained,
+            lpm.workspace_yaml_package_extensions.as_ref(),
+        );
+    }
+}
+
+fn collect_retained_catalog_references(
+    importer: &lpm_lockfile::ImporterSnapshot,
+    manifest: &Value,
+    project_dir: Option<&Path>,
+) -> HashSet<(String, String)> {
+    let mut retained = HashSet::new();
+    for (pkg, spec) in importer
+        .dependencies
+        .iter()
+        .chain(importer.dev_dependencies.iter())
+        .chain(importer.optional_dependencies.iter())
+        .chain(importer.peer_dependencies.iter())
+    {
+        if let Some(catalog) = catalog_name_from_spec(spec) {
+            retained.insert((catalog.to_string(), pkg.clone()));
+        } else if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec)
+            && let Some(catalog) = catalog_name_from_spec(&alias.range)
+        {
+            retained.insert((catalog.to_string(), alias.target));
+        }
+    }
+    collect_override_and_extension_catalog_refs_from_manifest(&mut retained, manifest);
+
+    if let Some(dir) = project_dir {
+        if let Ok(Some(ws)) = lpm_workspace::discover_workspace(dir) {
+            collect_override_and_extension_catalog_refs_from_workspace_root(
+                &mut retained,
+                &ws.root_package,
+            );
+        } else if dir.join("pnpm-workspace.yaml").symlink_metadata().is_ok() {
+            let mut standalone_pkg = lpm_workspace::PackageJson::default();
+            if lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+                dir,
+                &mut standalone_pkg,
+            )
+            .is_ok()
+            {
+                collect_override_and_extension_catalog_refs_from_workspace_root(
+                    &mut retained,
+                    &standalone_pkg,
+                );
+            }
+        }
+    }
+    retained
+}
+
+fn prune_catalog_snapshots(
+    catalogs: &mut lpm_lockfile::CatalogSnapshots,
+    retained: &HashSet<(String, String)>,
+) {
+    catalogs.retain(|catalog_name, entries| {
+        entries.retain(|pkg_name, _| retained.contains(&(catalog_name.clone(), pkg_name.clone())));
+        !entries.is_empty()
+    });
+}
+
+fn reconcile_importer_dependencies(
+    lockfile: &mut lpm_lockfile::Lockfile,
+    manifest: &Value,
+    project_dir: Option<&Path>,
+) {
+    let lockfile_has_catalogs = !lockfile.catalogs.is_empty();
+    let retained = {
+        let Some(importer) = lockfile.importers.get_mut(".") else {
+            return;
+        };
+        importer.dependencies = collect_manifest_section(manifest, "dependencies");
+        importer.dev_dependencies = collect_manifest_section(manifest, "devDependencies");
+        importer.optional_dependencies = collect_manifest_section(manifest, "optionalDependencies");
+        importer.peer_dependencies = collect_manifest_section(manifest, "peerDependencies");
+        if importer.catalog_resolutions.is_empty() && !lockfile_has_catalogs {
+            return;
+        }
+        let retained = collect_retained_catalog_references(importer, manifest, project_dir);
+        prune_catalog_snapshots(&mut importer.catalog_resolutions, &retained);
+        retained
+    };
+    prune_catalog_snapshots(&mut lockfile.catalogs, &retained);
+}
+
+fn version_satisfies_peer_spec(name: &str, version: &str, peer_spec: &str) -> bool {
+    let Ok(parsed_version) = lpm_resolver::NpmVersion::parse(version) else {
+        return version == peer_spec;
+    };
+    let range_str = match lpm_resolver::Specifier::parse(peer_spec).ok() {
+        Some(lpm_resolver::Specifier::SemverRange(range)) => range,
+        Some(lpm_resolver::Specifier::NpmAlias { target, range }) if target == name => range,
+        _ => return false,
+    };
+    lpm_resolver::NpmRange::parse(&range_str).is_ok_and(|range| range.satisfies(&parsed_version))
 }
 
 fn requested_range_for_locked_lookup(requested_spec: &str) -> Option<String> {
@@ -920,9 +1346,12 @@ fn node_modules_package_field(project_dir: &Path, package: &str, field: &str) ->
 
 #[derive(Debug, Default)]
 struct LockfilePruneReport {
+    lockfile_loaded: bool,
     removed_packages: Vec<PackageVersion>,
+    retained_package_versions: HashSet<(String, String)>,
     retained_roots: HashSet<String>,
     removed_skill_packages: HashSet<String>,
+    pending_patch_file_deletions: Vec<(PathBuf, PathBuf)>,
 }
 
 #[cfg(test)]
@@ -959,8 +1388,10 @@ fn prune_lockfile_with_state(
     };
     let mut direct_specs = collect_manifest_dependency_specs(manifest);
     // A workspace peer the install copies is a root of the graph too.
-    if let Ok(package) = <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest) {
-        for name in super::install::copied_workspace_peer_names(project_dir, &package) {
+    let parsed_package =
+        <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest).ok();
+    if let Some(package) = parsed_package.as_ref() {
+        for name in super::install::copied_workspace_peer_names(project_dir, package) {
             if let Some(spec) = package.peer_dependencies.get(&name) {
                 direct_specs.entry(name).or_insert_with(|| spec.clone());
             }
@@ -1007,9 +1438,93 @@ fn prune_lockfile_with_state(
             ..LockfilePruneReport::default()
         });
     };
-    reconcile_importer_dependencies(&mut lockfile, manifest);
+    reconcile_importer_dependencies(&mut lockfile, manifest, Some(project_dir));
 
-    if direct_specs.is_empty() {
+    let exact_schema =
+        lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+    let mut auto_install_peers: Option<bool> = None;
+    let existing_ambient: HashSet<String> =
+        lockfile.ambient_peer_installs.iter().cloned().collect();
+    let mut root_required_peer_specs: HashMap<String, String> = HashMap::new();
+    let mut newly_ambient_root_peers: Vec<String> = Vec::new();
+    if let Some(peers) = manifest.get("peerDependencies").and_then(Value::as_object) {
+        let peer_meta = manifest
+            .get("peerDependenciesMeta")
+            .and_then(Value::as_object);
+        for (name, value) in peers {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            let is_optional = peer_meta
+                .and_then(|meta| meta.get(name))
+                .and_then(|entry| entry.get("optional"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_optional || direct_specs.contains_key(name) {
+                continue;
+            }
+            if existing_ambient.contains(name) {
+                root_required_peer_specs.insert(name.clone(), spec.to_string());
+                continue;
+            }
+            let allow_auto_install = *auto_install_peers.get_or_insert_with(|| {
+                parsed_package.as_ref().map_or_else(
+                    || {
+                        lpm_cli_config::GlobalConfig::load()
+                            .get_bool("auto-install-peers")
+                            .unwrap_or(true)
+                    },
+                    |package| super::install::auto_install_peers_enabled(project_dir, package),
+                )
+            });
+            if !allow_auto_install {
+                continue;
+            }
+            let effective_spec = if let Some(catalog_name) = catalog_name_from_spec(spec) {
+                lockfile
+                    .importers
+                    .get(".")
+                    .and_then(|imp| imp.catalog_resolutions.get(catalog_name))
+                    .and_then(|entries| entries.get(name))
+                    .or_else(|| {
+                        lockfile
+                            .catalogs
+                            .get(catalog_name)
+                            .and_then(|entries| entries.get(name))
+                    })
+                    .map_or(spec, |entry| entry.specifier.as_str())
+            } else {
+                spec
+            };
+            let locked_version_satisfies = if exact_schema {
+                lockfile.importers.contains_key(".")
+                    && !lockfile.root_aliases.contains_key(name)
+                    && lockfile.root_resolutions.get(name).is_some_and(|root| {
+                        root.package == *name
+                            && root.instance_id.is_some()
+                            && version_satisfies_peer_spec(name, &root.version, effective_spec)
+                    })
+            } else {
+                lockfile.packages.iter().any(|pkg| {
+                    pkg.name == *name
+                        && version_satisfies_peer_spec(name, &pkg.version, effective_spec)
+                })
+            };
+            if locked_version_satisfies {
+                root_required_peer_specs.insert(name.clone(), spec.to_string());
+                newly_ambient_root_peers.push(name.clone());
+            }
+        }
+    }
+    if !newly_ambient_root_peers.is_empty() {
+        lockfile
+            .ambient_peer_installs
+            .extend(newly_ambient_root_peers);
+        lockfile.ambient_peer_installs.sort();
+        lockfile.ambient_peer_installs.dedup();
+    }
+
+    if direct_specs.is_empty() && root_required_peer_specs.is_empty() {
         let removed_packages: Vec<PackageVersion> = lockfile
             .packages
             .iter()
@@ -1023,26 +1538,47 @@ fn prune_lockfile_with_state(
         lockfile.root_resolutions.clear();
         lockfile.ambient_peer_installs.clear();
         lockfile.removed_peers.clear();
-        if let Some((remaining_patches, allow_unused_patches)) = prune_stale_patched_dependencies(
+        let mut pending_patch_file_deletions = Vec::new();
+        if let Some((
+            pre_patches,
+            remaining_patches,
+            allow_unused_patches,
+            removed_keys,
+            pending_deletions,
+        )) = prune_stale_patched_dependencies(
             project_dir,
             removed,
             &removed_packages,
             &lockfile.packages,
             true,
         )? {
-            reconcile_lockfile_patches(&mut lockfile, &remaining_patches, allow_unused_patches);
+            reconcile_lockfile_patches(
+                project_dir,
+                &mut lockfile,
+                &remaining_patches,
+                allow_unused_patches,
+            );
+            sync_workspace_sibling_importer_patches(
+                project_dir,
+                &removed_keys,
+                &pre_patches,
+                &remaining_patches,
+                allow_unused_patches,
+            )?;
+            pending_patch_file_deletions = pending_deletions;
         }
         workspace_lockfile::write(project_dir, lockfile)
             .map_err(|e| LpmError::Lockfile(e.to_string()))?;
         return Ok(LockfilePruneReport {
+            lockfile_loaded: true,
             removed_packages,
+            retained_package_versions: HashSet::new(),
             retained_roots,
             removed_skill_packages,
+            pending_patch_file_deletions,
         });
     }
 
-    let exact_schema =
-        lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
     let reachable_instances = if exact_schema {
         let linked_members = std::cell::OnceCell::new();
         let is_linked_member = |local: &str| {
@@ -1060,6 +1596,7 @@ fn prune_lockfile_with_state(
             exact_reachable_instances(
                 &lockfile,
                 &direct_specs,
+                &root_required_peer_specs,
                 &collect_manifest_section(manifest, "optionalDependencies"),
                 is_linked_member,
             )
@@ -1076,7 +1613,11 @@ fn prune_lockfile_with_state(
     let legacy_keep_mask = if exact_schema {
         None
     } else {
-        Some(legacy_reachable_mask(&lockfile, &direct_specs))
+        Some(legacy_reachable_mask(
+            &lockfile,
+            &direct_specs,
+            &root_required_peer_specs,
+        ))
     };
 
     let mut removed_packages = Vec::new();
@@ -1101,6 +1642,29 @@ fn prune_lockfile_with_state(
         }
         keep
     });
+    if let Some(reachable) = reachable_instances.as_ref() {
+        // Drop optional peer links pointing at ambient-only providers that no
+        // longer have any required consumer after pruning.
+        for package in &mut lockfile.packages {
+            let mut removed_locals: HashSet<String> = HashSet::new();
+            package.peer_targets.retain(|local, target_id| {
+                let keep = reachable.contains(target_id);
+                if !keep {
+                    removed_locals.insert(local.clone());
+                }
+                keep
+            });
+            if !removed_locals.is_empty() {
+                package
+                    .peer_edges
+                    .retain(|edge| !removed_locals.contains(&edge.local_name));
+                package.peers.retain(|spec| {
+                    spec.rsplit_once('@')
+                        .is_none_or(|(name, _)| !removed_locals.contains(name))
+                });
+            }
+        }
+    }
     lockfile
         .root_aliases
         .retain(|local, _| direct_specs.contains_key(local));
@@ -1109,8 +1673,28 @@ fn prune_lockfile_with_state(
         .iter()
         .map(|package| package.name.as_str())
         .collect::<HashSet<_>>();
+    let mut required_peer_targets: HashSet<&str> = root_required_peer_specs
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for package in &lockfile.packages {
+        if !package.peer_edges.is_empty() {
+            for edge in &package.peer_edges {
+                if !edge.optional {
+                    required_peer_targets.insert(edge.target_name.as_str());
+                }
+            }
+        } else {
+            for spec in &package.peers {
+                if let Some((name, _)) = spec.rsplit_once('@') {
+                    required_peer_targets.insert(name);
+                }
+            }
+        }
+    }
     lockfile.ambient_peer_installs.retain(|name| {
         kept_names.contains(name.as_str())
+            && required_peer_targets.contains(name.as_str())
             && lockfile.root_resolutions.get(name).is_none_or(|root| {
                 root.instance_id.is_none_or(|id| {
                     reachable_instances
@@ -1139,23 +1723,51 @@ fn prune_lockfile_with_state(
             .retain(|instance_id, _| kept_instances.contains(instance_id));
     }
 
-    if let Some((remaining_patches, allow_unused_patches)) = prune_stale_patched_dependencies(
+    let retained_package_versions: HashSet<(String, String)> = lockfile
+        .packages
+        .iter()
+        .map(|package| (package.name.clone(), package.version.clone()))
+        .collect();
+    let mut pending_patch_file_deletions = Vec::new();
+    if let Some((
+        pre_patches,
+        remaining_patches,
+        allow_unused_patches,
+        removed_keys,
+        pending_deletions,
+    )) = prune_stale_patched_dependencies(
         project_dir,
         removed,
         &removed_packages,
         &lockfile.packages,
         true,
     )? {
-        reconcile_lockfile_patches(&mut lockfile, &remaining_patches, allow_unused_patches);
+        reconcile_lockfile_patches(
+            project_dir,
+            &mut lockfile,
+            &remaining_patches,
+            allow_unused_patches,
+        );
+        sync_workspace_sibling_importer_patches(
+            project_dir,
+            &removed_keys,
+            &pre_patches,
+            &remaining_patches,
+            allow_unused_patches,
+        )?;
+        pending_patch_file_deletions = pending_deletions;
     }
 
     workspace_lockfile::write(project_dir, lockfile)
         .map_err(|e| LpmError::Lockfile(e.to_string()))?;
 
     Ok(LockfilePruneReport {
+        lockfile_loaded: true,
         removed_packages,
+        retained_package_versions,
         retained_roots,
         removed_skill_packages,
+        pending_patch_file_deletions,
     })
 }
 
@@ -1165,6 +1777,7 @@ fn prune_lockfile_with_state(
 fn exact_reachable_instances(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
+    root_required_peer_specs: &HashMap<String, String>,
     optional_specs: &BTreeMap<String, String>,
     is_linked_member: impl Fn(&str) -> bool,
 ) -> Option<HashSet<lpm_common::PackageInstanceId>> {
@@ -1181,6 +1794,22 @@ fn exact_reachable_instances(
             None => return None,
         }
     }
+    for local in root_required_peer_specs.keys() {
+        if let Some(root) = lockfile.root_resolutions.get(local)
+            && let Some(instance_id) = root.instance_id
+        {
+            queue.push_back(instance_id);
+        }
+    }
+
+    let ambient_only_instances: HashSet<lpm_common::PackageInstanceId> = lockfile
+        .ambient_peer_installs
+        .iter()
+        .filter(|name| {
+            !direct_specs.contains_key(*name) && !root_required_peer_specs.contains_key(*name)
+        })
+        .filter_map(|name| lockfile.root_resolutions.get(name)?.instance_id)
+        .collect();
 
     let mut reachable = HashSet::with_capacity(lockfile.packages.len());
     while let Some(instance_id) = queue.pop_front() {
@@ -1189,7 +1818,20 @@ fn exact_reachable_instances(
         }
         let package = package_index.get(&instance_id)?;
         queue.extend(package.dependency_targets.values().copied());
-        queue.extend(package.peer_targets.values().copied());
+        let optional_peer_locals: HashSet<&str> = package
+            .peer_edges
+            .iter()
+            .filter(|edge| edge.optional)
+            .map(|edge| edge.local_name.as_str())
+            .collect();
+        for (local, &target_id) in &package.peer_targets {
+            if optional_peer_locals.contains(local.as_str())
+                && ambient_only_instances.contains(&target_id)
+            {
+                continue;
+            }
+            queue.push_back(target_id);
+        }
     }
     Some(reachable)
 }
@@ -1197,6 +1839,7 @@ fn exact_reachable_instances(
 fn legacy_reachable_mask(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
+    root_required_peer_specs: &HashMap<String, String>,
 ) -> Vec<bool> {
     let package_count = lockfile.packages.len();
     let mut package_index: HashMap<(&str, &str), &lpm_lockfile::LockedPackage> =
@@ -1212,8 +1855,10 @@ fn legacy_reachable_mask(
     }
 
     let mut queue: std::collections::VecDeque<(&str, &str)> =
-        std::collections::VecDeque::with_capacity(direct_specs.len());
-    for (local, requested_spec) in direct_specs {
+        std::collections::VecDeque::with_capacity(
+            direct_specs.len() + root_required_peer_specs.len(),
+        );
+    for (local, requested_spec) in direct_specs.iter().chain(root_required_peer_specs.iter()) {
         let target = lockfile
             .root_aliases
             .get(local)
@@ -1291,7 +1936,12 @@ fn uninstall_from_manifest(
 
     let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
         .map_err(|e| LpmError::PackageJson(e.to_string()))?;
-    lpm_common::write_file_atomic(pkg_json_path, updated)?;
+    lpm_common::write_file_atomic(pkg_json_path, updated).map_err(|err| {
+        LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!("{err} at path {}", pkg_json_path.display()),
+        ))
+    })?;
     Ok((result, Some(doc)))
 }
 
@@ -1321,7 +1971,228 @@ fn manifest_allows_unused_patches(project_dir: &Path, doc: &Value) -> bool {
     false
 }
 
-type RemainingPatchState = (HashMap<String, lpm_workspace::PatchedDependencyEntry>, bool);
+type RemainingPatchState = (
+    HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    bool,
+    Vec<String>,
+    Vec<(PathBuf, PathBuf)>,
+);
+
+fn manifest_referenced_patch_paths(dir: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut paths = Vec::new();
+    let mut push_raw = |raw_path: &str| {
+        if let Ok(rel) = lpm_cli_install::patch_fs::validate_manifest_patch_path(raw_path) {
+            let full = dir.join(rel);
+            let canon = std::fs::canonicalize(&full).ok();
+            paths.push((full, canon));
+        }
+    };
+    let manifest_path = dir.join("package.json");
+    if let Ok(content) =
+        lpm_common::read_text_file_capped(&manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        && let Ok(doc) = serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&content))
+    {
+        if let Some(patches) = doc
+            .get("lpm")
+            .and_then(|lpm| lpm.get("patchedDependencies"))
+            .and_then(Value::as_object)
+        {
+            for entry in patches.values() {
+                if let Some(raw_path) = entry.get("path").and_then(Value::as_str) {
+                    push_raw(raw_path);
+                }
+            }
+        }
+        if let Some(pnpm_patches) = doc
+            .get("pnpm")
+            .and_then(|pnpm| pnpm.get("patchedDependencies"))
+            .and_then(Value::as_object)
+        {
+            for raw_path in pnpm_patches.values().filter_map(Value::as_str) {
+                push_raw(raw_path);
+            }
+        }
+    }
+    if let Ok(yaml_settings) = lpm_workspace::read_pnpm_workspace_patch_settings(dir) {
+        for raw_path in yaml_settings.patched_dependencies.values() {
+            push_raw(raw_path);
+        }
+    }
+    paths
+}
+
+fn delete_unreferenced_patch_files(
+    pending: &[(PathBuf, PathBuf)],
+    known_workspace: Option<&lpm_workspace::Workspace>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let known_scope_dirs: Option<Vec<PathBuf>> = known_workspace.map(|workspace| {
+        let mut dirs = Vec::with_capacity(workspace.members.len() + 1);
+        dirs.push(workspace.root.clone());
+        for member in &workspace.members {
+            dirs.push(member.path.clone());
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    });
+    let mut workspace_dirs_cache: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut referenced_cache: HashMap<PathBuf, Vec<(PathBuf, Option<PathBuf>)>> = HashMap::new();
+
+    for (owner_dir, rel) in pending {
+        let mut components = rel.components();
+        let is_inside_patches = matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(root)), Some(_)) if root == "patches"
+        );
+        if !is_inside_patches {
+            continue;
+        }
+        let target_full = owner_dir.join(rel);
+        let target_canon = std::fs::canonicalize(&target_full).ok();
+
+        let scope_dirs = workspace_dirs_cache
+            .entry(owner_dir.clone())
+            .or_insert_with(|| {
+                let mut dirs = vec![owner_dir.clone()];
+                if let Some(known) = &known_scope_dirs {
+                    dirs.extend(known.iter().cloned());
+                } else if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(owner_dir) {
+                    dirs.push(workspace.root);
+                    for member in workspace.members {
+                        dirs.push(member.path);
+                    }
+                }
+                dirs.sort();
+                dirs.dedup();
+                dirs
+            });
+
+        let still_referenced = scope_dirs.iter().any(|dir| {
+            let refs = referenced_cache
+                .entry(dir.clone())
+                .or_insert_with(|| manifest_referenced_patch_paths(dir));
+            refs.iter().any(|(other_full, other_canon)| {
+                other_full == &target_full
+                    || target_canon
+                        .as_ref()
+                        .zip(other_canon.as_ref())
+                        .is_some_and(|(a, b)| a == b)
+            })
+        });
+
+        if !still_referenced
+            && let Ok(project_root) = lpm_cli_install::patch_fs::SafeRoot::open(owner_dir)
+        {
+            let _ = project_root.remove_regular_file(rel);
+        }
+    }
+}
+
+fn collect_workspace_member_used_root_patch_keys(
+    project_dir: &Path,
+    root_patches: &serde_json::Map<String, Value>,
+) -> HashSet<String> {
+    let mut used_root_keys = HashSet::new();
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
+        return used_root_keys;
+    };
+    if !lpm_workspace::is_same_directory(&workspace.root, project_dir)
+        || workspace.members.is_empty()
+    {
+        return used_root_keys;
+    }
+
+    let root_parsed: Vec<(String, lpm_cli_install::patch_engine::ParsedPatchKey)> = root_patches
+        .keys()
+        .filter_map(|key| {
+            lpm_cli_install::patch_engine::parse_persisted_patch_key(key)
+                .ok()
+                .map(|parsed| (key.clone(), parsed))
+        })
+        .collect();
+    if root_parsed.is_empty() {
+        return used_root_keys;
+    }
+
+    for member in &workspace.members {
+        if lpm_workspace::is_same_directory(&member.path, &workspace.root) {
+            continue;
+        }
+        let member_pkg = lpm_workspace::read_package_json(&member.path.join("package.json")).ok();
+        let member_own_patches: HashSet<String> = member_pkg
+            .as_ref()
+            .and_then(|pkg| pkg.lpm.as_ref())
+            .map(|lpm| lpm.patched_dependencies.keys().cloned().collect())
+            .unwrap_or_default();
+
+        // Build effective patch entries for this member mirroring workspace
+        // install precedence: member overrides identical selector keys from
+        // the workspace root, and `PatchIndex::resolve` picks Exact > Range >
+        // Unversioned.
+        let mut effective_entries: Vec<(
+            String,
+            lpm_cli_install::patch_engine::ParsedPatchKey,
+            bool,
+        )> = Vec::new();
+        for key in &member_own_patches {
+            if let Ok(parsed) = lpm_cli_install::patch_engine::parse_persisted_patch_key(key) {
+                effective_entries.push((key.clone(), parsed, false));
+            }
+        }
+        for (key, parsed) in &root_parsed {
+            if !member_own_patches.contains(key) {
+                effective_entries.push((key.clone(), parsed.clone(), true));
+            }
+        }
+        let patch_index = lpm_cli_install::patch_engine::PatchIndex::build(&effective_entries);
+
+        // Read the member's live lockfile projection via `workspace_lockfile::read_project`
+        // so any member already uninstalled earlier in the same multi-target batch
+        // reflects its updated projection rather than stale disk state.
+        if let Ok(projected) = workspace_lockfile::read_project(&member.path) {
+            for pkg in &projected.packages {
+                if let Ok(Some((winner_key, _, &is_from_root))) =
+                    patch_index.resolve(&pkg.name, &pkg.version)
+                    && is_from_root
+                {
+                    used_root_keys.insert(winner_key.to_string());
+                }
+            }
+            continue;
+        }
+
+        // Unprojected-member fallback: inspect the member's live manifest on disk
+        // and only treat a root selector as overridden when the member declares
+        // the exact same selector key in its own `lpm.patchedDependencies`.
+        if let Some(pkg) = member_pkg.as_ref() {
+            let mut dep_names: HashSet<String> = HashSet::new();
+            for (name, spec) in pkg
+                .dependencies
+                .iter()
+                .chain(pkg.dev_dependencies.iter())
+                .chain(pkg.optional_dependencies.iter())
+                .chain(pkg.peer_dependencies.iter())
+            {
+                if let Some(alias) = lpm_resolver::ranges::parse_npm_alias(spec.trim()) {
+                    dep_names.insert(alias.target);
+                } else {
+                    dep_names.insert(name.clone());
+                }
+            }
+            for (key, parsed) in &root_parsed {
+                if dep_names.contains(parsed.name()) && !member_own_patches.contains(key) {
+                    used_root_keys.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    used_root_keys
+}
 
 fn prune_stale_patched_dependencies(
     project_dir: &Path,
@@ -1353,9 +2224,16 @@ fn prune_stale_patched_dependencies(
     if patched_obj.is_empty() {
         return Ok(None);
     }
+    let pre_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> = doc
+        .get("lpm")
+        .and_then(|lpm| lpm.get("patchedDependencies"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
 
     let mut keys_to_remove = Vec::new();
     if !allow_unused_patches {
+        let member_used_root_keys =
+            collect_workspace_member_used_root_patch_keys(project_dir, patched_obj);
         let removed_names: HashSet<&str> = removed.iter().map(String::as_str).collect();
         for key in patched_obj.keys() {
             let Ok(parsed) = lpm_cli_install::patch_engine::parse_persisted_patch_key(key) else {
@@ -1365,6 +2243,9 @@ fn prune_stale_patched_dependencies(
                 .iter()
                 .any(|pkg| parsed.matches(&pkg.name, &pkg.version));
             if had_lockfile && matches_remaining {
+                continue;
+            }
+            if member_used_root_keys.contains(key.as_str()) {
                 continue;
             }
             let matches_removed = if had_lockfile {
@@ -1382,13 +2263,29 @@ fn prune_stale_patched_dependencies(
     }
 
     if !keys_to_remove.is_empty() {
+        let mut removed_patch_paths: Vec<PathBuf> = Vec::new();
+        let mut remaining_patch_paths: Vec<PathBuf> = Vec::new();
         if let Some(lpm_obj) = doc.get_mut("lpm").and_then(Value::as_object_mut) {
             if let Some(patches_map) = lpm_obj
                 .get_mut("patchedDependencies")
                 .and_then(Value::as_object_mut)
             {
                 for key in &keys_to_remove {
-                    patches_map.shift_remove(key);
+                    if let Some(removed_entry) = patches_map.shift_remove(key)
+                        && let Some(raw_path) = removed_entry.get("path").and_then(Value::as_str)
+                        && let Ok(rel) =
+                            lpm_cli_install::patch_fs::validate_manifest_patch_path(raw_path)
+                    {
+                        removed_patch_paths.push(rel);
+                    }
+                }
+                for entry in patches_map.values() {
+                    if let Some(raw_path) = entry.get("path").and_then(Value::as_str)
+                        && let Ok(rel) =
+                            lpm_cli_install::patch_fs::validate_manifest_patch_path(raw_path)
+                    {
+                        remaining_patch_paths.push(rel);
+                    }
                 }
                 if patches_map.is_empty() {
                     lpm_obj.shift_remove("patchedDependencies");
@@ -1402,7 +2299,27 @@ fn prune_stale_patched_dependencies(
         }
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
-        lpm_common::write_file_atomic(&pkg_json_path, updated)?;
+        lpm_common::write_file_atomic(&pkg_json_path, updated).map_err(|err| {
+            LpmError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{err} at path {}", pkg_json_path.display()),
+            ))
+        })?;
+        let mut pending_deletions = Vec::new();
+        for rel in removed_patch_paths {
+            let still_referenced_locally = remaining_patch_paths.iter().any(|other| {
+                other == &rel
+                    || project_dir
+                        .join(other)
+                        .canonicalize()
+                        .ok()
+                        .zip(project_dir.join(&rel).canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+            });
+            if !still_referenced_locally {
+                pending_deletions.push((project_dir.to_path_buf(), rel));
+            }
+        }
         let remaining_patches_empty = doc
             .get("lpm")
             .and_then(|lpm| lpm.get("patchedDependencies"))
@@ -1427,6 +2344,18 @@ fn prune_stale_patched_dependencies(
             .collect::<Vec<_>>()
             .join(", ");
         tracing::info!("removed unused patch registration(s) from package.json: {list}");
+        let remaining_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> = doc
+            .get("lpm")
+            .and_then(|lpm| lpm.get("patchedDependencies"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        return Ok(Some((
+            pre_patches,
+            remaining_patches,
+            allow_unused_patches,
+            keys_to_remove,
+            pending_deletions,
+        )));
     }
 
     let remaining_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> = doc
@@ -1435,7 +2364,13 @@ fn prune_stale_patched_dependencies(
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
 
-    Ok(Some((remaining_patches, allow_unused_patches)))
+    Ok(Some((
+        pre_patches,
+        remaining_patches,
+        allow_unused_patches,
+        Vec::new(),
+        Vec::new(),
+    )))
 }
 
 fn warn_retained_patches_without_lockfile(project_dir: &Path, removed: &[String]) {
@@ -1481,19 +2416,144 @@ fn warn_retained_patches_without_lockfile(project_dir: &Path, removed: &[String]
 }
 
 fn reconcile_lockfile_patches(
+    project_dir: &Path,
     lockfile: &mut lpm_lockfile::Lockfile,
     remaining_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
     allow_unused_patches: bool,
 ) {
+    let mut effective_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> =
+        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+            && !lpm_workspace::is_same_directory(&workspace.root, project_dir)
+            && let Ok(root_pkg) =
+                lpm_workspace::read_package_json(&workspace.root.join("package.json"))
+            && let Some(lpm) = root_pkg.lpm
+        {
+            lpm.patched_dependencies
+        } else {
+            HashMap::new()
+        };
+    for (key, entry) in remaining_patches {
+        effective_patches.insert(key.clone(), entry.clone());
+    }
     lockfile
         .patches
-        .retain(|key, _| remaining_patches.contains_key(key));
+        .retain(|key, _| effective_patches.contains_key(key));
     if let Some(importer) = lockfile.importers.get_mut(".") {
-        importer.patches_fingerprint = (!remaining_patches.is_empty())
-            .then(|| lpm_cli_install::patch_state::compute_fingerprint(remaining_patches));
+        importer.patches_fingerprint = (!effective_patches.is_empty())
+            .then(|| lpm_cli_install::patch_state::compute_fingerprint(&effective_patches));
         importer.allow_unused_patches =
-            (allow_unused_patches && !remaining_patches.is_empty()).then_some(true);
+            (allow_unused_patches && !effective_patches.is_empty()).then_some(true);
     }
+}
+
+/// When workspace-root uninstall prunes root-owned `lpm.patchedDependencies`
+/// selectors, remove those deleted selectors from every sibling workspace
+/// member's lockfile projection (unless that member declares the same selector
+/// locally) and recompute each affected member's `patches_fingerprint` when
+/// its prior fingerprint matched pre-uninstall effective patches so `lpm ci`
+/// stays valid without masking unrelated pending member edits.
+fn sync_workspace_sibling_importer_patches(
+    project_dir: &Path,
+    removed_root_keys: &[String],
+    pre_root_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    remaining_root_patches: &HashMap<String, lpm_workspace::PatchedDependencyEntry>,
+    root_allow_unused: bool,
+) -> Result<(), LpmError> {
+    if removed_root_keys.is_empty() {
+        return Ok(());
+    }
+    let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
+        return Ok(());
+    };
+    if !lpm_workspace::is_same_directory(&workspace.root, project_dir)
+        || workspace.members.is_empty()
+    {
+        return Ok(());
+    }
+
+    for member in &workspace.members {
+        if lpm_workspace::is_same_directory(&member.path, &workspace.root) {
+            continue;
+        }
+        let Ok(mut member_lockfile) = workspace_lockfile::read_project(&member.path) else {
+            continue;
+        };
+        let member_pkg_path = member.path.join("package.json");
+        let Ok(member_content) = lpm_common::read_text_file_capped(
+            &member_pkg_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(member_doc) =
+            serde_json::from_str::<Value>(lpm_common::strip_utf8_bom_str(&member_content))
+        else {
+            continue;
+        };
+        let member_own_patches: HashMap<String, lpm_workspace::PatchedDependencyEntry> =
+            match member_doc
+                .get("lpm")
+                .and_then(|lpm| lpm.get("patchedDependencies"))
+            {
+                Some(value) => match serde_json::from_value(value.clone()) {
+                    Ok(parsed) => parsed,
+                    Err(_) => continue,
+                },
+                None => HashMap::new(),
+            };
+
+        let mut pre_effective_patches = pre_root_patches.clone();
+        for (key, entry) in &member_own_patches {
+            pre_effective_patches.insert(key.clone(), entry.clone());
+        }
+        let expected_pre_fingerprint = (!pre_effective_patches.is_empty())
+            .then(|| lpm_cli_install::patch_state::compute_fingerprint(&pre_effective_patches));
+
+        let mut effective_patches = remaining_root_patches.clone();
+        for (key, entry) in &member_own_patches {
+            effective_patches.insert(key.clone(), entry.clone());
+        }
+
+        let mut changed = false;
+        for removed_key in removed_root_keys {
+            if !member_own_patches.contains_key(removed_key)
+                && member_lockfile.patches.remove(removed_key).is_some()
+            {
+                changed = true;
+            }
+        }
+        let member_allow_unused = member_doc
+            .get("lpm")
+            .and_then(|lpm| lpm.get("allowUnusedPatches"))
+            .and_then(Value::as_bool)
+            .unwrap_or(root_allow_unused);
+        let next_fingerprint = (!effective_patches.is_empty())
+            .then(|| lpm_cli_install::patch_state::compute_fingerprint(&effective_patches));
+        let next_allow_unused =
+            (member_allow_unused && !effective_patches.is_empty()).then_some(true);
+        if let Some(importer) = member_lockfile.importers.get_mut(".") {
+            // Only advance the member's recorded fingerprint when its prior
+            // fingerprint matched the pre-uninstall effective patch set; if the
+            // member already had unrelated pending manifest edits, keep the
+            // fingerprint stale so the next mutable install reconciles them.
+            if importer.patches_fingerprint == expected_pre_fingerprint
+                && importer.patches_fingerprint != next_fingerprint
+            {
+                importer.patches_fingerprint = next_fingerprint;
+                changed = true;
+            }
+            if importer.allow_unused_patches != next_allow_unused {
+                importer.allow_unused_patches = next_allow_unused;
+                changed = true;
+            }
+        }
+        if changed {
+            workspace_lockfile::write(&member.path, member_lockfile)
+                .map_err(|e| LpmError::Lockfile(e.to_string()))?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Legacy single-project uninstall — thin wrapper around
@@ -1517,7 +2577,7 @@ fn uninstall_from_project(
             &result.removed,
             &mut manifest_cache,
         );
-        cleanup_removed_packages_with_state(
+        let mut cleanup = cleanup_removed_packages_with_state(
             project_dir,
             &result.removed,
             &direct_versions,
@@ -1527,8 +2587,123 @@ fn uninstall_from_project(
             !json_output,
             true,
         )?;
+        if let Some(shared) = cleanup.deferred_shared_prune.take() {
+            let _ = lpm_linker::v2::finalize_shared_workspace_store_prune(
+                &shared.workspace_root,
+                &[project_dir.to_path_buf()],
+                &shared.dropped_keys,
+                shared.strict_hoist,
+                !json_output,
+            )?;
+        }
+        delete_unreferenced_patch_files(&cleanup.pending_patch_file_deletions, None);
     }
     Ok(result)
+}
+
+struct PreUninstallFreshness {
+    member_dir: PathBuf,
+    manifest_path: PathBuf,
+    lockfile_path: PathBuf,
+    original_install_hash: String,
+    pre_pkg_content: String,
+    pre_lock_content: String,
+}
+
+fn read_lockfile_content_for_install_hash(
+    project_dir: &Path,
+    lockfile_path: &Path,
+) -> Option<String> {
+    let raw = lpm_common::read_text_file_capped(
+        lockfile_path,
+        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let lockfile_dir = lockfile_path.parent()?;
+    if let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml(&raw)
+        && lockfile.has_workspace_projections()
+    {
+        let importer = if lpm_workspace::is_same_directory(project_dir, lockfile_dir) {
+            ".".to_string()
+        } else {
+            let canon_proj = std::fs::canonicalize(project_dir).ok()?;
+            let canon_root = std::fs::canonicalize(lockfile_dir).ok()?;
+            canon_proj
+                .strip_prefix(&canon_root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        if let Ok(projected) = lockfile.project_importer(&importer)
+            && let Ok(toml) = projected.to_toml()
+        {
+            return Some(toml);
+        }
+    }
+    Some(raw)
+}
+
+fn capture_pre_uninstall_freshness(
+    member_dir: &Path,
+    manifest_path: &Path,
+) -> Option<PreUninstallFreshness> {
+    let original_install_hash = lpm_common::read_text_file_capped(
+        &member_dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let pre_pkg_content =
+        lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let lockfile_path = workspace_lockfile::active_lockfile_path(member_dir);
+    let pre_lock_content = read_lockfile_content_for_install_hash(member_dir, &lockfile_path)?;
+    Some(PreUninstallFreshness {
+        member_dir: member_dir.to_path_buf(),
+        manifest_path: manifest_path.to_path_buf(),
+        lockfile_path,
+        original_install_hash,
+        pre_pkg_content,
+        pre_lock_content,
+    })
+}
+
+fn try_refresh_untouched_workspace_dir_after_uninstall(dir: &Path) {
+    let manifest_path = dir.join("package.json");
+    let Some(snapshot) = capture_pre_uninstall_freshness(dir, &manifest_path) else {
+        return;
+    };
+    let _ = lpm_cli_install::install_state::refresh_install_hash_from_snapshot_after_uninstall(
+        &snapshot.member_dir,
+        &snapshot.original_install_hash,
+        &snapshot.lockfile_path,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+    );
+}
+
+fn try_refresh_install_hash_after_uninstall(snapshot: &PreUninstallFreshness) {
+    let Ok(post_pkg_content) = lpm_common::read_text_file_capped(
+        &snapshot.manifest_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    let Some(post_lock_content) =
+        read_lockfile_content_for_install_hash(&snapshot.member_dir, &snapshot.lockfile_path)
+    else {
+        return;
+    };
+    let _ = lpm_cli_install::install_state::refresh_install_hash_from_snapshot_after_uninstall(
+        &snapshot.member_dir,
+        &snapshot.original_install_hash,
+        &snapshot.lockfile_path,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+        &post_pkg_content,
+        &post_lock_content,
+    );
 }
 
 fn uninstall_selected_targets(
@@ -1538,17 +2713,40 @@ fn uninstall_selected_targets(
 ) -> Result<UninstallBatchResult, LpmError> {
     let mut removed = Vec::new();
     let mut not_found = Vec::new();
+    let mut kept_in_other_sections: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
     let mut removed_versions = HashMap::new();
     let mut orphaned = Vec::new();
     let mut cleaned_empty_dirs = 0usize;
     let mut freed_bytes = 0u64;
+    let mut pending_patch_file_deletions = Vec::new();
+    let mut deferred_shared_prunes: HashMap<PathBuf, (Vec<PathBuf>, Vec<String>, bool)> =
+        HashMap::new();
+    let mut freshness_snapshots: Vec<PreUninstallFreshness> = Vec::new();
 
-    for manifest_path in member_manifests {
+    // Process workspace members before the workspace root so that when the
+    // workspace root evaluates root-owned `lpm.patchedDependencies`, every
+    // member in this multi-target batch has already updated its manifest and
+    // lockfile projection.
+    let mut ordered_manifests: Vec<&PathBuf> = member_manifests.iter().collect();
+    if ordered_manifests.len() > 1
+        && let Some(first) = ordered_manifests.first()
+        && let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(
+            crate::commands::install_targets::install_root_for(first),
+        )
+    {
+        ordered_manifests.sort_by_key(|manifest| {
+            let dir = crate::commands::install_targets::install_root_for(manifest);
+            usize::from(lpm_workspace::is_same_directory(dir, &ws_root))
+        });
+    }
+
+    for manifest_path in ordered_manifests {
+        let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
+        let pre_freshness = capture_pre_uninstall_freshness(member_dir, manifest_path);
         let (per_member, updated_doc) =
             uninstall_from_manifest(manifest_path, packages, json_output)?;
 
         if !per_member.removed.is_empty() {
-            let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
             let lockfile = workspace_lockfile::read_project(member_dir).ok();
             let mut manifest_cache = InstalledManifestCache::new(member_dir);
             let per_member_versions = locked_package_versions_from_lockfile(
@@ -1570,14 +2768,47 @@ fn uninstall_selected_targets(
             orphaned.extend(cleanup.orphaned);
             cleaned_empty_dirs += cleanup.cleaned_empty_dirs;
             freed_bytes = freed_bytes.saturating_add(cleanup.freed_bytes);
+            pending_patch_file_deletions.extend(cleanup.pending_patch_file_deletions);
+            if let Some(shared) = cleanup.deferred_shared_prune {
+                let entry = deferred_shared_prunes
+                    .entry(shared.workspace_root)
+                    .or_default();
+                entry.0.push(member_dir.to_path_buf());
+                entry.1.extend(shared.dropped_keys);
+                entry.2 |= shared.strict_hoist;
+            }
+            if let Some(snapshot) = pre_freshness {
+                freshness_snapshots.push(snapshot);
+            }
         }
 
         removed.extend(per_member.removed);
         not_found.extend(per_member.not_found);
+        for (name, sections) in per_member.kept_in_other_sections {
+            let entry = kept_in_other_sections.entry(name).or_default();
+            for section in sections {
+                if !entry.contains(&section) {
+                    entry.push(section);
+                }
+            }
+        }
+    }
+
+    for (workspace_root, (extra_importers, dropped_keys, strict_hoist)) in deferred_shared_prunes {
+        let shared_bytes = lpm_linker::v2::finalize_shared_workspace_store_prune(
+            &workspace_root,
+            &extra_importers,
+            &dropped_keys,
+            strict_hoist,
+            !json_output,
+        )?;
+        freed_bytes = freed_bytes.saturating_add(shared_bytes);
     }
 
     let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
-    not_found.retain(|name| !removed_set.contains(name.as_str()));
+    not_found.retain(|name| {
+        !removed_set.contains(name.as_str()) && !kept_in_other_sections.contains_key(name)
+    });
 
     removed.sort();
     removed.dedup();
@@ -1589,10 +2820,13 @@ fn uninstall_selected_targets(
     Ok(UninstallBatchResult {
         removed,
         not_found,
+        kept_in_other_sections,
         removed_versions,
         orphaned,
         cleaned_empty_dirs,
         freed_bytes,
+        pending_patch_file_deletions,
+        freshness_snapshots,
     })
 }
 
@@ -1603,30 +2837,228 @@ struct SwiftUninstallProject {
     wrapper: bool,
 }
 
-fn swift_uninstall_projects(member_roots: &[PathBuf]) -> Vec<SwiftUninstallProject> {
-    let mut projects = Vec::new();
-    for root in member_roots {
-        let manifest_path = root.join("Package.swift");
-        if manifest_path.is_file() {
-            projects.push(SwiftUninstallProject {
-                manifest_path,
-                resolve_dir: root.clone(),
-                wrapper: false,
-            });
+struct PartitionedUninstallTargets {
+    js_manifests: Vec<PathBuf>,
+    js_roots: Vec<PathBuf>,
+    swift_projects: Vec<SwiftUninstallProject>,
+    reported_manifests: Vec<PathBuf>,
+}
+
+fn manifest_contains_swift_identity_literal(content: &str, identities: &[(usize, String)]) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
-        let wrapper_manifest = root
-            .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
-            .join("Package.swift");
-        if wrapper_manifest.is_file() {
-            projects.push(SwiftUninstallProject {
-                resolve_dir: wrapper_manifest.parent().unwrap_or(root).to_path_buf(),
-                manifest_path: wrapper_manifest,
-                wrapper: true,
-            });
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    let literal = &content[start..i];
+                    if identities
+                        .iter()
+                        .any(|(_, se0292_id)| literal == se0292_id.as_str())
+                    {
+                        return true;
+                    }
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dir_swift_manifests_mention_any_identity(dir: &Path, identities: &[(usize, String)]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_manifest = name_str == "Package.swift"
+            || (name_str.starts_with("Package@swift-") && name_str.ends_with(".swift"));
+        if !is_manifest {
+            continue;
+        }
+        if let Ok(content) = crate::swift_manifest::read_managed_text(&entry.path(), name_str)
+            && manifest_contains_swift_identity_literal(&content, identities)
+        {
+            return true;
         }
     }
-    projects
+    false
+}
+
+fn package_json_declares_all_packages(manifest_path: &Path, packages: &[String]) -> bool {
+    let Ok(content) =
+        lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return false;
+    };
+    let Ok(doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+    else {
+        return false;
+    };
+    let sections = ["dependencies", "devDependencies"];
+    packages.iter().all(|pkg| {
+        sections.iter().any(|section| {
+            doc.get(section)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|map| map.contains_key(pkg))
+        })
+    })
+}
+
+fn partition_uninstall_targets(
+    member_manifests: &[PathBuf],
+    packages: &[String],
+) -> Result<PartitionedUninstallTargets, LpmError> {
+    let swift_identities = swift_uninstall_identities(packages);
+    let has_swift_request = !swift_identities.is_empty();
+    let mut cached_tools: Option<lpm_registry::SwiftToolsVersion> = None;
+    let mut js_manifests = Vec::new();
+    let mut js_roots = Vec::new();
+    let mut swift_projects = Vec::new();
+    let mut reported_manifests = Vec::new();
+
+    for manifest in member_manifests {
+        let root = crate::commands::install_targets::install_root_for(manifest).to_path_buf();
+        let has_js = manifest.is_file();
+        let mut swift_project: Option<SwiftUninstallProject> = None;
+
+        if has_swift_request {
+            if crate::swift_manifest::project::has_swift_manifest_in_dir(&root) {
+                // In mixed JS+Swift repos, only probe the Swift toolchain when at least
+                // one Swift manifest actually references a requested identity so uninstalling
+                // a JS `@lpm.dev/` package never requires `swift` to be installed.
+                let should_probe_swift =
+                    !has_js || dir_swift_manifests_mention_any_identity(&root, &swift_identities);
+                if should_probe_swift {
+                    let active_manifest =
+                        crate::swift_manifest::project::select_active_manifest_in_dir_with_tools(
+                            &root,
+                            || {
+                                if let Some(version) = cached_tools {
+                                    return Ok(version);
+                                }
+                                let version =
+                                    crate::swift_manifest::project::swift_tools_version(false)?;
+                                cached_tools = Some(version);
+                                Ok(version)
+                            },
+                        )?;
+                    if let Some(manifest_path) = active_manifest {
+                        swift_project = Some(SwiftUninstallProject {
+                            manifest_path,
+                            resolve_dir: root.clone(),
+                            wrapper: false,
+                        });
+                    }
+                }
+            } else {
+                let direct_wrapper = root
+                    .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
+                    .join("Package.swift");
+                let wrapper_manifest = if direct_wrapper.is_file() {
+                    Some(direct_wrapper)
+                } else {
+                    let xcodeproj = match crate::xcode_project::find_xcodeproj_in_directory(&root) {
+                        Ok(found) => found,
+                        Err(error) => {
+                            let requested_lpm: Vec<String> = swift_identities
+                                .iter()
+                                .map(|(idx, _)| packages[*idx].clone())
+                                .collect();
+                            if !has_js
+                                || !package_json_declares_all_packages(manifest, &requested_lpm)
+                            {
+                                return Err(error);
+                            }
+                            None
+                        }
+                    };
+                    xcodeproj
+                        .map(|xcodeproj| {
+                            xcodeproj
+                                .parent()
+                                .unwrap_or(&root)
+                                .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
+                                .join("Package.swift")
+                        })
+                        .filter(|path| path.is_file())
+                };
+                if let Some(wrapper_manifest) = wrapper_manifest {
+                    swift_project = Some(SwiftUninstallProject {
+                        resolve_dir: wrapper_manifest.parent().unwrap_or(&root).to_path_buf(),
+                        manifest_path: wrapper_manifest,
+                        wrapper: true,
+                    });
+                }
+            }
+        }
+
+        let is_swift_dir = swift_project.is_some()
+            || (has_swift_request
+                && !has_js
+                && crate::swift_manifest::project::has_swift_project_in_dir_best_effort(&root));
+
+        if has_js || !is_swift_dir {
+            // Preserve the hard missing-package.json error for ordinary JS projects.
+            js_manifests.push(manifest.clone());
+            js_roots.push(root.clone());
+            reported_manifests.push(manifest.clone());
+        }
+        if let Some(project) = swift_project {
+            if !has_js {
+                reported_manifests.push(project.manifest_path.clone());
+            }
+            swift_projects.push(project);
+        }
+    }
+
+    Ok(PartitionedUninstallTargets {
+        js_manifests,
+        js_roots,
+        swift_projects,
+        reported_manifests,
+    })
 }
 
 fn swift_uninstall_identities(packages: &[String]) -> Vec<(usize, String)> {
@@ -1707,7 +3139,7 @@ pub async fn run(
     // route through the shared target resolver, which
     // handles all 8 cells of the install/uninstall decision matrix
     // (standalone, workspace member dir, -w, --filter, etc.).
-    let targets = crate::commands::install_targets::resolve_install_targets(
+    let targets = crate::commands::install_targets::resolve_install_targets_for_action(
         cwd,
         filters,
         filter_prod,
@@ -1715,6 +3147,7 @@ pub async fn run(
         test_pattern,
         workspace_root_flag,
         true, // has_packages
+        crate::commands::install_targets::InstallTargetAction::Remove,
     )?;
 
     // Empty result from --filter (mirrors D3 / workspace install semantics).
@@ -1724,7 +3157,19 @@ pub async fn run(
     // substring-matched pre-Same behavior as `lpm install --filter`
     // and `lpm run --filter`.
     if targets.member_manifests.is_empty() {
-        let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+        let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+            filters,
+            filter_prod,
+            targets
+                .workspace_root
+                .as_deref()
+                .and_then(|r| {
+                    lpm_workspace::read_package_json(&r.join("package.json"))
+                        .ok()?
+                        .name
+                })
+                .as_deref(),
+        );
 
         if fail_if_no_match {
             let base = "no workspace packages matched the filter (--fail-if-no-match)";
@@ -1737,6 +3182,7 @@ pub async fn run(
             print_uninstall_json(
                 &[],
                 &[],
+                &BTreeMap::new(),
                 &[],
                 &crate::dependency_skills::ReconcileReport::default(),
             )?;
@@ -1776,7 +3222,31 @@ pub async fn run(
         .iter()
         .map(|manifest| crate::commands::install_targets::install_root_for(manifest).to_path_buf())
         .collect::<Vec<_>>();
-    let install_hash_paths = member_roots
+    let partitioned = {
+        let manifests = targets.member_manifests.clone();
+        let pkg_list = packages.to_vec();
+        tokio::task::spawn_blocking(move || partition_uninstall_targets(&manifests, &pkg_list))
+            .await
+            .map_err(|error| {
+                LpmError::Internal(format!("Swift project discovery task failed: {error}"))
+            })??
+    };
+    let PartitionedUninstallTargets {
+        js_manifests,
+        js_roots,
+        swift_projects,
+        reported_manifests,
+    } = partitioned;
+
+    for manifest in &js_manifests {
+        if !manifest.is_file() {
+            return Err(LpmError::NotFound(format!(
+                "no package.json at {}",
+                manifest.display()
+            )));
+        }
+    }
+    let install_hash_paths = js_roots
         .iter()
         .map(|root| root.join(".lpm").join("install-hash"))
         .collect::<Vec<_>>();
@@ -1784,8 +3254,7 @@ pub async fn run(
         .iter()
         .map(PathBuf::as_path)
         .collect::<Vec<_>>();
-    let swift_projects = swift_uninstall_projects(&member_roots);
-    let mut required_paths = targets.member_manifests.clone();
+    let mut required_paths = js_manifests.clone();
     let mut optional_paths = Vec::with_capacity(swift_projects.len());
     for project in &swift_projects {
         required_paths.push(project.manifest_path.clone());
@@ -1811,7 +3280,7 @@ pub async fn run(
         .collect::<Vec<_>>();
     let result =
         workspace_lockfile::scope_workspace_mutation_if_present(cwd, &member_roots, async {
-            for root in &member_roots {
+            for root in &js_roots {
                 validate_cleanup_paths(root, packages)?;
                 let lockfile = workspace_lockfile::active_lockfile_path(root);
                 optional_paths.push(lockfile.with_extension("lockb"));
@@ -1828,8 +3297,24 @@ pub async fn run(
                 &optional_refs,
                 &install_hash_refs,
             )?;
-            let mut result =
-                uninstall_selected_targets(&targets.member_manifests, packages, json_output)?;
+            let mut result = if js_manifests.is_empty() {
+                let mut not_found = packages.to_vec();
+                not_found.sort();
+                not_found.dedup();
+                UninstallBatchResult {
+                    removed: Vec::new(),
+                    not_found,
+                    kept_in_other_sections: BTreeMap::new(),
+                    removed_versions: HashMap::new(),
+                    orphaned: Vec::new(),
+                    cleaned_empty_dirs: 0,
+                    freed_bytes: 0,
+                    pending_patch_file_deletions: Vec::new(),
+                    freshness_snapshots: Vec::new(),
+                }
+            } else {
+                uninstall_selected_targets(&js_manifests, packages, json_output)?
+            };
             result
                 .removed
                 .extend(uninstall_swift_packages(&swift_projects, packages)?);
@@ -1850,23 +3335,67 @@ pub async fn run(
     let UninstallBatchResult {
         removed: all_removed,
         not_found: all_not_found,
+        kept_in_other_sections,
         removed_versions,
         orphaned: all_orphaned,
         cleaned_empty_dirs,
         freed_bytes,
+        pending_patch_file_deletions,
+        freshness_snapshots,
     } = result;
+    if !pending_patch_file_deletions.is_empty() || !freshness_snapshots.is_empty() {
+        let workspace = lpm_workspace::discover_workspace(cwd).ok().flatten();
+        if !pending_patch_file_deletions.is_empty() {
+            delete_unreferenced_patch_files(&pending_patch_file_deletions, workspace.as_ref());
+        }
+        if !freshness_snapshots.is_empty() {
+            let mut refreshed_dirs: HashSet<PathBuf> = HashSet::new();
+            for snapshot in &freshness_snapshots {
+                try_refresh_install_hash_after_uninstall(snapshot);
+                refreshed_dirs.insert(snapshot.member_dir.clone());
+            }
+            if let Some(ws) = workspace.as_ref() {
+                let sync_noop = ws.root.join(".lpm").join("workspace-sync-noop.json");
+                let _ = std::fs::remove_file(sync_noop);
+                if !refreshed_dirs
+                    .iter()
+                    .any(|d| lpm_workspace::is_same_directory(d, &ws.root))
+                {
+                    try_refresh_untouched_workspace_dir_after_uninstall(&ws.root);
+                }
+                for member in &ws.members {
+                    if !refreshed_dirs
+                        .iter()
+                        .any(|d| lpm_workspace::is_same_directory(d, &member.path))
+                    {
+                        try_refresh_untouched_workspace_dir_after_uninstall(&member.path);
+                    }
+                }
+            }
+        }
+    }
 
     if all_removed.is_empty() && !json_output {
-        uninstall_ui::warn_no_packages_removed();
+        if !kept_in_other_sections.is_empty() {
+            let kept_entries: Vec<(String, Vec<&'static str>)> =
+                kept_in_other_sections.into_iter().collect();
+            uninstall_ui::warn_kept_in_other_sections(&kept_entries);
+            if !all_not_found.is_empty() {
+                uninstall_ui::warn_not_found(&all_not_found);
+            }
+        } else {
+            uninstall_ui::warn_no_packages_removed();
+        }
         return Ok(());
     }
 
-    let dependency_skills = reconcile_dependency_skills(&member_roots, all_removed.is_empty());
+    let dependency_skills = reconcile_dependency_skills(&js_roots, all_removed.is_empty());
     if json_output {
         print_uninstall_json(
             &all_removed,
             &all_not_found,
-            &targets.member_manifests,
+            &kept_in_other_sections,
+            &reported_manifests,
             &dependency_skills,
         )?;
     } else {
@@ -1876,6 +3405,12 @@ pub async fn run(
         }
         for package in &all_orphaned {
             uninstall_ui::minus_orphaned_package(&package.name, &package.version);
+        }
+        if !kept_in_other_sections.is_empty() {
+            eprintln!();
+            let kept_entries: Vec<(String, Vec<&'static str>)> =
+                kept_in_other_sections.into_iter().collect();
+            uninstall_ui::warn_kept_in_other_sections(&kept_entries);
         }
         if !all_not_found.is_empty() {
             eprintln!();
@@ -1915,6 +3450,7 @@ fn reconcile_dependency_skills(
 fn print_uninstall_json(
     removed: &[String],
     not_found: &[String],
+    kept_in_other_sections: &BTreeMap<String, Vec<&'static str>>,
     manifests: &[PathBuf],
     dependency_skills: &crate::dependency_skills::ReconcileReport,
 ) -> Result<(), LpmError> {
@@ -1923,6 +3459,9 @@ fn print_uninstall_json(
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
     let mut json = serde_json::json!({"success": true, "removed": removed, "not_found": not_found, "target_set": target_set});
+    if !kept_in_other_sections.is_empty() {
+        json["kept_in_other_sections"] = serde_json::json!(kept_in_other_sections);
+    }
     if !dependency_skills.is_quiet() {
         json["dependency_skills"] = crate::dependency_skills::report_json(dependency_skills);
     }
@@ -2012,7 +3551,8 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        let freed = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        let (removed, freed) = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        assert!(removed);
         assert!(freed > 0);
 
         assert!(
@@ -2086,12 +3626,14 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(&bin, cap_std::ambient_authority()).unwrap();
-        for path in [&shim, &other] {
-            assert_eq!(
-                remove_owned_cmd_shim(&directory, path, &target, false).unwrap(),
-                0
-            );
-        }
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &shim, &target, false).unwrap(),
+            (true, 0)
+        );
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &other, &target, false).unwrap(),
+            (false, 0)
+        );
 
         assert!(shim.symlink_metadata().is_err());
         assert!(other.is_file(), "a shim for another file must be preserved");
@@ -2121,7 +3663,7 @@ mod tests {
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
         assert_eq!(
             remove_owned_cmd_shim(&directory, &shim, &expected_target, true).unwrap(),
-            0
+            (false, 0)
         );
 
         assert!(
@@ -2150,6 +3692,7 @@ mod tests {
             UninstallResult {
                 removed: vec!["foo".to_string(), "baz".to_string()],
                 not_found: vec!["missing".to_string()],
+                kept_in_other_sections: BTreeMap::new(),
             }
         );
         assert!(manifest["dependencies"].get("foo").is_none());
@@ -2910,7 +4453,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .starts_with("ambiguous name: workspace root: `lpm install <pkg>`"),
+                .starts_with("ambiguous name: workspace root: `lpm uninstall <pkg>`"),
             "{error}"
         );
     }
@@ -3205,8 +4748,350 @@ mod tests {
             ("custom-nonsemver".to_string(), "^1.0.0".to_string()),
         ]);
 
-        let mask = legacy_reachable_mask(&lockfile, &direct_specs);
+        let mask = legacy_reachable_mask(&lockfile, &direct_specs, &HashMap::new());
         assert_eq!(mask, vec![false, true, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn uninstall_last_regular_dependency_retains_root_required_peer_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "peer-root-app",
+            "version": "1.0.0",
+            "dependencies": {},
+            "peerDependencies": {
+                "react": "^18.0.0"
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let foo_id = lpm_common::PackageInstanceId::derive(
+            "foo",
+            "1.0.0",
+            registry_source,
+            "node_modules/foo",
+        );
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "18.2.0",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(foo_id),
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(registry_source.to_string()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(react_id),
+                name: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: Some(registry_source.to_string()),
+                ..Default::default()
+            },
+        ];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([(
+                    "foo".to_string(),
+                    "^1.0.0".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "^18.0.0".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.ambient_peer_installs = vec!["react".to_string()];
+        lockfile.root_resolutions.insert(
+            "foo".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(foo_id),
+                package: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["foo".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile keeping root peer");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "foo");
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert_eq!(written.packages.len(), 1);
+        assert_eq!(written.packages[0].name, "react");
+        assert_eq!(written.ambient_peer_installs, vec!["react".to_string()]);
+        assert!(written.root_resolutions.contains_key("react"));
+        assert!(!written.root_resolutions.contains_key("foo"));
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_promotes_to_ambient_peer_when_auto_install_peers_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-peer",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=17"
+            },
+            "lpm": {
+                "autoInstallPeers": true
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=17".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile promoting retained peer to ambient peer");
+
+        assert!(report.removed_packages.is_empty());
+        assert!(report.retained_roots.contains("react"));
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert_eq!(written.packages.len(), 1);
+        assert_eq!(written.packages[0].name, "react");
+        assert_eq!(written.ambient_peer_installs, vec!["react".to_string()]);
+        assert!(written.root_resolutions.contains_key("react"));
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_prunes_cleanly_when_auto_install_peers_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-peer-no-auto",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=17"
+            },
+            "lpm": {
+                "autoInstallPeers": false
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=17".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile dropping non-ambient peer when autoInstallPeers is false");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "react");
+        assert!(!report.retained_roots.contains("react"));
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert!(written.packages.is_empty());
+        assert!(written.ambient_peer_installs.is_empty());
+        assert!(written.root_resolutions.is_empty());
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_prunes_when_locked_version_misses_peer_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-unsatisfied-peer",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=18"
+            },
+            "lpm": {
+                "autoInstallPeers": true
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=18".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile dropping unsatisfied peer version");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "react");
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert!(written.packages.is_empty());
+        assert!(written.ambient_peer_installs.is_empty());
+        assert!(written.root_resolutions.is_empty());
     }
 
     #[test]
@@ -3294,8 +5179,8 @@ mod tests {
             "stale patchedDependencies entry should be pruned from package.json: {updated_json}"
         );
         assert!(
-            project_dir.join("patches/ms@2.1.3.patch").is_file(),
-            "patch file on disk should be preserved"
+            !project_dir.join("patches/ms@2.1.3.patch").exists(),
+            "unreferenced patch file on disk should be deleted"
         );
 
         let updated_lock = workspace_lockfile::read_project(project_dir).unwrap();
@@ -3353,6 +5238,7 @@ mod tests {
                 files_modified: 1,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             },
             lpm_cli_install::patch_state::AppliedPatchHit {
                 raw_key: "keep@1.0.0".into(),
@@ -3364,6 +5250,7 @@ mod tests {
                 files_modified: 1,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             },
         ]);
         lpm_cli_install::patch_state::write_state(project_dir, &initial_state).unwrap();
@@ -3458,16 +5345,20 @@ mod tests {
 
         let cap_bin =
             cap_std::fs::Dir::open_ambient_dir(&bin_dir, cap_std::ambient_authority()).unwrap();
-        let freed = remove_owned_bin_shim(&cap_bin, &wrapper_path, &target_script, true).unwrap();
-        assert!(freed > 0, "expected generated wrapper bytes to be freed");
+        let (removed, freed) =
+            remove_owned_bin_shim(&cap_bin, &wrapper_path, &target_script, true).unwrap();
+        assert!(
+            removed && freed > 0,
+            "expected generated wrapper bytes to be freed"
+        );
         assert!(
             !wrapper_path.exists(),
             "LPM-generated Unix bin wrapper must be removed on uninstall"
         );
 
-        let foreign_freed =
+        let (foreign_removed, foreign_freed) =
             remove_owned_bin_shim(&cap_bin, &foreign_path, &target_script, true).unwrap();
-        assert_eq!(foreign_freed, 0);
+        assert!(!foreign_removed && foreign_freed == 0);
         assert!(
             foreign_path.exists(),
             "user-owned regular file in .bin must not be removed"
@@ -3482,9 +5373,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let custom_freed =
+        let (custom_removed, custom_freed) =
             remove_owned_bin_shim(&cap_bin, &custom_wrapper_path, &target_script, true).unwrap();
-        assert_eq!(custom_freed, 0);
+        assert!(!custom_removed && custom_freed == 0);
         assert!(
             custom_wrapper_path.exists(),
             "custom user wrapper with extra commands must not be treated as LPM-generated"
@@ -3524,9 +5415,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let freed =
+        let (removed, freed) =
             remove_owned_bin_shim(&cap_bin, &user_node_flags, &target_script, true).unwrap();
-        assert_eq!(freed, 0);
+        assert!(!removed && freed == 0);
         assert!(
             user_node_flags.exists(),
             "user-owned script whose interpreter/args do not match target shebang must not be deleted"
@@ -3541,9 +5432,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let abs_freed =
+        let (abs_removed, abs_freed) =
             remove_owned_bin_shim(&cap_bin, &user_abs_node_flags, &target_script, true).unwrap();
-        assert_eq!(abs_freed, 0);
+        assert!(!abs_removed && abs_freed == 0);
         assert!(
             user_abs_node_flags.exists(),
             "user-owned wrapper with absolute interpreter and custom flags must not be deleted when target shebang differs"
@@ -3560,11 +5451,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let bare_freed =
+        let (bare_removed, bare_freed) =
             remove_owned_bin_shim(&cap_bin, &bare_node_wrapper, &bare_shebang_target, true)
                 .unwrap();
         assert!(
-            bare_freed > 0,
+            bare_removed && bare_freed > 0,
             "LPM-generated wrapper for non-absolute #!node shebang must be removed"
         );
         assert!(
@@ -3581,14 +5472,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let bare_custom_freed = remove_owned_bin_shim(
+        let (bare_custom_removed, bare_custom_freed) = remove_owned_bin_shim(
             &cap_bin,
             &bare_node_custom_flags,
             &bare_shebang_target,
             true,
         )
         .unwrap();
-        assert_eq!(bare_custom_freed, 0);
+        assert!(!bare_custom_removed && bare_custom_freed == 0);
         assert!(
             bare_node_custom_flags.exists(),
             "wrapper adding custom flags to a #!node target must not be deleted"
@@ -3605,9 +5496,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let no_shebang_freed =
+        let (no_shebang_removed, no_shebang_freed) =
             remove_owned_bin_shim(&cap_bin, &no_shebang_wrapper, &no_shebang_target, true).unwrap();
-        assert_eq!(no_shebang_freed, 0);
+        assert!(!no_shebang_removed && no_shebang_freed == 0);
         assert!(
             no_shebang_wrapper.exists(),
             "shebang wrapper targeting a file without a shebang must not be deleted"
@@ -3642,9 +5533,31 @@ mod tests {
             })
         );
 
+        let store_rel_with_hidden_direct = format!(
+            "#!/bin/sh\n{symlink_basedir}NODE_PATH=\"$basedir/..${{NODE_PATH:+:$NODE_PATH}}:$basedir/\"'../../../node_modules/.lpm/node_modules'\nexport NODE_PATH\nexec \"$basedir\"/'../../../node_modules/.lpm/my-tool@1.0.0/node_modules/my-tool/bin/cli.js' \"$@\"\n"
+        );
+        assert_eq!(
+            parse_generated_unix_bin_wrapper(&store_rel_with_hidden_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: bin_dir.join(
+                    "../../../node_modules/.lpm/my-tool@1.0.0/node_modules/my-tool/bin/cli.js"
+                ),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
+        );
+
         let store_abs_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
         assert_eq!(
             parse_generated_unix_bin_wrapper(store_abs_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: PathBuf::from("/store/pkg/cli.js"),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
+        );
+
+        let store_abs_with_hidden_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}:'/ws/node_modules/.lpm/node_modules'\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
+        assert_eq!(
+            parse_generated_unix_bin_wrapper(store_abs_with_hidden_direct, &bin_dir),
             Some(ParsedUnixBinWrapper {
                 target: PathBuf::from("/store/pkg/cli.js"),
                 invocation: ParsedUnixWrapperInvocation::Direct,
@@ -3664,5 +5577,254 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn reconcile_importer_dependencies_prunes_removed_catalog_resolutions() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let mut default_catalog = BTreeMap::new();
+        default_catalog.insert(
+            "x".to_string(),
+            lpm_lockfile::CatalogSnapshotEntry {
+                specifier: "^1.0.0".to_string(),
+                version: "1.0.0".to_string(),
+                reference: "catalog:".to_string(),
+            },
+        );
+        default_catalog.insert(
+            "y".to_string(),
+            lpm_lockfile::CatalogSnapshotEntry {
+                specifier: "^2.0.0".to_string(),
+                version: "2.0.0".to_string(),
+                reference: "catalog:".to_string(),
+            },
+        );
+        lockfile
+            .catalogs
+            .insert("default".to_string(), default_catalog.clone());
+        let mut importer = lpm_lockfile::ImporterSnapshot::default();
+        importer
+            .dependencies
+            .insert("x".to_string(), "catalog:".to_string());
+        importer
+            .dependencies
+            .insert("y".to_string(), "catalog:".to_string());
+        importer
+            .catalog_resolutions
+            .insert("default".to_string(), default_catalog);
+        lockfile.importers.insert(".".to_string(), importer);
+
+        // Manifest after uninstalling `x` (only `y: catalog:` remains).
+        let manifest = serde_json::json!({
+            "name": "web",
+            "version": "1.0.0",
+            "dependencies": {
+                "y": "catalog:"
+            }
+        });
+        reconcile_importer_dependencies(&mut lockfile, &manifest, None);
+
+        assert!(
+            lockfile
+                .catalogs
+                .get("default")
+                .is_some_and(|entries| !entries.contains_key("x") && entries.contains_key("y")),
+            "lockfile.catalogs must drop uninstalled `x` and keep `y`, got: {:?}",
+            lockfile.catalogs
+        );
+        let imp = lockfile.importers.get(".").unwrap();
+        assert!(
+            imp.catalog_resolutions
+                .get("default")
+                .is_some_and(|entries| !entries.contains_key("x") && entries.contains_key("y")),
+            "importer.catalog_resolutions must drop uninstalled `x` and keep `y`, got: {:?}",
+            imp.catalog_resolutions
+        );
+    }
+
+    #[test]
+    fn reconcile_importer_dependencies_retains_raw_override_and_workspace_root_catalog_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let member_dir = tmp.path().join("packages/web");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{
+  "name": "ws-root",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "catalog": {
+    "ov-pkg": "^1.0.0",
+    "ext-pkg": "^2.0.0",
+    "removed-pkg": "^3.0.0"
+  },
+  "overrides": {
+    "ov-pkg": "catalog:"
+  },
+  "lpm": {
+    "packageExtensions": {
+      "some-lib@*": {
+        "dependencies": {
+          "ext-pkg": "catalog:"
+        }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"@ws/web","version":"1.0.0","dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        let mut default_catalog = BTreeMap::new();
+        for (name, spec, ver) in [
+            ("ov-pkg", "^1.0.0", "1.0.0"),
+            ("ext-pkg", "^2.0.0", "2.0.0"),
+            ("removed-pkg", "^3.0.0", "3.0.0"),
+        ] {
+            default_catalog.insert(
+                name.to_string(),
+                lpm_lockfile::CatalogSnapshotEntry {
+                    specifier: spec.to_string(),
+                    version: ver.to_string(),
+                    reference: "catalog:".to_string(),
+                },
+            );
+        }
+        lockfile
+            .catalogs
+            .insert("default".to_string(), default_catalog.clone());
+        let mut importer = lpm_lockfile::ImporterSnapshot::default();
+        importer
+            .overrides
+            .insert("ov-pkg".to_string(), "^1.0.0".to_string());
+        importer
+            .catalog_resolutions
+            .insert("default".to_string(), default_catalog);
+        lockfile.importers.insert(".".to_string(), importer);
+
+        let member_manifest = serde_json::json!({
+            "name": "@ws/web",
+            "version": "1.0.0",
+            "dependencies": {}
+        });
+        reconcile_importer_dependencies(&mut lockfile, &member_manifest, Some(&member_dir));
+
+        let remaining = lockfile
+            .importers
+            .get(".")
+            .and_then(|imp| imp.catalog_resolutions.get("default"))
+            .expect("default catalog resolutions should remain");
+        assert!(
+            remaining.contains_key("ov-pkg"),
+            "root override catalog ref must be retained"
+        );
+        assert!(
+            remaining.contains_key("ext-pkg"),
+            "root packageExtensions catalog ref must be retained"
+        );
+        assert!(
+            !remaining.contains_key("removed-pkg"),
+            "unreferenced catalog entry must be pruned"
+        );
+    }
+
+    #[test]
+    fn peer_spec_version_check_rejects_cross_name_npm_alias() {
+        assert!(version_satisfies_peer_spec("foo", "1.2.3", "^1.0.0"));
+        assert!(version_satisfies_peer_spec(
+            "foo",
+            "1.2.3",
+            "npm:foo@^1.0.0"
+        ));
+        assert!(!version_satisfies_peer_spec(
+            "foo",
+            "1.2.3",
+            "npm:bar@^1.0.0"
+        ));
+    }
+
+    #[test]
+    fn swift_manifest_identity_scan_ignores_comments_prefixes_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let identities = vec![(0, "lpmdev.acme_kit".to_string())];
+
+        std::fs::write(
+            dir.path().join("Package.swift"),
+            r#"// swift-tools-version: 5.9
+// .package(id: "lpmdev.acme_kit", from: "1.0.0")
+/* .product(name: "Kit", package: "lpmdev.acme_kit") */
+import PackageDescription
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit-extra", from: "1.0.0"),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        assert!(
+            !dir_swift_manifests_mention_any_identity(dir.path(), &identities),
+            "comments and longer identity prefixes must not trigger Swift manifest probing"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("external.swift");
+            std::fs::write(&target, r#".package(id: "lpmdev.acme_kit", from: "1.0.0")"#).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("Package@swift-6.swift")).unwrap();
+            assert!(
+                !dir_swift_manifests_mention_any_identity(dir.path(), &identities),
+                "symlinked Swift manifest must not be read during uninstall probe"
+            );
+            std::fs::remove_file(dir.path().join("Package@swift-6.swift")).unwrap();
+        }
+
+        std::fs::write(
+            dir.path().join("Package@swift-6.swift"),
+            r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        assert!(dir_swift_manifests_mention_any_identity(
+            dir.path(),
+            &identities
+        ));
+    }
+
+    #[test]
+    fn package_json_uninstall_membership_strips_bom_and_ignores_peer_or_optional_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        std::fs::write(
+            &pkg_json,
+            "\u{FEFF}{\"dependencies\":{\"@lpm.dev/acme.a\":\"^1.0.0\"},\"devDependencies\":{\"@lpm.dev/acme.b\":\"^1.0.0\"},\"peerDependencies\":{\"@lpm.dev/acme.peer\":\"^1.0.0\"},\"optionalDependencies\":{\"@lpm.dev/acme.opt\":\"^1.0.0\"}}",
+        )
+        .unwrap();
+
+        assert!(package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.a".into(), "@lpm.dev/acme.b".into()]
+        ));
+        assert!(!package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.peer".into()]
+        ));
+        assert!(!package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.opt".into()]
+        ));
     }
 }

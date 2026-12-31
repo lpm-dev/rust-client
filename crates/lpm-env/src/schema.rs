@@ -90,6 +90,12 @@ pub struct EnvVarRule {
     #[serde(default)]
     pub secret: bool,
 
+    /// Whether `secret` was explicitly set to `false` in the schema source
+    /// (as opposed to omitted and defaulted to `false`).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub secret_explicitly_false: bool,
+
     /// Whether this variable is safe for client-side exposure.
     #[serde(default)]
     pub client: bool,
@@ -529,6 +535,11 @@ impl EnvVarRule {
     pub fn is_secret(&self) -> bool {
         self.secret
     }
+
+    /// Whether this variable was explicitly declared `secret: false` in the schema.
+    pub fn is_explicitly_non_secret(&self) -> bool {
+        !self.secret && self.secret_explicitly_false
+    }
 }
 
 impl EnvSchema {
@@ -570,6 +581,13 @@ impl EnvSchema {
     /// Check if a given key is marked as `secret` in the schema.
     pub fn is_secret(&self, key: &str) -> bool {
         self.vars.get(key).is_some_and(|r| r.secret)
+    }
+
+    /// Check if a given key was explicitly marked `secret: false` in the schema.
+    pub fn is_explicitly_non_secret(&self, key: &str) -> bool {
+        self.vars
+            .get(key)
+            .is_some_and(EnvVarRule::is_explicitly_non_secret)
     }
 }
 
@@ -738,10 +756,427 @@ mod object_shape_tests {
         assert!(serde_json::from_str::<EnvVarRule>("[]").is_err());
         assert!(serde_json::from_str::<EnvSchema>(r#"{"vars":{"VALUE":{}}}"#).is_ok());
     }
+
+    #[test]
+    fn env_var_rule_distinguishes_explicit_secret_false_from_omitted_secret() {
+        let omitted: EnvVarRule = serde_json::from_str(r#"{"required":true}"#).unwrap();
+        assert!(!omitted.is_secret());
+        assert!(!omitted.is_explicitly_non_secret());
+
+        let empty: EnvVarRule = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(!empty.is_secret());
+        assert!(!empty.is_explicitly_non_secret());
+
+        let explicit_false: EnvVarRule =
+            serde_json::from_str(r#"{"required":true,"secret":false}"#).unwrap();
+        assert!(!explicit_false.is_secret());
+        assert!(explicit_false.is_explicitly_non_secret());
+
+        let explicit_true: EnvVarRule = serde_json::from_str(r#"{"secret":true}"#).unwrap();
+        assert!(explicit_true.is_secret());
+        assert!(!explicit_true.is_explicitly_non_secret());
+
+        let schema: EnvSchema = serde_json::from_str(
+            r#"{"vars":{"DB_URL":{"required":true},"PUB":{"secret":false},"SEC":{"secret":true}}}"#,
+        )
+        .unwrap();
+        assert!(!schema.is_secret("DB_URL"));
+        assert!(!schema.is_explicitly_non_secret("DB_URL"));
+        assert!(!schema.is_secret("PUB"));
+        assert!(schema.is_explicitly_non_secret("PUB"));
+        assert!(schema.is_secret("SEC"));
+        assert!(!schema.is_explicitly_non_secret("SEC"));
+
+        // JSON round-tripping must preserve omitted `secret` vs explicit `secret: false`.
+        let serialized_omitted = serde_json::to_value(&omitted).unwrap();
+        assert!(
+            serialized_omitted.get("secret").is_none(),
+            "omitted secret must stay omitted when serialized: {serialized_omitted}"
+        );
+        let roundtripped_omitted: EnvVarRule = serde_json::from_value(serialized_omitted).unwrap();
+        assert!(!roundtripped_omitted.is_secret());
+        assert!(!roundtripped_omitted.is_explicitly_non_secret());
+
+        let serialized_explicit_false = serde_json::to_value(&explicit_false).unwrap();
+        assert_eq!(
+            serialized_explicit_false.get("secret"),
+            Some(&serde_json::json!(false))
+        );
+        let roundtripped_explicit_false: EnvVarRule =
+            serde_json::from_value(serialized_explicit_false).unwrap();
+        assert!(!roundtripped_explicit_false.is_secret());
+        assert!(roundtripped_explicit_false.is_explicitly_non_secret());
+    }
 }
 
 crate::object::object_only!(EnvSchema);
-crate::object::object_only!(EnvVarRule);
+
+impl serde::Serialize for EnvVarRule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.secret || self.secret_explicitly_false {
+            return Self::serialize(self, serializer);
+        }
+
+        // Preserve omitted `secret` on round-tripped schemas so publishing or
+        // rewriting an `EnvSchema` never turns an omitted `secret` field into
+        // an explicit `"secret": false`.
+        struct OmitSecretStruct<T>(T);
+
+        impl<T: serde::ser::SerializeStruct> serde::ser::SerializeStruct for OmitSecretStruct<T> {
+            type Ok = T::Ok;
+            type Error = T::Error;
+
+            fn serialize_field<V: ?Sized + serde::Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &V,
+            ) -> Result<(), Self::Error> {
+                if key == "secret" {
+                    return Ok(());
+                }
+                self.0.serialize_field(key, value)
+            }
+
+            fn end(self) -> Result<Self::Ok, Self::Error> {
+                self.0.end()
+            }
+        }
+
+        struct OmitSecretSerializer<S>(S);
+
+        impl<S: serde::Serializer> serde::Serializer for OmitSecretSerializer<S> {
+            type Ok = S::Ok;
+            type Error = S::Error;
+            type SerializeSeq = S::SerializeSeq;
+            type SerializeTuple = S::SerializeTuple;
+            type SerializeTupleStruct = S::SerializeTupleStruct;
+            type SerializeTupleVariant = S::SerializeTupleVariant;
+            type SerializeMap = S::SerializeMap;
+            type SerializeStruct = OmitSecretStruct<S::SerializeStruct>;
+            type SerializeStructVariant = S::SerializeStructVariant;
+
+            fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_bool(v)
+            }
+            fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_i8(v)
+            }
+            fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_i16(v)
+            }
+            fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_i32(v)
+            }
+            fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_i64(v)
+            }
+            fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_u8(v)
+            }
+            fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_u16(v)
+            }
+            fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_u32(v)
+            }
+            fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_u64(v)
+            }
+            fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_f32(v)
+            }
+            fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_f64(v)
+            }
+            fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_char(v)
+            }
+            fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_str(v)
+            }
+            fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_bytes(v)
+            }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_none()
+            }
+            fn serialize_some<T: ?Sized + serde::Serialize>(
+                self,
+                value: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_some(value)
+            }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_unit()
+            }
+            fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_unit_struct(name)
+            }
+            fn serialize_unit_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+            ) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_unit_variant(name, variant_index, variant)
+            }
+            fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+                self,
+                name: &'static str,
+                value: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                self.0.serialize_newtype_struct(name, value)
+            }
+            fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                value: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                self.0
+                    .serialize_newtype_variant(name, variant_index, variant, value)
+            }
+            fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+                self.0.serialize_seq(len)
+            }
+            fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+                self.0.serialize_tuple(len)
+            }
+            fn serialize_tuple_struct(
+                self,
+                name: &'static str,
+                len: usize,
+            ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                self.0.serialize_tuple_struct(name, len)
+            }
+            fn serialize_tuple_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                len: usize,
+            ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+                self.0
+                    .serialize_tuple_variant(name, variant_index, variant, len)
+            }
+            fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+                self.0.serialize_map(len)
+            }
+            fn serialize_struct(
+                self,
+                name: &'static str,
+                len: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                self.0
+                    .serialize_struct(name, len.saturating_sub(1))
+                    .map(OmitSecretStruct)
+            }
+            fn serialize_struct_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                len: usize,
+            ) -> Result<Self::SerializeStructVariant, Self::Error> {
+                self.0
+                    .serialize_struct_variant(name, variant_index, variant, len)
+            }
+        }
+
+        Self::serialize(self, OmitSecretSerializer(serializer))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EnvVarRule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TrackSecretKeyMapAccess<'a, A> {
+            inner: A,
+            saw_secret: &'a mut bool,
+        }
+
+        struct PeekKeySeed<'a, K> {
+            inner: K,
+            saw_secret: &'a mut bool,
+        }
+
+        struct PeekKeyDeserializer<'a, D> {
+            inner: D,
+            saw_secret: &'a mut bool,
+        }
+
+        struct PeekKeyVisitor<'a, V> {
+            inner: V,
+            saw_secret: &'a mut bool,
+        }
+
+        impl<'de, V: serde::de::Visitor<'de>> serde::de::Visitor<'de> for PeekKeyVisitor<'_, V> {
+            type Value = V::Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.inner.expecting(f)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_str(v)
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                if v == "secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_borrowed_str(v)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v == "secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_string(v)
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v == b"secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_bytes(v)
+            }
+
+            fn visit_borrowed_bytes<E: serde::de::Error>(
+                self,
+                v: &'de [u8],
+            ) -> Result<Self::Value, E> {
+                if v == b"secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_borrowed_bytes(v)
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                if v == b"secret" {
+                    *self.saw_secret = true;
+                }
+                self.inner.visit_byte_buf(v)
+            }
+        }
+
+        impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for PeekKeyDeserializer<'_, D> {
+            type Error = D::Error;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.inner.deserialize_any(PeekKeyVisitor {
+                    inner: visitor,
+                    saw_secret: self.saw_secret,
+                })
+            }
+
+            fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.inner.deserialize_identifier(PeekKeyVisitor {
+                    inner: visitor,
+                    saw_secret: self.saw_secret,
+                })
+            }
+
+            fn deserialize_str<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.inner.deserialize_str(PeekKeyVisitor {
+                    inner: visitor,
+                    saw_secret: self.saw_secret,
+                })
+            }
+
+            fn deserialize_string<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.inner.deserialize_string(PeekKeyVisitor {
+                    inner: visitor,
+                    saw_secret: self.saw_secret,
+                })
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum ignored_any
+            }
+        }
+
+        impl<'de, K: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
+            for PeekKeySeed<'_, K>
+        {
+            type Value = K::Value;
+
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                self.inner.deserialize(PeekKeyDeserializer {
+                    inner: deserializer,
+                    saw_secret: self.saw_secret,
+                })
+            }
+        }
+
+        impl<'de, A: MapAccess<'de>> MapAccess<'de> for TrackSecretKeyMapAccess<'_, A> {
+            type Error = A::Error;
+
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                self.inner.next_key_seed(PeekKeySeed {
+                    inner: seed,
+                    saw_secret: self.saw_secret,
+                })
+            }
+
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.inner.next_value_seed(seed)
+            }
+        }
+
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = EnvVarRule;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a schema declaration object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let mut saw_secret = false;
+                let mut rule = EnvVarRule::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(TrackSecretKeyMapAccess {
+                        inner: map,
+                        saw_secret: &mut saw_secret,
+                    }),
+                )?;
+                rule.secret_explicitly_false = saw_secret && !rule.secret;
+                Ok(rule)
+            }
+        }
+
+        deserializer.deserialize_map(Object)
+    }
+}
 
 #[cfg(test)]
 mod relationship_object_tests {

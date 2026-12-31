@@ -38,6 +38,7 @@ pub(super) async fn do_install(
     root: &LpmRoot,
     registry: &RegistryClient,
     prep: &PrepResult,
+    authorized_global_trust: lpm_workspace::TrustedDependencies,
     suppress_nested_output: bool,
     overrides: &InstallGlobalOverrides,
 ) -> Result<crate::commands::install::FirewallBypassRecord, LpmError> {
@@ -50,7 +51,7 @@ pub(super) async fn do_install(
             package_name: &prep.name,
             package_version: &version,
             synthetic_project_scope: "@lpm-global",
-            trust_root: Some(root),
+            authorized_global_trust: Some(authorized_global_trust),
             json_format: SyntheticProjectJsonFormat::Pretty,
             suppress_nested_output,
             allow_new: overrides.allow_new,

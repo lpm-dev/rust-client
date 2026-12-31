@@ -28,6 +28,7 @@ fn remote_artifact(path: &Path, entries: &[(&str, bool)]) {
             .iter()
             .filter(|(name, directory)| !directory && name.starts_with("outputs/"))
             .count(),
+        output_empty_dirs: Vec::new(),
         folders_without_env_project: Vec::new(),
     };
     append_bytes(

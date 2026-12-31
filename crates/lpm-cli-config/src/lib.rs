@@ -9,6 +9,7 @@ pub mod lpm_insights_config;
 pub mod lpm_skills_config;
 pub mod migration_warnings;
 pub mod npm_firewall_config;
+pub mod package_import_method_config;
 pub mod precedence;
 pub mod prefer_offline_config;
 pub mod project_config;
@@ -27,5 +28,10 @@ pub use global_config::{GlobalConfig, parse_env_bool, parse_user_bool};
 pub use integrity_config::{
     INTEGRITY_KEY, INTEGRITY_VALUES, parse_integrity_policy_selection,
     resolve_object_integrity_policy,
+};
+pub use package_import_method_config::{
+    PackageImportMethodInputs, PackageImportMethodSource, ResolvedPackageImportMethod,
+    parse_npmrc_package_import_method, parse_package_import_method, read_package_import_method_env,
+    resolve_global_package_import_method, resolve_package_import_method_layers,
 };
 pub use typosquat_config::{TYPOSQUAT_GUARD_KEY, TYPOSQUAT_GUARD_VALUES, TyposquatGuardSelection};

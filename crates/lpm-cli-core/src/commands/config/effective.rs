@@ -37,6 +37,9 @@ const LEGACY_CONFIG_PATHS: &[&str] = &[
 #[derive(Debug)]
 pub(super) struct EffectiveConfig {
     entries: Vec<EffectiveConfigEntry>,
+    warnings: Vec<serde_json::Value>,
+    managed_policy: Option<crate::security_approval::ManagedPolicyStatus>,
+    human_warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -70,6 +73,8 @@ struct EffectiveConfigJson<'a> {
     action: &'static str,
     count: usize,
     entries: &'a [EffectiveConfigEntry],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    warnings: &'a [serde_json::Value],
 }
 
 impl EffectiveConfig {
@@ -122,13 +127,24 @@ impl EffectiveConfig {
         };
 
         let mut entries = Vec::with_capacity(STATIC_CONFIG_ENTRY_COUNT + 8);
+        let mut warnings = Vec::new();
+        let mut human_warnings = Vec::new();
+        if let Some(policy) = posture.managed_policy.as_ref() {
+            for warning in &policy.warnings {
+                if let Ok(value) = serde_json::to_value(warning) {
+                    warnings.push(value);
+                }
+            }
+        }
         add_save_entries(
             &mut entries,
+            &mut warnings,
+            &mut human_warnings,
             &project_toml,
             &project_toml_path,
             workspace_toml,
             &workspace_toml_path,
-            is_same_root,
+            (!is_same_root).then_some(workspace_root),
             &global,
             &global_path,
             &user_source,
@@ -151,6 +167,8 @@ impl EffectiveConfig {
         )?;
         add_security_entries(
             &mut entries,
+            &mut warnings,
+            &mut human_warnings,
             &project_dir,
             &package_json,
             &package_json_value,
@@ -161,6 +179,7 @@ impl EffectiveConfig {
         )?;
         add_install_entries(
             &mut entries,
+            &project_dir,
             &package_json,
             root_package,
             &project_toml,
@@ -171,6 +190,7 @@ impl EffectiveConfig {
             &global_path,
             &user_source,
             workspace_detected,
+            &posture,
         )?;
         add_workspace_entry(
             &mut entries,
@@ -184,7 +204,12 @@ impl EffectiveConfig {
         add_policy_extension_entries(&mut entries, &global, &user_source)?;
         add_unknown_saved_entries(&mut entries, global.into_table(), &user_source);
 
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            warnings,
+            managed_policy: posture.managed_policy,
+            human_warnings,
+        })
     }
 
     pub(super) fn print_json(&self) -> Result<(), LpmError> {
@@ -199,6 +224,7 @@ impl EffectiveConfig {
                 action: "list",
                 count: self.entries.len(),
                 entries: &self.entries,
+                warnings: &self.warnings,
             },
         )
         .map_err(|error| {
@@ -211,6 +237,12 @@ impl EffectiveConfig {
     }
 
     pub(super) fn print_human(&self) {
+        if let Some(policy) = self.managed_policy.as_ref() {
+            crate::security_approval::emit_managed_policy_warnings_once(policy, false);
+        }
+        for warning in &self.human_warnings {
+            install_ui::warn_untrusted(warning);
+        }
         let width = install_ui::stdout_columns();
         for (index, group) in self
             .entries
@@ -306,68 +338,67 @@ fn push_entry_row(table: &mut install_ui::Table, entry: &EffectiveConfigEntry, k
 #[allow(clippy::too_many_arguments)]
 fn add_save_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    warnings: &mut Vec<serde_json::Value>,
+    human_warnings: &mut Vec<String>,
     project: &toml::map::Map<String, toml::Value>,
     project_path: &Path,
     workspace: &toml::map::Map<String, toml::Value>,
     workspace_path: &Path,
-    is_same_root: bool,
+    workspace_root_for_member: Option<&Path>,
     global: &GlobalConfig,
     global_path: &Path,
     user_source: &str,
 ) -> Result<(), LpmError> {
-    let project_prefix = read_save_prefix(project, project_path)?;
-    let workspace_prefix = if is_same_root {
-        None
-    } else {
-        read_save_prefix(workspace, workspace_path)?
+    let resolved = crate::save_config::SaveConfigLoader::resolve_from_tables(
+        project,
+        project_path,
+        workspace,
+        workspace_path,
+        workspace_root_for_member,
+        global.table(),
+        global_path,
+    )?;
+    let source_label = |source: crate::save_config::SaveConfigSource| -> &str {
+        match source {
+            crate::save_config::SaveConfigSource::ProjectToml => PROJECT_TOML_SOURCE,
+            crate::save_config::SaveConfigSource::WorkspaceToml => WORKSPACE_TOML_SOURCE,
+            crate::save_config::SaveConfigSource::GlobalConfig => user_source,
+            crate::save_config::SaveConfigSource::Default => DEFAULT_SOURCE,
+        }
     };
-    let global_prefix = read_save_prefix(global.table(), global_path)?;
-    let prefix = project_prefix
-        .or(workspace_prefix)
-        .or(global_prefix)
+    let prefix = resolved
+        .config
+        .save_prefix
         .unwrap_or(crate::save_spec::SavePrefix::Caret)
         .as_str();
-    let project_exact = read_optional_bool_from_table(project, "save-exact", project_path)?;
-    let workspace_exact = if is_same_root {
-        None
-    } else {
-        read_optional_bool_from_table(workspace, "save-exact", workspace_path)?
-    };
-    let global_exact = read_optional_bool_from_table(global.table(), "save-exact", global_path)?;
-    let save_exact = project_exact
-        .or(workspace_exact)
-        .or(global_exact)
-        .unwrap_or(false);
-    let prefix_source = if project.contains_key("save-prefix") {
-        PROJECT_TOML_SOURCE
-    } else if !is_same_root && workspace.contains_key("save-prefix") {
-        "workspace lpm.toml"
-    } else if global.get_value("save-prefix").is_some() {
-        user_source
-    } else {
-        DEFAULT_SOURCE
-    };
-    let exact_source = if project.contains_key("save-exact") {
-        PROJECT_TOML_SOURCE
-    } else if !is_same_root && workspace.contains_key("save-exact") {
-        "workspace lpm.toml"
-    } else if global.get_value("save-exact").is_some() {
-        user_source
-    } else {
-        DEFAULT_SOURCE
-    };
     entries.push(EffectiveConfigEntry::new(
         "save-prefix",
         prefix,
-        prefix_source,
+        source_label(resolved.save_prefix_source),
         GROUP_SAVE,
     ));
     entries.push(EffectiveConfigEntry::new(
         "save-exact",
-        save_exact,
-        exact_source,
+        resolved.config.save_exact,
+        source_label(resolved.save_exact_source),
         GROUP_SAVE,
     ));
+    for ignored in resolved.ignored_member_keys {
+        let message = format!(
+            "ignoring `{}` in workspace member {}; workspace save policy is controlled by {}",
+            ignored.key,
+            ignored.member_path.display(),
+            ignored.workspace_root.join("lpm.toml").display(),
+        );
+        warnings.push(serde_json::json!({
+            "code": "workspace_member_save_config_ignored",
+            "key": ignored.key,
+            "member_path": ignored.member_path.display().to_string(),
+            "workspace_root": ignored.workspace_root.display().to_string(),
+            "message": message,
+        }));
+        human_warnings.push(message);
+    }
     Ok(())
 }
 
@@ -576,6 +607,8 @@ fn add_script_entries(
 #[allow(clippy::too_many_arguments)]
 fn add_security_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    warnings: &mut Vec<serde_json::Value>,
+    human_warnings: &mut Vec<String>,
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     package_json: &serde_json::Value,
@@ -696,61 +729,133 @@ fn add_security_entries(
         &global_excludes,
     )?;
     let inherits_root_age = lpm.and_then(|lpm| lpm.minimum_release_age).is_none();
-    let managed_cooldown = matches!(
-        posture.sources.minimum_release_age_secs,
-        PostureSourceKind::ManagedPolicy
-    ) || matches!(
-        posture.sources.release_age_policy,
-        PostureSourceKind::ManagedPolicy
-    );
-    let workspace_excludes = if inherits_root_age {
-        let candidate = workspace_root_age_config.minimum_release_age_exclude;
-        if candidate.is_empty()
-            || !managed_cooldown
-            || crate::security_approval::has_active_project_unlock(
-                crate::security_approval::ApprovalScope::CooldownBypass,
-                project_dir,
-                None,
-                &candidate,
-            )?
-        {
-            candidate
+    let managed_cooldown = posture.managed_floors.cooldown_is_active(release_age);
+    let managed_excludes = posture.managed_floors.minimum_release_age_exclude.clone();
+    let has_managed_excludes = !managed_excludes.is_empty();
+    let (excludes, excludes_source) = if managed_cooldown {
+        let allowed_project: Vec<String> = project_excludes
+            .into_iter()
+            .filter(|selector| {
+                lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                    selector,
+                    &managed_excludes,
+                )
+            })
+            .collect();
+        let allowed_workspace: Vec<String> = if inherits_root_age {
+            workspace_root_age_config
+                .minimum_release_age_exclude
+                .into_iter()
+                .filter(|selector| {
+                    lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                        selector,
+                        &managed_excludes,
+                    )
+                })
+                .collect()
         } else {
             Vec::new()
-        }
+        };
+        let allowed_global: Vec<String> = global_excludes
+            .into_iter()
+            .filter(|selector| {
+                lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                    selector,
+                    &managed_excludes,
+                )
+            })
+            .collect();
+        let merged = merge_unique(
+            merge_unique(managed_excludes, allowed_project),
+            merge_unique(allowed_workspace, allowed_global),
+        );
+        let source = if has_managed_excludes {
+            posture_source(PostureSourceKind::ManagedPolicy).to_string()
+        } else {
+            DEFAULT_SOURCE.to_string()
+        };
+        (merged, source)
     } else {
-        Vec::new()
+        let workspace_excludes = if inherits_root_age {
+            workspace_root_age_config.minimum_release_age_exclude
+        } else {
+            Vec::new()
+        };
+        let has_workspace_excludes = !workspace_excludes.is_empty();
+        let package_manager_excludes = package_manager_age
+            .filter(|_| {
+                posture.posture.minimum_release_age_secs() == 0
+                    && global_release_age.unwrap_or(0) == 0
+            })
+            .filter(|age| !age.exclude.is_empty());
+        let excludes = merge_unique(
+            merge_unique(managed_excludes, project_excludes),
+            merge_unique(workspace_excludes, global_excludes),
+        );
+        let excludes = match &package_manager_excludes {
+            Some(age) => merge_unique(excludes, age.exclude.clone()),
+            None => excludes,
+        };
+        let excludes_source = merged_source([
+            has_managed_excludes.then_some(posture_source(PostureSourceKind::ManagedPolicy)),
+            package_json
+                .pointer("/lpm/minimumReleaseAgeExclude")
+                .is_some()
+                .then_some(PACKAGE_JSON_SOURCE),
+            has_workspace_excludes.then_some(WORKSPACE_PACKAGE_JSON_SOURCE),
+            global
+                .get_value("minimum-release-age-exclude")
+                .is_some()
+                .then_some(user_source),
+            package_manager_excludes.as_ref().map(|age| age.setting),
+        ]);
+        (excludes, excludes_source)
     };
-    let has_workspace_excludes = !workspace_excludes.is_empty();
-    let package_manager_excludes = package_manager_age
-        .filter(|_| posture.posture.minimum_release_age_secs() == 0)
-        .filter(|age| !age.exclude.is_empty());
-    let excludes = merge_unique(
-        merge_unique(project_excludes, workspace_excludes),
-        global_excludes,
-    );
-    let excludes = match &package_manager_excludes {
-        Some(age) => merge_unique(excludes, age.exclude.clone()),
-        None => excludes,
-    };
-    let excludes_source = merged_source([
-        package_json
-            .pointer("/lpm/minimumReleaseAgeExclude")
-            .is_some()
-            .then_some(PACKAGE_JSON_SOURCE),
-        has_workspace_excludes.then_some(WORKSPACE_PACKAGE_JSON_SOURCE),
-        global
-            .get_value("minimum-release-age-exclude")
-            .is_some()
-            .then_some(user_source),
-        package_manager_excludes.as_ref().map(|age| age.setting),
-    ]);
     entries.push(EffectiveConfigEntry::new(
         "minimum-release-age-exclude",
         serde_json::json!(excludes),
         excludes_source,
         GROUP_SECURITY,
     ));
+
+    let allow_unverifiable_key =
+        crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let global_allow_unverifiable = read_string_array(global, allow_unverifiable_key, global_path)?;
+    let global_allow_unverifiable =
+        crate::release_age_config::validate_allow_unverifiable_registries(
+            &format!("{} > {allow_unverifiable_key}", global_path.display()),
+            &global_allow_unverifiable,
+        )?;
+    let managed_allow_unverifiable = posture
+        .managed_floors
+        .minimum_release_age_allow_unverifiable_registries
+        .clone();
+    let has_managed_allow_unverifiable = !managed_allow_unverifiable.is_empty();
+    let has_global_allow_unverifiable = global.get_value(allow_unverifiable_key).is_some();
+    if has_managed_allow_unverifiable || has_global_allow_unverifiable {
+        let (allow_unverifiable, allow_unverifiable_source) = if managed_cooldown {
+            let source = if has_managed_allow_unverifiable {
+                posture_source(PostureSourceKind::ManagedPolicy).to_string()
+            } else {
+                DEFAULT_SOURCE.to_string()
+            };
+            (managed_allow_unverifiable, source)
+        } else {
+            let merged = merge_unique(managed_allow_unverifiable, global_allow_unverifiable);
+            let source = merged_source([
+                has_managed_allow_unverifiable
+                    .then_some(posture_source(PostureSourceKind::ManagedPolicy)),
+                has_global_allow_unverifiable.then_some(user_source),
+            ]);
+            (merged, source)
+        };
+        entries.push(EffectiveConfigEntry::new(
+            allow_unverifiable_key,
+            serde_json::json!(allow_unverifiable),
+            allow_unverifiable_source,
+            GROUP_SECURITY,
+        ));
+    }
 
     let env_sigstore = std::env::var("LPM_PROVENANCE_ENFORCE").ok();
     let sigstore_verify_raw = read_nested_optional_string_choice(
@@ -995,42 +1100,75 @@ fn add_security_entries(
         }
         None => None,
     };
-    let env_typosquat_off = crate::typosquat_guard::typosquat_guard_disabled_from_env_value(
-        std::env::var("LPM_TYPOSQUAT_GUARD").ok().as_deref(),
-    );
-    let (typosquat, typosquat_source) = if let Some(candidate) = config_typosquat {
-        select_security_value(
-            candidate,
-            user_source,
-            posture.posture.typosquat_guard(),
-            posture.sources.typosquat_guard,
-            |candidate, floor| candidate.loosens(floor),
-        )
-    } else if env_typosquat_off
-        && !crate::security_floor::force_security_floor_enabled(global)
-        && !matches!(
-            posture.sources.typosquat_guard,
-            PostureSourceKind::ManagedPolicy
-        )
+    let env_typosquat_raw = std::env::var("LPM_TYPOSQUAT_GUARD").ok();
+    let env_typosquat =
+        crate::typosquat_guard::parse_typosquat_env_value(env_typosquat_raw.as_deref());
+    if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::Invalid)
+        && let Some(raw) = env_typosquat_raw.as_deref()
     {
-        (
-            crate::commands::config::TyposquatGuardSelection::Off,
-            "LPM_TYPOSQUAT_GUARD".to_string(),
-        )
-    } else if !matches!(
-        posture.sources.typosquat_guard,
-        PostureSourceKind::BuiltinDefault
-    ) {
-        (
-            posture.posture.typosquat_guard(),
-            posture_source(posture.sources.typosquat_guard).to_string(),
-        )
-    } else {
-        (
-            crate::commands::config::TyposquatGuardSelection::Default,
-            DEFAULT_SOURCE.to_string(),
-        )
-    };
+        let trimmed = raw.trim();
+        let message = format!(
+            "ignoring invalid LPM_TYPOSQUAT_GUARD value `{trimmed}` (typosquat_env_invalid); expected on|1|true|yes|enabled or off|0|false|no|disabled"
+        );
+        warnings.push(serde_json::json!({
+            "code": "typosquat_env_invalid",
+            "key": "LPM_TYPOSQUAT_GUARD",
+            "value": trimmed,
+            "message": message,
+        }));
+        human_warnings.push(message);
+    }
+    let (typosquat, typosquat_source) =
+        if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::On) {
+            if matches!(
+                posture.sources.typosquat_guard,
+                PostureSourceKind::ManagedPolicy
+            ) && !posture.posture.typosquat_guard().disables_guard()
+            {
+                (
+                    posture.posture.typosquat_guard(),
+                    posture_source(posture.sources.typosquat_guard).to_string(),
+                )
+            } else {
+                (
+                    crate::commands::config::TyposquatGuardSelection::On,
+                    "LPM_TYPOSQUAT_GUARD".to_string(),
+                )
+            }
+        } else if let Some(candidate) = config_typosquat {
+            select_security_value(
+                candidate,
+                user_source,
+                posture.posture.typosquat_guard(),
+                posture.sources.typosquat_guard,
+                |candidate, floor| candidate.loosens(floor),
+            )
+        } else if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::Off)
+            && !crate::security_floor::force_security_floor_enabled(global)
+            && !matches!(
+                posture.sources.typosquat_guard,
+                PostureSourceKind::ManagedPolicy
+            )
+            && posture.posture.typosquat_guard().disables_guard()
+        {
+            (
+                crate::commands::config::TyposquatGuardSelection::Off,
+                "LPM_TYPOSQUAT_GUARD".to_string(),
+            )
+        } else if !matches!(
+            posture.sources.typosquat_guard,
+            PostureSourceKind::BuiltinDefault
+        ) {
+            (
+                posture.posture.typosquat_guard(),
+                posture_source(posture.sources.typosquat_guard).to_string(),
+            )
+        } else {
+            (
+                crate::commands::config::TyposquatGuardSelection::Default,
+                DEFAULT_SOURCE.to_string(),
+            )
+        };
     entries.push(EffectiveConfigEntry::new(
         "typosquat-guard",
         typosquat.as_str(),
@@ -1310,6 +1448,7 @@ fn add_firewall_policy_entries(
 #[allow(clippy::too_many_arguments)]
 fn add_install_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     root_package: &lpm_workspace::PackageJson,
     project_toml: &toml::map::Map<String, toml::Value>,
@@ -1320,6 +1459,7 @@ fn add_install_entries(
     global_path: &Path,
     user_source: &str,
     workspace_detected: bool,
+    posture: &EffectiveAuthorizedPosture,
 ) -> Result<(), LpmError> {
     let root_dir = if workspace_detected {
         workspace_toml_path.parent()
@@ -1476,31 +1616,54 @@ fn add_install_entries(
                 }
             })
     };
-    let strict_hoist = lpm
-        .and_then(|lpm| lpm.strict_hoist)
-        .or(workspace_strict_hoist)
-        .or(npmrc_hoist)
-        .or(global_strict_hoist)
-        .unwrap_or(false);
+    let owned_root_pkg_for_strict = workspace_root_for_verify.map(|_| root_package);
+    let (resolved_linker_for_strict, _) =
+        crate::linker_config::resolve_effective_linker_with_source_and_workspace_root(
+            None,
+            package,
+            owned_root_pkg_for_strict,
+            global,
+            workspace_detected,
+        )
+        .map_err(LpmError::Config)?;
+    let (strict_hoist, strict_hoist_source) = match resolved_linker_for_strict {
+        lpm_linker::LinkerMode::Isolated => (true, "linker=isolated"),
+        lpm_linker::LinkerMode::Hoisted => (false, "linker=hoisted"),
+        lpm_linker::LinkerMode::Linked => {
+            let val = lpm
+                .and_then(|lpm| lpm.strict_hoist)
+                .or(workspace_strict_hoist)
+                .or(npmrc_hoist)
+                .or(global_strict_hoist)
+                .unwrap_or(false);
+            let src = if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
+                PACKAGE_JSON_SOURCE
+            } else if workspace_strict_hoist.is_some() {
+                "workspace package.json"
+            } else if npmrc_hoist.is_some() {
+                ".npmrc"
+            } else if global_strict_hoist.is_some() {
+                user_source
+            } else {
+                DEFAULT_SOURCE
+            };
+            (val, src)
+        }
+    };
     entries.push(EffectiveConfigEntry::new(
         "strict-hoist",
         strict_hoist,
-        if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
-            PACKAGE_JSON_SOURCE
-        } else if workspace_strict_hoist.is_some() {
-            "workspace package.json"
-        } else if npmrc_hoist.is_some() {
-            ".npmrc"
-        } else if global_strict_hoist.is_some() {
-            user_source
-        } else {
-            DEFAULT_SOURCE
-        },
+        strict_hoist_source,
         GROUP_INSTALL,
     ));
     let global_auto_peers = read_optional_bool(global, "auto-install-peers", global_path)?;
+    let workspace_auto_peers = workspace_root_for_verify
+        .filter(|root| !lpm_workspace::is_same_directory(root, project_dir_for_verify))
+        .and(root_package.lpm.as_ref())
+        .and_then(|root_lpm| root_lpm.auto_install_peers);
     let auto_peers = lpm
         .and_then(|lpm| lpm.auto_install_peers)
+        .or(workspace_auto_peers)
         .or(global_auto_peers)
         .unwrap_or(true);
     entries.push(EffectiveConfigEntry::new(
@@ -1508,6 +1671,8 @@ fn add_install_entries(
         auto_peers,
         if lpm.and_then(|lpm| lpm.auto_install_peers).is_some() {
             PACKAGE_JSON_SOURCE
+        } else if workspace_auto_peers.is_some() {
+            "workspace package.json"
         } else if global_auto_peers.is_some() {
             user_source
         } else {
@@ -1713,11 +1878,103 @@ fn add_install_entries(
                 WORKSPACE_PACKAGE_JSON_SOURCE
             }
             crate::linker_config::LinkerModeSource::GlobalConfig => user_source,
+            crate::linker_config::LinkerModeSource::ReactNativeAutoDetected => {
+                "react-native/expo auto-detection"
+            }
             crate::linker_config::LinkerModeSource::WorkspaceAutoDetected => {
                 "workspace auto-detection"
             }
             crate::linker_config::LinkerModeSource::Default => DEFAULT_SOURCE,
         },
+        GROUP_INSTALL,
+    ));
+
+    let read_toml_import_method =
+        |table: &toml::map::Map<String, toml::Value>,
+         path: &Path|
+         -> Result<Option<lpm_common::PackageImportMethod>, LpmError> {
+            let Some(val) = table.get(lpm_common::PACKAGE_IMPORT_METHOD_KEY) else {
+                return Ok(None);
+            };
+            let raw = val.as_str().ok_or_else(|| {
+                LpmError::Config(format!(
+                    "`{}` in {} must be a string",
+                    lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                    path.display()
+                ))
+            })?;
+            lpm_cli_config::parse_package_import_method(raw, &path.display().to_string()).map(Some)
+        };
+    let user_import_method = global.get_package_import_method()?;
+    let env_import_method = lpm_cli_config::read_package_import_method_env()?;
+    let (project_import_method, toml_source_label) =
+        match read_toml_import_method(project_toml, project_toml_path)? {
+            Some(method) => (Some(method), PROJECT_TOML_SOURCE),
+            None if workspace_toml_path != project_toml_path => {
+                match read_toml_import_method(workspace_toml, workspace_toml_path)? {
+                    Some(method) => (Some(method), WORKSPACE_TOML_SOURCE),
+                    None => (None, PROJECT_TOML_SOURCE),
+                }
+            }
+            None => (None, PROJECT_TOML_SOURCE),
+        };
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        project_dir,
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env_method = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let project_npmrc_method = npmrc_layers
+        .project
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, &project_npmrc_source))
+        .transpose()?;
+    let user_npmrc_method = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, &user_npmrc_source))
+        .transpose()?;
+
+    let resolved_import_method = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user: user_import_method,
+            user_npmrc: user_npmrc_method,
+            project_toml: project_import_method,
+            npmrc: project_npmrc_method,
+            npm_config_env: npm_config_env_method,
+            env: env_import_method,
+            force_security_floor: global.get_bool("force-security-floor").unwrap_or(false),
+        },
+    );
+    let import_method_source = match resolved_import_method.source {
+        lpm_cli_config::PackageImportMethodSource::ManagedPolicy => {
+            lpm_cli_config::PackageImportMethodSource::ManagedPolicy.as_str()
+        }
+        lpm_cli_config::PackageImportMethodSource::EnvVar => lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        lpm_cli_config::PackageImportMethodSource::NpmConfigEnv => {
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD"
+        }
+        lpm_cli_config::PackageImportMethodSource::ProjectToml => toml_source_label,
+        lpm_cli_config::PackageImportMethodSource::Npmrc => project_npmrc_source.as_str(),
+        lpm_cli_config::PackageImportMethodSource::GlobalConfig => user_source,
+        lpm_cli_config::PackageImportMethodSource::UserNpmrc => user_npmrc_source.as_str(),
+        lpm_cli_config::PackageImportMethodSource::Default => DEFAULT_SOURCE,
+    };
+    entries.push(EffectiveConfigEntry::new(
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+        resolved_import_method.method.as_str(),
+        import_method_source,
         GROUP_INSTALL,
     ));
     Ok(())
@@ -1976,19 +2233,7 @@ fn read_optional_bool(
         .ok_or_else(|| invalid_global_value(path, key, "true or false"))
 }
 
-fn read_optional_bool_from_table(
-    table: &toml::map::Map<String, toml::Value>,
-    key: &str,
-    path: &Path,
-) -> Result<Option<bool>, LpmError> {
-    let Some(value) = table.get(key) else {
-        return Ok(None);
-    };
-    crate::save_config::coerce_bool(value)
-        .map(Some)
-        .ok_or_else(|| invalid_global_value(path, key, "true or false"))
-}
-
+#[cfg(test)]
 fn read_save_prefix(
     table: &toml::map::Map<String, toml::Value>,
     path: &Path,
@@ -2218,7 +2463,8 @@ fn select_security_value<T: Copy + Eq>(
     let floor_is_authoritative = matches!(floor_source, PostureSourceKind::ManagedPolicy)
         && (candidate == floor || candidate_loosens);
     let default_defers_to_floor = candidate_source == DEFAULT_SOURCE
-        && !matches!(floor_source, PostureSourceKind::BuiltinDefault);
+        && !matches!(floor_source, PostureSourceKind::BuiltinDefault)
+        && !loosens(floor, candidate);
     if floor_is_authoritative || default_defers_to_floor || candidate_loosens {
         (floor, posture_source(floor_source).to_string())
     } else {
@@ -2346,5 +2592,103 @@ mod tests {
             .unwrap();
         assert_eq!(excludes.value, serde_json::json!(["root-exempt"]));
         assert_eq!(excludes.source, WORKSPACE_PACKAGE_JSON_SOURCE);
+    }
+
+    #[test]
+    fn effective_config_inherits_package_import_method_from_workspace_lpm_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        let member_dir = ws_root.join("packages").join("app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            serde_json::json!({
+                "name": "mono-root",
+                "private": true,
+                "workspaces": ["packages/*"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws_root.join("lpm.toml"),
+            "package-import-method = \"copy\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            serde_json::json!({
+                "name": "@mono/app",
+                "version": "1.0.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = dir.path().join("missing-policy.toml");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", None),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+            ("NPM_CONFIG_USERCONFIG", None),
+        ]);
+        let effective = EffectiveConfig::load(&member_dir).unwrap();
+        let entry = effective
+            .entries
+            .iter()
+            .find(|e| e.key == lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+            .expect("effective config must report package-import-method");
+        assert_eq!(entry.value, serde_json::json!("copy"));
+        assert_eq!(entry.source, WORKSPACE_TOML_SOURCE);
+    }
+
+    #[test]
+    fn effective_config_clamps_weaker_import_method_to_managed_policy_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("package.json"),
+            r#"{"name":"proj","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("lpm.toml"),
+            "package-import-method = \"hardlink\"\n",
+        )
+        .unwrap();
+
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let policy_path = dir.path().join("managed-policy.toml");
+        std::fs::write(&policy_path, "package-import-method = \"copy\"\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", None),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(policy_path.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+            ("NPM_CONFIG_USERCONFIG", None),
+        ]);
+        let effective = EffectiveConfig::load(&project_dir).unwrap();
+        let entry = effective
+            .entries
+            .iter()
+            .find(|e| e.key == lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+            .expect("effective config must report package-import-method");
+        assert_eq!(entry.value, serde_json::json!("copy"));
+        assert_eq!(entry.source, "managed security policy");
     }
 }

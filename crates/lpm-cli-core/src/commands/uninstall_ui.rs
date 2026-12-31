@@ -41,6 +41,15 @@ pub fn warn_not_found(names: &[String]) {
     ));
 }
 
+pub fn warn_kept_in_other_sections(entries: &[(String, Vec<&'static str>)]) {
+    for (name, sections) in entries {
+        let section_list = sections.join(" and ");
+        install_ui::warn_untrusted(&format!(
+            "Kept {name} (declared in {section_list}; edit package.json to remove it from {section_list} and run `lpm install`)"
+        ));
+    }
+}
+
 pub fn done_removed(removed_count: usize, elapsed: Duration) {
     let duration_str = install_ui::format_duration(elapsed);
     install_ui::done_line(crate::install_ui::terminal_line!(
@@ -62,10 +71,10 @@ pub fn done_cleaned_empty_dirs(cleaned_count: usize) {
     }
 }
 
-pub fn done_freed_disk(freed_bytes: u64) {
+pub fn done_freed_disk(removed_bytes: u64) {
     install_ui::done_line(crate::install_ui::terminal_line!(
-        "Freed {} on disk",
-        install_ui::green(&format_bytes(freed_bytes))
+        "Removed {} from node_modules",
+        install_ui::green(&format_bytes(removed_bytes))
     ));
 }
 

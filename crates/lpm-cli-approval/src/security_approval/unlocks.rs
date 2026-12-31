@@ -43,6 +43,7 @@ pub(super) fn create_unlock_grant(
 pub(super) fn create_global_unlock_grant_for_scopes(
     scopes: &[ApprovalScope],
     ttl_secs: u64,
+    min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> UnlockGrant {
     let now = Timestamp::now();
@@ -53,19 +54,22 @@ pub(super) fn create_global_unlock_grant_for_scopes(
         project_root: None,
         scopes: normalized_scopes(scopes),
         packages: normalized_packages(packages),
-        limits: UnlockLimits::default(),
+        limits: UnlockLimits {
+            min_release_age_secs,
+        },
         issued_at: now,
         expires_at: now + lpm_common::timestamp::Duration::seconds(ttl_secs as i64),
         issuer: "user-presence".to_string(),
     }
 }
 
+#[cfg(test)]
 pub(super) fn create_global_unlock_grant(
     scope: ApprovalScope,
     ttl_secs: u64,
     packages: &[String],
 ) -> UnlockGrant {
-    create_global_unlock_grant_for_scopes(&[scope], ttl_secs, packages)
+    create_global_unlock_grant_for_scopes(&[scope], ttl_secs, None, packages)
 }
 
 pub(super) fn persist_unlock_grant(grant: &UnlockGrant) -> Result<(), LpmError> {
@@ -96,6 +100,41 @@ fn read_active_unlock_entries() -> Result<Vec<StoredUnlockGrant>, LpmError> {
                 let _ = std::fs::remove_file(&path);
             }
             Ok(None) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(grants)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static READONLY_UNLOCK_DIR_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn readonly_unlock_dir_loads() -> usize {
+    READONLY_UNLOCK_DIR_LOADS.with(std::cell::Cell::get)
+}
+
+fn read_active_unlocks_readonly() -> Result<Vec<UnlockGrant>, LpmError> {
+    #[cfg(any(test, feature = "test-support"))]
+    READONLY_UNLOCK_DIR_LOADS.with(|count| count.set(count.get() + 1));
+    let dir = unlocks_dir()?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut grants = Vec::new();
+    let now = Timestamp::now();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        match read_signed_json_readonly::<UnlockGrant>(&path) {
+            Ok(Some(grant)) if grant.expires_at > now => grants.push(grant),
+            Ok(Some(_)) | Ok(None) => {}
             Err(err) => return Err(err),
         }
     }
@@ -309,6 +348,221 @@ pub(super) fn revoke_project_policy_unlocks(
     )
 }
 
+fn grant_covers_scope(grant: &UnlockGrant, scope: ApprovalScope) -> bool {
+    grant.scopes.contains(&scope)
+        || (scope == ApprovalScope::SandboxDefault
+            && grant.scopes.contains(&ApprovalScope::SandboxNone))
+}
+
+fn is_bidi_or_zero_width_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_prompt_segment(raw: &str, max_chars: usize) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|&ch| !is_bidi_or_zero_width_format(ch))
+        .collect();
+    let inline = lpm_common::sanitize_terminal_inline(&stripped);
+    let mut cleaned = String::with_capacity(inline.len().min(max_chars + 3));
+    let mut prev_space = false;
+    for ch in inline.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let take = max_chars.saturating_sub(3);
+    let prefix: String = trimmed.chars().take(take).collect();
+    format!("{prefix}...")
+}
+
+fn format_prompt_packages_for_dialog(packages: &[String]) -> String {
+    let normalized = normalized_packages(packages);
+    if normalized.is_empty() {
+        return "any package".to_string();
+    }
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<String> = normalized
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|pkg| sanitize_prompt_segment(pkg, 48))
+        .collect();
+    if normalized.len() > MAX_SHOWN {
+        format!(
+            "{} (+{} more)",
+            shown.join(", "),
+            normalized.len() - MAX_SHOWN
+        )
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn format_prompt_packages_for_terminal(packages: &[String]) -> String {
+    let normalized = normalized_packages(packages);
+    if normalized.is_empty() {
+        return "any package".to_string();
+    }
+    normalized
+        .iter()
+        .map(|pkg| sanitize_prompt_segment(pkg, 96))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_prompt_project(project_dir: &Path) -> (String, String) {
+    let canonical = canonical_project_root(project_dir);
+    let folder = Path::new(&canonical)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&canonical);
+    (
+        sanitize_prompt_segment(folder, 48),
+        sanitize_prompt_segment(&canonical, 120),
+    )
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) struct UnlockPromptMessages {
+    pub terminal_warning: String,
+    pub native_prompt: String,
+}
+
+fn format_cooldown_age_qualifier(
+    is_cooldown_bypass: bool,
+    min_release_age_secs: Option<u64>,
+) -> Option<String> {
+    if !is_cooldown_bypass {
+        return None;
+    }
+    match min_release_age_secs {
+        Some(secs) if secs > 0 => Some(format!(
+            "(min release age {})",
+            format_min_release_age_arg(secs)
+        )),
+        _ => Some("(min release age 0s / unrestricted)".to_string()),
+    }
+}
+
+pub(super) fn build_unlock_prompt_messages(
+    action: &str,
+    target: UnlockTargetKind,
+    project_dir: Option<&Path>,
+    packages: &[String],
+    ttl_secs: Option<u64>,
+) -> UnlockPromptMessages {
+    build_unlock_prompt_messages_with_min_age(
+        action,
+        target,
+        project_dir,
+        packages,
+        ttl_secs,
+        action == ApprovalScope::CooldownBypass.as_str(),
+        None,
+    )
+}
+
+pub(super) fn build_unlock_prompt_messages_with_min_age(
+    action: &str,
+    target: UnlockTargetKind,
+    project_dir: Option<&Path>,
+    packages: &[String],
+    ttl_secs: Option<u64>,
+    is_cooldown_bypass: bool,
+    min_release_age_secs: Option<u64>,
+) -> UnlockPromptMessages {
+    let action = sanitize_prompt_segment(action, 64);
+    let action_label = match format_cooldown_age_qualifier(is_cooldown_bypass, min_release_age_secs)
+    {
+        Some(qualifier) => format!("{action} {qualifier}"),
+        None => action,
+    };
+    let terminal_pkgs = format_prompt_packages_for_terminal(packages);
+    let dialog_pkgs = format_prompt_packages_for_dialog(packages);
+    let duration = ttl_secs.map(format_unlock_duration);
+
+    match (target, project_dir, duration) {
+        (UnlockTargetKind::Project, Some(dir), Some(dur)) => {
+            let (folder, path) = format_prompt_project(dir);
+            UnlockPromptMessages {
+                terminal_warning: format!(
+                    "{action_label} will be allowed for {terminal_pkgs} in {folder} ({path}) for {dur} if you approve."
+                ),
+                native_prompt: format!(
+                    "Approve {action_label} for {dialog_pkgs} in {folder} for {dur}?"
+                ),
+            }
+        }
+        (UnlockTargetKind::Project, Some(dir), None) => {
+            let (folder, path) = format_prompt_project(dir);
+            UnlockPromptMessages {
+                terminal_warning: format!(
+                    "{action_label} will be allowed for {terminal_pkgs} in {folder} ({path}) for this install if you approve."
+                ),
+                native_prompt: format!(
+                    "Approve {action_label} for {dialog_pkgs} in {folder} for this install?"
+                ),
+            }
+        }
+        (_, _, Some(dur)) => UnlockPromptMessages {
+            terminal_warning: format!(
+                "{action_label} will be allowed globally for {terminal_pkgs} for {dur} if you approve."
+            ),
+            native_prompt: format!("Approve {action_label} globally for {dialog_pkgs} for {dur}?"),
+        },
+        (_, _, None) => UnlockPromptMessages {
+            terminal_warning: format!(
+                "{action_label} will be allowed globally for {terminal_pkgs} for this global install if you approve."
+            ),
+            native_prompt: format!(
+                "Approve {action_label} globally for {dialog_pkgs} for this global install?"
+            ),
+        },
+    }
+}
+
+fn grant_covers_min_release_age(
+    grant: &UnlockGrant,
+    scope: ApprovalScope,
+    min_release_age_secs: Option<u64>,
+) -> bool {
+    if scope == ApprovalScope::CooldownBypass {
+        match (min_release_age_secs, grant.limits.min_release_age_secs) {
+            (Some(requested_secs), Some(limit)) => requested_secs >= limit,
+            (None, Some(limit)) => limit == 0,
+            _ => true,
+        }
+    } else {
+        match (min_release_age_secs, grant.limits.min_release_age_secs) {
+            (Some(requested_secs), Some(limit)) => requested_secs >= limit,
+            _ => true,
+        }
+    }
+}
+
 pub(super) fn find_active_project_unlock(
     scope: ApprovalScope,
     project_dir: &Path,
@@ -323,13 +577,10 @@ pub(super) fn find_active_project_unlock(
         if !project_grant_names(&grant, &root) {
             continue;
         }
-        if !grant.scopes.contains(&scope) {
+        if !grant_covers_scope(&grant, scope) {
             continue;
         }
-        if let Some(requested_secs) = min_release_age_secs
-            && let Some(limit) = grant.limits.min_release_age_secs
-            && requested_secs < limit
-        {
+        if !grant_covers_min_release_age(&grant, scope, min_release_age_secs) {
             continue;
         }
         if !unlock_grant_covers_packages(&grant, packages) {
@@ -349,15 +600,81 @@ pub fn has_active_project_unlock(
     Ok(find_active_project_unlock(scope, project_dir, min_release_age_secs, packages)?.is_some())
 }
 
+/// Verified snapshot of active unlock grants loaded once for read-only
+/// workspace preflight checks. Matching checks `expires_at > Timestamp::now()`
+/// live on every call without re-reading or re-verifying grant files on disk.
+#[derive(Debug, Clone)]
+pub struct ReadonlyUnlockSnapshot {
+    grants: Vec<UnlockGrant>,
+}
+
+impl ReadonlyUnlockSnapshot {
+    pub fn has_active_project_unlock(
+        &self,
+        scope: ApprovalScope,
+        project_dir: Option<&Path>,
+        min_release_age_secs: Option<u64>,
+        packages: &[String],
+    ) -> bool {
+        let now = Timestamp::now();
+        let is_global = project_dir.is_none_or(project_dir_is_global_install);
+        if is_global {
+            return self.grants.iter().any(|grant| {
+                grant.expires_at > now
+                    && grant.target == UnlockTargetKind::Global
+                    && grant_covers_scope(grant, scope)
+                    && grant_covers_min_release_age(grant, scope, min_release_age_secs)
+                    && unlock_grant_covers_packages(grant, packages)
+            });
+        }
+        let root = ProjectRoot::of(project_dir.expect("checked non-global project_dir"));
+        self.grants.iter().any(|grant| {
+            grant.expires_at > now
+                && grant.target == UnlockTargetKind::Project
+                && project_grant_names(grant, &root)
+                && grant_covers_scope(grant, scope)
+                && grant_covers_min_release_age(grant, scope, min_release_age_secs)
+                && unlock_grant_covers_packages(grant, packages)
+        })
+    }
+}
+
+pub fn load_active_unlocks_readonly() -> Result<ReadonlyUnlockSnapshot, LpmError> {
+    Ok(ReadonlyUnlockSnapshot {
+        grants: read_active_unlocks_readonly()?,
+    })
+}
+
+/// Strictly read-only unlock check for preflight freshness paths: never takes
+/// exclusive locks, never prunes expired grant files, never prompts, and never
+/// appends audit events.
+pub fn has_active_project_unlock_readonly(
+    scope: ApprovalScope,
+    project_dir: Option<&Path>,
+    min_release_age_secs: Option<u64>,
+    packages: &[String],
+) -> Result<bool, LpmError> {
+    Ok(load_active_unlocks_readonly()?.has_active_project_unlock(
+        scope,
+        project_dir,
+        min_release_age_secs,
+        packages,
+    ))
+}
+
 pub(super) fn find_active_global_unlock(
     scope: ApprovalScope,
+    min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> Result<Option<UnlockGrant>, LpmError> {
     for grant in read_active_unlocks()? {
         if grant.target != UnlockTargetKind::Global {
             continue;
         }
-        if !grant.scopes.contains(&scope) {
+        if !grant_covers_scope(&grant, scope) {
+            continue;
+        }
+        if !grant_covers_min_release_age(&grant, scope, min_release_age_secs) {
             continue;
         }
         if !unlock_grant_covers_packages(&grant, packages) {
@@ -376,13 +693,18 @@ pub(super) fn prompt_for_unlock(
     packages: &[String],
     message: &str,
 ) -> Result<(), LpmError> {
-    lpm_cli_ui::output::warn(message);
-    let prompt = format!(
-        "Approve {} for this project for {}?",
+    let messages = build_unlock_prompt_messages_with_min_age(
         scope.as_str(),
-        format_unlock_duration(ttl_secs),
+        UnlockTargetKind::Project,
+        Some(project_dir),
+        packages,
+        Some(ttl_secs),
+        scope == ApprovalScope::CooldownBypass,
+        min_release_age_secs,
     );
-    let confirmed = request_native_approval(&prompt)?;
+    lpm_cli_ui::output::warn(message);
+    lpm_cli_ui::output::warn(&messages.terminal_warning);
+    let confirmed = request_native_approval(&messages.native_prompt)?;
 
     if !confirmed {
         record_audit_event(
@@ -396,11 +718,14 @@ pub(super) fn prompt_for_unlock(
             format!("{} requires explicit approval", scope.as_str()),
             vec![scope.as_str().to_string()],
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command(
-                scope.as_str(),
-                UnlockTargetKind::Project,
+            suggested_unlock_command_for_request(&UnlockRetryRequest {
+                selector: scope.as_str(),
+                target: UnlockTargetKind::Project,
+                project_dir: Some(project_dir),
+                ttl_secs,
+                min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
                 packages,
-            )),
+            }),
         ));
     }
 
@@ -442,6 +767,16 @@ pub fn approve_project_runtime_override(
         UnlockTargetKind::Project
     };
 
+    let required_min_release_age = (scope == ApprovalScope::CooldownBypass).then_some(0);
+    if has_active_project_unlock_readonly(
+        scope,
+        Some(project_dir),
+        required_min_release_age,
+        packages,
+    )? {
+        return Ok(());
+    }
+
     if !matches!(source, ApprovalSource::CliFlag | ApprovalSource::EnvVar)
         || is_automation(json_output)
     {
@@ -453,13 +788,16 @@ pub fn approve_project_runtime_override(
         ));
     }
 
+    let messages = build_unlock_prompt_messages(
+        scope.as_str(),
+        target,
+        (target == UnlockTargetKind::Project).then_some(project_dir),
+        packages,
+        None,
+    );
     lpm_cli_ui::output::warn(message);
-    let prompt = if target == UnlockTargetKind::Global {
-        format!("Approve {} for this global install?", scope.as_str())
-    } else {
-        format!("Approve {} for this install?", scope.as_str())
-    };
-    let confirmed = request_native_approval(&prompt)?;
+    lpm_cli_ui::output::warn(&messages.terminal_warning);
+    let confirmed = request_native_approval(&messages.native_prompt)?;
     if !confirmed {
         return Err(runtime_override_approval_required(
             scope,
@@ -507,7 +845,8 @@ pub fn ensure_project_unlock(
     packages: &[String],
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if let Some(err) = managed_policy_blocks_scope(&effective, scope) {
+    if let Some(err) = managed_policy_blocks_unlock_request(&effective, scope, min_release_age_secs)
+    {
         record_audit_event(
             AuditRecord::new("guarded-attempt", false, vec![scope.as_str().to_string()])
                 .project_root(canonical_project_root(project_dir))
@@ -518,7 +857,14 @@ pub fn ensure_project_unlock(
         return Err(err);
     }
     if project_dir_is_global_install(project_dir) {
-        return ensure_global_unlock(scope, json_output, source, message, packages);
+        return ensure_global_unlock_with_min_age(
+            scope,
+            json_output,
+            source,
+            message,
+            min_release_age_secs,
+            packages,
+        );
     }
     if let Some(grant) =
         find_active_project_unlock(scope, project_dir, min_release_age_secs, packages)?
@@ -554,13 +900,24 @@ pub fn ensure_project_unlock(
             .source(source)
             .detail(message),
     );
+    let suggested_min_age = if scope == ApprovalScope::CooldownBypass
+        && effective
+            .managed_floors
+            .minimum_release_age_secs
+            .is_some_and(|managed| managed > 0)
+    {
+        min_release_age_secs.filter(|&secs| secs > 0)
+    } else {
+        None
+    };
     Err(approval_required_error(
         format!("{} requires explicit approval", scope.as_str()),
         vec![scope.as_str().to_string()],
         Some(canonical_project_root(project_dir)),
-        Some(suggested_unlock_command(
+        Some(suggested_unlock_command_with_min_age(
             scope.as_str(),
             UnlockTargetKind::Project,
+            suggested_min_age,
             packages,
         )),
     ))
@@ -574,12 +931,12 @@ pub fn project_unlock_a_run_needs(
     project_dir: &Path,
 ) -> Result<Option<lpm_common::SecurityApprovalRequiredErrorContext>, LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if let Some(err) = managed_policy_blocks_scope(&effective, scope) {
+    if let Some(err) = managed_policy_blocks_unlock_request(&effective, scope, None) {
         return Err(err);
     }
     let global = project_dir_is_global_install(project_dir);
     let covered = if global {
-        find_active_global_unlock(scope, &[])?.is_some()
+        find_active_global_unlock(scope, None, &[])?.is_some()
     } else {
         find_active_project_unlock(scope, project_dir, None, &[])?.is_some()
     };
@@ -602,16 +959,22 @@ pub fn project_unlock_a_run_needs(
 fn prompt_for_global_unlock(
     scope: ApprovalScope,
     ttl_secs: u64,
+    min_release_age_secs: Option<u64>,
     packages: &[String],
     message: &str,
 ) -> Result<(), LpmError> {
-    lpm_cli_ui::output::warn(message);
-    let prompt = format!(
-        "Approve {} globally for {}?",
+    let messages = build_unlock_prompt_messages_with_min_age(
         scope.as_str(),
-        format_unlock_duration(ttl_secs),
+        UnlockTargetKind::Global,
+        None,
+        packages,
+        Some(ttl_secs),
+        scope == ApprovalScope::CooldownBypass,
+        min_release_age_secs,
     );
-    let confirmed = request_native_approval(&prompt)?;
+    lpm_cli_ui::output::warn(message);
+    lpm_cli_ui::output::warn(&messages.terminal_warning);
+    let confirmed = request_native_approval(&messages.native_prompt)?;
 
     if !confirmed {
         record_audit_event(
@@ -624,15 +987,19 @@ fn prompt_for_global_unlock(
             format!("{} requires explicit approval", scope.as_str()),
             vec![scope.as_str().to_string()],
             None,
-            Some(suggested_unlock_command(
-                scope.as_str(),
-                UnlockTargetKind::Global,
+            suggested_unlock_command_for_request(&UnlockRetryRequest {
+                selector: scope.as_str(),
+                target: UnlockTargetKind::Global,
+                project_dir: None,
+                ttl_secs,
+                min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
                 packages,
-            )),
+            }),
         ));
     }
 
-    let grant = create_global_unlock_grant(scope, ttl_secs, packages);
+    let grant =
+        create_global_unlock_grant_for_scopes(&[scope], ttl_secs, min_release_age_secs, packages);
     persist_unlock_grant(&grant)?;
     record_audit_event(
         AuditRecord::new("unlock-granted", true, vec![scope.as_str().to_string()])
@@ -659,8 +1026,20 @@ pub fn ensure_global_unlock(
     message: &str,
     packages: &[String],
 ) -> Result<(), LpmError> {
+    ensure_global_unlock_with_min_age(scope, json_output, source, message, None, packages)
+}
+
+pub(super) fn ensure_global_unlock_with_min_age(
+    scope: ApprovalScope,
+    json_output: bool,
+    source: ApprovalSource,
+    message: &str,
+    min_release_age_secs: Option<u64>,
+    packages: &[String],
+) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if let Some(err) = managed_policy_blocks_scope(&effective, scope) {
+    if let Some(err) = managed_policy_blocks_unlock_request(&effective, scope, min_release_age_secs)
+    {
         record_audit_event(
             AuditRecord::new("guarded-attempt", false, vec![scope.as_str().to_string()])
                 .packages(packages.to_vec())
@@ -669,7 +1048,7 @@ pub fn ensure_global_unlock(
         );
         return Err(err);
     }
-    if let Some(grant) = find_active_global_unlock(scope, packages)? {
+    if let Some(grant) = find_active_global_unlock(scope, min_release_age_secs, packages)? {
         record_audit_event(
             AuditRecord::new("guarded-attempt", true, vec![scope.as_str().to_string()])
                 .packages(packages.to_vec())
@@ -683,7 +1062,13 @@ pub fn ensure_global_unlock(
     if matches!(source, ApprovalSource::CliFlag | ApprovalSource::EnvVar)
         && !is_automation(json_output)
     {
-        return prompt_for_global_unlock(scope, DEFAULT_UNLOCK_TTL_SECS, packages, message);
+        return prompt_for_global_unlock(
+            scope,
+            DEFAULT_UNLOCK_TTL_SECS,
+            min_release_age_secs,
+            packages,
+            message,
+        );
     }
 
     record_audit_event(
@@ -692,13 +1077,24 @@ pub fn ensure_global_unlock(
             .source(source)
             .detail(message),
     );
+    let suggested_min_age = if scope == ApprovalScope::CooldownBypass
+        && effective
+            .managed_floors
+            .minimum_release_age_secs
+            .is_some_and(|managed| managed > 0)
+    {
+        min_release_age_secs.filter(|&secs| secs > 0)
+    } else {
+        None
+    };
     Err(approval_required_error(
         format!("{} requires explicit approval", scope.as_str()),
         vec![scope.as_str().to_string()],
         None,
-        Some(suggested_unlock_command(
+        Some(suggested_unlock_command_with_min_age(
             scope.as_str(),
             UnlockTargetKind::Global,
+            suggested_min_age,
             packages,
         )),
     ))
@@ -722,28 +1118,40 @@ pub fn unlock_scopes_command(
     }
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {
-        if let Some(err) = managed_policy_blocks_scope(&effective, *scope) {
+        if let Some(err) =
+            managed_policy_blocks_unlock_request(&effective, *scope, min_release_age_secs)
+        {
             return Err(err);
         }
     }
+    let retry_request = UnlockRetryRequest {
+        selector,
+        target: UnlockTargetKind::Project,
+        project_dir: Some(project_dir),
+        ttl_secs,
+        min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
+        packages,
+    };
     if is_automation(json_output) {
         return Err(approval_required_error(
             format!("{selector} requires an interactive approval terminal"),
             scope_names(&requested_scopes),
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command(
-                selector,
-                UnlockTargetKind::Project,
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
 
-    lpm_cli_ui::output::warn(&format!(
-        "{selector} will be allowed for this project for {} if you approve.",
-        format_unlock_duration(ttl_secs),
-    ));
-    let confirmed = request_native_approval("Approve this temporary security unlock now?")?;
+    let messages = build_unlock_prompt_messages_with_min_age(
+        selector,
+        UnlockTargetKind::Project,
+        Some(project_dir),
+        packages,
+        Some(ttl_secs),
+        requested_scopes.contains(&ApprovalScope::CooldownBypass),
+        min_release_age_secs,
+    );
+    lpm_cli_ui::output::warn(&messages.terminal_warning);
+    let confirmed = request_native_approval(&messages.native_prompt)?;
     if !confirmed {
         record_audit_event(
             AuditRecord::new("unlock-granted", false, scope_names(&requested_scopes))
@@ -756,11 +1164,7 @@ pub fn unlock_scopes_command(
             format!("{selector} requires explicit approval"),
             scope_names(&requested_scopes),
             Some(canonical_project_root(project_dir)),
-            Some(suggested_unlock_command(
-                selector,
-                UnlockTargetKind::Project,
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
     let grant = create_unlock_grant_for_scopes(
@@ -787,6 +1191,7 @@ pub fn unlock_global_scopes_command(
     scopes: &[ApprovalScope],
     ttl: UnlockTtl,
     json_output: bool,
+    min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> Result<UnlockGrant, LpmError> {
     let ttl_secs = ttl.as_secs();
@@ -798,28 +1203,40 @@ pub fn unlock_global_scopes_command(
     }
     let effective = load_effective_authorized_posture()?;
     for scope in &requested_scopes {
-        if let Some(err) = managed_policy_blocks_scope(&effective, *scope) {
+        if let Some(err) =
+            managed_policy_blocks_unlock_request(&effective, *scope, min_release_age_secs)
+        {
             return Err(err);
         }
     }
+    let retry_request = UnlockRetryRequest {
+        selector,
+        target: UnlockTargetKind::Global,
+        project_dir: None,
+        ttl_secs,
+        min_release_age_secs: min_release_age_secs.filter(|&secs| secs > 0),
+        packages,
+    };
     if is_automation(json_output) {
         return Err(approval_required_error(
             format!("{selector} requires an interactive approval terminal"),
             scope_names(&requested_scopes),
             None,
-            Some(suggested_unlock_command(
-                selector,
-                UnlockTargetKind::Global,
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
 
-    lpm_cli_ui::output::warn(&format!(
-        "{selector} will be allowed globally for {} if you approve.",
-        format_unlock_duration(ttl_secs),
-    ));
-    let confirmed = request_native_approval("Approve this temporary global security unlock now?")?;
+    let messages = build_unlock_prompt_messages_with_min_age(
+        selector,
+        UnlockTargetKind::Global,
+        None,
+        packages,
+        Some(ttl_secs),
+        requested_scopes.contains(&ApprovalScope::CooldownBypass),
+        min_release_age_secs,
+    );
+    lpm_cli_ui::output::warn(&messages.terminal_warning);
+    let confirmed = request_native_approval(&messages.native_prompt)?;
     if !confirmed {
         record_audit_event(
             AuditRecord::new("unlock-granted", false, scope_names(&requested_scopes))
@@ -831,14 +1248,15 @@ pub fn unlock_global_scopes_command(
             format!("{selector} requires explicit approval"),
             scope_names(&requested_scopes),
             None,
-            Some(suggested_unlock_command(
-                selector,
-                UnlockTargetKind::Global,
-                packages,
-            )),
+            suggested_unlock_command_for_request(&retry_request),
         ));
     }
-    let grant = create_global_unlock_grant_for_scopes(&requested_scopes, ttl_secs, packages);
+    let grant = create_global_unlock_grant_for_scopes(
+        &requested_scopes,
+        ttl_secs,
+        min_release_age_secs,
+        packages,
+    );
     persist_unlock_grant(&grant)?;
     record_audit_event(
         AuditRecord::new("unlock-granted", true, scope_names(&requested_scopes))

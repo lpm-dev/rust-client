@@ -546,7 +546,7 @@ fn install_rejects_hand_edited_weaker_trust_policy_against_approved_and_managed_
         .expect("failed to run lpm --json install under managed trust-policy");
     assert!(!managed_out.status.success());
     let managed_envelope: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
-    assert_eq!(managed_envelope["error_code"], "security_floor");
+    assert_eq!(managed_envelope["error_code"], "managed_policy_denied");
 }
 
 #[test]
@@ -811,7 +811,7 @@ fn config_exotic_subdeps_wizard_approval_and_managed_policy_match_contract() {
     let managed_out = lpm(&project).args(["--json", "install"]).output().unwrap();
     assert!(!managed_out.status.success());
     let managed_env: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
-    assert_eq!(managed_env["error_code"], "security_floor");
+    assert_eq!(managed_env["error_code"], "managed_policy_denied");
 }
 
 #[test]
@@ -1168,8 +1168,9 @@ fn generic_config_set_rejects_non_boolean_auto_build_and_security_summary_values
             "`{key} = ture` must be rejected"
         );
         assert!(
-            String::from_utf8_lossy(&rejected.stderr)
-                .contains(&format!("invalid value for configuration key `{key}`")),
+            String::from_utf8_lossy(&rejected.stderr).contains(&format!(
+                "invalid value `ture` for configuration key `{key}`"
+            )),
             "{}",
             String::from_utf8_lossy(&rejected.stderr)
         );
@@ -1824,6 +1825,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "verify-deps-before-run",
             "resolution-mode",
             "linker",
+            "package-import-method",
             "workspace-concurrency",
             "tunnel.relay-url",
         ]
@@ -3166,7 +3168,7 @@ fn config_set_rejects_invalid_known_values_without_mutation() {
         ("audit-after-install", "maybe"),
         ("force-security-floor", "maybe"),
         ("triage-advisor", "unknown"),
-        ("linker", "flat"),
+        ("linker", "pnp"),
         ("script-read-allow", "/tmp/read"),
         ("max-sandbox-write-roots", "/tmp/bound"),
     ];
@@ -3217,6 +3219,20 @@ fn config_list_environment_booleans_match_runtime_spellings() {
         (
             "LPM_TYPOSQUAT_GUARD",
             "no",
+            "typosquat-guard",
+            serde_json::json!("off"),
+            "LPM_TYPOSQUAT_GUARD",
+        ),
+        (
+            "LPM_TYPOSQUAT_GUARD",
+            "on",
+            "typosquat-guard",
+            serde_json::json!("on"),
+            "LPM_TYPOSQUAT_GUARD",
+        ),
+        (
+            "LPM_TYPOSQUAT_GUARD",
+            "maybe",
             "typosquat-guard",
             serde_json::json!("default"),
             "built-in default",
@@ -3775,14 +3791,14 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "set", "sandbox", "none"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-none",
         },
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "sandbox", "--set", "none"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-none",
         },
@@ -3873,7 +3889,7 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "delete", "sandbox"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-default",
         },
@@ -3934,14 +3950,15 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
                     String::from_utf8_lossy(&output.stderr)
                 )
             });
-        let names_the_policy = envelope["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(&format!(
-                "managed security policy `{}` keeps `{}`",
-                policy_path.display(),
-                case.knob
-            ));
+        let names_the_policy = envelope["error_code"] == "managed_policy_denied"
+            && envelope["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&format!(
+                    "managed security policy `{}` keeps `{}`",
+                    policy_path.display(),
+                    case.knob
+                ));
         let attempts: Vec<serde_json::Value> =
             std::fs::read_to_string(project.home().join(".lpm/security/audit.jsonl"))
                 .unwrap_or_default()
@@ -4336,4 +4353,125 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
             "expected wrong vault key diagnostic, got:\n{wrong_err}"
         );
     }
+}
+
+#[tokio::test]
+async fn install_honors_env_and_managed_policy_package_import_method_copy_end_to_end() {
+    use support::mock_registry::MockRegistry;
+
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "copy-check-pkg",
+            "version": "1.0.0",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = 'copied';\n")],
+    )
+    .await;
+
+    // 1. Event-driven install under `LPM_PACKAGE_IMPORT_METHOD=copy` produces
+    // independent owner-writable files (`nlink == 1`) and records `im:copy`.
+    let env_project = TempProject::empty(
+        r#"{
+            "name": "env-copy-project",
+            "version": "1.0.0",
+            "dependencies": {
+                "copy-check-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let env_out = support::lpm_with_registry(&env_project, &mock.url())
+        .env("LPM_PACKAGE_IMPORT_METHOD", "copy")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install with LPM_PACKAGE_IMPORT_METHOD=copy");
+    assert!(
+        env_out.status.success(),
+        "install with LPM_PACKAGE_IMPORT_METHOD=copy failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&env_out.stdout),
+        String::from_utf8_lossy(&env_out.stderr),
+    );
+    let env_index = env_project
+        .path()
+        .join("node_modules/copy-check-pkg/index.js");
+    assert_eq!(
+        std::fs::read_to_string(&env_index).unwrap(),
+        "module.exports = 'copied';\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::metadata(&env_index).unwrap();
+        assert_eq!(meta.nlink(), 1, "Copy install must produce nlink == 1");
+        assert_ne!(
+            meta.permissions().mode() & 0o200,
+            0,
+            "Copy install must produce owner-writable files"
+        );
+    }
+    let install_hash =
+        std::fs::read_to_string(env_project.path().join(".lpm/install-hash")).unwrap();
+    assert!(
+        install_hash.lines().any(|line| line == "im:copy"),
+        "install-hash must record im:copy:\n{install_hash}"
+    );
+
+    // 2. Managed security policy `package-import-method = "copy"` enforces `nlink == 1`
+    // copies and denies weaker `LPM_PACKAGE_IMPORT_METHOD=hardlink`.
+    let managed_project = TempProject::empty(
+        r#"{
+            "name": "managed-copy-project",
+            "version": "1.0.0",
+            "dependencies": {
+                "copy-check-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let policy_path = managed_project.home().join("managed-policy.toml");
+    std::fs::write(&policy_path, "package-import-method = \"copy\"\n").unwrap();
+
+    let denied = support::lpm_with_registry(&managed_project, &mock.url())
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .env("LPM_PACKAGE_IMPORT_METHOD", "hardlink")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install with weaker env under managed copy policy");
+    assert!(
+        !denied.status.success(),
+        "managed copy policy must reject LPM_PACKAGE_IMPORT_METHOD=hardlink"
+    );
+
+    let allowed = support::lpm_with_registry(&managed_project, &mock.url())
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .env_remove("LPM_PACKAGE_IMPORT_METHOD")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install under managed copy policy");
+    assert!(
+        allowed.status.success(),
+        "install under managed copy policy failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let managed_index = managed_project
+            .path()
+            .join("node_modules/copy-check-pkg/index.js");
+        let meta = std::fs::metadata(&managed_index).unwrap();
+        assert_eq!(
+            meta.nlink(),
+            1,
+            "managed copy policy must produce nlink == 1"
+        );
+        assert_ne!(meta.permissions().mode() & 0o200, 0);
+    }
+    let managed_hash =
+        std::fs::read_to_string(managed_project.path().join(".lpm/install-hash")).unwrap();
+    assert!(
+        managed_hash.lines().any(|line| line == "im:copy"),
+        "managed copy install-hash must record im:copy:\n{managed_hash}"
+    );
 }

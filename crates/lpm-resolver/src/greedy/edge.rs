@@ -3,7 +3,7 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy_for_edge};
+use super::version::{VersionPick, find_best_version_with_policy_for_parent_edge};
 
 #[inline]
 pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
@@ -259,13 +259,32 @@ pub(super) fn process_edge_with_preferred(
                 );
             }
             Err(rejection) => {
+                let target = crate::spec_without_url_secrets(entry.target.raw()).into_owned();
+                let reason = rejection.to_string();
                 tracing::warn!(
                     "override {} could not select target {} for {}: {}",
                     entry.raw_key,
-                    entry.target.raw(),
+                    target,
                     canonical,
-                    rejection,
+                    reason,
                 );
+                state
+                    .overrides
+                    .record_warning(crate::overrides::OverrideWarning {
+                        raw_key: entry.raw_key.clone(),
+                        source: entry.source,
+                        package: canonical.as_ref().to_owned(),
+                        target,
+                        reason,
+                        via_root_slots: (edge.parent == 0)
+                            .then(|| edge.local_name.clone())
+                            .into_iter()
+                            .collect(),
+                        parent_resolution_ids: (edge.parent != 0)
+                            .then(|| lpm_common::ResolutionNodeId::new(edge.parent))
+                            .into_iter()
+                            .collect(),
+                    });
                 return match rejection {
                     crate::provider::OverrideTargetRejection::ReleaseAge {
                         remaining_secs,
@@ -363,13 +382,19 @@ pub(super) fn process_edge_with_preferred(
     let parent_version = (edge.parent != 0).then(|| &state.nodes[edge.parent as usize].version);
     let natural_pick = preferred.map_or_else(
         || {
-            let prefer_lowest = edge_prefers_lowest(edge, state);
-            find_best_version_with_policy_for_edge(
+            let is_direct = is_direct_manifest_edge(edge, state);
+            let parent_ctx = (edge.parent != 0).then(|| {
+                let node = &state.nodes[edge.parent as usize];
+                (&node.canonical, &node.version)
+            });
+            find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
+                &edge.local_name,
+                parent_ctx,
                 info,
                 &edge.range,
                 &state.policy,
-                prefer_lowest,
+                is_direct,
             )
         },
         VersionPick::Picked,
@@ -557,13 +582,32 @@ pub(super) fn process_edge_with_preferred(
                         ),
                     });
                 }
+                let target = crate::spec_without_url_secrets(entry.target.raw()).into_owned();
+                let reason = rejection.to_string();
                 tracing::warn!(
                     "override {} could not select target {} for {}: {}",
                     entry.raw_key,
-                    entry.target.raw(),
+                    target,
                     canonical,
-                    rejection,
+                    reason,
                 );
+                state
+                    .overrides
+                    .record_warning(crate::overrides::OverrideWarning {
+                        raw_key: entry.raw_key.clone(),
+                        source: entry.source,
+                        package: canonical.as_ref().to_owned(),
+                        target,
+                        reason,
+                        via_root_slots: (edge.parent == 0)
+                            .then(|| edge.local_name.clone())
+                            .into_iter()
+                            .collect(),
+                        parent_resolution_ids: (edge.parent != 0)
+                            .then(|| lpm_common::ResolutionNodeId::new(edge.parent))
+                            .into_iter()
+                            .collect(),
+                    });
             }
         }
     }
@@ -619,6 +663,9 @@ pub(super) fn process_edge_with_preferred(
             };
             super::manifest::propagate_fetch_error(edge, &error, state)
         }
+        VersionPick::MissingLockedVersion { version } => Err(
+            super::policy::missing_locked_version_error(edge, info, &version, state),
+        ),
     }
 }
 
@@ -718,13 +765,19 @@ fn process_edge_inner(
     let (target_version, override_selected, override_hit, from_local_override) = match selected {
         Some(selection) => selection,
         None => {
-            let prefer_lowest = edge_prefers_lowest(edge, state);
-            let version = match find_best_version_with_policy_for_edge(
+            let is_direct = is_direct_manifest_edge(edge, state);
+            let parent_ctx = (edge.parent != 0).then(|| {
+                let node = &state.nodes[edge.parent as usize];
+                (&node.canonical, &node.version)
+            });
+            let version = match find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
+                &edge.local_name,
+                parent_ctx,
                 info,
                 &edge.range,
                 &state.policy,
-                prefer_lowest,
+                is_direct,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {
@@ -785,6 +838,11 @@ fn process_edge_inner(
                         failure: *failure,
                     };
                     return super::manifest::propagate_fetch_error(edge, &error, state);
+                }
+                VersionPick::MissingLockedVersion { version } => {
+                    return Err(super::policy::missing_locked_version_error(
+                        edge, info, &version, state,
+                    ));
                 }
             };
             (version, false, None, false)
@@ -878,7 +936,21 @@ fn process_edge_inner(
             .overrides
             .split_targets()
             .contains(edge.canonical.as_canonical_cow().as_ref());
-    let must_exact_match = is_root_edge || override_selected || split_gate;
+    let is_undeclared_root = is_root_edge && state.undeclared_root_names.contains(&edge.local_name);
+    let edge_pin_matched = !is_root_edge
+        && edge.range.dist_tag().is_none()
+        && state
+            .policy
+            .edge_pins_for(
+                &state.nodes[edge.parent as usize].canonical,
+                &state.nodes[edge.parent as usize].version,
+                &edge.local_name,
+            )
+            .is_some_and(|pins| pins.contains(&target_version));
+    let must_exact_match = (is_root_edge && !is_undeclared_root)
+        || override_selected
+        || split_gate
+        || edge_pin_matched;
     let root_id = if must_exact_match {
         None
     } else {
@@ -1009,9 +1081,12 @@ fn process_edge_inner(
     state.nodes[edge.parent as usize]
         .children
         .push((edge.local_name.clone(), child_id));
+    state.record_parent_edge(edge.parent, child_id);
     if is_root_edge {
         state.root_children_set.insert(child_id);
-        if state.root_deps.contains_key(&edge.local_name) {
+        if state.root_deps.contains_key(&edge.local_name)
+            && !state.undeclared_root_names.contains(&edge.local_name)
+        {
             let ids = state
                 .declared_root_nodes
                 .entry(edge.canonical.clone())

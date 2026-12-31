@@ -182,12 +182,33 @@ pub(super) async fn vars_oidc(
     }
 
     match args[0] {
-        "--help" | "-h" => {
-            print_oidc_help();
+        "--help" | "-h" | "help" => {
+            match args.get(1).copied() {
+                Some("allow") => print_oidc_allow_help(),
+                Some("list") => println!(
+                    "Usage:\n  lpm env oidc list [--org=<slug>]\n\nList configured OIDC CI pull policies for this project."
+                ),
+                Some("disable") => println!(
+                    "Usage:\n  lpm env oidc disable [--org=<slug>]\n\nDisable OIDC server decryption and revoke CI pull credentials."
+                ),
+                _ => print_oidc_help(),
+            }
             Ok(())
         }
         "allow" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
             print_oidc_allow_help();
+            Ok(())
+        }
+        "list" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
+            println!(
+                "Usage:\n  lpm env oidc list [--org=<slug>]\n\nList configured OIDC CI pull policies for this project."
+            );
+            Ok(())
+        }
+        "disable" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
+            println!(
+                "Usage:\n  lpm env oidc disable [--org=<slug>]\n\nDisable OIDC server decryption and revoke CI pull credentials."
+            );
             Ok(())
         }
         "allow" => vars_oidc_allow(client, &args[1..], project_dir, json_output, host).await,
@@ -199,14 +220,15 @@ pub(super) async fn vars_oidc(
     }
 }
 
+pub(super) const OIDC_HELP_TEXT: &str = "Usage:\n  lpm env oidc allow [OPTIONS]\n  lpm env oidc list [--org=<slug>]\n  lpm env oidc disable [--org=<slug>]\n\n\
+     CI pulls use `lpm env pull --oidc`.\n\
+     Run `lpm env oidc allow --help` before updating an existing policy.\n";
+
 fn print_oidc_help() {
-    println!(
-        "Usage:\n  lpm env oidc allow [OPTIONS]\n  lpm env oidc list [--org=<slug>]\n  lpm env oidc disable [--org=<slug>]\n\n\
-         Run `lpm env oidc allow --help` before updating an existing policy."
-    );
+    print!("{OIDC_HELP_TEXT}");
 }
 
-fn print_oidc_allow_help() {
+pub(super) fn print_oidc_allow_help() {
     use vercel::PREVIEW_BUILDS_WARNING;
     println!(
         r#"Usage:
@@ -423,7 +445,10 @@ pub(super) async fn vars_oidc_allow(
     };
 
     if !envs.is_empty() {
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+        let config = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(
+            project_dir,
+            LpmError::Env,
+        )?;
         let empty = std::collections::HashMap::new();
         let env_map = config.as_ref().map_or(&empty, |c| &c.env);
         let environments = config.as_ref().and_then(|c| c.environments.as_ref());
@@ -1330,7 +1355,7 @@ pub(super) async fn vars_oidc_pull(
         .map_err(LpmError::Env)?;
 
     if let Some(file) = output_file {
-        let content = format_oidc_dotenv(&vars, &env_name);
+        let content = format_oidc_dotenv(&vars, &env_name).map_err(LpmError::Env)?;
         let mut keys: Vec<&String> = vars.keys().collect();
         keys.sort();
         let destination = std::path::absolute(file)
@@ -1426,18 +1451,22 @@ fn canonical_pull_env(project_dir: &std::path::Path, input: &str) -> String {
         .map_or_else(|_| input.to_owned(), |resolved| resolved.canonical)
 }
 
-fn format_oidc_dotenv(vars: &std::collections::HashMap<String, String>, env_name: &str) -> String {
-    let mut content =
-        format!("# LPM vault secrets (env: {env_name})\n# Pulled via OIDC CI escrow\n");
-    content.push_str(&lpm_env::format_env(
+fn format_oidc_dotenv(
+    vars: &std::collections::HashMap<String, String>,
+    env_name: &str,
+) -> Result<String, String> {
+    let rendered = lpm_env::try_format_env(
         vars,
         lpm_env::PrintFormat::Dotenv,
         &std::collections::HashSet::new(),
-    ));
+    )?;
+    let mut content =
+        format!("# LPM vault secrets (env: {env_name})\n# Pulled via OIDC CI escrow\n");
+    content.push_str(&rendered);
     if !vars.is_empty() {
         content.push('\n');
     }
-    content
+    Ok(content)
 }
 
 fn resolve_oidc_pull_vault_id(project_dir: &std::path::Path) -> Result<String, LpmError> {
@@ -1623,7 +1652,8 @@ mod oidc_error_hint_tests {
             ("BACKTICK".to_owned(), "`command`".to_owned()),
         ]);
 
-        let output = format_oidc_dotenv(&vars, "production");
+        let output = format_oidc_dotenv(&vars, "production")
+            .expect("all values should serialize losslessly");
         let parsed = lpm_runner::dotenv::parse_env_str(&output);
 
         assert_eq!(parsed, vars);
@@ -1631,6 +1661,15 @@ mod oidc_error_hint_tests {
             lpm_env::format_env(&vars, lpm_env::PrintFormat::Dotenv, &HashSet::new()),
             output.lines().skip(2).collect::<Vec<_>>().join("\n")
         );
+
+        let unquotable = HashMap::from([(
+            "BAD_SECRET".to_owned(),
+            "it's `token` and \\n literal".to_owned(),
+        )]);
+        let err = format_oidc_dotenv(&unquotable, "production")
+            .expect_err("unquotable value must fail closed before replacing file");
+        assert!(err.contains("BAD_SECRET"), "{err}");
+        assert!(!err.contains("token"), "{err}");
     }
 
     #[test]

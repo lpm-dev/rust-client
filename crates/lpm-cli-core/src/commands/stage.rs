@@ -14,6 +14,7 @@ pub(crate) struct StagePublishOptions<'a> {
     pub(crate) provenance_file: Option<&'a Path>,
     pub(crate) min_score: Option<u32>,
     pub(crate) allow_secrets: bool,
+    pub(crate) allow_ts_exports: bool,
     pub(crate) yes: bool,
     pub(crate) ignore_scripts: bool,
     pub(crate) npm_registry: Option<&'a str>,
@@ -58,11 +59,16 @@ async fn publish_current_project_locked(
     if let Some(lifecycle) = &publish_lifecycle {
         lifecycle.run_before_pack(project_dir, options.json_output)?;
     }
-    let mut prepared = publish::prepare_publish_project(project_dir, !options.allow_secrets)?;
+    let mut prepared = publish::prepare_publish_project_with_options(
+        project_dir,
+        !options.allow_secrets,
+        false,
+        options.allow_ts_exports,
+    )?;
     if let Some(lifecycle) = &publish_lifecycle {
         lifecycle.run_after_pack(project_dir, options.json_output)?;
     }
-    let warnings = match &prepared.lpm_config {
+    let mut warnings = match &prepared.lpm_config {
         Some(document) => publish::check_source_config(
             document,
             &prepared.tarball_files,
@@ -71,6 +77,7 @@ async fn publish_current_project_locked(
         )?,
         None => Vec::new(),
     };
+    warnings.append(&mut prepared.warnings);
     if !options.json_output {
         for warning in &warnings {
             crate::install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
@@ -121,10 +128,11 @@ async fn publish_current_project_locked(
     }
     let version_data = publish::build_publish_version_data(
         &prepared.pkg_json,
-        &prepared.name,
+        &npm_name,
         &prepared.version,
         prepared.readme.as_deref(),
         &prepared.tarball_hashes,
+        &prepared.tarball_files,
     );
     let file_artifact = if matches!(provenance_request, publish::ProvenanceRequest::File(_)) {
         let provenance_context =
@@ -134,6 +142,10 @@ async fn publish_current_project_locked(
                 npm_name: &npm_name,
                 version: &prepared.version,
                 base_version_data: &version_data,
+                source_bin_string: prepared
+                    .pkg_json
+                    .get("bin")
+                    .and_then(serde_json::Value::as_str),
                 final_tarball_hashes: std::sync::Arc::clone(final_tarball_hashes),
                 provenance_context: provenance_context.as_ref(),
                 target_label: "npm",
@@ -204,6 +216,8 @@ async fn publish_current_project_locked(
         });
         if !warnings.is_empty() {
             json["warnings"] = serde_json::json!(warnings);
+            json["warning_details"] =
+                serde_json::json!(publish_common::structured_warning_details(&warnings));
         }
         if options.json_output {
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
@@ -269,6 +283,10 @@ async fn publish_current_project_locked(
             npm_name: &npm_name,
             version: &prepared.version,
             base_version_data: &version_data,
+            source_bin_string: prepared
+                .pkg_json
+                .get("bin")
+                .and_then(serde_json::Value::as_str),
             final_tarball_hashes: std::sync::Arc::clone(final_tarball_hashes),
             provenance_context: provenance_context.as_ref(),
             target_label: "npm",
@@ -323,6 +341,8 @@ async fn publish_current_project_locked(
         });
         if !warnings.is_empty() {
             json["warnings"] = serde_json::json!(warnings);
+            json["warning_details"] =
+                serde_json::json!(publish_common::structured_warning_details(&warnings));
         }
         print_json(json);
     } else {

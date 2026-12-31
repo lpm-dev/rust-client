@@ -67,6 +67,13 @@ pub trait EnvHost {
     ) -> Pin<Box<dyn Future<Output = Result<String, LpmError>> + 'a>>;
 }
 
+/// Whether `extra` is a help request (`--help`, `-h`, or `help <subcommand>`)
+/// for any `lpm env` subcommand.
+pub fn is_help_request(extra: &[String]) -> bool {
+    let args: Vec<&str> = extra.iter().map(String::as_str).collect();
+    arguments::is_help_request(&args)
+}
+
 /// Whether `extra` names an action on the account rather than on a
 /// project: pairing a browser, revoking every pairing, rotating the sharing
 /// key, and listing remote envs. They run anywhere, a project or not.
@@ -94,7 +101,8 @@ pub fn is_account_action(extra: &[String]) -> bool {
 /// `export`, `print`, `copy`, `check`, `init`), cloud sync (`pull`,
 /// `push`, `share`, `pair`, `diff`, `validate`), platform integrations
 /// (`push --to <platform>`, `pull --from <platform>`, `connect`,
-/// `status`), and OIDC policies (`oidc allow`, `oidc list`, `oidc pull`).
+/// `status`), and OIDC policies (`oidc allow`, `oidc list`, `oidc disable`;
+/// CI pulls use `pull --oidc`).
 pub fn run<'fut>(
     client: &'fut RegistryClient,
     project_dir: &'fut std::path::Path,
@@ -164,11 +172,13 @@ pub fn try_run_local_sync(
                 .map_err(env_error),
         );
     }
+    match arguments::try_display_help(&args) {
+        Ok(true) => return Some(Ok(())),
+        Ok(false) => {}
+        Err(error) => return Some(Err(env_error(error))),
+    }
     if !arguments::is_local_sync_subcommand(&args) {
         return None;
-    }
-    if arguments::try_display_help(&args) {
-        return Some(Ok(()));
     }
     // Resolve the project root BEFORE `arguments::parse` prints any JSON/clap
     // diagnostic so a disallowed directory (such as LPM_HOME) emits a single
@@ -266,10 +276,12 @@ fn run_local_sync_action(
             environment,
             file,
             ci,
+            allow_missing_env,
         } => local::env_export(
             environment.env.as_deref(),
             &file,
             ci,
+            allow_missing_env,
             project_dir,
             json_output,
         ),
@@ -280,12 +292,14 @@ fn run_local_sync_action(
             schema_only,
             client_only,
             ci,
+            allow_missing_env,
         } => schema::vars_print(
             environment.env.as_deref(),
             format,
             schema_only,
             client_only,
             ci,
+            allow_missing_env,
             &scope,
             project_dir,
             json_output,
@@ -412,6 +426,9 @@ async fn run_action(
         links::ensure_folder_linked(project_dir, json_output)?;
         return local::env_list(None, false, project_dir, json_output);
     }
+    if arguments::try_display_help(&args)? {
+        return Ok(());
+    }
     if let Some(action) = arguments::parse(&args, json_output, host)? {
         use arguments::LocalAction;
         match action {
@@ -441,13 +458,23 @@ async fn run_action(
             LocalAction::Unpair => {
                 return reported(pairing::env_unpair(client, json_output).await);
             }
-            LocalAction::Diff { ref environments } => {
+            LocalAction::Diff {
+                ref environments,
+                allow_missing_env,
+            } => {
                 if action.uses_project_values() {
                     links::ensure_folder_linked(project_dir, json_output)?;
                 }
                 let environments: Vec<&str> = environments.iter().map(String::as_str).collect();
                 return reported(
-                    remote::vars_diff(client, &environments, project_dir, json_output).await,
+                    remote::vars_diff(
+                        client,
+                        &environments,
+                        allow_missing_env,
+                        project_dir,
+                        json_output,
+                    )
+                    .await,
                 );
             }
             local_action => {

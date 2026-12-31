@@ -122,8 +122,8 @@ pub(super) fn vars_example(
     env_input: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
 
     let schema = config
         .as_ref()
@@ -206,6 +206,7 @@ pub(super) fn vars_print(
     schema_only: bool,
     client_only: bool,
     ci: bool,
+    allow_missing_env: bool,
     scope: &super::arguments::Scope,
     project_dir: &std::path::Path,
     json_output: bool,
@@ -220,6 +221,7 @@ pub(super) fn vars_print(
             project_dir,
             env_mode,
             super::ci::CiEnvDestination::Stdout,
+            allow_missing_env,
             false,
         );
     }
@@ -228,8 +230,8 @@ pub(super) fn vars_print(
     } else {
         lpm_env::PrintFormat::Dotenv
     });
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
     if (schema_only || client_only)
         && config
             .as_ref()
@@ -247,6 +249,7 @@ pub(super) fn vars_print(
         config.as_ref(),
         schema_only,
         client_only,
+        allow_missing_env,
         format,
         scope,
     )?;
@@ -254,12 +257,17 @@ pub(super) fn vars_print(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "print formatting needs config, filters, missing-env policy, format, and scope"
+)]
 fn format_print_env(
     project_dir: &std::path::Path,
     resolved_mode: Option<&str>,
     config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     schema_only: bool,
     client_only: bool,
+    allow_missing_env: bool,
     format: lpm_env::PrintFormat,
     scope: &super::arguments::Scope,
 ) -> Result<String, LpmError> {
@@ -270,29 +278,23 @@ fn format_print_env(
     } else {
         lpm_runner::dotenv::OverridePolicy::Apply
     };
-    let composed = lpm_runner::dotenv::load_project_env_with_config_and_context(
-        project_dir,
-        resolved_mode,
-        config,
-        scope.stage.unwrap_or_default(),
-        scope.service.as_deref(),
-        overrides,
-    )?;
+    let (resolved, inherited_outer) =
+        lpm_runner::dotenv::resolve_execution_environment(project_dir, resolved_mode, config)?;
+    let composed =
+        lpm_runner::dotenv::load_project_env_for_resolved_with_context_and_missing_policy(
+            project_dir,
+            &resolved,
+            resolved_mode,
+            config,
+            scope.stage.unwrap_or_default(),
+            scope.service.as_deref(),
+            overrides,
+            Some(allow_missing_env || inherited_outer),
+        )?;
     // Every format is machine-readable, so overridden keys are reported on
     // stderr, never marked in the output, under the environment's own name
     // as runs report it.
-    let environment = resolved_mode.map_or_else(
-        || lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
-        |mode| {
-            let no_aliases = std::collections::HashMap::new();
-            lpm_env::resolver::resolve(
-                mode,
-                config.map_or(&no_aliases, |config| &config.env),
-                config.and_then(|config| config.environments.as_ref()),
-            )
-            .canonical
-        },
-    );
+    let environment = resolved.canonical;
     let schema = config.and_then(|c| c.env_schema.as_ref());
     let filter = schema.filter(|_| schema_only || client_only);
     let shown = |rule: &lpm_env::EnvVarRule| !client_only || rule.client;
@@ -348,7 +350,7 @@ fn format_print_env(
         env_vars.retain(|key, _| schema.vars.get(key).is_some_and(shown));
     }
 
-    Ok(lpm_env::format_env(&env_vars, format, &secret_keys))
+    lpm_env::try_format_env(&env_vars, format, &secret_keys).map_err(LpmError::Env)
 }
 
 fn check_environments(
@@ -379,8 +381,9 @@ pub(super) fn vars_check(
     scope: &super::arguments::Scope,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let lpm_config =
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+            .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
     let contract_origins = lpm_config
         .as_ref()
         .and_then(|config| config.env_contract_origins.as_ref());
@@ -455,12 +458,14 @@ pub(super) fn vars_check(
             continue;
         }
         let (checked, ignored) = lpm_runner::dotenv::collect_ignored_env_names(|| {
-            let layers = lpm_runner::dotenv::load_project_env_layers_for_resolved(
-                project_dir,
-                environment,
-                lpm_config.as_ref(),
-                lpm_runner::dotenv::OverridePolicy::Apply,
-            )?;
+            let layers =
+                lpm_runner::dotenv::load_project_env_layers_for_resolved_with_missing_policy(
+                    project_dir,
+                    environment,
+                    lpm_config.as_ref(),
+                    lpm_runner::dotenv::OverridePolicy::Apply,
+                    Some(true),
+                )?;
             let raw_characters = layers.stored_value_characters();
             let mut composed = layers.compose(lpm_config.as_ref(), scope.service.as_deref())?;
             let characters: Vec<CheckedCharacterWarning> = raw_characters
@@ -897,6 +902,7 @@ mod tests {
             Some(&config),
             false,
             true,
+            false,
             lpm_env::PrintFormat::Json,
             &super::super::arguments::Scope {
                 stage: None,

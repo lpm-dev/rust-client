@@ -497,6 +497,40 @@ async fn outdated_hydrates_missing_release_times_before_reporting() {
         envelope["packages"][0]["latest"],
         serde_json::json!("1.0.0")
     );
+
+    // Re-running offline must reuse the cached Worker release times without
+    // making any network requests and continue enforcing `minimumReleaseAge`.
+    let requests_before_offline = server
+        .received_requests()
+        .await
+        .expect("mock server records requests")
+        .len();
+    let offline_output = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--offline", "--json"])
+        .output()
+        .expect("run outdated --offline with cached worker release times");
+    assert!(
+        offline_output.status.success(),
+        "offline rerun should reuse hydrated worker release times\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&offline_output.stdout),
+        String::from_utf8_lossy(&offline_output.stderr),
+    );
+    let requests_after_offline = server
+        .received_requests()
+        .await
+        .expect("mock server records requests")
+        .len();
+    assert_eq!(
+        requests_after_offline, requests_before_offline,
+        "offline rerun must not issue any additional network requests"
+    );
+    let offline_envelope: serde_json::Value =
+        serde_json::from_slice(&offline_output.stdout).expect("valid offline outdated envelope");
+    assert_eq!(offline_envelope["outdated_count"], serde_json::json!(0));
+    assert_eq!(
+        offline_envelope["packages"][0]["latest"],
+        serde_json::json!("1.0.0")
+    );
 }
 
 #[tokio::test]
@@ -1589,9 +1623,9 @@ async fn outdated_human_failure_does_not_claim_every_dependency_is_up_to_date() 
 }
 
 #[tokio::test]
-async fn outdated_hydrates_release_times_sixteen_at_a_time_and_refills_each_freed_slot() {
-    const PACKAGE_COUNT: usize = 20;
-    const LOOKUP_LIMIT: usize = 16;
+async fn outdated_hydrates_release_times_sixty_four_at_a_time_and_refills_each_freed_slot() {
+    const PACKAGE_COUNT: usize = 68;
+    const LOOKUP_LIMIT: usize = 64;
     let mut manifest_dependencies = serde_json::Map::with_capacity(PACKAGE_COUNT);
     let mut lockfile =
         String::from("[metadata]\nlockfile-version = 2\nresolved-with = \"greedy-fusion\"\n");
@@ -1649,10 +1683,12 @@ async fn outdated_hydrates_release_times_sixteen_at_a_time_and_refills_each_free
 
     let mut command = lpm_spawnable_with_registry(&project, gate.url());
     command.args(["outdated", "--json"]);
-    let out = run_while(
-        command,
-        gate.hold_a_bounded_pool(LOOKUP_LIMIT, PACKAGE_COUNT),
-    )
+    let out = run_while(command, async {
+        // Release the single warmup lookup before verifying the 64-way pool.
+        gate.next().await.release();
+        gate.hold_a_bounded_pool(LOOKUP_LIMIT, PACKAGE_COUNT - 1)
+            .await;
+    })
     .await;
     assert!(
         out.status.success(),
@@ -1708,9 +1744,9 @@ async fn outdated_bounds_one_shared_metadata_failure_across_many_aliases() {
 }
 
 #[tokio::test]
-async fn outdated_looks_up_metadata_sixteen_at_a_time_and_refills_each_freed_slot() {
-    const PACKAGE_COUNT: usize = 20;
-    const LOOKUP_LIMIT: usize = 16;
+async fn outdated_looks_up_metadata_sixty_four_at_a_time_and_refills_each_freed_slot() {
+    const PACKAGE_COUNT: usize = 68;
+    const LOOKUP_LIMIT: usize = 64;
     let mut manifest_dependencies = serde_json::Map::with_capacity(PACKAGE_COUNT);
     let mut lockfile =
         String::from("[metadata]\nlockfile-version = 2\nresolved-with = \"greedy-fusion\"\n");
@@ -1749,10 +1785,12 @@ async fn outdated_looks_up_metadata_sixteen_at_a_time_and_refills_each_freed_slo
 
     let mut command = lpm_spawnable_with_registry(&project, gate.url());
     command.args(["outdated", "--json"]);
-    let out = run_while(
-        command,
-        gate.hold_a_bounded_pool(LOOKUP_LIMIT, PACKAGE_COUNT),
-    )
+    let out = run_while(command, async {
+        // Release the single warmup lookup before verifying the 64-way pool.
+        gate.next().await.release();
+        gate.hold_a_bounded_pool(LOOKUP_LIMIT, PACKAGE_COUNT - 1)
+            .await;
+    })
     .await;
     assert!(
         out.status.success(),
@@ -2067,4 +2105,297 @@ async fn outdated_sources_reports_native_version_drift_and_shadcn_digest_drift_w
         }
         "###);
     });
+}
+
+#[tokio::test]
+async fn outdated_reuses_fresh_cache_and_honors_short_cache_control() {
+    let project = TempProject::empty(
+        r#"{"name":"outdated-cache-reuse","version":"1.0.0","dependencies":{"@lpm.dev/owner.fresh-pkg":"^1.0.0","@lpm.dev/owner.no-cache-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 2
+resolved-with = "greedy-fusion"
+
+[[packages]]
+name = "@lpm.dev/owner.fresh-pkg"
+version = "1.0.0"
+source = "registry+https://lpm.dev"
+
+[[packages]]
+name = "@lpm.dev/owner.no-cache-pkg"
+version = "1.0.0"
+source = "registry+https://lpm.dev"
+"#,
+    );
+
+    let server = MockServer::start().await;
+    // Cached package with default freshness should only be fetched ONCE across two runs.
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/owner.fresh-pkg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(serde_json::json!({
+                    "name": "@lpm.dev/owner.fresh-pkg",
+                    "dist-tags": { "latest": "1.2.0" },
+                    "versions": {
+                        "1.0.0": { "name": "@lpm.dev/owner.fresh-pkg", "version": "1.0.0" },
+                        "1.2.0": { "name": "@lpm.dev/owner.fresh-pkg", "version": "1.2.0" }
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Server `Cache-Control: no-cache` must be honored on every run.
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/owner.no-cache-pkg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "no-cache")
+                .set_body_json(serde_json::json!({
+                    "name": "@lpm.dev/owner.no-cache-pkg",
+                    "dist-tags": { "latest": "1.1.0" },
+                    "versions": {
+                        "1.0.0": { "name": "@lpm.dev/owner.no-cache-pkg", "version": "1.0.0" },
+                        "1.1.0": { "name": "@lpm.dev/owner.no-cache-pkg", "version": "1.1.0" }
+                    }
+                })),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    for run in 0..2 {
+        let out = lpm_with_registry(&project, &server.uri())
+            .args(["outdated", "--json"])
+            .output()
+            .expect("run outdated");
+        assert!(
+            out.status.success(),
+            "outdated run {run} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(envelope["outdated_count"], 2);
+    }
+}
+
+#[tokio::test]
+async fn outdated_offline_uses_cached_metadata_and_fails_on_uncached_packages() {
+    let project = TempProject::empty(
+        r#"{"name":"outdated-offline","version":"1.0.0","dependencies":{"@lpm.dev/owner.cached-only":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 2
+resolved-with = "greedy-fusion"
+
+[[packages]]
+name = "@lpm.dev/owner.cached-only"
+version = "1.0.0"
+source = "registry+https://lpm.dev"
+"#,
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/owner.cached-only"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(serde_json::json!({
+                    "name": "@lpm.dev/owner.cached-only",
+                    "dist-tags": { "latest": "1.3.0" },
+                    "versions": {
+                        "1.0.0": { "name": "@lpm.dev/owner.cached-only", "version": "1.0.0" },
+                        "1.3.0": { "name": "@lpm.dev/owner.cached-only", "version": "1.3.0" }
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. Offline before warming cache must report lookup failure (exit 1), never up-to-date.
+    let cold_offline = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--offline", "--json"])
+        .output()
+        .expect("run cold outdated --offline");
+    assert!(
+        !cold_offline.status.success(),
+        "uncached package under --offline must fail with exit 1"
+    );
+    let cold_json: serde_json::Value = serde_json::from_slice(&cold_offline.stdout).unwrap();
+    assert_eq!(cold_json["success"], false);
+    assert_eq!(cold_json["unresolved_count"], 1);
+
+    // 2. Warm the metadata cache online.
+    let warm = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--json"])
+        .output()
+        .expect("warm outdated cache");
+    assert!(warm.status.success());
+
+    // 3. Offline after warming cache must succeed from disk with zero network hits.
+    let hot_offline = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--offline", "--json"])
+        .output()
+        .expect("run warm outdated --offline");
+    assert!(
+        hot_offline.status.success(),
+        "warm --offline should succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hot_offline.stdout),
+        String::from_utf8_lossy(&hot_offline.stderr)
+    );
+    let hot_json: serde_json::Value = serde_json::from_slice(&hot_offline.stdout).unwrap();
+    assert_eq!(hot_json["success"], true);
+    assert_eq!(hot_json["outdated_count"], 1);
+    assert_eq!(hot_json["packages"][0]["latest"], "1.3.0");
+}
+
+#[tokio::test]
+async fn outdated_prefer_offline_flag_is_accepted_and_reuses_cache() {
+    let project = TempProject::empty(
+        r#"{"name":"outdated-prefer-offline","version":"1.0.0","dependencies":{"@lpm.dev/owner.po-pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 2
+resolved-with = "greedy-fusion"
+
+[[packages]]
+name = "@lpm.dev/owner.po-pkg"
+version = "1.0.0"
+source = "registry+https://lpm.dev"
+"#,
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/@lpm.dev/owner.po-pkg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=1")
+                .set_body_json(serde_json::json!({
+                    "name": "@lpm.dev/owner.po-pkg",
+                    "dist-tags": { "latest": "1.1.0" },
+                    "versions": {
+                        "1.0.0": { "name": "@lpm.dev/owner.po-pkg", "version": "1.0.0" },
+                        "1.1.0": { "name": "@lpm.dev/owner.po-pkg", "version": "1.1.0" }
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let first = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--prefer-offline", "--json"])
+        .output()
+        .expect("first outdated --prefer-offline");
+    assert!(first.status.success());
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    let second = lpm_with_registry(&project, &server.uri())
+        .args(["outdated", "--prefer-offline", "--json"])
+        .output()
+        .expect("second outdated --prefer-offline");
+    assert!(
+        second.status.success(),
+        "prefer-offline should reuse stale cache:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+#[test]
+fn outdated_sources_validates_allow_registry_env_before_empty_return() {
+    let project = TempProject::empty(r#"{"name":"outdated-env-grant","version":"1.0.0"}"#);
+    project.write_file("lpm-sources.json", r#"{"schemaVersion":1,"packages":{}}"#);
+
+    let bad = lpm(&project)
+        .args([
+            "outdated",
+            "--sources",
+            "--allow-registry-env",
+            "missing_colon",
+        ])
+        .output()
+        .expect("run outdated --sources with malformed --allow-registry-env");
+    assert!(
+        !bad.status.success(),
+        "malformed --allow-registry-env must fail even when lpm-sources.json is empty"
+    );
+
+    let ok = lpm(&project)
+        .args([
+            "outdated",
+            "--sources",
+            "--allow-registry-env",
+            "ui.acme.com:ACME_TOKEN",
+            "--json",
+        ])
+        .output()
+        .expect("run outdated --sources with valid --allow-registry-env");
+    assert!(
+        ok.status.success(),
+        "valid --allow-registry-env must succeed on empty sources:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        !project.home().join(".lpm/registry-env-trust.json").exists(),
+        "outdated --sources --allow-registry-env must not persist approvals"
+    );
+}
+
+#[test]
+fn outdated_distinguishes_recorded_custom_registry_from_missing_source() {
+    let project = TempProject::empty(
+        r#"{"name":"custom-outdated","version":"1.0.0","dependencies":{"@corp/internal":"^1.0.0"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        r#"[metadata]
+lockfile-version = 4
+
+[root_resolutions."@corp/internal"]
+package = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+
+[[packages]]
+name = "@corp/internal"
+version = "1.0.0"
+source = "registry+https://npm.corp.internal"
+"#,
+    );
+
+    let output = lpm(&project)
+        .args(["outdated", "--json"])
+        .output()
+        .expect("run outdated --json for custom registry dep");
+    assert!(
+        output.status.success(),
+        "outdated --json failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["skipped_private_count"], 1);
+    assert_eq!(
+        json["skipped_private"],
+        serde_json::json!(["@corp/internal"])
+    );
+    let reason = json["skipped_private_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("custom or private registry") && !reason.contains("Run `lpm install`"),
+        "expected custom-registry guidance without misleading install prompt: {reason}"
+    );
 }

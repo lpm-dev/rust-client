@@ -644,10 +644,17 @@ pub async fn installed_manifest_dependency_graph(linker: &str) -> TempProject {
         project.file_exists("node_modules/manifest-parent/package.json"),
         "direct dependency must be linked at project node_modules"
     );
-    assert!(
-        !project.file_exists("node_modules/copyleft-leaf/package.json"),
-        "transitive dependency must remain inside the linker graph"
-    );
+    if linker == "hoisted" {
+        assert!(
+            project.file_exists("node_modules/copyleft-leaf/package.json"),
+            "flat hoisted linker must hoist non-conflicting transitive dependency to root node_modules"
+        );
+    } else {
+        assert!(
+            !project.file_exists("node_modules/copyleft-leaf/package.json"),
+            "transitive dependency must remain inside the virtual-store linker graph"
+        );
+    }
     assert!(
         !project.file_exists("node_modules/platform-only-leaf/package.json"),
         "platform-incompatible optional dependency must not be materialized"
@@ -870,6 +877,22 @@ pub fn write_signed_firewall_posture(project: &TempProject, mode: &str, policies
         );
     }
     write_signed_posture(project, "default", &[], firewall);
+}
+
+#[allow(dead_code)]
+pub fn write_signed_exclusion_posture(
+    project: &TempProject,
+    release_age_excludes: &[&str],
+    trust_policy_excludes: &[&str],
+) {
+    let mut extra = serde_json::Map::new();
+    if !trust_policy_excludes.is_empty() {
+        extra.insert(
+            "trust_policy_exclude".to_string(),
+            serde_json::json!(trust_policy_excludes),
+        );
+    }
+    write_signed_posture(project, "default", release_age_excludes, extra);
 }
 
 fn write_signed_posture(
@@ -1115,6 +1138,7 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
     cmd.remove_env("LPM_PM_ON_FAIL");
     cmd.remove_env("LPM_PM_POLICY_WARNED");
     cmd.remove_env("LPM_INTERNAL_NESTED_PM_TRANSLATED");
+    cmd.remove_env("LPM_INTERNAL_INJECTED_NODE_PATH");
     cmd.remove_env("LPM_INTERNAL_INSTALL_LIFECYCLE");
     cmd.remove_env("ALL_PROXY");
     cmd.remove_env("NO_PROXY");

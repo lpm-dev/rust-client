@@ -106,6 +106,7 @@ pub(crate) fn release_age_status_for_version_unprofiled(
     }
     let (published_unix, published_raw) = info.published_at_unix_and_raw_for(version);
     if published_unix.is_none()
+        && !info.has_any_version_release_time()
         && policy.before_cutoff_nanos().is_none()
         && policy.metadata_modified_before_or_at_cutoff_for_package(
             package,
@@ -129,7 +130,9 @@ pub(crate) fn release_age_status_for_version_unprofiled(
             .map_or(policy.minimum_release_age_secs(), |(modified, cutoff)| {
                 u64::try_from(modified.saturating_sub(cutoff)).unwrap_or(0)
             });
-        return ReleaseTimeStatus::TooNew { remaining_secs };
+        if remaining_secs > 0 {
+            return ReleaseTimeStatus::TooNew { remaining_secs };
+        }
     }
     policy.release_time_status_with_cached_and_raw(
         published_unix,

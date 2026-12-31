@@ -2,35 +2,23 @@
 //!
 //! Surfaces — in precedence order — that can override the default:
 //!
-//! 1. `--linker <isolated|hoisted>` CLI flag (clamped at clap parse time
-//!    via `LinkerCli` and supplied by the caller as
-//!    `Option<LinkerMode>`). Only the top-level `lpm install` dispatch has
-//!    its own flag; internal callers that reuse the install pipeline
-//!    (`lpm add`, `lpm upgrade`, `lpm dev`, `lpm migrate`, `lpm deploy`,
-//!    `lpm dlx`, `lpm install -g`, `lpm global update`, `lpm doctor --fix`)
-//!    pass `None` so the rest of the chain still applies.
+//! 1. `--linker <linked|isolated|hoisted>` (alias `flat` -> `hoisted`) CLI flag
+//!    (clamped at clap parse time via `LinkerCli` and supplied by the caller as
+//!    `Option<LinkerMode>`).
 //! 2. `LPM_LINKER` env var — process-scoped override, useful for hermetic
 //!    CI runs and scripts.
 //! 3. `package.json > lpm > linker` — project-scoped value (read inside
 //!    the install pipeline because it lives next to the manifest read).
 //! 4. `~/.lpm/config.toml > linker` — machine-global default when neither
 //!    the invocation nor the repository specifies a linker mode.
-//! 5. **Workspace-aware default**: if
-//!    [`lpm_workspace::discover_workspace`] resolves to a workspace root
-//!    (npm/yarn `workspaces` field OR `pnpm-workspace.yaml`) at the
-//!    project dir or any ancestor, return `Isolated` — strict per-package
-//!    dep boundaries pay off in monorepos where phantom-dep regressions
-//!    are most expensive. Otherwise fall through.
-//! 6. Default [`LinkerMode::default`] = `Hoisted` —
-//!    single-package projects keep the npm-compat fast path.
+//! 5. **Workspace-aware default**: workspaces resolve to `Linked` (virtual
+//!    store with hidden transitive fallback).
+//! 6. Default [`LinkerMode::default`] = `Linked`.
 //!
 //! Unknown values from any non-CLI surface return an error pointing at the
 //! offending surface so the install pipeline can surface them as
 //! `LpmError::Config` BEFORE any work begins. The CLI flag never reaches
 //! this module as a free string — clap rejects bad values at parse time.
-//!
-//! Living here (not on `main.rs`) keeps the module callable from inside
-//! `commands::install` and re-usable from any future install entry point.
 
 use std::path::Path;
 
@@ -55,6 +43,10 @@ pub enum LinkerModeSource {
     WorkspacePackageJson,
     /// Set by `~/.lpm/config.toml > linker`.
     GlobalConfig,
+    /// No explicit override; auto-resolved to `Hoisted` because the importer
+    /// directly depends on `react-native` or `expo`, whose Jest presets do not
+    /// recognize `.lpm/` virtual-store paths.
+    ReactNativeAutoDetected,
     /// No explicit override; auto-resolved to `Isolated` because
     /// [`lpm_workspace::discover_workspace`] found a workspace root
     /// (npm/yarn `workspaces` field or `pnpm-workspace.yaml`) at the
@@ -76,8 +68,117 @@ impl LinkerModeSource {
             Self::PackageJson => "package.json > lpm > linker",
             Self::WorkspacePackageJson => "workspace package.json > lpm > linker",
             Self::GlobalConfig => "~/.lpm/config.toml",
+            Self::ReactNativeAutoDetected => "react-native/expo auto-detected",
             Self::WorkspaceAutoDetected => "workspace auto-detected",
             Self::Default => "default",
+        }
+    }
+}
+
+/// Jest `transformIgnorePatterns` line required when using a `.lpm/` virtual
+/// store (`linked` or `isolated`) with `@react-native/jest-preset`.
+pub const REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS: &str = r#"transformIgnorePatterns: ["node_modules/(?!(\\.lpm/([^/]+/)?node_modules/)?((jest-)?react-native|@react-native(-community)?)/)"]"#;
+
+/// Jest `transformIgnorePatterns` line required when using a `.lpm/` virtual
+/// store (`linked` or `isolated`) with `jest-expo`, preserving Expo's default
+/// untransformed package allowlist alongside `.lpm/`.
+pub const EXPO_JEST_TRANSFORM_IGNORE_PATTERNS: &str = r#"transformIgnorePatterns: ["node_modules/(?!(\\.lpm/([^/]+/)?node_modules/)?((jest-)?react-native|@react-native(-community)?|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg))"]"#;
+
+/// Return the framework-appropriate Jest `transformIgnorePatterns` guidance line.
+pub fn jest_transform_ignore_patterns_for_framework(framework: &str) -> &'static str {
+    if framework == "expo" {
+        EXPO_JEST_TRANSFORM_IGNORE_PATTERNS
+    } else {
+        REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS
+    }
+}
+
+/// Returns `"expo"` or `"react-native"` when `pkg` directly depends on either
+/// package in `dependencies`, `devDependencies`, or `optionalDependencies`.
+/// Checks `"expo"` first because Expo projects typically depend on both.
+pub fn package_depends_on_react_native_or_expo(pkg: &PackageJson) -> Option<&'static str> {
+    ["expo", "react-native"].into_iter().find(|&name| {
+        pkg.dependencies.contains_key(name)
+            || pkg.dev_dependencies.contains_key(name)
+            || pkg.optional_dependencies.contains_key(name)
+    })
+}
+
+fn project_already_installed_hoisted(project_dir: &Path) -> bool {
+    if !project_dir.join("node_modules").is_dir() {
+        return false;
+    }
+    if lpm_linker::v2::hoisted_v2_manifest_path(project_dir).is_file() {
+        return true;
+    }
+    lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .is_ok_and(|content| content.lines().any(|line| line == "l:hoisted"))
+}
+
+/// Emit the install-time notice or structured JSON warning for React Native
+/// and Expo projects:
+/// - When auto-defaulted to `hoisted` on a fresh or non-hoisted install,
+///   announce the choice and emit a structured warning in `--json` mode.
+/// - When explicitly configured with `linked` or `isolated`, surface the exact
+///   `transformIgnorePatterns` guidance line for Jest.
+pub fn emit_react_native_linker_notice(
+    project_dir: &Path,
+    pkg: &PackageJson,
+    linker_mode: LinkerMode,
+    linker_source: LinkerModeSource,
+    json_output: bool,
+) {
+    if linker_source == LinkerModeSource::ReactNativeAutoDetected {
+        if project_already_installed_hoisted(project_dir) {
+            return;
+        }
+        let framework = package_depends_on_react_native_or_expo(pkg).unwrap_or("react-native");
+        let message = format!(
+            "Using hoisted linker mode because this project depends on {framework} \
+             (React Native and Expo Jest presets do not recognize .lpm/ paths). \
+             Set `lpm.linker` in package.json or pass `--linker` to override."
+        );
+        if json_output {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "react_native_hoisted_default",
+                "framework": framework,
+                "linker": "hoisted",
+                "message": message,
+            }));
+        } else {
+            crate::output::info_line(crate::install_ui::terminal_line!("{}", message));
+        }
+        return;
+    }
+
+    if linker_mode != LinkerMode::Hoisted
+        && let Some(framework) = package_depends_on_react_native_or_expo(pkg)
+    {
+        let pattern = jest_transform_ignore_patterns_for_framework(framework);
+        let message = format!(
+            "This {framework} project uses `{}` linker mode. React Native and Expo Jest \
+             presets do not recognize `.lpm/` paths by default; add to jest.config.js:\n  {}",
+            linker_mode.as_str(),
+            pattern,
+        );
+        if json_output {
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "react_native_jest_transform_ignore_patterns",
+                "framework": framework,
+                "linker": linker_mode.as_str(),
+                "transform_ignore_patterns": pattern,
+                "message": message,
+            }));
+        } else {
+            crate::output::warn(&format!(
+                "This {framework} project uses `{}` linker mode. React Native and Expo Jest \
+                 presets do not recognize `.lpm/` paths by default; add to jest.config.js:",
+                linker_mode.as_str(),
+            ));
+            crate::output::info_line(crate::install_ui::terminal_line!("  {}", pattern));
         }
     }
 }
@@ -216,7 +317,7 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
     if let Some(value) = cfg.get_value("linker") {
         let s = value.as_str().ok_or_else(|| {
             format!(
-                "invalid `linker` in ~/.lpm/config.toml: expected string (\"isolated\" or \"hoisted\"), got {}",
+                "invalid `linker` in ~/.lpm/config.toml: expected string (\"linked\", \"isolated\", or \"hoisted\"), got {}",
                 value.type_str()
             )
         })?;
@@ -224,11 +325,14 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
             .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
         return Ok((mode, LinkerModeSource::GlobalConfig));
     }
-    if workspace_detected {
+    if package_depends_on_react_native_or_expo(pkg).is_some() {
         return Ok((
-            LinkerMode::Isolated,
-            LinkerModeSource::WorkspaceAutoDetected,
+            LinkerMode::Hoisted,
+            LinkerModeSource::ReactNativeAutoDetected,
         ));
+    }
+    if workspace_detected {
+        return Ok((LinkerMode::Linked, LinkerModeSource::WorkspaceAutoDetected));
     }
     Ok((LinkerMode::default(), LinkerModeSource::Default))
 }
@@ -270,6 +374,7 @@ pub fn resolve_effective_linker_from_bytes(
 
 tokio::task_local! {
     static SCOPED_STRICT_HOIST_OVERRIDE: Option<bool>;
+    static SCOPED_LINKER_OVERRIDE: Option<LinkerMode>;
 }
 
 /// Scope a CLI `--strict-hoist` / `--no-strict-hoist` override for an async install.
@@ -286,6 +391,183 @@ pub fn current_strict_hoist_override() -> Option<bool> {
         .try_with(|val| *val)
         .ok()
         .flatten()
+}
+
+/// Scope a CLI `--linker <linked|isolated|hoisted>` override for an async install.
+pub async fn scope_linker_override<F: std::future::Future>(
+    override_val: Option<LinkerMode>,
+    fut: F,
+) -> F::Output {
+    SCOPED_LINKER_OVERRIDE.scope(override_val, fut).await
+}
+
+/// Read and validate the `LPM_LINKER` environment override if set and non-empty.
+pub fn read_linker_env() -> Result<Option<LinkerMode>, String> {
+    if let Ok(s) = std::env::var("LPM_LINKER") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return LinkerMode::parse_str(trimmed)
+                .map(Some)
+                .map_err(|e| format!("invalid LPM_LINKER value: {e}"));
+        }
+    }
+    Ok(None)
+}
+
+/// Current CLI `--linker` override in this scope, if any.
+pub fn current_linker_override() -> Option<LinkerMode> {
+    SCOPED_LINKER_OVERRIDE.try_with(|val| *val).ok().flatten()
+}
+
+/// Fail closed on contradictory explicit linker + strict-hoist combinations.
+pub fn validate_linker_strict_hoist_combination(
+    linker_mode: LinkerMode,
+    cli_strict_hoist: Option<bool>,
+    pkg: Option<&PackageJson>,
+) -> Result<(), String> {
+    let declared_linker = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.linker.as_deref());
+    let declared_strict_hoist = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.strict_hoist);
+    validate_linker_strict_hoist_combination_from_declared(
+        linker_mode,
+        cli_strict_hoist,
+        declared_linker,
+        declared_strict_hoist,
+    )
+}
+
+/// Fail closed on contradictory explicit linker + strict-hoist combinations
+/// using already-known declared manifest settings (zero `package.json` reads).
+pub fn validate_linker_strict_hoist_combination_from_declared(
+    linker_mode: LinkerMode,
+    cli_strict_hoist: Option<bool>,
+    declared_linker: Option<&str>,
+    declared_strict_hoist: Option<bool>,
+) -> Result<(), String> {
+    match (linker_mode, cli_strict_hoist) {
+        (LinkerMode::Isolated, Some(false)) => {
+            return Err(
+                "contradictory options: `--linker=isolated` cannot be combined with \
+                 `--no-strict-hoist`. Isolated mode always disables hidden fallback \
+                 (`strict-hoist = true`); use `--linker=linked` to allow hidden fallback."
+                    .to_string(),
+            );
+        }
+        (LinkerMode::Hoisted, Some(true)) => {
+            return Err(
+                "contradictory options: `--linker=hoisted` cannot be combined with \
+                 `--strict-hoist`. Hoisted mode materializes a flat `node_modules` tree \
+                 without a virtual-store hidden fallback; use `--linker=isolated` for \
+                 strict isolation."
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    if cli_strict_hoist.is_none()
+        && let (Some(raw_linker), Some(strict_hoist)) = (declared_linker, declared_strict_hoist)
+        && let Ok(pkg_linker) = LinkerMode::parse_str(raw_linker)
+        && pkg_linker == linker_mode
+    {
+        if pkg_linker == LinkerMode::Isolated && !strict_hoist {
+            return Err(
+                "contradictory `package.json > lpm` config: `lpm.linker = \"isolated\"` \
+                 cannot be combined with `lpm.strictHoist = false`. Remove `strictHoist` \
+                 or set `lpm.linker = \"linked\"`."
+                    .to_string(),
+            );
+        }
+        if pkg_linker == LinkerMode::Hoisted && strict_hoist {
+            return Err(
+                "contradictory `package.json > lpm` config: `lpm.linker = \"hoisted\"` \
+                 cannot be combined with `lpm.strictHoist = true`. Remove `strictHoist` \
+                 or set `lpm.linker = \"isolated\"`."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve effective `strict_hoist` for a concrete [`LinkerMode`] from
+/// already-known declared manifest settings (zero `package.json` disk reads).
+pub fn resolve_effective_strict_hoist_from_declared(
+    linker_mode: LinkerMode,
+    cli_override: Option<bool>,
+    declared_strict_hoist: Option<bool>,
+    workspace_root_strict_hoist: Option<bool>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    match linker_mode {
+        LinkerMode::Isolated => true,
+        LinkerMode::Hoisted => false,
+        LinkerMode::Linked => {
+            if let Some(val) = cli_override {
+                return val;
+            }
+            if let Some(val) = declared_strict_hoist {
+                return val;
+            }
+            if let Some(val) = workspace_root_strict_hoist {
+                return val;
+            }
+            let home = lpm_common::npm_home_dir();
+            if let Some(raw_hoist) =
+                lpm_registry::NpmrcConfig::read_setting(project_dir, home.as_deref(), "hoist")
+            {
+                if raw_hoist.eq_ignore_ascii_case("false") {
+                    return true;
+                }
+                if raw_hoist.eq_ignore_ascii_case("true") {
+                    return false;
+                }
+            }
+            if let Some(val) = cfg.get_bool("strict-hoist") {
+                return val;
+            }
+            false
+        }
+    }
+}
+
+/// Resolve effective `strict_hoist` for a concrete [`LinkerMode`]:
+/// - `Isolated`: always `true` (enforces zero `.lpm/node_modules/` hidden fallback).
+/// - `Hoisted`: always `false` (flat `node_modules` has no virtual store).
+/// - `Linked`: delegates to [`resolve_effective_strict_hoist`].
+pub fn resolve_effective_strict_hoist_for_linker(
+    linker_mode: LinkerMode,
+    cli_override: Option<bool>,
+    pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    match linker_mode {
+        LinkerMode::Isolated => true,
+        LinkerMode::Hoisted => false,
+        LinkerMode::Linked => resolve_effective_strict_hoist(cli_override, pkg, cfg, project_dir),
+    }
+}
+
+/// Resolve effective `strict_hoist` from raw `package.json` bytes for a
+/// concrete [`LinkerMode`].
+pub fn resolve_effective_strict_hoist_for_linker_from_bytes(
+    linker_mode: LinkerMode,
+    cli_override: Option<bool>,
+    pkg_content: &str,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> bool {
+    match linker_mode {
+        LinkerMode::Isolated => true,
+        LinkerMode::Hoisted => false,
+        LinkerMode::Linked => {
+            resolve_effective_strict_hoist_from_bytes(cli_override, pkg_content, cfg, project_dir)
+        }
+    }
 }
 
 /// Resolve whether the hidden private fallback `node_modules/.lpm/node_modules/`
@@ -396,7 +678,16 @@ pub fn member_strict_hoist_differs_from_workspace_root(
     let Some((ws_root, root_pkg)) = ws_root_and_pkg else {
         return false;
     };
-    let root_strict_hoist = resolve_effective_strict_hoist(
+    let root_linker = resolve_effective_linker(current_linker_override(), &root_pkg, cfg, &ws_root)
+        .unwrap_or(LinkerMode::Linked);
+    // Flat `--linker=hoisted` at the workspace root has no shared
+    // `<root>/node_modules/.lpm` virtual store; virtual-store members must
+    // isolate into their own `<member>/node_modules/.lpm`.
+    if root_linker == LinkerMode::Hoisted {
+        return true;
+    }
+    let root_strict_hoist = resolve_effective_strict_hoist_for_linker(
+        root_linker,
         current_strict_hoist_override(),
         Some(&root_pkg),
         cfg,
@@ -446,6 +737,157 @@ pub fn should_trust_existing_local_store(
     false
 }
 
+/// Resolve the effective [`lpm_common::PackageImportMethod`] under the
+/// monotonic managed-policy + user-is-floor precedence hierarchy
+/// (`~/.lpm/config.toml` -> `lpm.toml` -> `.npmrc` -> `LPM_PACKAGE_IMPORT_METHOD`).
+///
+/// Fails loudly with `LpmError::Config` on unknown values and fails closed with
+/// `LpmError::ManagedPolicyDenied` when any explicit layer attempts to weaken
+/// below an active managed security policy floor.
+pub fn resolve_effective_package_import_method(
+    project_dir: &Path,
+    cfg: &GlobalConfig,
+    effective_posture: Option<&crate::security_approval::EffectiveAuthorizedPosture>,
+) -> Result<lpm_common::PackageImportMethod, lpm_common::LpmError> {
+    let user = cfg.get_package_import_method()?;
+    let env = lpm_cli_config::read_package_import_method_env()?;
+    let project_toml = match lpm_cli_config::project_config::load_project_config_dir(project_dir)?
+        .and_then(|project_cfg| project_cfg.package_import_method.map(|m| m.to_method()))
+    {
+        Some(method) => Some(method),
+        None => {
+            let ws_root = if let Some((_, Some(ws))) =
+                crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+            {
+                Some(ws.root.clone())
+            } else if let Ok(Some(loc)) = lpm_workspace::find_workspace_location(project_dir)
+                && loc.undeclared_project.is_none()
+                && !lpm_workspace::is_same_directory(&loc.root, project_dir)
+            {
+                Some(loc.root)
+            } else {
+                None
+            };
+            match ws_root {
+                Some(root) => lpm_cli_config::project_config::load_project_config_dir(&root)?
+                    .and_then(|ws_cfg| ws_cfg.package_import_method.map(|m| m.to_method())),
+                None => None,
+            }
+        }
+    };
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        project_dir,
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let project_npmrc = npmrc_layers
+        .project
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, ".npmrc"))
+        .transpose()?;
+    let user_npmrc = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, "~/.npmrc"))
+        .transpose()?;
+
+    let owned_posture;
+    let posture = match effective_posture {
+        Some(posture) => posture,
+        None => {
+            owned_posture = crate::security_approval::load_effective_authorized_posture_readonly()?;
+            &owned_posture
+        }
+    };
+    if let Some(method) = env {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        )?;
+    }
+    if let Some(method) = npm_config_env {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+        )?;
+    }
+    if let Some(method) = project_toml {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture, method, "lpm.toml",
+        )?;
+    }
+    if let Some(method) = project_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(posture, method, ".npmrc")?;
+    }
+    if let Some(method) = user {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            "~/.lpm/config.toml",
+        )?;
+    }
+    if let Some(method) = user_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture, method, "~/.npmrc",
+        )?;
+    }
+
+    let resolved = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user,
+            user_npmrc,
+            project_toml,
+            npmrc: project_npmrc,
+            npm_config_env,
+            env,
+            force_security_floor: cfg.get_bool("force-security-floor").unwrap_or(false),
+        },
+    );
+    Ok(resolved.method)
+}
+
+/// Returns `true` when moving from `recorded` (defaulting to `Auto` for legacy
+/// installs) to `current` tightens on-disk materialization guarantees enough
+/// to require detaching hardlinks or restaging independent copies.
+pub fn package_import_method_tightened(
+    recorded: Option<lpm_common::PackageImportMethod>,
+    current: lpm_common::PackageImportMethod,
+) -> bool {
+    lpm_common::PackageImportMethod::tightens_materialization(
+        recorded.unwrap_or(lpm_common::PackageImportMethod::Auto),
+        current,
+    )
+}
+
+/// Read the previously recorded `im:<method>` tag from `<project_dir>/.lpm/install-hash`.
+pub fn recorded_install_hash_package_import_method(
+    project_dir: &Path,
+) -> Option<lpm_common::PackageImportMethod> {
+    let content = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("im:"))
+        .and_then(lpm_common::PackageImportMethod::parse)
+}
+
 /// Configure `strict_hoist`, mixed-workspace virtual store isolation,
 /// local-store reuse trust, and recursive deferred pruning on a prepared
 /// [`lpm_linker::v2::LinkPlanV2`].
@@ -455,18 +897,28 @@ pub fn configure_link_plan_for_project(
     allow_trust_existing_local_store: bool,
 ) -> Result<lpm_linker::v2::LinkPlanV2, lpm_common::LpmError> {
     let cli_override = current_strict_hoist_override();
-    let cfg = GlobalConfig::load();
-    let strict_hoist = if let Some(val) = cli_override {
-        val
-    } else {
-        let pkg_content = lpm_common::read_text_file_capped(
-            &project_dir.join("package.json"),
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        )
-        .unwrap_or_default();
-        resolve_effective_strict_hoist_from_bytes(None, &pkg_content, &cfg, project_dir)
-    };
-    if plan.is_shared_workspace_store
+    let cfg = GlobalConfig::load_checked()?;
+    let package_import_method = resolve_effective_package_import_method(project_dir, &cfg, None)?;
+    let pkg_content = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let strict_hoist = resolve_effective_strict_hoist_for_linker_from_bytes(
+        plan.linker_mode,
+        cli_override,
+        &pkg_content,
+        &cfg,
+        project_dir,
+    );
+    if plan.linker_mode == LinkerMode::Hoisted {
+        let reserved_slots =
+            collect_reserved_workspace_root_slots(project_dir, &pkg_content, &plan);
+        if !reserved_slots.is_empty() {
+            plan = plan.with_reserved_root_slots(reserved_slots);
+        }
+        plan = plan.with_isolated_virtual_store()?;
+    } else if plan.is_shared_workspace_store
         && member_strict_hoist_differs_from_workspace_root(project_dir, strict_hoist, &cfg)
     {
         plan = plan.with_isolated_virtual_store()?;
@@ -477,16 +929,46 @@ pub fn configure_link_plan_for_project(
         let shared_index = coordinator.shared_store_index_for(&plan.virtual_store_root);
         plan = plan.with_shared_store_index(shared_index);
     }
+    let recorded_import_method = recorded_install_hash_package_import_method(project_dir);
+    let import_method_tightened =
+        package_import_method_tightened(recorded_import_method, package_import_method);
+    // Keep `trust_existing_local_store` enabled on tightened (non-`--force`)
+    // reinstalls so isolated virtual-store entries reuse and upgrade files in
+    // place (preserving `.lpm-built` and build artifacts without directory
+    // swaps), while flat-hoisted installs still force relink via
+    // `plan.import_method_tightened`.
     let trust_existing_local_store = allow_trust_existing_local_store
-        && should_trust_existing_local_store(
-            project_dir,
-            &plan.virtual_store_root,
-            plan.is_shared_workspace_store,
-        );
+        && if plan.linker_mode == LinkerMode::Hoisted {
+            should_trust_existing_flat_hoisted_store(project_dir)
+        } else {
+            should_trust_existing_local_store(
+                project_dir,
+                &plan.virtual_store_root,
+                plan.is_shared_workspace_store,
+            )
+        };
     Ok(plan
         .with_strict_hoist(strict_hoist)
+        .with_package_import_method(package_import_method)
+        .with_import_method_tightened(import_method_tightened)
         .with_trust_existing_local_store(trust_existing_local_store)
         .with_deferred_store_pruning(crate::commands::install::in_recursive_install()))
+}
+
+pub fn should_trust_existing_flat_hoisted_store(project_dir: &Path) -> bool {
+    let Some(current_id) = lpm_linker::v2::read_hoisted_v2_generation_id(project_dir) else {
+        return false;
+    };
+    let Ok(content) = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("vs:flat:"))
+        .is_some_and(|recorded_id| recorded_id == current_id)
 }
 
 /// Reconcile a shared workspace virtual store when a standalone (non-recursive)
@@ -504,17 +986,95 @@ pub fn reconcile_shared_workspace_store_if_standalone(
     let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {
         return Ok(());
     };
+    if lpm_linker::v2::hoisted_v2_manifest_path(&workspace.root).is_file()
+        || !lpm_linker::v2::project_virtual_store_root(&workspace.root).is_dir()
+    {
+        return Ok(());
+    }
     let importer_dirs: Vec<std::path::PathBuf> = workspace
         .members
         .iter()
         .map(|member| member.path.clone())
         .collect();
-    let root_strict_hoist = resolve_effective_strict_hoist_for_project(&workspace.root);
+    let cfg = GlobalConfig::load();
+    let root_linker = resolve_effective_linker(
+        current_linker_override(),
+        &workspace.root_package,
+        &cfg,
+        &workspace.root,
+    )
+    .unwrap_or(LinkerMode::Linked);
+    let root_strict_hoist = resolve_effective_strict_hoist_for_linker(
+        root_linker,
+        current_strict_hoist_override(),
+        Some(&workspace.root_package),
+        &cfg,
+        &workspace.root,
+    );
     lpm_linker::v2::reconcile_shared_workspace_virtual_store(
         &workspace.root,
         &importer_dirs,
         root_strict_hoist,
     )
+}
+
+/// Collect top-level `node_modules/<slot>` names that belong to direct
+/// workspace member links (not present in `plan.augmented_targets` root links)
+/// so flat hoisting nests conflicting transitive packages instead of placing
+/// them at root where `link_workspace_members` would overwrite them.
+fn collect_reserved_workspace_root_slots(
+    project_dir: &Path,
+    pkg_content: &str,
+    plan: &lpm_linker::v2::LinkPlanV2,
+) -> std::collections::HashSet<String> {
+    let mut reserved = std::collections::HashSet::new();
+    let Ok(val) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(pkg_content))
+    else {
+        return reserved;
+    };
+    let mut claimed_root_slots: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for v2t in &plan.augmented_targets {
+        if let Some(names) = v2t.target.root_link_names.as_ref() {
+            for name in names {
+                claimed_root_slots.insert(name.clone());
+            }
+        } else if v2t.target.is_direct {
+            claimed_root_slots.insert(v2t.target.name.clone());
+        }
+    }
+    let workspace_member_names: Option<std::collections::HashSet<String>> =
+        lpm_workspace::discover_workspace(project_dir)
+            .ok()
+            .flatten()
+            .map(|ws| {
+                ws.members
+                    .iter()
+                    .filter_map(|m| m.package.name.clone())
+                    .collect()
+            });
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let Some(deps) = val.get(field).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (dep_name, spec_val) in deps {
+            if claimed_root_slots.contains(dep_name)
+                || !lpm_common::is_safe_node_modules_entry_name(dep_name)
+            {
+                continue;
+            }
+            let spec = spec_val.as_str().unwrap_or("");
+            let is_ws_link = spec.starts_with("workspace:")
+                || workspace_member_names
+                    .as_ref()
+                    .is_some_and(|names| names.contains(dep_name));
+            if is_ws_link {
+                reserved.insert(dep_name.clone());
+            }
+        }
+    }
+    reserved
 }
 
 #[cfg(test)]
@@ -544,7 +1104,7 @@ mod tests {
         let (_dir, project, pkg) = empty_single_package();
         let (mode, source) =
             resolve_effective_linker_with_source(None, &pkg, &empty_cfg(), &project).unwrap();
-        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(mode, LinkerMode::Linked);
         assert_eq!(source, LinkerModeSource::Default);
     }
 
@@ -575,7 +1135,7 @@ mod tests {
         let (_dir, project, pkg) = empty_single_package();
         let (mode, source) =
             resolve_effective_linker_with_source(None, &pkg, &empty_cfg(), &project).unwrap();
-        assert_eq!(mode, LinkerMode::Hoisted);
+        assert_eq!(mode, LinkerMode::Linked);
         assert_eq!(
             source,
             LinkerModeSource::Default,
@@ -598,20 +1158,20 @@ mod tests {
     }
 
     #[test]
-    fn single_package_project_defaults_to_hoisted() {
+    fn single_package_project_defaults_to_linked() {
         let _env = ScopedEnv::update([("LPM_LINKER", None)]);
         let pkg_content = r#"{"name":"single","version":"1.0.0"}"#;
         let (_dir, project) = temp_project(pkg_content);
         let pkg = parse_pkg(pkg_content);
         assert_eq!(
             resolve_effective_linker(None, &pkg, &empty_cfg(), &project).unwrap(),
-            LinkerMode::Hoisted,
-            "no workspaces glob anywhere → fall back to default Hoisted",
+            LinkerMode::Linked,
+            "no workspaces glob anywhere → fall back to default Linked",
         );
     }
 
     #[test]
-    fn npm_yarn_workspaces_field_flips_default_to_isolated() {
+    fn npm_yarn_workspaces_field_auto_defaults_to_linked() {
         let _env = ScopedEnv::update([("LPM_LINKER", None)]);
         let pkg_content = r#"{
             "name":"monorepo-root",
@@ -619,9 +1179,6 @@ mod tests {
             "workspaces":["packages/*"]
         }"#;
         let (_dir, project) = temp_project(pkg_content);
-        // Materialize a member dir so `discover_workspace` finds at
-        // least one resolved workspace member (some implementations
-        // require a non-empty member set).
         let member = project.join("packages").join("a");
         std::fs::create_dir_all(&member).unwrap();
         std::fs::write(
@@ -630,19 +1187,17 @@ mod tests {
         )
         .unwrap();
         let pkg = parse_pkg(pkg_content);
-        assert_eq!(
-            resolve_effective_linker(None, &pkg, &empty_cfg(), &project).unwrap(),
-            LinkerMode::Isolated,
-            "npm/yarn `workspaces` field at the project root → Isolated",
-        );
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &empty_cfg(), &project).unwrap();
+        assert_eq!(mode, LinkerMode::Linked);
+        assert_eq!(source, LinkerModeSource::WorkspaceAutoDetected);
     }
 
     #[test]
-    fn pnpm_workspace_yaml_flips_default_to_isolated() {
+    fn pnpm_workspace_yaml_auto_defaults_to_linked() {
         let _env = ScopedEnv::update([("LPM_LINKER", None)]);
         let pkg_content = r#"{"name":"pnpm-monorepo","version":"1.0.0"}"#;
         let (_dir, project) = temp_project(pkg_content);
-        // pnpm-workspace.yaml as the alternate workspace signal.
         std::fs::write(
             project.join("pnpm-workspace.yaml"),
             "packages:\n  - 'packages/*'\n",
@@ -656,11 +1211,10 @@ mod tests {
         )
         .unwrap();
         let pkg = parse_pkg(pkg_content);
-        assert_eq!(
-            resolve_effective_linker(None, &pkg, &empty_cfg(), &project).unwrap(),
-            LinkerMode::Isolated,
-            "pnpm-workspace.yaml at the project root → Isolated",
-        );
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &empty_cfg(), &project).unwrap();
+        assert_eq!(mode, LinkerMode::Linked);
+        assert_eq!(source, LinkerModeSource::WorkspaceAutoDetected);
     }
 
     #[test]
@@ -676,13 +1230,65 @@ mod tests {
         std::fs::create_dir_all(&member).unwrap();
         let member_pkg = r#"{"name":"@scope/a","version":"0.1.0"}"#;
         std::fs::write(member.join("package.json"), member_pkg).unwrap();
-        // Resolve from the MEMBER's perspective — `discover_workspace`
-        // walks up to find the root manifest.
         let pkg = parse_pkg(member_pkg);
-        assert_eq!(
-            resolve_effective_linker(None, &pkg, &empty_cfg(), &member).unwrap(),
+        let (mode, source) =
+            resolve_effective_linker_with_source(None, &pkg, &empty_cfg(), &member).unwrap();
+        assert_eq!(mode, LinkerMode::Linked);
+        assert_eq!(source, LinkerModeSource::WorkspaceAutoDetected);
+    }
+
+    #[test]
+    fn isolated_enforces_strict_hoist_and_contradictory_flags_fail_closed() {
+        let (_dir, project, pkg) = empty_single_package();
+        assert!(resolve_effective_strict_hoist_for_linker(
             LinkerMode::Isolated,
-            "running `lpm install` inside a workspace member must resolve to Isolated",
+            None,
+            Some(&pkg),
+            &empty_cfg(),
+            &project,
+        ));
+        assert!(!resolve_effective_strict_hoist_for_linker(
+            LinkerMode::Hoisted,
+            None,
+            Some(&pkg),
+            &empty_cfg(),
+            &project,
+        ));
+        assert!(
+            validate_linker_strict_hoist_combination(LinkerMode::Isolated, Some(false), None)
+                .is_err(),
+            "--linker=isolated --no-strict-hoist must fail closed"
+        );
+        assert!(
+            validate_linker_strict_hoist_combination(LinkerMode::Hoisted, Some(true), None)
+                .is_err(),
+            "--linker=hoisted --strict-hoist must fail closed"
+        );
+        assert!(
+            validate_linker_strict_hoist_combination(LinkerMode::Linked, Some(true), None).is_ok()
+        );
+        assert!(
+            validate_linker_strict_hoist_combination(LinkerMode::Linked, Some(false), None).is_ok()
+        );
+        let bad_iso_pkg =
+            parse_pkg(r#"{"name":"a","lpm":{"linker":"isolated","strictHoist":false}}"#);
+        assert!(
+            validate_linker_strict_hoist_combination(
+                LinkerMode::Isolated,
+                None,
+                Some(&bad_iso_pkg)
+            )
+            .is_err()
+        );
+        let bad_hoist_pkg =
+            parse_pkg(r#"{"name":"a","lpm":{"linker":"hoisted","strictHoist":true}}"#);
+        assert!(
+            validate_linker_strict_hoist_combination(
+                LinkerMode::Hoisted,
+                None,
+                Some(&bad_hoist_pkg)
+            )
+            .is_err()
         );
     }
 
@@ -829,5 +1435,398 @@ mod tests {
 
         let err = resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap_err();
         assert!(err.contains("expected string"), "{err}");
+    }
+
+    #[test]
+    fn package_import_method_precedence_honors_user_floor_npmrc_alias_and_rejects_invalid() {
+        let (_dir, project, _pkg) = empty_single_package();
+        let empty_cfg = GlobalConfig::empty();
+
+        {
+            let _env = ScopedEnv::update([
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+
+            // `.npmrc` `clone-or-copy` maps to `Clone` when user config is unset.
+            std::fs::write(
+                project.join(".npmrc"),
+                "package-import-method=clone-or-copy\n",
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Clone
+            );
+
+            // User floor (`copy`) cannot be weakened by `lpm.toml` (`hardlink`) or `.npmrc`.
+            std::fs::write(
+                project.join("lpm.toml"),
+                "package-import-method = \"hardlink\"\n",
+            )
+            .unwrap();
+            let copy_cfg = GlobalConfig::from_value(
+                toml::from_str("package-import-method = \"copy\"\n").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &copy_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // Invalid `LPM_PACKAGE_IMPORT_METHOD` fails loudly.
+        {
+            let _bad = ScopedEnv::update([
+                (
+                    lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+                    Some("invalid-method".into()),
+                ),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+            assert!(resolve_effective_package_import_method(&project, &empty_cfg, None).is_err());
+        }
+
+        // Valid `LPM_PACKAGE_IMPORT_METHOD=copy` tightens over repo config.
+        {
+            let _copy_env = ScopedEnv::update([
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, Some("copy".into())),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+    }
+
+    #[test]
+    fn npmrc_user_floor_and_npm_config_env_cannot_be_weakened_by_repo_config() {
+        let (_dir, project, _pkg) = empty_single_package();
+        let fake_home = tempfile::tempdir().unwrap();
+        let user_npmrc = fake_home.path().join(".npmrc");
+        std::fs::write(&user_npmrc, "package-import-method=copy\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&user_npmrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(project.join(".npmrc"), "package-import-method=hardlink\n").unwrap();
+        std::fs::write(
+            project.join("lpm.toml"),
+            "package-import-method = \"hardlink\"\n",
+        )
+        .unwrap();
+        let empty_cfg = GlobalConfig::empty();
+
+        // User `~/.npmrc` (`copy`) acts as a user floor that repo `.npmrc` and
+        // `lpm.toml` (`hardlink`) cannot weaken.
+        {
+            let _env = ScopedEnv::update([
+                (
+                    "NPM_CONFIG_USERCONFIG",
+                    Some(user_npmrc.as_os_str().to_os_string()),
+                ),
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+                ("npm_config_package_import_method", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // `NPM_CONFIG_PACKAGE_IMPORT_METHOD=copy` cannot be weakened by repo
+        // `.npmrc` or `lpm.toml` (`hardlink`).
+        {
+            let _env = ScopedEnv::update([
+                ("NPM_CONFIG_USERCONFIG", None),
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", Some("copy".into())),
+                ("npm_config_package_import_method", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // Materialization tightening semantics: Hardlink -> Auto does not tighten,
+        // while Hardlink/Auto -> Clone/Copy and Clone -> Copy do tighten.
+        assert!(!package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Hardlink),
+            lpm_common::PackageImportMethod::Auto,
+        ));
+        assert!(package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Auto),
+            lpm_common::PackageImportMethod::Clone,
+        ));
+        assert!(package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Clone),
+            lpm_common::PackageImportMethod::Copy,
+        ));
+    }
+
+    #[test]
+    fn configure_link_plan_tightening_preserves_build_artifacts_and_upgrades_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_home = tmp.path().join("home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = tmp.path().join("missing-policy.toml");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("package.json"),
+            r#"{"name":"tighten-in-place","version":"1.0.0","dependencies":{"pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            ("NPM_CONFIG_USERCONFIG", None),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+        ]);
+
+        // Build a minimal valid package tarball and extract it into the v2 store.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (rel, body) in [
+                (
+                    "package/package.json",
+                    br#"{"name":"pkg","version":"1.0.0"}"#.as_slice(),
+                ),
+                ("package/index.js", b"module.exports = 'v1';\n".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, rel, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_buf).unwrap();
+        let tarball = gz.finish().unwrap();
+
+        let store_auto = lpm_store::v2::Store::at(tmp.path().join("store"))
+            .with_package_import_method(lpm_common::PackageImportMethod::Auto);
+        let (obj_dir, pkg_sri, _) = store_auto
+            .extract_object_from_bytes(&tarball, None)
+            .unwrap();
+        let make_target = || lpm_linker::v2::V2Target {
+            instance_id: lpm_common::PackageInstanceId::derive(
+                "pkg",
+                "1.0.0",
+                "registry",
+                "pkg@1.0.0",
+            ),
+            target: std::sync::Arc::new(lpm_linker::LinkTarget {
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                store_path: obj_dir.clone(),
+                dependencies: Vec::new(),
+                aliases: std::collections::HashMap::new(),
+                is_direct: true,
+                root_link_names: None,
+                wrapper_id: None,
+                materialization: lpm_linker::Materialization::CasBacked,
+                peers: Vec::new(),
+                patch_fingerprint: None,
+            }),
+            dependency_targets: std::collections::HashMap::new(),
+            peer_targets: std::collections::HashMap::new(),
+            source_sri: pkg_sri.clone(),
+            runtime_abi: None,
+            project_scope: None,
+            project_scope_writes_beside_only: false,
+            verified_object_integrity: None,
+            fresh_object: None,
+            warm_object_hints: None,
+        };
+
+        // 1. Initial `Auto` install via production `configure_link_plan_for_project`.
+        let raw_auto = lpm_linker::v2::link_v2_prepare(
+            &project,
+            vec![make_target()],
+            &store_auto,
+            LinkerMode::Linked,
+        )
+        .unwrap();
+        let plan_auto = configure_link_plan_for_project(&project, raw_auto, true).unwrap();
+        assert_eq!(
+            plan_auto.package_import_method,
+            lpm_common::PackageImportMethod::Auto
+        );
+        let vstore_root = plan_auto.virtual_store_root.clone();
+        let graph_key = plan_auto.graph_key_for(&make_target()).unwrap();
+        lpm_linker::v2::link_packages_v2_with_plan(&project, plan_auto, &store_auto, None).unwrap();
+
+        let final_dir = vstore_root.join(graph_key.dir_name());
+        let pkg_dir = final_dir.join("node_modules/pkg");
+        std::fs::write(pkg_dir.join(".lpm-built"), b"built\n").unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::write(
+            pkg_dir.join("dist/artifact.js"),
+            b"export const built = 1;\n",
+        )
+        .unwrap();
+
+        // Record the virtual-store generation id and `im:auto` in `.lpm/install-hash`
+        // matching what a completed install writes so reuse trust is active.
+        let gen_id = lpm_linker::v2::read_virtual_store_id(&vstore_root)
+            .expect("virtual store generation id must exist after link");
+        std::fs::create_dir_all(project.join(".lpm")).unwrap();
+        std::fs::write(
+            project.join(".lpm/install-hash"),
+            format!("v8\nvs:v2:{gen_id}\nim:auto\n"),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (final_dir_ino_before, store_index_ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                std::fs::symlink_metadata(obj_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+            )
+        };
+
+        // 2. Tighten to `Copy` in `lpm.toml` and relink via production
+        // `configure_link_plan_for_project`: must keep `trust_existing_local_store = true`
+        // and upgrade files in place without swapping `final_dir` or wiping `.lpm-built`.
+        std::fs::write(
+            project.join("lpm.toml"),
+            "package-import-method = \"copy\"\n",
+        )
+        .unwrap();
+        let store_copy = lpm_store::v2::Store::at(tmp.path().join("store"))
+            .with_package_import_method(lpm_common::PackageImportMethod::Copy);
+        let raw_copy = lpm_linker::v2::link_v2_prepare(
+            &project,
+            vec![make_target()],
+            &store_copy,
+            LinkerMode::Linked,
+        )
+        .unwrap();
+        let plan_copy = configure_link_plan_for_project(&project, raw_copy, true).unwrap();
+        assert_eq!(
+            plan_copy.package_import_method,
+            lpm_common::PackageImportMethod::Copy
+        );
+        assert!(plan_copy.import_method_tightened);
+        assert!(
+            plan_copy.trust_existing_local_store,
+            "tightened non-force reinstall must preserve trust_existing_local_store for in-place upgrade"
+        );
+        lpm_linker::v2::link_packages_v2_with_plan(&project, plan_copy, &store_copy, None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join(".lpm-built")).unwrap(),
+            "built\n",
+            "in-place tightening must preserve .lpm-built"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("dist/artifact.js")).unwrap(),
+            "export const built = 1;\n",
+            "in-place tightening must preserve generated build outputs"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            assert_eq!(
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                final_dir_ino_before,
+                "tightened Copy reinstall must upgrade in place without directory-swapping final_dir"
+            );
+            let live_meta = std::fs::symlink_metadata(pkg_dir.join("index.js")).unwrap();
+            assert_eq!(live_meta.nlink(), 1);
+            assert_ne!(live_meta.ino(), store_index_ino);
+            assert_ne!(live_meta.permissions().mode() & 0o200, 0);
+        }
+    }
+
+    #[test]
+    fn react_native_and_expo_projects_default_to_hoisted_unless_explicitly_configured() {
+        let _env = ScopedEnv::update([("LPM_LINKER", None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        for dep in ["react-native", "expo"] {
+            let mut pkg = PackageJson::default();
+            pkg.dependencies
+                .insert(dep.to_string(), "1.0.0".to_string());
+            let (mode, source) =
+                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), false)
+                    .unwrap();
+            assert_eq!(mode, LinkerMode::Hoisted);
+            assert_eq!(source, LinkerModeSource::ReactNativeAutoDetected);
+
+            // Even inside a workspace, an importer directly depending on
+            // react-native or expo defaults to hoisted when unconfigured.
+            let (ws_mode, ws_source) =
+                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), true)
+                    .unwrap();
+            assert_eq!(ws_mode, LinkerMode::Hoisted);
+            assert_eq!(ws_source, LinkerModeSource::ReactNativeAutoDetected);
+
+            // Explicit CLI or package.json configuration overrides the default.
+            let (cli_mode, cli_source) = resolve_effective_linker_with_source_and_workspace(
+                Some(LinkerMode::Linked),
+                &pkg,
+                &empty_cfg(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cli_mode, LinkerMode::Linked);
+            assert_eq!(cli_source, LinkerModeSource::CliFlag);
+
+            let explicit_pkg: PackageJson = serde_json::from_str(&format!(
+                r#"{{"dependencies":{{"{dep}":"1.0.0"}},"lpm":{{"linker":"isolated"}}}}"#
+            ))
+            .unwrap();
+            let (pkg_mode, pkg_source) = resolve_effective_linker_with_source_and_workspace(
+                None,
+                &explicit_pkg,
+                &empty_cfg(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(pkg_mode, LinkerMode::Isolated);
+            assert_eq!(pkg_source, LinkerModeSource::PackageJson);
+        }
+
+        // When both expo and react-native are present, expo takes precedence
+        // and selects the Expo Jest transformIgnorePatterns allowlist.
+        let mut expo_rn_pkg = PackageJson::default();
+        expo_rn_pkg
+            .dependencies
+            .insert("react-native".to_string(), "0.79.0".to_string());
+        expo_rn_pkg
+            .dependencies
+            .insert("expo".to_string(), "53.0.0".to_string());
+        assert_eq!(
+            package_depends_on_react_native_or_expo(&expo_rn_pkg),
+            Some("expo")
+        );
+        assert_eq!(
+            jest_transform_ignore_patterns_for_framework("expo"),
+            EXPO_JEST_TRANSFORM_IGNORE_PATTERNS
+        );
+        assert_eq!(
+            jest_transform_ignore_patterns_for_framework("react-native"),
+            REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS
+        );
     }
 }

@@ -21,18 +21,42 @@ const SIGSTORE_BUNDLE_V03_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundl
 pub(crate) async fn prepare_npm_target_artifact(
     input: NpmTargetArtifactInput<'_>,
 ) -> Result<NpmTargetArtifact, LpmError> {
+    let npm_version = crate::commands::publish_common::strip_semver_build_metadata(input.version);
     let mut version_data = input.base_version_data.clone();
+    if let Some(root) = version_data.as_object_mut() {
+        root.insert("name".to_string(), serde_json::json!(input.npm_name));
+        root.insert("version".to_string(), serde_json::json!(npm_version));
+        root.insert(
+            "_id".to_string(),
+            serde_json::json!(format!("{}@{npm_version}", input.npm_name)),
+        );
+        let raw_bin = input.source_bin_string.map(str::to_string).or_else(|| {
+            root.get("bin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+        if let Some(raw_bin) = raw_bin {
+            if let Some(path) = lpm_workspace::normalize_bin_path(&raw_bin) {
+                let cmd = lpm_workspace::normalize_bin_command_name(input.npm_name).to_string();
+                let mut map = serde_json::Map::new();
+                map.insert(cmd, serde_json::Value::String(path));
+                root.insert("bin".to_string(), serde_json::Value::Object(map));
+            } else {
+                root.remove("bin");
+            }
+        }
+    }
     let mut provenance_attachment = None;
     if let Some(provenance) = input.provenance_context {
         let sha512_hex = integrity_to_sha512_hex(&input.final_tarball_hashes.integrity);
-        let expected_subject = lpm_common::npm_package_purl(input.npm_name, input.version);
+        let expected_subject = lpm_common::npm_package_purl(input.npm_name, npm_version);
 
         match provenance {
             ResolvedProvenance::Generate(context) => {
                 let slsa = provenance::build_slsa_statement(
                     &context.ci,
                     input.npm_name,
-                    input.version,
+                    npm_version,
                     &sha512_hex,
                 );
                 let slsa_json = serde_json::to_vec(&slsa).map_err(|e| {
@@ -852,6 +876,7 @@ mod tests {
             npm_name: "pkg",
             version: "1.0.0",
             base_version_data: &serde_json::json!({"name": "pkg", "version": "1.0.0"}),
+            source_bin_string: None,
             final_tarball_hashes: final_hashes,
             provenance_context: Some(&provenance),
             target_label: "npm",
@@ -861,5 +886,71 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("does not match package"));
+    }
+
+    #[tokio::test]
+    async fn prepare_npm_target_artifact_strips_build_metadata_for_provenance_and_version_data() {
+        let tarball_data = std::sync::Arc::new(b"fake-tarball".to_vec());
+        let final_hashes = std::sync::Arc::new(crate::commands::publish_common::compute_hashes(
+            &tarball_data,
+        ));
+        let sha512_hex = integrity_to_sha512_hex(&final_hashes.integrity);
+        let file = LoadedProvenanceFile {
+            attachment: NpmProvenanceAttachment {
+                media_type: sigstore::SIGSTORE_BUNDLE_MEDIA_TYPE.into(),
+                data: "{}".into(),
+            },
+            statement: statement_with_subject("pkg:npm/%40acme/meta-pkg@1.0.0", &sha512_hex),
+        };
+        let provenance = ResolvedProvenance::File(file);
+
+        let source_pkg = serde_json::json!({
+            "name": "source-pkg",
+            "version": "1.0.0+build.5",
+            "bin": "./cli.js",
+        });
+        let base_version_data = crate::commands::publish::build_publish_version_data(
+            &source_pkg,
+            "source-pkg",
+            "1.0.0+build.5",
+            None,
+            &final_hashes,
+            &[],
+        );
+        assert_eq!(
+            base_version_data["bin"],
+            serde_json::json!({"source-pkg": "cli.js"}),
+            "precondition: base version_data expanded bin using source name"
+        );
+
+        let artifact = prepare_npm_target_artifact(NpmTargetArtifactInput {
+            npm_name: "@acme/meta-pkg",
+            version: "1.0.0+build.5",
+            base_version_data: &base_version_data,
+            source_bin_string: source_pkg.get("bin").and_then(serde_json::Value::as_str),
+            final_tarball_hashes: final_hashes,
+            provenance_context: Some(&provenance),
+            target_label: "npm",
+            json_output: true,
+        })
+        .await
+        .expect("supplied provenance with stripped build metadata must match");
+
+        assert_eq!(artifact.version_data["version"], "1.0.0");
+        assert_eq!(artifact.version_data["_id"], "@acme/meta-pkg@1.0.0");
+        assert_eq!(
+            artifact.version_data["bin"],
+            serde_json::json!({"meta-pkg": "cli.js"})
+        );
+
+        let stripped =
+            crate::commands::publish_common::strip_semver_build_metadata("1.0.0+build.5");
+        let slsa = provenance::build_slsa_statement(
+            &provenance::CiEnvironment::GitHubActions,
+            "@acme/meta-pkg",
+            stripped,
+            &sha512_hex,
+        );
+        assert_eq!(slsa["subject"][0]["name"], "pkg:npm/%40acme/meta-pkg@1.0.0");
     }
 }

@@ -4,7 +4,6 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -167,19 +166,15 @@ fn entry_hash(snapshot: &ToolchainFingerprintSnapshot) -> String {
 }
 
 fn write_snapshot(path: &Path, snapshot: &ToolchainFingerprintSnapshot) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("toolchain snapshot has no parent directory"))?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".native-toolchain-")
-        .tempfile_in(parent)?;
-    serde_json::to_writer(temporary.as_file_mut(), snapshot)?;
-    temporary.as_file_mut().write_all(b"\n")?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .map(|_| ())
+    let mut bytes = serde_json::to_vec(snapshot)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    bytes.push(b'\n');
+    lpm_common::write_file_atomic_with_options(
+        path,
+        &bytes,
+        lpm_common::AtomicWriteOptions::new()
+            .durability(lpm_common::atomic_write::Durability::Atomic),
+    )
 }
 
 fn validation_hash(
@@ -240,7 +235,11 @@ fn validation_hash(
         .map(|(_, value)| PathBuf::from(value))
         .or_else(dirs::home_dir)
     {
-        hash_node_gyp_metadata(&home.join(".node-gyp"), &mut hasher)?;
+        for root in
+            super::super::script_execution::node_gyp_header_candidate_roots(&home, environment)
+        {
+            hash_node_gyp_metadata(&root, &mut hasher)?;
+        }
         hash_rustup_metadata(&home.join(".rustup"), &mut hasher)?;
     }
     Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
@@ -721,5 +720,50 @@ mod tests {
             &std::collections::HashMap::new(),
             Path::new("/project")
         ));
+    }
+
+    #[test]
+    fn changing_platform_node_gyp_headers_invalidates_persisted_toolchain_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let environment = environment(&temp);
+        let cache = ToolchainFingerprintCache::for_test(temp.path().join("cache"));
+        let base_key = format!("sha256-{}", "c".repeat(64));
+        let home = temp.path().join("home");
+        let primary_root = super::super::super::script_execution::node_gyp_header_candidate_roots(
+            &home,
+            &environment,
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        let version_dir = primary_root.join("22.14.0");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("installVersion"), "11\n").unwrap();
+
+        let computations = Cell::new(0_u32);
+        let mut compute = || {
+            let count = computations.get() + 1;
+            computations.set(count);
+            Ok(ComputedToolchainFingerprint {
+                fingerprint: format!("sha256-{}", count.to_string().repeat(64)),
+                pkg_config_paths: Vec::new(),
+            })
+        };
+
+        let first =
+            cached_toolchain_fingerprint(&cache, &base_key, &environment, &project, &mut compute)
+                .unwrap();
+        assert_eq!(computations.get(), 1);
+
+        // Mutating headers in the platform cache root must invalidate the
+        // persisted snapshot immediately without waiting for TTL expiry.
+        std::fs::write(version_dir.join("installVersion"), "11-updated\n").unwrap();
+        let second =
+            cached_toolchain_fingerprint(&cache, &base_key, &environment, &project, &mut compute)
+                .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(computations.get(), 2);
     }
 }

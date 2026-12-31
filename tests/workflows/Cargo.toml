@@ -171,5 +171,9 @@ path = "tests/env_inspect.rs"
 name = "env_protection"
 path = "tests/env_protection.rs"
 
+[[test]]
+name = "global_and_dlx"
+path = "tests/global_and_dlx.rs"
+
 [lints]
 workspace = true

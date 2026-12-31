@@ -384,6 +384,11 @@ pub fn validate_url_syntax(
                     .is_some_and(|allowed| allowed == &origin && allowed.is_loopback_http())
             };
             if !loopback_ok {
+                if is_explicit_loopback_hostname(&origin.host) {
+                    return Err(LpmError::SourcePackage(format!(
+                        "refusing insecure HTTP shadcn registry URL '{redacted}'; pass http://localhost or http://127.0.0.1 directly on the command line for local dev, or use HTTPS for stored registries"
+                    )));
+                }
                 return Err(LpmError::SourcePackage(format!(
                     "refusing insecure HTTP shadcn registry URL '{redacted}'; HTTPS is required (only direct http://localhost or http://127.0.0.1 dev URLs are allowed)"
                 )));
@@ -1224,6 +1229,17 @@ mod tests {
         assert_eq!(
             scrub_url_for_display(&non_special, &["MYSECRETTOKEN999".to_string()]),
             "evil://[REDACTED].example/x.json"
+        );
+    }
+
+    #[test]
+    fn stored_loopback_http_shadcn_url_explains_direct_cli_dev_usage() {
+        let url = Url::parse("http://127.0.0.1:4321/r/button.json").unwrap();
+        let err = validate_url_syntax(&url, None, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("directly on the command line") && msg.contains("stored"),
+            "stored loopback refusal must explain CLI-only dev allowance: {msg}"
         );
     }
 }

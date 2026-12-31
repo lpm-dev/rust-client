@@ -1,0 +1,13 @@
+---
+source: tests/workflows/tests/harnesses/../deploy.rs
+expression: "serde_json::json!({\n    \"success\": before_json[\"success\"], \"blocked_scripts\":\n    before_json[\"blocked_scripts\"],\n})"
+---
+{
+  "success": true,
+  "blocked_scripts": [
+    {
+      "name": "scripted-dep",
+      "version": "1.0.0"
+    }
+  ]
+}

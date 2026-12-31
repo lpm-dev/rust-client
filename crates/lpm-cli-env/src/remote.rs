@@ -1,7 +1,7 @@
 use super::prelude::*;
 
 type SharedEnvironment = std::sync::Arc<HashMap<String, String>>;
-type LocalDiffPair = (SharedEnvironment, SharedEnvironment);
+type LabeledLocalDiffPair = (String, SharedEnvironment, String, SharedEnvironment);
 
 pub(super) async fn env_log(
     client: &lpm_registry::RegistryClient,
@@ -110,6 +110,7 @@ pub(super) async fn env_delete_cloud(
                      including its platform connections and OIDC policies (local values on this machine will be kept)"
                 ),
                 help: "Re-run with `--yes` to confirm deletion.",
+                agent_command: None,
             });
         }
         let confirmed = cliclack::confirm(format!(
@@ -661,29 +662,85 @@ pub(super) async fn vars_list_remote(
     Ok(())
 }
 
+fn validate_diff_var_names(
+    env_label: &str,
+    vars: &HashMap<String, String>,
+) -> Result<(), LpmError> {
+    if let Some(bad) = vars
+        .keys()
+        .filter(|key| !lpm_env::is_valid_env_var_name(key))
+        .min()
+    {
+        let described = lpm_env::describe_invalid_env_var_name(bad);
+        return Err(LpmError::EnvValidation(format!(
+            "environment `{env_label}` contains invalid variable name `{described}` (must match [A-Za-z_][A-Za-z0-9_]*)"
+        )));
+    }
+    Ok(())
+}
+
+fn load_local_diff_pair(
+    project_dir: &std::path::Path,
+    left_arg: &str,
+    right_arg: &str,
+    config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    allow_missing_env: bool,
+) -> Result<LabeledLocalDiffPair, LpmError> {
+    let empty_env_map = HashMap::new();
+    let env_map = config.map_or(&empty_env_map, |c| &c.env);
+    let environments = config.and_then(|c| c.environments.as_ref());
+
+    let resolved_a = lpm_env::resolver::resolve_checked(left_arg, env_map, environments)
+        .map_err(LpmError::EnvValidation)?;
+    let resolved_b = lpm_env::resolver::resolve_checked(right_arg, env_map, environments)
+        .map_err(LpmError::EnvValidation)?;
+
+    let left_vars = lpm_runner::dotenv::load_project_env_for_diff(
+        project_dir,
+        &resolved_a,
+        Some(left_arg),
+        config,
+        lpm_runner::dotenv::OverridePolicy::Apply,
+        Some(allow_missing_env),
+    )?
+    .into_vars();
+    validate_diff_var_names(&resolved_a.canonical, &left_vars)?;
+    let left = std::sync::Arc::new(left_vars);
+    let right = if resolved_a.storage_key == resolved_b.storage_key
+        && resolved_a.file_path == resolved_b.file_path
+    {
+        std::sync::Arc::clone(&left)
+    } else {
+        let right_vars = lpm_runner::dotenv::load_project_env_for_diff(
+            project_dir,
+            &resolved_b,
+            Some(right_arg),
+            config,
+            lpm_runner::dotenv::OverridePolicy::Apply,
+            Some(allow_missing_env),
+        )?
+        .into_vars();
+        validate_diff_var_names(&resolved_b.canonical, &right_vars)?;
+        std::sync::Arc::new(right_vars)
+    };
+    Ok((
+        format!("{} (local)", resolved_a.canonical),
+        left,
+        format!("{} (local)", resolved_b.canonical),
+        right,
+    ))
+}
+
 /// Compare vault environments or local vs cloud.
 ///
 /// Usage:
 ///   lpm env diff                     — local default vs cloud
 ///   lpm env diff staging             — local staging vs cloud staging
 ///   lpm env diff staging production  — two local environments
-fn take_local_diff_pair(
-    mut environments: HashMap<String, HashMap<String, String>>,
-    left_storage_key: &str,
-    right_storage_key: &str,
-) -> LocalDiffPair {
-    let left = std::sync::Arc::new(environments.remove(left_storage_key).unwrap_or_default());
-    let right = if left_storage_key == right_storage_key {
-        std::sync::Arc::clone(&left)
-    } else {
-        std::sync::Arc::new(environments.remove(right_storage_key).unwrap_or_default())
-    };
-    (left, right)
-}
-
 pub(super) async fn vars_diff(
     client: &lpm_registry::RegistryClient,
     args: &[&str],
+    allow_missing_env: bool,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -700,28 +757,17 @@ pub(super) async fn vars_diff(
     let environments = config.as_ref().and_then(|c| c.environments.as_ref());
 
     let (left_label, left_secrets, right_label, right_secrets) = if args.len() >= 2 {
-        // Compare two local environments — resolve aliases to canonical names
-        let resolved_a = lpm_env::resolver::resolve(args[0], env_map, environments);
-        let resolved_b = lpm_env::resolver::resolve(args[1], env_map, environments);
-        let local_environments = match vault_id.as_deref() {
-            Some(vault_id) => lpm_vault::try_get_all_environments_for_vault_id(vault_id)
-                .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?,
-            None => HashMap::new(),
-        };
-        let (a, b) = take_local_diff_pair(
-            local_environments,
-            &resolved_a.storage_key,
-            &resolved_b.storage_key,
-        );
-        (
-            format!("{} (local)", resolved_a.canonical),
-            a,
-            format!("{} (local)", resolved_b.canonical),
-            b,
-        )
+        load_local_diff_pair(
+            project_dir,
+            args[0],
+            args[1],
+            config.as_ref(),
+            allow_missing_env,
+        )?
     } else if args.len() == 1 {
         // Compare specific env local vs cloud — fetch the same env from cloud, not "default"
-        let resolved = lpm_env::resolver::resolve(args[0], env_map, environments);
+        let resolved = lpm_env::resolver::resolve_checked(args[0], env_map, environments)
+            .map_err(LpmError::EnvValidation)?;
         let vault_id = vault_id
             .as_deref()
             .ok_or_else(|| LpmError::Env("no vault configured".into()))?;
@@ -749,6 +795,15 @@ pub(super) async fn vars_diff(
                 }
             })
             .await?;
+        if local.is_empty() && remote.is_empty() {
+            lpm_runner::dotenv::ensure_requested_env_exists(
+                project_dir,
+                &resolved.canonical,
+                resolved.file_path.as_deref(),
+                config.as_ref(),
+                allow_missing_env,
+            )?;
+        }
 
         (
             format!("{} (local)", resolved.canonical),
@@ -903,22 +958,68 @@ pub(super) async fn vars_diff(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::{
-        parse_list_remote_org_slug, parse_recipient_set_acceptance, parse_share_org_slug,
-        take_local_diff_pair,
+        load_local_diff_pair, parse_list_remote_org_slug, parse_recipient_set_acceptance,
+        parse_share_org_slug,
     };
 
     #[test]
     fn same_storage_key_diff_reuses_the_secret_map_allocation() {
-        let secrets = HashMap::from([("TOKEN".to_owned(), "x".repeat(1024))]);
-        let environments = HashMap::from([("production".to_owned(), secrets)]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env.production"), "TOKEN=abc\n").unwrap();
 
-        let (left, right) = take_local_diff_pair(environments, "production", "production");
+        let (_, left, _, right) =
+            load_local_diff_pair(dir.path(), "production", "production", None, false).unwrap();
 
         assert!(Arc::ptr_eq(&left, &right));
+        assert_eq!(left.get("TOKEN").map(String::as_str), Some("abc"));
+    }
+
+    #[test]
+    fn env_diff_compares_dotenv_files_between_two_local_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "API_URL=https://dev.example\n").unwrap();
+        std::fs::write(
+            dir.path().join(".env.staging"),
+            "API_URL=https://staging.example\nEXTRA=1\n",
+        )
+        .unwrap();
+
+        let (left_label, left, right_label, right) =
+            load_local_diff_pair(dir.path(), "default", "staging", None, false).unwrap();
+
+        assert_eq!(left_label, "default (local)");
+        assert_eq!(right_label, "staging (local)");
+        assert_eq!(
+            left.get("API_URL").map(String::as_str),
+            Some("https://dev.example")
+        );
+        assert_eq!(
+            right.get("API_URL").map(String::as_str),
+            Some("https://staging.example")
+        );
+        assert_eq!(right.get("EXTRA").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn env_diff_rejects_misspelled_environment_unless_allow_missing_env_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "API_URL=https://dev.example\n").unwrap();
+        std::fs::write(
+            dir.path().join(".env.staging"),
+            "API_URL=https://staging.example\n",
+        )
+        .unwrap();
+
+        let err = load_local_diff_pair(dir.path(), "default", "stagng", None, false)
+            .expect_err("misspelled environment must fail closed");
+        assert_eq!(err.error_code(), "env_not_found");
+
+        let (_, left, _, right) = load_local_diff_pair(dir.path(), "default", "stagng", None, true)
+            .expect("--allow-missing-env should permit missing environment");
+        assert_eq!(left, right);
     }
 
     #[test]

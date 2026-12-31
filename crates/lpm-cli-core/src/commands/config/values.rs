@@ -20,11 +20,13 @@ const KNOWN_SCALAR_KEYS: &[&str] = &[
     "pm-on-fail",
     "strict-peer-dependencies",
     "auto-install-peers",
+    "dedupe-peer-dependents",
     "audit-after-install",
     "prefer-offline",
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "package-import-method",
     "strict-hoist",
     "key-storage",
     "workspace-concurrency",
@@ -45,6 +47,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "firewall",
     "minimum-release-age-secs",
     "minimum-release-age-exclude",
+    "minimum-release-age-allow-unverifiable-registries",
     "release-age-policy",
     "signatures",
     "trust-policy",
@@ -64,11 +67,13 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "pm-on-fail",
     "strict-peer-dependencies",
     "auto-install-peers",
+    "dedupe-peer-dependents",
     "audit-after-install",
     "prefer-offline",
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "package-import-method",
     "strict-hoist",
     "key-storage",
     "workspace-concurrency",
@@ -208,6 +213,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         | "strict-peer-dependencies"
         | "strict-hoist"
         | "auto-install-peers"
+        | "dedupe-peer-dependents"
         | "audit-after-install"
         | "force-security-floor"
         | "runtime-auto-download"
@@ -218,7 +224,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "workspace-concurrency" => {
             crate::workspace_concurrency_config::parse_workspace_concurrency(value).is_ok()
         }
-        "linker" => matches!(value, "hoisted" | "isolated"),
+        "linker" => matches!(value, "linked" | "isolated" | "hoisted" | "flat"),
         "key-storage" => lpm_common::key_storage::KeyStorageMode::parse(value).is_ok(),
         "triage-advisor" => super::TRIAGE_ADVISOR_VALUES.contains(&value),
         _ => true,
@@ -226,8 +232,96 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
     if valid {
         Ok(())
     } else {
-        Err(LpmError::Config(format!(
-            "invalid value for configuration key `{key}`"
-        )))
+        let allowed = allowed_values_hint(key);
+        match allowed {
+            Some(values) => Err(LpmError::Config(format!(
+                "invalid value `{value}` for configuration key `{key}` (allowed values: {values})"
+            ))),
+            None => Err(LpmError::Config(format!(
+                "invalid value `{value}` for configuration key `{key}`"
+            ))),
+        }
+    }
+}
+
+fn allowed_values_hint(key: &str) -> Option<&'static str> {
+    match key {
+        "linker" => Some("linked, isolated, hoisted, flat"),
+        "save-prefix" => Some("^, ~, \"\""),
+        "resolution-mode" => Some("highest, lowest-direct"),
+        "pm-on-fail" => Some("warn, error, ignore, download"),
+        "key-storage" => Some("keyring, file"),
+        "verify-deps-before-run" => Some("off, warn, error, prompt, install"),
+        "triage-advisor" => Some("none, claude-cli, codex, ollama"),
+        "workspace-concurrency" => Some("a positive integer (e.g. 4)"),
+        "save-exact"
+        | "prefer-offline"
+        | "engine-strict"
+        | "strict-peer-dependencies"
+        | "strict-hoist"
+        | "auto-install-peers"
+        | "dedupe-peer-dependents"
+        | "audit-after-install"
+        | "force-security-floor"
+        | "runtime-auto-download"
+        | "allowNew"
+        | "autoBuild"
+        | "noSecuritySummary"
+        | "noSkills" => Some("true, false"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_scalar;
+
+    #[test]
+    fn invalid_config_value_lists_allowed_choices_matching_actual_validators() {
+        for (key, bad, expected_choices) in [
+            (
+                "linker",
+                "hoist",
+                &["linked", "isolated", "hoisted", "flat"][..],
+            ),
+            ("save-prefix", "bad", &["^", "~", ""][..]),
+            (
+                "resolution-mode",
+                "newest",
+                &["highest", "lowest-direct"][..],
+            ),
+            (
+                "pm-on-fail",
+                "fail",
+                &["warn", "error", "ignore", "download"][..],
+            ),
+            ("key-storage", "disk", &["keyring", "file"][..]),
+            (
+                "verify-deps-before-run",
+                "auto",
+                &["off", "warn", "error", "prompt", "install"][..],
+            ),
+            (
+                "triage-advisor",
+                "cloud",
+                &["none", "claude-cli", "codex", "ollama"][..],
+            ),
+            ("prefer-offline", "yes-please", &["true", "false"][..]),
+        ] {
+            let err = validate_scalar(key, bad).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("allowed values:"), "{key}: {msg}");
+            for choice in expected_choices {
+                assert!(
+                    validate_scalar(key, choice).is_ok(),
+                    "advertised value {choice:?} for {key} must pass validate_scalar"
+                );
+                let display = if choice.is_empty() { "\"\"" } else { choice };
+                assert!(
+                    msg.contains(display),
+                    "{key} error hint should advertise {display}: {msg}"
+                );
+            }
+        }
     }
 }

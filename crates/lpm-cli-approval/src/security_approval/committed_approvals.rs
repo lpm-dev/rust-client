@@ -10,11 +10,40 @@ pub struct CommittedApprovalScope {
     pub expected_manifest_hash: Option<String>,
     pub managed_policy_allowed: bool,
     pub locked_integrities: Arc<HashSet<(String, String, String)>>,
+    pub locked_packages: Option<Arc<HashSet<(String, String)>>>,
     /// When `Some`, the workspace-wide manifest hash was already validated
     /// upfront across root + all declared members; maps each canonical project
     /// directory to its upfront-validated `manifest_hash` so member validation
     /// still rejects mid-install manifest mutations.
     pub prevalidated_workspace_dirs: Option<Arc<HashMap<PathBuf, String>>>,
+}
+
+pub fn validate_committed_entry_against_locked_packages(
+    entry: &CommittedApprovalEntry,
+    locked_packages: Option<&HashSet<(String, String)>>,
+    locked_integrities: &HashSet<(String, String, String)>,
+    refusal_suffix: Option<&str>,
+) -> Result<(), LpmError> {
+    let is_locked = match locked_packages {
+        Some(pkgs) => pkgs.contains(&(entry.name.clone(), entry.version.clone())),
+        None => locked_integrities
+            .iter()
+            .any(|(name, version, _)| name == &entry.name && version == &entry.version),
+    };
+    if is_locked
+        && !locked_integrities.contains(&(
+            entry.name.clone(),
+            entry.version.clone(),
+            entry.integrity.clone(),
+        ))
+    {
+        let suffix = refusal_suffix.map(|s| format!("; {s}")).unwrap_or_default();
+        return Err(LpmError::Config(format!(
+            "committed script approval `{}` (integrity `{}`) does not match the locked integrity in `lpm.lock`{suffix}",
+            entry.key, entry.integrity
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +118,9 @@ fn parse_strict_committed_key(key: &str) -> Option<(&str, &str)> {
         || version.starts_with('<')
         || version.contains('|')
     {
+        return None;
+    }
+    if lpm_semver::Version::parse(version).is_err() {
         return None;
     }
     Some((name, version))
@@ -435,16 +467,12 @@ pub(super) fn validate_committed_approvals_state_for_scope(
     let mut entries = Vec::with_capacity(current.trusted_dependencies.len());
     for (key, entry) in &current.trusted_dependencies {
         let validated = validate_strict_entry(key, entry)?;
-        if !scope.locked_integrities.contains(&(
-            validated.name.clone(),
-            validated.version.clone(),
-            validated.integrity.clone(),
-        )) {
-            return Err(LpmError::Config(format!(
-                "committed script approval `{}` (integrity `{}`) does not match any locked package in `lpm.lock`; refusing `--trust-committed-approvals`",
-                validated.key, validated.integrity
-            )));
-        }
+        validate_committed_entry_against_locked_packages(
+            &validated,
+            scope.locked_packages.as_deref(),
+            &scope.locked_integrities,
+            Some("refusing `--trust-committed-approvals`"),
+        )?;
         entries.push(validated);
     }
 
@@ -543,6 +571,7 @@ mod tests {
             expected_manifest_hash: expected_hash,
             managed_policy_allowed: false,
             locked_integrities: Arc::new(locked),
+            locked_packages: None,
             prevalidated_workspace_dirs: None,
         }
     }
@@ -583,13 +612,18 @@ mod tests {
                     .unwrap_err();
             assert!(err.to_string().contains("manifest hash mismatch"));
 
+            let wrong_sri = "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==";
             let mut wrong_sri_scope = matching_scope(None);
-            wrong_sri_scope.locked_integrities = Arc::new(HashSet::new());
+            wrong_sri_scope.locked_integrities = Arc::new(HashSet::from([(
+                "native-addon".to_string(),
+                "1.2.3".to_string(),
+                wrong_sri.to_string(),
+            )]));
             let err =
                 validate_committed_approvals_for_scope(&project, &wrong_sri_scope).unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("does not match any locked package")
+                    .contains("does not match the locked integrity")
             );
         });
     }
@@ -721,6 +755,7 @@ mod tests {
                 expected_manifest_hash: Some(ws_summary.manifest_hash),
                 managed_policy_allowed: false,
                 locked_integrities: Arc::new(locked),
+                locked_packages: None,
                 prevalidated_workspace_dirs: None,
             };
             validate_workspace_committed_approvals_for_scope(&root, &members, &mut scope).unwrap();
@@ -818,5 +853,99 @@ mod tests {
             "preflight must not persist approvals for earlier members before all members pass"
         );
         assert!(approved_b.trusted_dependencies.is_empty());
+    }
+
+    #[test]
+    fn committed_approvals_allow_stale_unlocked_versions_and_reject_locked_sri_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let old_sri = "sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==";
+        let wrong_sri = "sha512-AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg==";
+        std::fs::write(
+            project.join("package.json"),
+            format!(
+                r#"{{
+  "name": "ci-demo",
+  "version": "1.0.0",
+  "lpm": {{
+    "trustedDependencies": {{
+      "native-addon@1.0.0": {{
+        "integrity": "{old_sri}",
+        "scriptHash": "{VALID_SCRIPT_HASH}"
+      }},
+      "native-addon@1.2.3": {{
+        "integrity": "{VALID_SRI}",
+        "scriptHash": "{VALID_SCRIPT_HASH}"
+      }}
+    }}
+  }}
+}}"#
+            ),
+        )
+        .unwrap();
+
+        with_test_env(temp.path(), || {
+            let summary = inspect_project_committed_approvals(&project).unwrap();
+            let scope = matching_scope(Some(summary.manifest_hash.clone()));
+            let validated = validate_committed_approvals_for_scope(&project, &scope)
+                .expect("stale old-version approval not in lpm.lock must not block CI");
+            assert_eq!(validated.manifest_hash, summary.manifest_hash);
+
+            // Tampered SRI for the locked version must still fail closed.
+            let mut tampered_scope = matching_scope(None);
+            tampered_scope.locked_integrities = Arc::new(HashSet::from([(
+                "native-addon".to_string(),
+                "1.2.3".to_string(),
+                wrong_sri.to_string(),
+            )]));
+            let err = validate_committed_approvals_for_scope(&project, &tampered_scope)
+                .expect_err("mismatched integrity for a locked package must fail closed");
+            assert!(
+                err.to_string().contains("native-addon@1.2.3"),
+                "error must name the mismatched locked entry, got: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn committed_approvals_reject_non_exact_or_malformed_versions_even_when_stale() {
+        for bad_key in [
+            "react@1.x",
+            "react@latest",
+            "react@1",
+            "react@bad_version",
+            "react@^1.0.0",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join("package.json"),
+                format!(
+                    r#"{{
+  "name": "ci-invalid-version",
+  "version": "1.0.0",
+  "lpm": {{
+    "trustedDependencies": {{
+      "{bad_key}": {{
+        "integrity": "{VALID_SRI}",
+        "scriptHash": "{VALID_SCRIPT_HASH}"
+      }}
+    }}
+  }}
+}}"#
+                ),
+            )
+            .unwrap();
+            with_test_env(temp.path(), || {
+                let err = inspect_project_committed_approvals(&project)
+                    .expect_err("non-exact or malformed version must be rejected even if stale");
+                assert!(
+                    err.to_string().contains(bad_key),
+                    "error must name `{bad_key}`, got: {err}"
+                );
+            });
+        }
     }
 }

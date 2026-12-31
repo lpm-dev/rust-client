@@ -129,7 +129,12 @@ static PLUGINS: &[PluginDef] = &[
             ("darwin-arm64", "oxlint-aarch64-apple-darwin.tar.gz"),
             ("darwin-x64", "oxlint-x86_64-apple-darwin.tar.gz"),
             ("linux-x64", "oxlint-x86_64-unknown-linux-gnu.tar.gz"),
+            ("linux-x64-musl", "oxlint-x86_64-unknown-linux-musl.tar.gz"),
             ("linux-arm64", "oxlint-aarch64-unknown-linux-gnu.tar.gz"),
+            (
+                "linux-arm64-musl",
+                "oxlint-aarch64-unknown-linux-musl.tar.gz",
+            ),
             ("win-x64", "oxlint-x86_64-pc-windows-msvc.zip"),
         ],
         is_archive: true,
@@ -150,8 +155,16 @@ static PLUGINS: &[PluginDef] = &[
                 "d2164b6549c2caf308ea755ca5aeab486fe7a0132e1bdc7f29d5f9423d1c559f",
             ),
             (
+                "linux-x64-musl",
+                "72eb71df0560331f1277b1158beabe2dc3b807001acd4d33d7f4c1c5bdea4c05",
+            ),
+            (
                 "linux-arm64",
                 "4698e95af76f890d10b1f0df689eec041071329cfc71520e9d4fb358ff9f88fc",
+            ),
+            (
+                "linux-arm64-musl",
+                "a7244cd7780cf00454a1c5e6760f3b11cf9f0b007e06398ff24402f1ba456dba",
             ),
             (
                 "win-x64",
@@ -172,7 +185,12 @@ static PLUGINS: &[PluginDef] = &[
             ("darwin-arm64", "oxfmt-aarch64-apple-darwin.tar.gz"),
             ("darwin-x64", "oxfmt-x86_64-apple-darwin.tar.gz"),
             ("linux-x64", "oxfmt-x86_64-unknown-linux-gnu.tar.gz"),
+            ("linux-x64-musl", "oxfmt-x86_64-unknown-linux-musl.tar.gz"),
             ("linux-arm64", "oxfmt-aarch64-unknown-linux-gnu.tar.gz"),
+            (
+                "linux-arm64-musl",
+                "oxfmt-aarch64-unknown-linux-musl.tar.gz",
+            ),
             ("win-x64", "oxfmt-x86_64-pc-windows-msvc.zip"),
             ("win-arm64", "oxfmt-aarch64-pc-windows-msvc.zip"),
         ],
@@ -191,8 +209,16 @@ static PLUGINS: &[PluginDef] = &[
                 "a5c76f580e4f57e4a853af57b6d4d8a217b1be25ad1736f5887fd64b62cd7df9",
             ),
             (
+                "linux-x64-musl",
+                "fe59ef8624aa2337d07c05469e1d19143d42a4b014a19d8088ff846c086a875c",
+            ),
+            (
                 "linux-arm64",
                 "d5b0030d10f176c8cef7ebdab6a8c872f56e2290814cf19b05fa73a2b353ffb3",
+            ),
+            (
+                "linux-arm64-musl",
+                "2923e62a77b3d07ce23c4c5e7f41a8c2f5dcc6334eea2847040cebf7901dbcde",
             ),
             (
                 "win-x64",

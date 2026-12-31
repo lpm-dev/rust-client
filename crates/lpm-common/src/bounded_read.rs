@@ -808,6 +808,32 @@ pub fn link_count(file: &std::fs::File) -> io::Result<u64> {
     }
 }
 
+/// Return whether two open file handles refer to the same underlying file
+/// (same device and inode on Unix, same volume serial and file index on Windows).
+pub fn is_same_open_file(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let ma = a.metadata()?;
+        let mb = b.metadata()?;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(windows)]
+    {
+        let ia = handle_information(a)?;
+        let ib = handle_information(b)?;
+        Ok(ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber
+            && ia.nFileIndexHigh == ib.nFileIndexHigh
+            && ia.nFileIndexLow == ib.nFileIndexLow)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        Ok(false)
+    }
+}
+
 #[cfg(windows)]
 fn handle_information(
     file: &std::fs::File,

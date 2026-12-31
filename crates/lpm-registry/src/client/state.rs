@@ -436,6 +436,16 @@ pub struct TimedPackageMetadata {
     pub timings: PackageMetadataFetchTimings,
 }
 
+/// Outcome of fetching a full packument for display commands (`lpm info`):
+/// either the full document fit under the size cap, or it exceeded the cap so
+/// the caller should fall back to the abbreviated packument plus a single
+/// resolved version document.
+#[derive(Debug)]
+pub enum FullPackageMetadataOutcome {
+    Full(Box<TimedPackageMetadata>),
+    ExceededSizeCap,
+}
+
 /// Resolver metadata with independent version and platform-field coverage.
 #[derive(Debug)]
 pub struct TimedPreferredMetadata {
@@ -530,7 +540,8 @@ pub(super) struct MetadataCacheEntry<T> {
 
 #[derive(Default)]
 pub(super) struct MetadataCacheOperationState {
-    pub(super) pending_projection: Option<super::projection::PendingProjection>,
+    pub(super) pending_projections:
+        std::collections::HashMap<&'static str, super::projection::PendingProjection>,
 }
 
 pub(super) struct MetadataCacheMutation {
@@ -539,7 +550,11 @@ pub(super) struct MetadataCacheMutation {
     pub(super) completed_revision: std::sync::atomic::AtomicU64,
     pub(super) completed_content_revision: std::sync::atomic::AtomicU64,
     pub(super) published_revision: std::sync::atomic::AtomicU64,
-    pub(super) projection_revision: std::sync::atomic::AtomicU64,
+    pub(super) projection_invalidation_epoch: std::sync::atomic::AtomicU64,
+    /// Short-lived lock for per-format projection revision counters. Never held
+    /// across disk I/O so async callers never block on `operation`. When both
+    /// locks are needed, always acquire `operation` before `projection_revisions`.
+    pub(super) projection_revisions: std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
     pub(super) operation: std::sync::Mutex<MetadataCacheOperationState>,
 }
 
@@ -551,9 +566,52 @@ impl MetadataCacheMutation {
             completed_revision: std::sync::atomic::AtomicU64::new(0),
             completed_content_revision: std::sync::atomic::AtomicU64::new(0),
             published_revision: std::sync::atomic::AtomicU64::new(0),
-            projection_revision: std::sync::atomic::AtomicU64::new(0),
+            projection_invalidation_epoch: std::sync::atomic::AtomicU64::new(0),
+            projection_revisions: std::sync::Mutex::new(std::collections::HashMap::new()),
             operation: std::sync::Mutex::new(MetadataCacheOperationState::default()),
         }
+    }
+
+    pub(super) fn sample_or_bump_projection_revision(
+        &self,
+        format: &'static str,
+        bump: bool,
+    ) -> (u64, u64) {
+        let mut revisions = self
+            .projection_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = self
+            .projection_invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let rev = if bump {
+            let entry = revisions.entry(format).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        } else {
+            revisions.get(format).copied().unwrap_or(0)
+        };
+        (rev, epoch)
+    }
+
+    pub(super) fn projection_revision_matches(
+        &self,
+        format: &'static str,
+        expected_revision: u64,
+        expected_epoch: u64,
+    ) -> bool {
+        if self
+            .projection_invalidation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != expected_epoch
+        {
+            return false;
+        }
+        let revisions = self
+            .projection_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        revisions.get(format).copied().unwrap_or(0) == expected_revision
     }
 }
 
@@ -573,7 +631,9 @@ pub struct FanOutStats {
     pub halve_events: usize,
 }
 
-const MAX_CONCURRENT_BACKGROUND_ARC_WRITES: usize = 8;
+fn max_concurrent_background_arc_writes() -> usize {
+    lpm_common::resources::effective_cpu_count().clamp(8, 16)
+}
 
 /// Tracks in-flight asynchronous metadata cache writes without retaining
 /// completed `JoinHandle`s across long-lived clients.
@@ -589,7 +649,7 @@ impl Default for PendingCacheWrites {
             active: std::sync::atomic::AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
             arc_write_slots: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_BACKGROUND_ARC_WRITES,
+                max_concurrent_background_arc_writes(),
             )),
         }
     }
@@ -703,7 +763,7 @@ where
 }
 
 pub(super) const SELECTIVE_RAW_BODY_MAX_ENTRIES: usize = 8;
-pub(super) const SELECTIVE_RAW_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const SELECTIVE_RAW_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct SelectiveRawBodyEntry {
     pub(super) complete_key: String,
@@ -714,7 +774,7 @@ pub(super) struct SelectiveRawBodyEntry {
 }
 
 /// Bounded in-process FIFO buffer holding the raw packument bytes of a recent
-/// selective range decode (`>= 256 KiB` and `<= 16 MiB`) so a second range
+/// selective range decode (`>= 256 KiB` and `<= 8 MiB`) so a second range
 /// spelling on the same package escalates to complete history from RAM with
 /// zero second HTTP GET.
 #[derive(Default)]
@@ -768,6 +828,16 @@ impl SelectiveRawBodyCache {
         {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
         }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -1159,6 +1229,17 @@ impl DefaultClient {
         match self {
             Self::Built(client) => client.select(pool),
             Self::Lazy(lazy) => lazy.select(pool),
+        }
+    }
+
+    pub(super) fn extra_root_cert_count(&self) -> Option<usize> {
+        match self {
+            Self::Built(client) => match client.inner.as_ref() {
+                #[cfg(test)]
+                CachedClientKind::Eager(_) => None,
+                CachedClientKind::Lazy(lazy) => Some(lazy.roots.extra_cert_count()),
+            },
+            Self::Lazy(_) => None,
         }
     }
 

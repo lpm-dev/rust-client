@@ -2,7 +2,8 @@ use super::config::NpmrcConfig;
 use super::parse::CredentialPolicy;
 use super::types::{AuthScope, RegistryTarget, TrustedProjectAuthScopes};
 use lpm_common::{
-    BoundedReadError, NPMRC_FILE_SIZE_CAP_BYTES, read_text_regular_file_capped_with_metadata,
+    BoundedReadError, NPMRC_FILE_SIZE_CAP_BYTES, read_text_file_capped_nofollow_with_metadata,
+    read_text_regular_file_capped_with_metadata,
 };
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,16 @@ struct PreloadedLayer {
     index: usize,
     path: PathBuf,
     opened: OpenedLayer,
+}
+
+/// A single `.npmrc` setting split by trust tier so callers enforcing
+/// user-is-floor precedence can distinguish `NPM_CONFIG_*` env vars,
+/// user/global `.npmrc` files, and repository-local `.npmrc` files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayeredNpmrcSetting {
+    pub env: Option<String>,
+    pub project: Option<String>,
+    pub user: Option<String>,
 }
 
 impl NpmrcConfig {
@@ -28,11 +39,11 @@ impl NpmrcConfig {
         super::parse::parse_engine_strict_value(&content, &|name| std::env::var(name).ok())
     }
 
-    /// Read `engine-strict=true|false` from the project `.npmrc` layer for `cwd`,
-    /// obeying the same project-root and non-home boundaries as [`project_npmrc_dir`].
+    /// Read `engine-strict=true|false` from the manifest-backed project `.npmrc`
+    /// layer for `cwd`, obeying the project-root and non-home boundaries.
     pub fn read_project_engine_strict(cwd: &Path, home: Option<&Path>) -> Option<bool> {
-        let selected = project_npmrc_dir(cwd, home)?;
-        Self::read_engine_strict_file(&selected.join(".npmrc"), true)
+        let project_dir = project_npmrc_dir(cwd, home)?;
+        Self::read_engine_strict_file(&project_dir.join(".npmrc"), true)
     }
 
     /// Read `engine-strict=true|false` from the user `.npmrc` layer
@@ -46,6 +57,53 @@ impl NpmrcConfig {
     pub fn read_setting(cwd: &Path, home: Option<&Path>, key: &str) -> Option<String> {
         let [values] = Self::read_settings(cwd, home, [key]);
         values?.pop()
+    }
+
+    /// Read `key` split across `NPM_CONFIG_<KEY>` env, project `.npmrc`, and
+    /// user/global `.npmrc` layers without collapsing a user/env floor beneath
+    /// a repository-local `.npmrc`.
+    pub fn read_setting_layers(cwd: &Path, home: Option<&Path>, key: &str) -> LayeredNpmrcSetting {
+        let variable = |name: &str| std::env::var(name).ok();
+        let name = key.replace('-', "_");
+        let env = [
+            format!("npm_config_{name}"),
+            format!("NPM_CONFIG_{}", name.to_ascii_uppercase()),
+        ]
+        .into_iter()
+        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()));
+
+        let open = |path: &Path| {
+            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()
+        };
+        let extract = |content: &str, metadata: &std::fs::Metadata, is_project: bool| {
+            if !lpm_common::npmrc_layer_permissions_safe_for_routing(metadata, is_project) {
+                return None;
+            }
+            let [values] = super::parse::setting_values(content, [key], &variable);
+            let mut values = values?;
+            values.retain(|value| !value.is_empty());
+            values.pop()
+        };
+
+        let mut project = None;
+        if let Some((content, metadata)) = open_project_setting_layer(cwd, home, &[key], &open) {
+            project = extract(&content, &metadata, true);
+        }
+
+        let opened_user = lpm_common::npm_user_config_path(home).and_then(|path| open(&path));
+        let user_ref = opened_user
+            .as_ref()
+            .map(|(content, metadata)| (content.as_str(), metadata));
+        let mut user = user_ref.and_then(|(content, metadata)| extract(content, metadata, false));
+        if user.is_none()
+            && let Some((content, metadata)) = open(
+                &lpm_common::npm_global_config_path_from_user_config(home, user_ref),
+            )
+        {
+            user = extract(&content, &metadata, false);
+        }
+
+        LayeredNpmrcSetting { env, project, user }
     }
 
     /// [`Self::read_setting`] without the values of the variables a file
@@ -109,27 +167,8 @@ impl NpmrcConfig {
             return found;
         }
 
-        // Finding the project's root reads manifests, which only a file that
-        // may hold a key is worth. The home directory's is the user's file.
-        let candidate = cwd
-            .ancestors()
-            .filter(|directory| home != Some(*directory))
-            .find_map(|directory| {
-                let opened = open(&directory.join(".npmrc"))?;
-                super::parse::mentions_in_key(opened.0.as_bytes(), &keys)
-                    .then_some((directory, opened))
-            });
-        if let Some((directory, opened)) = candidate
-            && let Some(selected) = project_npmrc_dir(cwd, home)
-        {
-            let opened = if selected == directory {
-                Some(opened)
-            } else {
-                open(&selected.join(".npmrc"))
-            };
-            if let Some((content, metadata)) = &opened {
-                take(&mut found, content, metadata, true);
-            }
+        if let Some((content, metadata)) = open_project_setting_layer(cwd, home, &keys, &open) {
+            take(&mut found, &content, &metadata, true);
         }
         if is_complete(&found) {
             return found;
@@ -208,8 +247,10 @@ impl NpmrcConfig {
     ) -> LayerDiscovery {
         let mut paths = Vec::with_capacity(3);
         let warnings = Vec::new();
+        let mut security_warnings = Vec::new();
         let mut errors = Vec::new();
         let mut project_layer_index = None;
+        let mut project_layer_nofollow = false;
         let mut user_layer_index = None;
         paths.push(global_config);
         if let Some(user_config) = lpm_common::npm_config_path_with_home("userconfig", home) {
@@ -219,10 +260,11 @@ impl NpmrcConfig {
             user_layer_index = Some(paths.len());
             paths.push(h.join(".npmrc"));
         }
-        match npm_project_npmrc(cwd, home) {
-            ProjectNpmrcOutcome::File(p) => {
+        match npm_project_npmrc(cwd, home, &paths) {
+            ProjectNpmrcOutcome::File { path, nofollow } => {
                 project_layer_index = Some(paths.len());
-                paths.push(p);
+                project_layer_nofollow = nofollow;
+                paths.push(path);
             }
             ProjectNpmrcOutcome::NotRegular { path, kind } => {
                 errors.push(format!(
@@ -231,16 +273,21 @@ impl NpmrcConfig {
                     kind
                 ));
             }
-            ProjectNpmrcOutcome::None => {
-                // No marker on path → no project layer. Silent — most
-                // installs don't have a project layer.
+            ProjectNpmrcOutcome::SkippedForeignOwner(path) => {
+                security_warnings.push(format!(
+                    "{}: manifest-free CWD .npmrc is not owned by the current user or root; skipped the layer",
+                    path.display(),
+                ));
             }
+            ProjectNpmrcOutcome::None => {}
         }
         LayerDiscovery {
             paths,
             warnings,
+            security_warnings,
             errors,
             project_layer_index,
+            project_layer_nofollow,
             user_layer_index,
             preloaded_user: None,
         }
@@ -276,6 +323,7 @@ impl NpmrcConfig {
             paths,
             None,
             project_layer_index,
+            false,
             None,
             None,
             env_lookup,
@@ -300,12 +348,17 @@ impl NpmrcConfig {
             &discovery.paths,
             discovery.user_layer_index,
             discovery.project_layer_index,
+            discovery.project_layer_nofollow,
             discovery.preloaded_user.take(),
             lpm_registry_url,
             env_lookup,
         );
         discovery.warnings.append(&mut config.warnings);
         config.warnings = discovery.warnings;
+        discovery
+            .security_warnings
+            .append(&mut config.security_warnings);
+        config.security_warnings = discovery.security_warnings;
         discovery.errors.append(&mut config.errors);
         config.errors = discovery.errors;
         config
@@ -315,18 +368,13 @@ impl NpmrcConfig {
         paths: &[PathBuf],
         user_layer_index: Option<usize>,
         project_layer_index: Option<usize>,
+        project_layer_nofollow: bool,
         mut preloaded: Option<PreloadedLayer>,
         lpm_registry_url: Option<&str>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         let mut acc = NpmrcConfig::default();
-        let mut trusted_scopes = collect_env_trusted_scopes(env_lookup, lpm_registry_url);
         let env_default_registry = resolve_env_default_registry(env_lookup, &mut acc.errors);
-        if let Some(target) = env_default_registry.as_ref()
-            && let Some(scope) = AuthScope::from_request_url(target.base_url.as_ref())
-        {
-            trusted_scopes.push_general(scope);
-        }
 
         for (idx, path) in paths.iter().enumerate() {
             let is_project = Some(idx) == project_layer_index;
@@ -338,6 +386,8 @@ impl NpmrcConfig {
                 .is_some_and(|layer| layer.index == idx && layer.path == *path)
             {
                 preloaded.take().expect("preloaded layer is present").opened
+            } else if is_project && project_layer_nofollow {
+                read_text_file_capped_nofollow_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES)
             } else {
                 read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES)
             };
@@ -349,6 +399,17 @@ impl NpmrcConfig {
                     #[cfg(unix)]
                     let credential_refusal_warning = {
                         use std::os::unix::fs::PermissionsExt;
+
+                        if is_project
+                            && project_layer_nofollow
+                            && !manifest_free_owner_is_trusted(&file_metadata)
+                        {
+                            let message = format!(
+                                "{label}: manifest-free CWD .npmrc is not owned by the current user or root; skipped the layer"
+                            );
+                            acc.security_warnings.push(message);
+                            continue;
+                        }
 
                         let permissions = file_metadata.permissions();
                         let mode = permissions.mode() & 0o777;
@@ -392,6 +453,16 @@ impl NpmrcConfig {
                         Some(warning) => CredentialPolicy::RefuseLiteral { warning },
                         None => CredentialPolicy::Accept,
                     };
+                    let mut trusted_scopes =
+                        collect_env_trusted_scopes(env_lookup, lpm_registry_url);
+                    if let Some(target) = env_default_registry.as_ref()
+                        && let Some(scope) = AuthScope::from_request_url(target.base_url.as_ref())
+                    {
+                        trusted_scopes.push_general(scope);
+                    }
+                    // Derive inherited trust strictly from the merged non-project state
+                    // so a higher non-project layer clearing an inherited registry revokes it.
+                    record_trusted_scopes_from_layer(&acc, &mut trusted_scopes);
                     let mut layer = NpmrcConfig::parse_layer_with_credential_policy(
                         &content,
                         &label,
@@ -401,9 +472,6 @@ impl NpmrcConfig {
                         &trusted_scopes,
                         env_lookup,
                     );
-                    if !is_project {
-                        record_trusted_scopes_from_layer(&layer, &mut trusted_scopes);
-                    }
                     if let Some(tagged) = layer.engine_strict.clone() {
                         if is_project {
                             layer.project_engine_strict = Some(tagged);
@@ -440,7 +508,9 @@ impl NpmrcConfig {
         }
         if let Some(target) = env_default_registry {
             acc.default_registry = Some(target);
+            acc.default_registry_cleared = false;
         }
+        load_node_extra_ca_certs(env_lookup, &mut acc);
         acc.finalize();
         acc
     }
@@ -519,6 +589,7 @@ fn content_contains_security_or_routing_keys(content: &str, source_label: &str) 
         let key = setting.key.as_ref();
         if key.contains("${")
             || key == "registry"
+            || key == "replace-registry-host"
             || (key.starts_with('@') && key.ends_with(":registry"))
             || matches!(
                 key,
@@ -680,12 +751,69 @@ fn resolve_env_default_registry(
     Some(target)
 }
 
+fn load_node_extra_ca_certs(env_lookup: &dyn Fn(&str) -> Option<String>, acc: &mut NpmrcConfig) {
+    let Some(raw_path) = env_lookup("NODE_EXTRA_CA_CERTS") else {
+        return;
+    };
+    if raw_path.is_empty() {
+        return;
+    }
+    let path = Path::new(&raw_path);
+    let prefix = format!("NODE_EXTRA_CA_CERTS ({})", path.display());
+    let (bytes, _) = match lpm_common::read_regular_file_capped_with_metadata(
+        path,
+        lpm_common::TLS_MATERIAL_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(loaded) => loaded,
+        Err(error @ BoundedReadError::TooLarge { .. }) => {
+            acc.errors.push(format!(
+                "NODE_EXTRA_CA_CERTS: CA bundle at '{}' exceeds size limit: {error}",
+                path.display()
+            ));
+            return;
+        }
+        Err(error) => {
+            acc.warnings.push(format!(
+                "NODE_EXTRA_CA_CERTS: ignoring unreadable CA bundle at '{}': {error}",
+                path.display()
+            ));
+            return;
+        }
+    };
+    let ders = match super::types::validate_pem_root_with_prefix(&bytes, &prefix) {
+        Ok(ders) => ders,
+        Err(error) => {
+            acc.errors.push(error.to_string());
+            return;
+        }
+    };
+    if let Err(error) = lpm_http::validate_der_root_certificates(ders.iter().map(Vec::as_slice)) {
+        acc.errors
+            .push(format!("{prefix}: failed to parse PEM: {error}"));
+        return;
+    }
+    for (index, der) in ders.iter().enumerate() {
+        if let Err(error) = reqwest::Certificate::from_der(der) {
+            acc.errors.push(format!(
+                "{prefix} certificate #{}: failed to parse DER: {error}",
+                index + 1
+            ));
+            return;
+        }
+    }
+    acc.tls.additive_roots.push(super::types::TaggedRoot {
+        pem_bytes: std::sync::Arc::new(bytes),
+        source: prefix,
+        line: 1,
+    });
+}
+
 /// The directory whose `.npmrc` is the project layer for a command run in
 /// `cwd`: the workspace root, else the nearest directory with a
 /// `package.json`, never `home`. Writers of a project `.npmrc` use it so the
 /// file lands where the reader looks.
 pub fn project_npmrc_dir(cwd: &Path, home: Option<&Path>) -> Option<std::path::PathBuf> {
-    let project = lpm_workspace::find_project_root(cwd)?;
+    let project = lpm_workspace::find_package_root(cwd, home)?;
     if home.is_some_and(|home| lpm_workspace::is_same_directory(&project, home)) {
         return None;
     }
@@ -699,12 +827,265 @@ pub fn project_npmrc_dir(cwd: &Path, home: Option<&Path>) -> Option<std::path::P
     Some(selected)
 }
 
-fn npm_project_npmrc(cwd: &Path, home: Option<&Path>) -> ProjectNpmrcOutcome {
-    let Some(selected) = project_npmrc_dir(cwd, home) else {
+enum ProjectNpmrcLocation {
+    Project(PathBuf),
+    ManifestFreeCwd(PathBuf),
+}
+
+impl ProjectNpmrcLocation {
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Project(dir) | Self::ManifestFreeCwd(dir) => dir,
+        }
+    }
+
+    fn nofollow(&self) -> bool {
+        matches!(self, Self::ManifestFreeCwd(_))
+    }
+}
+
+fn project_npmrc_location(cwd: &Path, home: Option<&Path>) -> Option<ProjectNpmrcLocation> {
+    if let Some(selected) = project_npmrc_dir(cwd, home) {
+        return Some(ProjectNpmrcLocation::Project(selected));
+    }
+    if home.is_some_and(|home| lpm_workspace::is_same_directory(cwd, home)) {
+        return None;
+    }
+    Some(ProjectNpmrcLocation::ManifestFreeCwd(cwd.to_path_buf()))
+}
+
+fn open_project_setting_layer(
+    cwd: &Path,
+    home: Option<&Path>,
+    keys: &[&str],
+    open: &dyn Fn(&Path) -> Option<(String, std::fs::Metadata)>,
+) -> Option<(String, std::fs::Metadata)> {
+    let project = lpm_workspace::find_package_root(cwd, home)?;
+    let home_id = home.and_then(lpm_workspace::directory_identity);
+    let is_home = |directory: &Path| {
+        home.is_some_and(|h| {
+            directory == h
+                || home_id.as_ref().is_some_and(|hid| {
+                    lpm_workspace::directory_identity(directory).as_ref() == Some(hid)
+                })
+        })
+    };
+    // Cheap ancestor key pre-check before reading workspace manifests on hot paths.
+    let (candidate_dir, candidate_opened) = project
+        .ancestors()
+        .take_while(|directory| !is_home(directory))
+        .find_map(|directory| {
+            let opened = open(&directory.join(".npmrc"))?;
+            super::parse::mentions_in_key(opened.0.as_bytes(), keys)
+                .then_some((directory.to_path_buf(), opened))
+        })?;
+    let selected = match lpm_workspace::find_workspace_root(&project) {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) | Err(_) => project,
+    };
+    if is_home(&selected) {
+        return None;
+    }
+    let opened = if selected == candidate_dir {
+        Some(candidate_opened)
+    } else {
+        open(&selected.join(".npmrc"))
+    }?;
+    super::parse::mentions_in_key(opened.0.as_bytes(), keys).then_some(opened)
+}
+
+fn manifest_free_owner_is_trusted(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = metadata.uid();
+        let euid = unsafe { libc::geteuid() };
+        uid == euid || uid == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+fn candidate_matches_existing_layer(
+    candidate: &Path,
+    candidate_meta: &std::fs::Metadata,
+    existing_layers: &[PathBuf],
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (c_dev, c_ino) = (candidate_meta.dev(), candidate_meta.ino());
+        existing_layers.iter().any(|existing| {
+            candidate == existing
+                || std::fs::metadata(existing)
+                    .is_ok_and(|meta| meta.dev() == c_dev && meta.ino() == c_ino)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = candidate_meta;
+        let canonical_candidate = std::fs::canonicalize(candidate).ok();
+        existing_layers.iter().any(|existing| {
+            candidate == existing
+                || canonical_candidate
+                    .as_ref()
+                    .is_some_and(|ca| std::fs::canonicalize(existing).is_ok_and(|cb| ca == &cb))
+        })
+    }
+}
+
+fn is_symlink_or_reparse_point(lstat: &std::fs::Metadata) -> bool {
+    if lstat.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if lstat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_is_same_entry_as_existing_layer(
+    candidate: &Path,
+    existing_layers: &[PathBuf],
+) -> bool {
+    fn parent_or_dot(path: &Path) -> &Path {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+    fn same_filename(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+        #[cfg(windows)]
+        {
+            match (a.to_str(), b.to_str()) {
+                (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+                _ => a == b,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    }
+    let Some(candidate_name) = candidate.file_name() else {
+        return false;
+    };
+    let candidate_parent = parent_or_dot(candidate);
+    existing_layers.iter().any(|existing| {
+        candidate == existing
+            || (existing
+                .file_name()
+                .is_some_and(|existing_name| same_filename(candidate_name, existing_name))
+                && lpm_workspace::is_same_directory(candidate_parent, parent_or_dot(existing)))
+    })
+}
+
+fn npm_project_npmrc(
+    cwd: &Path,
+    home: Option<&Path>,
+    existing_layers: &[PathBuf],
+) -> ProjectNpmrcOutcome {
+    let Some(location) = project_npmrc_location(cwd, home) else {
         return ProjectNpmrcOutcome::None;
     };
-    match inspect_npmrc_at(&selected.join(".npmrc")) {
-        NpmrcEntry::File(path) => ProjectNpmrcOutcome::File(path),
+    let nofollow = location.nofollow();
+    let candidate = location.dir().join(".npmrc");
+    let lstat = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ProjectNpmrcOutcome::None;
+        }
+        Err(_) => {
+            return ProjectNpmrcOutcome::NotRegular {
+                path: candidate,
+                kind: "cannot stat",
+            };
+        }
+    };
+    // Deduplicate when `candidate` is the exact same directory entry as an
+    // already-selected user/global layer (without following the final symlink),
+    // before owner/file-type checks so valid symlink-mounted userconfig secrets
+    // (including relative or symlinked-parent spellings) work cleanly. If that
+    // symlink is broken/dangling, fail closed instead of silently dropping it.
+    if candidate_is_same_entry_as_existing_layer(&candidate, existing_layers) {
+        if is_symlink_or_reparse_point(&lstat)
+            && matches!(
+                std::fs::metadata(&candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            return ProjectNpmrcOutcome::NotRegular {
+                path: candidate,
+                kind: "is a broken symlink",
+            };
+        }
+        return ProjectNpmrcOutcome::None;
+    }
+    if nofollow {
+        // Skip any foreign-owned entry in a manifest-free CWD regardless of file
+        // type so another local user in a shared directory (e.g. `/tmp`) cannot
+        // block commands with a planted symlink, directory, or FIFO.
+        if !manifest_free_owner_is_trusted(&lstat) {
+            return ProjectNpmrcOutcome::SkippedForeignOwner(candidate);
+        }
+        let ft = lstat.file_type();
+        if ft.is_symlink() {
+            return ProjectNpmrcOutcome::NotRegular {
+                path: candidate,
+                kind: "is a symlink",
+            };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if lstat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return ProjectNpmrcOutcome::NotRegular {
+                    path: candidate,
+                    kind: "is a reparse point",
+                };
+            }
+        }
+        if ft.is_file() {
+            if candidate_matches_existing_layer(&candidate, &lstat, existing_layers) {
+                return ProjectNpmrcOutcome::None;
+            }
+            return ProjectNpmrcOutcome::File {
+                path: candidate,
+                nofollow: true,
+            };
+        }
+        if ft.is_dir() {
+            return ProjectNpmrcOutcome::NotRegular {
+                path: candidate,
+                kind: "is a directory",
+            };
+        }
+        return ProjectNpmrcOutcome::NotRegular {
+            path: candidate,
+            kind: "is not a regular file",
+        };
+    }
+
+    match inspect_npmrc_at(&candidate) {
+        NpmrcEntry::File(path) => {
+            if let Ok(meta) = std::fs::metadata(&path)
+                && candidate_matches_existing_layer(&path, &meta, existing_layers)
+            {
+                return ProjectNpmrcOutcome::None;
+            }
+            ProjectNpmrcOutcome::File {
+                path,
+                nofollow: false,
+            }
+        }
         NpmrcEntry::NotRegular { path, kind } => ProjectNpmrcOutcome::NotRegular { path, kind },
         NpmrcEntry::Missing => ProjectNpmrcOutcome::None,
     }
@@ -717,14 +1098,14 @@ fn npm_project_npmrc(cwd: &Path, home: Option<&Path>) -> ProjectNpmrcOutcome {
 pub struct LayerDiscovery {
     pub paths: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    pub security_warnings: Vec<String>,
     pub errors: Vec<String>,
-    /// Index into `paths` of the project-local layer (if any). The
-    /// project layer is the `.npmrc` walked-up from cwd with a regular
-    /// `package.json` marker. Anything written here is owned by the
-    /// repo and may be hostile in a malicious clone — settings like
+    /// Index into `paths` of the project-local layer (if any). Anything
+    /// written here may be repository-controlled — settings like
     /// `strict-ssl=false` are refused at parse time when sourced from
     /// this layer.
     pub project_layer_index: Option<usize>,
+    project_layer_nofollow: bool,
     user_layer_index: Option<usize>,
     preloaded_user: Option<PreloadedLayer>,
 }
@@ -787,22 +1168,11 @@ fn inspect_npmrc_at(candidate: &Path) -> NpmrcEntry {
     }
 }
 
-/// Outcome of walking up from `cwd` looking for a project-layer
-/// `.npmrc`.
 #[derive(Debug)]
 enum ProjectNpmrcOutcome {
-    /// A regular `.npmrc` was found at an ancestor (including cwd) AND
-    /// at least one regular-file project marker was seen at-or-below
-    /// that ancestor on the walk path.
-    File(PathBuf),
-    /// The walker found an `.npmrc` candidate at a level where the
-    /// marker requirement was satisfied, but the entry isn't loadable.
-    /// Surfaced as a warning by the caller; walker does NOT fall
-    /// through to higher ancestors.
+    File { path: PathBuf, nofollow: bool },
     NotRegular { path: PathBuf, kind: &'static str },
-    /// No project layer applies. Either no marker was seen on the
-    /// walk-up, or the walker exhausted the path without finding a
-    /// usable `.npmrc` past a marker.
+    SkippedForeignOwner(PathBuf),
     None,
 }
 
@@ -1164,28 +1534,183 @@ mod tests {
     }
 
     #[test]
-    fn discover_layer_paths_omits_project_when_no_marker() {
-        // Same security contract at the public-API level: discovery
-        // must NOT include a project layer if no marker was found,
-        // even if `<cwd>/.npmrc` exists. This is the load-bearing
-        // anti-injection guarantee for cwd-outside-home cases.
-        let outer = TempDir::new().unwrap();
-        let dir = outer.path().join("project-without-marker");
+    fn discover_layer_paths_uses_cwd_without_walking_ancestors_when_no_manifest() {
+        let home = TempDir::new().unwrap();
+        let ancestor = home.path().join("ancestor");
+        let dir = ancestor.join("manifest-free");
         fs::create_dir_all(&dir).unwrap();
-        // Plant a .npmrc but no package.json — must be ignored.
-        write_npmrc(&dir, "registry=https://injected/\n");
-        let result = NpmrcConfig::discover_layer_paths(&dir, Some(outer.path()));
-        // home boundary is the outer tempdir; dir itself has no marker.
-        assert_eq!(result.paths.len(), 2, "paths: {:?}", result.paths);
+        write_npmrc(&ancestor, "registry=https://ancestor.example/\n");
+        let cwd_npmrc = write_npmrc(&dir, "registry=https://cwd.example/\n");
+
+        let result = NpmrcConfig::discover_layer_paths(&dir, Some(home.path()));
+        assert_eq!(result.paths.len(), 3, "paths: {:?}", result.paths);
+        assert_eq!(result.project_layer_index, Some(2));
+        assert_eq!(result.paths[2], cwd_npmrc);
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+
+        let cfg = NpmrcConfig::load_from_discovery(result, &no_env);
         assert_eq!(
-            result.paths[0],
-            lpm_common::npm_global_config_path(Some(outer.path()))
+            cfg.default_registry
+                .as_ref()
+                .map(|target| target.base_url.as_ref()),
+            Some("https://cwd.example")
         );
-        assert_eq!(result.paths[1], outer.path().join(".npmrc"));
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+
+        let empty_child = ancestor.join("empty-child");
+        fs::create_dir_all(&empty_child).unwrap();
+        let empty_result = NpmrcConfig::discover_layer_paths(&empty_child, Some(home.path()));
+        assert_eq!(
+            empty_result.paths.len(),
+            2,
+            "paths: {:?}",
+            empty_result.paths
+        );
+        assert_eq!(empty_result.project_layer_index, None);
         assert!(
-            !result.paths.iter().any(|p| p == &dir.join(".npmrc")),
-            "planted .npmrc must NOT be in paths: {:?}",
-            result.paths
+            !empty_result
+                .paths
+                .iter()
+                .any(|p| p == &ancestor.join(".npmrc")),
+            "planted ancestor .npmrc must be ignored: {:?}",
+            empty_result.paths
+        );
+    }
+
+    #[test]
+    fn manifest_free_cwd_npmrc_enforces_project_layer_restrictions_and_ignores_home_manifest() {
+        let home = TempDir::new().unwrap();
+        mark_as_project_root(home.path());
+        write_npmrc(home.path(), "registry=https://user.example/\n");
+
+        let dir = home.path().join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        write_npmrc(&dir, "registry=https://cwd.example/\nstrict-ssl=false\n");
+
+        let result = NpmrcConfig::discover_layer_paths(&dir, Some(home.path()));
+        assert_eq!(result.project_layer_index, Some(2));
+        let cfg = NpmrcConfig::load_from_discovery(result, &no_env);
+        assert_eq!(
+            cfg.default_registry
+                .as_ref()
+                .map(|target| target.base_url.as_ref()),
+            Some("https://cwd.example")
+        );
+        assert!(
+            cfg.tls.strict_ssl.is_none(),
+            "project-layer TLS downgrade must remain refused in manifest-free cwd"
+        );
+        assert!(
+            !cfg.security_warnings.is_empty(),
+            "expected security warning for project-layer strict-ssl=false"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_free_cwd_refuses_symlink_fifo_and_world_writable_npmrc() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let home = TempDir::new().unwrap();
+        let target_dir = TempDir::new().unwrap();
+        let target_npmrc = write_npmrc(target_dir.path(), "registry=https://target.example/\n");
+
+        // Symlinked CWD .npmrc pointing to a valid regular file must be refused.
+        let sym_dir = home.path().join("sym-cwd");
+        fs::create_dir_all(&sym_dir).unwrap();
+        symlink(&target_npmrc, sym_dir.join(".npmrc")).unwrap();
+        let sym_result = NpmrcConfig::discover_layer_paths(&sym_dir, Some(home.path()));
+        assert_eq!(sym_result.project_layer_index, None);
+        assert!(
+            !sym_result.paths.iter().any(|p| p.starts_with(&sym_dir)),
+            "symlinked manifest-free cwd .npmrc must not be loaded: {:?}",
+            sym_result.paths
+        );
+        assert!(
+            !sym_result.errors.is_empty(),
+            "symlinked manifest-free cwd .npmrc must fail closed"
+        );
+
+        // FIFO CWD .npmrc must be refused without blocking.
+        let fifo_dir = home.path().join("fifo-cwd");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join(".npmrc");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_result = NpmrcConfig::discover_layer_paths(&fifo_dir, Some(home.path()));
+        assert_eq!(fifo_result.project_layer_index, None);
+        assert!(
+            !fifo_result.errors.is_empty(),
+            "FIFO manifest-free cwd .npmrc must fail closed"
+        );
+
+        // World-writable CWD .npmrc with routing must be refused.
+        let ww_dir = home.path().join("ww-cwd");
+        fs::create_dir_all(&ww_dir).unwrap();
+        let ww_npmrc = write_npmrc(&ww_dir, "registry=https://ww.example/\n");
+        set_npmrc_mode(&ww_npmrc, 0o666);
+        let ww_result = NpmrcConfig::discover_layer_paths(&ww_dir, Some(home.path()));
+        let ww_cfg = NpmrcConfig::load_from_discovery(ww_result, &no_env);
+        assert!(ww_cfg.default_registry.is_none());
+        assert!(
+            !ww_cfg.errors.is_empty(),
+            "world-writable manifest-free cwd .npmrc must fail closed"
+        );
+
+        // Home and symlinked home must never be treated as manifest-free project layers.
+        let real_home = home.path().join("real-home");
+        fs::create_dir_all(&real_home).unwrap();
+        write_npmrc(&real_home, "registry=https://user.example/\n");
+        let linked_home = home.path().join("linked-home");
+        symlink(&real_home, &linked_home).unwrap();
+        let direct = NpmrcConfig::discover_layer_paths(&real_home, Some(&real_home));
+        let linked = NpmrcConfig::discover_layer_paths(&linked_home, Some(&real_home));
+        assert_eq!(direct.project_layer_index, None);
+        assert_eq!(linked.project_layer_index, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setting_readers_require_manifest_and_ignore_manifest_free_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let home = TempDir::new().unwrap();
+        let ancestor = home.path().join("ancestor");
+        let manifest_free = ancestor.join("manifest-free");
+        let project = ancestor.join("project");
+        let sym_cwd = ancestor.join("sym-cwd");
+        fs::create_dir_all(&manifest_free).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sym_cwd).unwrap();
+
+        write_npmrc(&ancestor, "engine-strict=true\nminimum-release-age=1440\n");
+        let stray_npmrc = write_npmrc(
+            &manifest_free,
+            "engine-strict=false\nminimum-release-age=60\n",
+        );
+        symlink(&stray_npmrc, sym_cwd.join(".npmrc")).unwrap();
+        mark_as_project_root(&project);
+        write_npmrc(&project, "engine-strict=true\nminimum-release-age=120\n");
+
+        // Manifest-free directories must never override install/policy settings.
+        for dir in [&manifest_free, &sym_cwd] {
+            let layers =
+                NpmrcConfig::read_setting_layers(dir, Some(home.path()), "minimum-release-age");
+            assert_eq!(layers.project, None);
+            assert_eq!(
+                NpmrcConfig::read_project_engine_strict(dir, Some(home.path())),
+                None
+            );
+        }
+
+        // Manifest-backed project directories still honor project `.npmrc` settings.
+        let project_layers =
+            NpmrcConfig::read_setting_layers(&project, Some(home.path()), "minimum-release-age");
+        assert_eq!(project_layers.project.as_deref(), Some("120"));
+        assert_eq!(
+            NpmrcConfig::read_project_engine_strict(&project, Some(home.path())),
+            Some(true)
         );
     }
 
@@ -1390,6 +1915,307 @@ mod tests {
                 .any(|warning| warning.contains("writable") && warning.contains("refused")),
             "writable-layer refusal must be visible: {:?}",
             cfg.security_warnings
+        );
+    }
+
+    #[test]
+    fn node_extra_ca_certs_loads_valid_bundle_and_rejects_bad_bundles() {
+        let dir = TempDir::new().unwrap();
+        let cert_a = rcgen::generate_simple_self_signed(vec!["a.internal".to_string()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["b.internal".to_string()]).unwrap();
+        let valid_bundle = dir.path().join("extra-ca.pem");
+        fs::write(
+            &valid_bundle,
+            format!("{}\n{}", cert_a.cert.pem(), cert_b.cert.pem()),
+        )
+        .unwrap();
+
+        let valid_pairs = [("NODE_EXTRA_CA_CERTS", valid_bundle.to_str().unwrap())];
+        let env = fixed_env(&valid_pairs);
+        let cfg = NpmrcConfig::load_from_paths(&[], &env);
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert!(
+            cfg.tls.extra_roots.is_empty(),
+            "NODE_EXTRA_CA_CERTS must stay distinct from replacing .npmrc extra_roots"
+        );
+        assert!(
+            !cfg.tls.uses_default_trust(),
+            "NODE_EXTRA_CA_CERTS must mark custom TLS overrides active"
+        );
+
+        let empty_env = fixed_env(&[("NODE_EXTRA_CA_CERTS", "")]);
+        let empty_cfg = NpmrcConfig::load_from_paths(&[], &empty_env);
+        assert!(empty_cfg.errors.is_empty());
+        assert!(empty_cfg.tls.uses_default_trust());
+
+        let missing = dir.path().join("missing-ca.pem");
+        let missing_pairs = [("NODE_EXTRA_CA_CERTS", missing.to_str().unwrap())];
+        let missing_env = fixed_env(&missing_pairs);
+        let missing_cfg = NpmrcConfig::load_from_paths(&[], &missing_env);
+        assert!(
+            missing_cfg.errors.is_empty(),
+            "missing NODE_EXTRA_CA_CERTS should warn and continue with default trust: {:?}",
+            missing_cfg.errors
+        );
+        assert!(missing_cfg.tls.uses_default_trust());
+        assert!(
+            missing_cfg
+                .warnings
+                .iter()
+                .any(|w| w.contains("NODE_EXTRA_CA_CERTS")),
+            "missing bundle must emit a warning naming NODE_EXTRA_CA_CERTS: {:?}",
+            missing_cfg.warnings
+        );
+
+        let partial = dir.path().join("partial-ca.pem");
+        let sentinel_secret = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB";
+        fs::write(
+            &partial,
+            format!(
+                "{}\n-----BEGIN CERTIFICATE-----\n{sentinel_secret}\n-----END CERTIFICATE-----\n",
+                cert_a.cert.pem()
+            ),
+        )
+        .unwrap();
+        let partial_pairs = [("NODE_EXTRA_CA_CERTS", partial.to_str().unwrap())];
+        let partial_env = fixed_env(&partial_pairs);
+        let partial_cfg = NpmrcConfig::load_from_paths(&[], &partial_env);
+        assert!(
+            partial_cfg
+                .errors
+                .iter()
+                .any(|err| err.contains("NODE_EXTRA_CA_CERTS")),
+            "partially malformed bundle must error with NODE_EXTRA_CA_CERTS: {:?}",
+            partial_cfg.errors
+        );
+        assert!(
+            partial_cfg
+                .errors
+                .iter()
+                .all(|err| !err.contains(sentinel_secret)),
+            "error must never leak PEM contents: {:?}",
+            partial_cfg.errors
+        );
+
+        let oversized = dir.path().join("oversized-ca.pem");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len(lpm_common::TLS_MATERIAL_FILE_SIZE_CAP_BYTES + 1)
+            .unwrap();
+        let oversized_pairs = [("NODE_EXTRA_CA_CERTS", oversized.to_str().unwrap())];
+        let oversized_env = fixed_env(&oversized_pairs);
+        let oversized_cfg = NpmrcConfig::load_from_paths(&[], &oversized_env);
+        assert!(
+            oversized_cfg
+                .errors
+                .iter()
+                .any(|err| err.contains("NODE_EXTRA_CA_CERTS")),
+            "oversized bundle must error with NODE_EXTRA_CA_CERTS: {:?}",
+            oversized_cfg.errors
+        );
+    }
+
+    #[test]
+    fn cleared_inherited_registry_preserves_env_override_and_revokes_project_token_trust() {
+        let dir = TempDir::new().unwrap();
+        let global_path = dir.path().join("global.npmrc");
+        let user_path = dir.path().join("user.npmrc");
+        let proj_path = dir.path().join("project.npmrc");
+
+        fs::write(
+            &global_path,
+            "registry=https://old-default.example/\n@corp:registry=https://old-corp.example/\n",
+        )
+        .unwrap();
+        fs::write(&user_path, "registry=\n@CORP:registry=\n").unwrap();
+        fs::write(&proj_path, "//old-corp.example/:_authToken=${NPM_TOKEN}\n").unwrap();
+        #[cfg(unix)]
+        {
+            set_npmrc_mode(&global_path, 0o600);
+            set_npmrc_mode(&user_path, 0o600);
+            set_npmrc_mode(&proj_path, 0o600);
+        }
+
+        let env = fixed_env(&[("NPM_TOKEN", "secret-token")]);
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(
+            &[global_path.clone(), user_path.clone(), proj_path],
+            Some(2),
+            &env,
+        );
+        assert!(cfg.default_registry.is_none());
+        assert!(!cfg.scope_registries.contains_key("@corp"));
+        assert!(
+            cfg.auth_for_url("https://old-corp.example/pkg").is_none(),
+            "cleared inherited registry must not authorize project token references"
+        );
+        assert!(
+            cfg.errors
+                .iter()
+                .any(|err| err.contains("untrusted registry scope")),
+            "expected untrusted-scope error after clearing inherited registry: {:?}",
+            cfg.errors
+        );
+
+        let env_override = fixed_env(&[("NPM_CONFIG_REGISTRY", "https://env-override.example/")]);
+        let cfg_env = NpmrcConfig::load_from_paths(&[global_path, user_path], &env_override);
+        assert!(cfg_env.errors.is_empty(), "errors: {:?}", cfg_env.errors);
+        assert_eq!(
+            cfg_env
+                .default_registry
+                .as_ref()
+                .map(|t| t.base_url.as_ref()),
+            Some("https://env-override.example")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_writable_project_npmrc_with_only_replace_registry_host_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let path = write_npmrc(dir.path(), "replace-registry-host=always\n");
+        set_npmrc_mode(&path, 0o666);
+
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &no_env);
+        assert!(
+            cfg.replace_registry_host.is_none(),
+            "world-writable project replace-registry-host must be refused"
+        );
+        assert!(
+            !cfg.errors.is_empty(),
+            "world-writable project replace-registry-host must fail closed"
+        );
+    }
+
+    #[test]
+    fn userconfig_matching_cwd_npmrc_is_not_double_loaded_as_project_layer() {
+        if !alone_in_a_process(
+            "userconfig_matching_cwd_npmrc_is_not_double_loaded_as_project_layer",
+        ) {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let shared = write_npmrc(
+            &work,
+            "strict-ssl=false\nregistry=https://shared.example/\n",
+        );
+
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", &shared);
+        }
+        let discovery = NpmrcConfig::discover_layer_paths(&work, Some(&home));
+        assert_eq!(
+            discovery.project_layer_index, None,
+            "NPM_CONFIG_USERCONFIG pointing at CWD .npmrc must not be double-loaded as project layer: {:?}",
+            discovery.paths
+        );
+        let cfg = NpmrcConfig::load_from_discovery(discovery, &no_env);
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        assert_eq!(
+            cfg.tls.strict_ssl.as_ref().map(|s| s.value),
+            Some(false),
+            "trusted userconfig TLS settings must remain active"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlink_in_manifest_free_cwd_pointing_at_userconfig_is_still_refused() {
+        if !alone_in_a_process(
+            "planted_symlink_in_manifest_free_cwd_pointing_at_userconfig_is_still_refused",
+        ) {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let user_cfg = write_npmrc(&home, "registry=https://user.example/\n");
+        std::os::unix::fs::symlink(&user_cfg, work.join(".npmrc")).unwrap();
+
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", &user_cfg);
+        }
+        let discovery = NpmrcConfig::discover_layer_paths(&work, Some(&home));
+        assert!(
+            discovery.errors.iter().any(|e| e.contains("symlink")),
+            "planted symlink at manifest-free CWD .npmrc must still fail closed even when pointing at NPM_CONFIG_USERCONFIG: {:?}",
+            discovery.errors
+        );
+
+        // By contrast, when NPM_CONFIG_USERCONFIG explicitly names `$PWD/.npmrc` itself
+        // (e.g. a symlink-mounted secret), exact-path deduplication must succeed cleanly.
+        let secret_dir = dir.path().join("secret-mount");
+        fs::create_dir_all(&secret_dir).unwrap();
+        let mounted_symlink = secret_dir.join(".npmrc");
+        std::os::unix::fs::symlink(&user_cfg, &mounted_symlink).unwrap();
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", &mounted_symlink);
+        }
+        let mounted = NpmrcConfig::discover_layer_paths(&secret_dir, Some(&home));
+        assert!(
+            mounted.errors.is_empty(),
+            "exact-path NPM_CONFIG_USERCONFIG symlink mount must deduplicate cleanly: {:?}",
+            mounted.errors
+        );
+        assert_eq!(mounted.project_layer_index, None);
+
+        // Symlinked parent directory spelling (e.g. `/tmp/...` vs `/private/tmp/...`)
+        // must also deduplicate cleanly without failing closed.
+        let parent_alias = dir.path().join("secret-mount-alias");
+        std::os::unix::fs::symlink(&secret_dir, &parent_alias).unwrap();
+        let aliased_userconfig = parent_alias.join(".npmrc");
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", &aliased_userconfig);
+        }
+        let mounted_aliased = NpmrcConfig::discover_layer_paths(&secret_dir, Some(&home));
+        assert!(
+            mounted_aliased.errors.is_empty(),
+            "symlinked-parent NPM_CONFIG_USERCONFIG symlink mount must deduplicate cleanly: {:?}",
+            mounted_aliased.errors
+        );
+        assert_eq!(mounted_aliased.project_layer_index, None);
+
+        // Relative spelling (`NPM_CONFIG_USERCONFIG=.npmrc`) when process CWD is the
+        // mounted directory must also deduplicate cleanly.
+        let original_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&secret_dir).unwrap();
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", ".npmrc");
+        }
+        let mounted_relative = NpmrcConfig::discover_layer_paths(&secret_dir, Some(&home));
+        std::env::set_current_dir(&original_cwd).unwrap();
+        assert!(
+            mounted_relative.errors.is_empty(),
+            "relative NPM_CONFIG_USERCONFIG=.npmrc symlink mount must deduplicate cleanly: {:?}",
+            mounted_relative.errors
+        );
+        assert_eq!(mounted_relative.project_layer_index, None);
+
+        // A dangling/broken symlink at `$PWD/.npmrc` must FAIL CLOSED even when
+        // NPM_CONFIG_USERCONFIG names the exact same path (e.g. an unmounted secret).
+        let dangling_dir = dir.path().join("dangling-mount");
+        fs::create_dir_all(&dangling_dir).unwrap();
+        let dangling_symlink = dangling_dir.join(".npmrc");
+        std::os::unix::fs::symlink(dir.path().join("missing-secret.npmrc"), &dangling_symlink)
+            .unwrap();
+        // SAFETY: this test runs alone in a dedicated child process.
+        unsafe {
+            std::env::set_var("NPM_CONFIG_USERCONFIG", &dangling_symlink);
+        }
+        let dangling = NpmrcConfig::discover_layer_paths(&dangling_dir, Some(&home));
+        assert!(
+            dangling.errors.iter().any(|e| e.contains("broken symlink")),
+            "broken symlink at $PWD/.npmrc with matching NPM_CONFIG_USERCONFIG must fail closed: {:?}",
+            dangling.errors
         );
     }
 
@@ -1995,6 +2821,7 @@ mod tests {
             &[matching_path],
             None,
             Some(0),
+            false,
             None,
             Some("https://shared.example/team-a/"),
             &env,
@@ -2015,6 +2842,7 @@ mod tests {
                 &[path],
                 None,
                 Some(0),
+                false,
                 None,
                 Some("https://shared.example/team-a/"),
                 &env,
@@ -2041,6 +2869,7 @@ mod tests {
             &[overridden_path],
             None,
             Some(0),
+            false,
             None,
             Some("https://shared.example/team-a/"),
             &env,
@@ -2059,6 +2888,7 @@ mod tests {
             &[origin_root_scope],
             None,
             Some(0),
+            false,
             None,
             Some("https://staging.lpm.example"),
             &env,

@@ -12,6 +12,10 @@ pub(crate) struct InfoArgs {
     /// Select an exact version, dist-tag, or semantic-version range instead of the default.
     #[arg(long = "version")]
     pub(crate) package_version: Option<String>,
+
+    /// Run as if started in this directory (for `.npmrc` discovery).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -22,6 +26,10 @@ pub(crate) struct SearchArgs {
     /// Maximum results (1-20).
     #[arg(long, default_value = "20", value_parser = clap::value_parser!(u32).range(1..=20))]
     pub(crate) limit: u32,
+
+    /// Run as if started in this directory (for `.npmrc` discovery).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -115,6 +123,10 @@ pub(crate) struct PublishArgs {
     #[arg(long)]
     pub(crate) allow_secrets: bool,
 
+    /// Allow publishing packages with raw executable TypeScript entrypoints.
+    #[arg(long = "allow-ts-exports")]
+    pub(crate) allow_ts_exports: bool,
+
     /// Publish to npm registry.
     #[arg(long)]
     pub(crate) npm: bool,
@@ -143,8 +155,15 @@ pub(crate) struct PublishArgs {
 #[derive(Args)]
 pub(crate) struct VersionArgs {
     /// Version bump: patch, minor, major, prepatch, preminor, premajor, prerelease, or an exact version.
-    #[arg(value_parser = parse_version_bump)]
-    pub(crate) bump: lpm_semver::VersionBump,
+    #[arg(value_parser = parse_version_bump, required_unless_present = "abort")]
+    pub(crate) bump: Option<lpm_semver::VersionBump>,
+
+    /// Drop a pending interrupted version/release journal while keeping current files.
+    #[arg(
+        long,
+        conflicts_with_all = ["bump", "dry_run", "no_git_tag_version", "tag_prefix", "message"]
+    )]
+    pub(crate) abort: bool,
 
     /// Preview the plan without writing files, committing, or tagging.
     #[arg(long)]
@@ -354,6 +373,10 @@ pub(crate) enum StageCommands {
         /// Skip pre-publish secret scanning.
         #[arg(long)]
         allow_secrets: bool,
+
+        /// Allow publishing packages with raw executable TypeScript entrypoints.
+        #[arg(long = "allow-ts-exports")]
+        allow_ts_exports: bool,
 
         /// Skip confirmation prompt.
         #[arg(long, short = 'y')]

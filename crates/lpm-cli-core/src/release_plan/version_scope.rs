@@ -60,6 +60,13 @@ impl VersionTransactionScope {
         Ok(())
     }
 
+    pub(crate) fn abort_pending(&self) -> Result<bool, LpmError> {
+        let Some(state) = self.state(false)? else {
+            return Ok(false);
+        };
+        abort_pending_release_transaction_in(&self.root_path, &self.root, &state)
+    }
+
     pub(crate) fn recover(
         &self,
         allowed_manifests: &[PathBuf],

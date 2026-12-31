@@ -61,6 +61,7 @@ pub(super) fn runner_error(error: LpmError) -> ToolOutcome {
         LpmError::ScriptPhase {
             phase,
             code,
+            package: _,
             stdout,
             stderr,
         } => {
@@ -418,6 +419,7 @@ mod tests {
         let outcome = runner_error(LpmError::ScriptPhase {
             phase: "pretest".into(),
             code: 1,
+            package: None,
             stdout: format!("stdout={secret}"),
             stderr: format!("stderr={secret}"),
         });

@@ -22,10 +22,14 @@ pub fn render(frame: &mut Frame, app: &DashboardApp) {
         return;
     }
 
-    // Tab bar at top (1 line) + content below
+    // Tab bar at top (1 line) + content in middle + full-width key hints bar at bottom (1 line)
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     render_tab_bar(frame, app, outer[0]);
@@ -49,6 +53,68 @@ pub fn render(frame: &mut Frame, app: &DashboardApp) {
             render_webhooks(frame, app, content_area);
         }
     }
+
+    render_key_hints(frame, app, outer[2]);
+}
+
+/// Bottom full-width key-hints bar, visible in both full and compact layouts.
+fn render_key_hints(frame: &mut Frame, app: &DashboardApp, area: Rect) {
+    let mut hint_spans = match app.active_tab {
+        Tab::Services => {
+            let mut spans = vec![
+                Span::styled(" [1-9]", Style::default().fg(Color::Cyan)),
+                Span::raw(" switch "),
+                Span::styled("[r]", Style::default().fg(Color::Cyan)),
+                Span::raw("estart "),
+                Span::styled("[x]", Style::default().fg(Color::Cyan)),
+                Span::raw(" stop "),
+            ];
+            if area.width >= 76 {
+                spans.push(Span::styled("[Up/Down]", Style::default().fg(Color::Cyan)));
+                spans.push(Span::raw(" scroll "));
+            }
+            if app.inspector_url.is_some() {
+                spans.push(Span::styled("[o]", Style::default().fg(Color::Cyan)));
+                if area.width >= 76 {
+                    spans.push(Span::raw("pen inspector "));
+                } else {
+                    spans.push(Span::raw("pen "));
+                }
+            }
+            spans
+        }
+        Tab::Webhooks if app.webhook_detail.is_some() => {
+            let mut spans = vec![
+                Span::styled(" [Esc]", Style::default().fg(Color::Cyan)),
+                Span::raw(" back to list "),
+                Span::styled("[s]", Style::default().fg(Color::Cyan)),
+                Span::raw("ervices "),
+            ];
+            if app.inspector_url.is_some() {
+                spans.push(Span::styled("[o]", Style::default().fg(Color::Cyan)));
+                spans.push(Span::raw("pen browser "));
+            }
+            spans
+        }
+        Tab::Webhooks => {
+            let mut spans = vec![
+                Span::styled(" [Enter]", Style::default().fg(Color::Cyan)),
+                Span::raw(" detail "),
+                Span::styled("[s]", Style::default().fg(Color::Cyan)),
+                Span::raw("ervices "),
+                Span::styled("[Up/Down]", Style::default().fg(Color::Cyan)),
+                Span::raw(" scroll "),
+            ];
+            if app.inspector_url.is_some() {
+                spans.push(Span::styled("[o]", Style::default().fg(Color::Cyan)));
+                spans.push(Span::raw("pen browser "));
+            }
+            spans
+        }
+    };
+    hint_spans.push(Span::styled("[q]", Style::default().fg(Color::Cyan)));
+    hint_spans.push(Span::raw("uit"));
+    frame.render_widget(Paragraph::new(Line::from(hint_spans)), area);
 }
 
 /// Tab bar showing [s]ervices and [w]ebhooks.
@@ -83,11 +149,7 @@ fn render_tab_bar(frame: &mut Frame, app: &DashboardApp, area: Rect) {
 fn render_sidebar(frame: &mut Frame, app: &DashboardApp, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(5),
-            Constraint::Length(6),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Min(5), Constraint::Length(6)])
         .split(area);
 
     // Service list
@@ -186,25 +248,93 @@ fn render_sidebar(frame: &mut Frame, app: &DashboardApp, area: Rect) {
 
     let info = Paragraph::new(info_lines).block(info_block);
     frame.render_widget(info, chunks[1]);
+}
 
-    // Bottom: key hints. `[o]` appears only when a live browser inspector
-    // is available — otherwise the key is a no-op and shouldn't be advertised.
-    let mut hint_spans = vec![
-        Span::styled(" [1-9]", Style::default().fg(Color::Cyan)),
-        Span::raw(" switch "),
-        Span::styled("[r]", Style::default().fg(Color::Cyan)),
-        Span::raw("estart "),
-        Span::styled("[x]", Style::default().fg(Color::Cyan)),
-        Span::raw(" stop "),
-    ];
-    if app.inspector_url.is_some() {
-        hint_spans.push(Span::styled("[o]", Style::default().fg(Color::Cyan)));
-        hint_spans.push(Span::raw("pen inspector "));
+/// Exact number of visual rows Ratatui renders for a single logical log line
+/// at `width` columns under `Wrap { trim: false }`.
+fn wrapped_line_rows(line: &str, width: u16) -> usize {
+    Paragraph::new(Line::raw(line))
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+        .max(1)
+}
+
+/// Collect the slice of log lines visible in a wrapped viewport of size
+/// `(inner_width, visible_height)` at `scroll_offset` visual rows from the
+/// bottom, walking backward from the tail without scanning the full buffer at
+/// the bottom.
+///
+/// Returns `(lines, vertical_scroll_rows, effective_scroll, known_max_scroll)`.
+fn wrapped_log_viewport<'a>(
+    logs: &'a crate::log_buffer::LogBuffer,
+    scroll_offset: usize,
+    inner_width: u16,
+    visible_height: usize,
+) -> (Vec<Line<'a>>, u16, usize, Option<usize>) {
+    let total_lines = logs.len();
+    if total_lines == 0 || visible_height == 0 {
+        return (Vec::new(), 0, 0, Some(0));
     }
-    hint_spans.push(Span::styled("[q]", Style::default().fg(Color::Cyan)));
-    hint_spans.push(Span::raw("uit"));
-    let hints = Paragraph::new(Line::from(hint_spans));
-    frame.render_widget(hints, chunks[2]);
+
+    let width = inner_width.max(1);
+    let target_rows_from_bottom = scroll_offset.saturating_add(visible_height);
+    // Every logical line takes at least 1 visual row, so we never need more
+    // than `scroll_offset + visible_height` logical lines from the tail.
+    let window_start = total_lines.saturating_sub(target_rows_from_bottom);
+    let window: Vec<&'a str> = logs.lines_from(window_start).collect();
+
+    // Walk backward from the bottom accumulating exact Ratatui visual row counts
+    // until we cover `scroll_offset + visible_height` visual rows or reach the
+    // start of the buffer.
+    let mut tail_rev: Vec<(&'a str, usize)> = Vec::new();
+    let mut accumulated_rows = 0usize;
+    let mut reached_buffer_start = false;
+    for (idx_from_end, &line) in window.iter().rev().enumerate() {
+        let rows = wrapped_line_rows(line, width);
+        accumulated_rows = accumulated_rows.saturating_add(rows);
+        tail_rev.push((line, rows));
+        if window_start == 0 && idx_from_end + 1 == window.len() {
+            reached_buffer_start = true;
+        }
+        if accumulated_rows >= target_rows_from_bottom {
+            break;
+        }
+    }
+
+    let (effective_scroll, known_max_scroll) = if reached_buffer_start {
+        let max_scroll = accumulated_rows.saturating_sub(visible_height);
+        (scroll_offset.min(max_scroll), Some(max_scroll))
+    } else {
+        (scroll_offset, None)
+    };
+
+    // Keep only the lines overlapping the visual window
+    // `[effective_scroll, effective_scroll + visible_height)` measured upward
+    // from the bottom, and compute the exact vertical row skip at the top.
+    let view_bottom = effective_scroll;
+    let view_top = effective_scroll.saturating_add(visible_height);
+    let mut rows_from_bottom = 0usize;
+    let mut visible_rev: Vec<&'a str> = Vec::with_capacity(visible_height.min(tail_rev.len()));
+    let mut top_of_visible_from_bottom = 0usize;
+    for &(line, rows) in &tail_rev {
+        let line_bottom = rows_from_bottom;
+        let line_top = rows_from_bottom.saturating_add(rows);
+        rows_from_bottom = line_top;
+        if line_top > view_bottom && line_bottom < view_top {
+            visible_rev.push(line);
+            top_of_visible_from_bottom = line_top;
+        }
+    }
+    visible_rev.reverse();
+
+    let scroll_y = top_of_visible_from_bottom.saturating_sub(view_top);
+    let lines: Vec<Line<'a>> = visible_rev.into_iter().map(Line::raw).collect();
+    (
+        lines,
+        scroll_y.min(usize::from(u16::MAX)) as u16,
+        effective_scroll,
+        known_max_scroll,
+    )
 }
 
 /// Log panel: shows output from selected service.
@@ -221,26 +351,18 @@ fn render_logs(frame: &mut Frame, app: &DashboardApp, area: Rect) {
         .border_style(Style::default().fg(Color::DarkGray));
 
     let inner = block.inner(area);
-    let visible_height = inner.height as usize;
-
-    // Get visible log lines (saturating math to prevent underflow)
-    let total_lines = svc.logs.len();
-    let max_scroll = total_lines.saturating_sub(visible_height);
-    let effective_scroll = app.scroll_offset.min(max_scroll);
-    let start = total_lines
-        .saturating_sub(visible_height)
-        .saturating_sub(effective_scroll);
-
-    let log_lines: Vec<Line> = svc
-        .logs
-        .lines_from(start)
-        .take(visible_height)
-        .map(Line::raw)
-        .collect();
+    let (log_lines, scroll_y, effective_scroll, known_max_scroll) = wrapped_log_viewport(
+        &svc.logs,
+        app.scroll_offset,
+        inner.width,
+        usize::from(inner.height),
+    );
+    app.record_log_viewport_scroll(effective_scroll, known_max_scroll);
 
     let logs = Paragraph::new(log_lines)
         .block(block)
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
 
     frame.render_widget(logs, area);
 }
@@ -256,25 +378,18 @@ fn render_compact(frame: &mut Frame, app: &DashboardApp, area: Rect) {
     let block = Block::default().title(title).borders(Borders::ALL);
 
     let inner = block.inner(area);
-    let visible_height = inner.height as usize;
-
-    let total = svc.logs.len();
-    let max_scroll = total.saturating_sub(visible_height);
-    let effective_scroll = app.scroll_offset.min(max_scroll);
-    let start = total
-        .saturating_sub(visible_height)
-        .saturating_sub(effective_scroll);
-
-    let log_lines: Vec<Line> = svc
-        .logs
-        .lines_from(start)
-        .take(visible_height)
-        .map(Line::raw)
-        .collect();
+    let (log_lines, scroll_y, effective_scroll, known_max_scroll) = wrapped_log_viewport(
+        &svc.logs,
+        app.scroll_offset,
+        inner.width,
+        usize::from(inner.height),
+    );
+    app.record_log_viewport_scroll(effective_scroll, known_max_scroll);
 
     let logs = Paragraph::new(log_lines)
         .block(block)
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
 
     frame.render_widget(logs, area);
 }
@@ -304,18 +419,12 @@ fn render_webhooks(frame: &mut Frame, app: &DashboardApp, area: Rect) {
         return;
     }
 
-    // List view: split into webhook list + key hints
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(1)])
-        .split(area);
-
     let block = Block::default()
         .title(format!(" Webhooks ({}) ", app.webhooks.len()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    let inner = block.inner(chunks[0]);
+    let inner = block.inner(area);
     let visible_height = inner.height as usize;
 
     let total = app.webhooks.len();
@@ -383,27 +492,7 @@ fn render_webhooks(frame: &mut Frame, app: &DashboardApp, area: Rect) {
     let list = Paragraph::new(webhook_lines)
         .block(block)
         .wrap(Wrap { trim: false });
-    frame.render_widget(list, chunks[0]);
-
-    // Key hints. `[o]` appears only when a live browser inspector is
-    // available (i.e. `lpm dev --tunnel` started one) so we don't
-    // advertise a no-op key.
-    let mut hint_spans = vec![
-        Span::styled(" [Enter]", Style::default().fg(Color::Cyan)),
-        Span::raw(" detail "),
-        Span::styled("[s]", Style::default().fg(Color::Cyan)),
-        Span::raw("ervices "),
-        Span::styled("[Up/Down]", Style::default().fg(Color::Cyan)),
-        Span::raw(" scroll "),
-    ];
-    if app.inspector_url.is_some() {
-        hint_spans.push(Span::styled("[o]", Style::default().fg(Color::Cyan)));
-        hint_spans.push(Span::raw("pen browser "));
-    }
-    hint_spans.push(Span::styled("[q]", Style::default().fg(Color::Cyan)));
-    hint_spans.push(Span::raw("uit"));
-    let hints = Paragraph::new(Line::from(hint_spans));
-    frame.render_widget(hints, chunks[1]);
+    frame.render_widget(list, area);
 }
 
 /// Render detail view for a single webhook.
@@ -512,12 +601,6 @@ fn render_webhook_detail(frame: &mut Frame, app: &DashboardApp, area: Rect, inde
             format!("{}", wh.response_status),
             Style::default().fg(status_color),
         ),
-    ]));
-
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled("[Esc]", Style::default().fg(Color::Cyan)),
-        Span::raw(" back to list"),
     ]));
 
     let detail = Paragraph::new(lines)
@@ -802,5 +885,164 @@ mod tests {
     #[test]
     fn service_hosts_label_returns_none_for_service_without_hosts() {
         assert_eq!(service_hosts_label(&[], None), None);
+    }
+
+    fn render_screen_rows(app: &DashboardApp, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test terminal");
+        terminal.draw(|frame| render(frame, app)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_logs_keep_newest_line_visible_in_full_and_compact_views() {
+        let mut svc = ready_service("api", 3000);
+        // Push several long lines that each wrap into multiple visual rows,
+        // followed by a distinct sentinel line at the bottom.
+        for i in 0..8 {
+            svc.logs
+                .push(format!("long-line-{i}-{}", "abcdefghij".repeat(6)));
+        }
+        svc.logs.push("NEWEST-SENTINEL-LINE".to_string());
+        let app = DashboardApp::new(vec![svc]);
+
+        // Full layout (width >= 80)
+        let full_rows = render_screen_rows(&app, 90, 12);
+        assert!(
+            full_rows
+                .iter()
+                .any(|row| row.contains("NEWEST-SENTINEL-LINE")),
+            "newest wrapped log line must stay visible in full layout: {full_rows:#?}"
+        );
+
+        // Compact layout (width < 80)
+        let compact_rows = render_screen_rows(&app, 50, 10);
+        assert!(
+            compact_rows
+                .iter()
+                .any(|row| row.contains("NEWEST-SENTINEL-LINE")),
+            "newest wrapped log line must stay visible in compact layout: {compact_rows:#?}"
+        );
+    }
+
+    #[test]
+    fn full_width_key_hints_bar_renders_without_truncation_in_full_and_compact_modes() {
+        let mut app = DashboardApp::new(vec![ready_service("web", 3000)]);
+        app.inspector_url = Some("http://127.0.0.1:4100".into());
+
+        // Full mode: bottom row spans full terminal width and includes all hints
+        // without being clipped at the 30-column sidebar boundary.
+        let full_rows = render_screen_rows(&app, 100, 15);
+        let bottom_full = full_rows.last().expect("bottom row");
+        assert!(
+            bottom_full.contains("[1-9]")
+                && bottom_full.contains("[r]estart")
+                && bottom_full.contains("[x] stop")
+                && bottom_full.contains("[o]pen inspector")
+                && bottom_full.contains("[q]uit"),
+            "full-width key hints bar must not truncate hints: {bottom_full:?}"
+        );
+
+        // Compact mode (< 80 cols): bottom row still shows key hints.
+        let compact_rows = render_screen_rows(&app, 70, 12);
+        let bottom_compact = compact_rows.last().expect("bottom row");
+        assert!(
+            bottom_compact.contains("[1-9]")
+                && bottom_compact.contains("[r]estart")
+                && bottom_compact.contains("[q]uit"),
+            "compact layout must keep bottom key hints bar visible: {bottom_compact:?}"
+        );
+    }
+
+    #[test]
+    fn single_oversized_wrapped_entry_scrolls_from_bottom_to_top_and_back_on_first_down_press() {
+        let mut svc = ready_service("api", 3000);
+        // Single log entry spanning many wrapped rows (ASCII + CJK + trailing spaces).
+        svc.logs.push(format!(
+            "HEAD-MARKER {} 日本語テスト {} TAIL-MARKER",
+            "alpha beta ".repeat(10),
+            "gamma delta ".repeat(10),
+        ));
+        let mut app = DashboardApp::new(vec![svc]);
+
+        // Initial render at bottom shows TAIL-MARKER, not HEAD-MARKER.
+        let initial = render_screen_rows(&app, 40, 8);
+        assert!(
+            initial.iter().any(|row| row.contains("TAIL-MARKER")),
+            "bottom of oversized wrapped entry must be visible initially: {initial:#?}"
+        );
+        assert!(
+            !initial.iter().any(|row| row.contains("HEAD-MARKER")),
+            "head of oversized entry must be scrolled above viewport initially: {initial:#?}"
+        );
+
+        // Scroll up past the top to verify single-entry visual scrolling and clamping.
+        for _ in 0..40 {
+            app.scroll_up();
+            let _ = render_screen_rows(&app, 40, 8);
+        }
+        let at_top = render_screen_rows(&app, 40, 8);
+        assert!(
+            at_top.iter().any(|row| row.contains("HEAD-MARKER")),
+            "scrolling up must reveal the top of a single oversized entry: {at_top:#?}"
+        );
+
+        // Scrolling down once from the top must move immediately on the first keypress.
+        let offset_at_top = app.scroll_offset;
+        app.scroll_down();
+        assert_eq!(
+            app.scroll_offset,
+            offset_at_top - 1,
+            "first scroll_down from top must decrement immediately"
+        );
+        let after_one_down = render_screen_rows(&app, 40, 8);
+        assert_ne!(
+            after_one_down, at_top,
+            "viewport must move on the very first scroll_down keypress from the top"
+        );
+    }
+
+    #[test]
+    fn webhook_detail_view_shows_escape_hint_only_in_bottom_bar() {
+        let mut app = DashboardApp::new(vec![ready_service("web", 3000)]);
+        app.push_webhook(lpm_tunnel::webhook::CapturedWebhook {
+            id: "wh-1".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            method: "POST".into(),
+            path: "/hook".into(),
+            request_headers: std::collections::HashMap::new(),
+            request_body: b"{}".to_vec(),
+            response_status: 200,
+            response_headers: std::collections::HashMap::new(),
+            response_body: Vec::new(),
+            duration_ms: 5,
+            provider: None,
+            summary: "ok".into(),
+            signature_diagnostic: None,
+            auto_acked: false,
+            response_body_incomplete: false,
+        });
+        app.active_tab = Tab::Webhooks;
+        app.toggle_webhook_detail(0);
+
+        let rows = render_screen_rows(&app, 90, 16);
+        let esc_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| row.contains("[Esc] back to list").then_some(idx))
+            .collect();
+        assert_eq!(
+            esc_rows,
+            vec![rows.len() - 1],
+            "[Esc] back to list should appear once, in the bottom hints bar: {rows:#?}"
+        );
     }
 }

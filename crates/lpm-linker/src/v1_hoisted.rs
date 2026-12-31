@@ -1,6 +1,5 @@
 use crate::layout::LayoutPaths;
 use crate::materialize::link_dir_recursive;
-use crate::platform::create_symlink_or_junction;
 #[cfg(windows)]
 use crate::platform::windows_cmd_shim;
 #[cfg(unix)]
@@ -8,11 +7,11 @@ use crate::platform::{make_bin_target_executable, relative_symlink_target_from_p
 use crate::types::{LinkResult, LinkTarget, MaterializedPackage};
 use crate::validation::{
     ensure_child_dir, ensure_project_node_modules_dir, filter_node_modules_entry_name,
-    is_valid_self_ref_name, validate_bin_name, validate_bin_target,
+    validate_bin_name, validate_bin_target,
 };
 use lpm_common::{LpmError, is_symlink_or_junction, remove_path_entry};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Walk the consumer chain from `start_idx` upward until we find a
 /// package whose `(name, version)` IS the hoisted-at-root instance for
@@ -92,17 +91,61 @@ pub fn link_packages_hoisted(
 
     // Hoisted state lives under `<project>/.lpm/hoisted/`, so
     // `node_modules/.lpm/` is legacy debris for this mode. During a
-    // forced hoisted relink, remove it alongside other stale entries.
+    // forced hoisted relink, remove it alongside other stale entries,
+    // while preserving any real user-owned directory at `self_package_name`.
+    let self_is_declared = self_package_name.is_some_and(|self_name| {
+        packages.iter().any(|pkg| {
+            pkg.root_link_names
+                .as_ref()
+                .map_or(pkg.is_direct && pkg.name == self_name, |names| {
+                    names.iter().any(|n| n == self_name)
+                })
+        })
+    });
     if node_modules.exists()
         && force
         && let Ok(entries) = std::fs::read_dir(&node_modules)
     {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name != ".bin" {
-                let path = entry.path();
-                let _ = remove_path_entry(&path);
+            let name_str = name.to_string_lossy();
+            if name_str == ".bin" {
+                continue;
             }
+            let path = entry.path();
+            if !self_is_declared && let Some(self_name) = self_package_name {
+                if name_str == self_name
+                    && path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+                {
+                    continue;
+                }
+                if let Some((self_scope, self_leaf)) = self_name.split_once('/')
+                    && name_str == self_scope
+                    && path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+                {
+                    if let Ok(scoped) = std::fs::read_dir(&path) {
+                        for child in scoped.flatten() {
+                            let child_name = child.file_name();
+                            let child_path = child.path();
+                            if child_name.to_string_lossy() == self_leaf
+                                && child_path
+                                    .symlink_metadata()
+                                    .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+                            {
+                                continue;
+                            }
+                            let _ = remove_path_entry(&child_path);
+                        }
+                    }
+                    let _ = std::fs::remove_dir(&path);
+                    continue;
+                }
+            }
+            let _ = remove_path_entry(&path);
         }
     }
 
@@ -156,7 +199,7 @@ pub fn link_packages_hoisted(
             let is_link = path
                 .symlink_metadata()
                 .is_ok_and(|metadata| is_symlink_or_junction(&metadata));
-            if is_link {
+            if is_link && crate::v2::is_lpm_managed_symlink(&path, None) {
                 let _ = remove_path_entry(&path);
                 tracing::debug!(
                     "hoisted: removed stale isolated symlink at node_modules/{name_str}",
@@ -166,6 +209,7 @@ pub fn link_packages_hoisted(
             // Scope dir — recurse one level for scoped symlinks.
             if name_str.starts_with('@')
                 && path.is_dir()
+                && !is_link
                 && let Ok(scope_entries) = std::fs::read_dir(&path)
             {
                 for se in scope_entries.flatten() {
@@ -173,7 +217,7 @@ pub fn link_packages_hoisted(
                     let se_is_link = se_path
                         .symlink_metadata()
                         .is_ok_and(|metadata| is_symlink_or_junction(&metadata));
-                    if se_is_link {
+                    if se_is_link && crate::v2::is_lpm_managed_symlink(&se_path, None) {
                         let _ = remove_path_entry(&se_path);
                         tracing::debug!(
                             "hoisted: removed stale isolated symlink at node_modules/{}/{}",
@@ -361,11 +405,7 @@ pub fn link_packages_hoisted(
 
     let needs_relink = force
         || match saved_metadata.as_ref() {
-            Some(saved)
-                if saved.hoisted == desired_hoisted
-                    && saved.nested == desired_nested
-                    && saved.self_ref.as_deref() == self_package_name =>
-            {
+            Some(saved) if saved.hoisted == desired_hoisted && saved.nested == desired_nested => {
                 let dirs_intact = desired_hoisted
                     .keys()
                     .all(|name| node_modules.join(name).exists());
@@ -384,7 +424,6 @@ pub fn link_packages_hoisted(
         };
 
     let mut linked_count = 0;
-    let mut self_referenced = false;
     // **`lpm patch`.** Track materialized destinations.
     // Hoisted mode has up to three shapes per package:
     //   - hoisted root:                 node_modules/<name>/
@@ -511,12 +550,7 @@ pub fn link_packages_hoisted(
         // runs on BOTH branches — the metadata-skip path needs it
         // too, because the pre-link symlink sweep deletes the
         // existing self-ref before we get here.
-        write_hoist_metadata(
-            &metadata_path,
-            &desired_hoisted,
-            &desired_nested,
-            self_package_name,
-        );
+        write_hoist_metadata(&metadata_path, &desired_hoisted, &desired_nested);
     } else {
         skipped_count = desired_hoisted.len() + desired_nested.len();
         // Self-reference handled at the join point below.
@@ -559,67 +593,21 @@ pub fn link_packages_hoisted(
         }
     }
 
-    // Stage 3.5: self-reference — package can require("itself"). Runs
-    // unconditionally on both the full re-link branch and the
-    // metadata-skip fast path because the isolated→hoisted convergence
-    // sweep may delete an existing self-ref symlink.
-    //
-    // Three on-disk states are possible at `node_modules/<self_name>`:
-    //   1. Nothing — create the self-ref.
-    //   2. A real directory — a dep happens to share the project's
-    //      name. The dep won the slot; do NOT clobber it. Leave
-    //      `self_referenced = false`.
-    //   3. An existing symlink — typically the self-ref the sweep
-    //      missed (e.g. a permission glitch). Trust it as the
-    //      self-ref and report `self_referenced = true`. Distinguished
-    //      from case 2 by `file_type().is_symlink()`.
-    if let Some(self_name) = self_package_name {
-        if !is_valid_self_ref_name(self_name) {
-            tracing::warn!(
-                "skipping self-reference for invalid package name: {}",
-                self_name
-            );
-        } else {
-            let self_link = node_modules.join(self_name);
-            let existing = self_link.symlink_metadata();
-            match existing {
-                Err(_) => {
-                    if self_name.starts_with('@')
-                        && let Some(scope_dir) = self_link.parent()
-                    {
-                        ensure_child_dir(scope_dir, "self-reference scope")?;
-                    }
-                    let depth = self_name.matches('/').count();
-                    let mut target = PathBuf::new();
-                    for _ in 0..depth {
-                        target.push("..");
-                    }
-                    target.push(".."); // up from node_modules/
-                    create_symlink_or_junction(&target, &self_link)?;
-                    self_referenced = true;
-                }
-                Ok(meta) if is_symlink_or_junction(&meta) => {
-                    // Self-ref survived the sweep (rare). Trust it.
-                    self_referenced = true;
-                }
-                Ok(_) => {
-                    // Real dir — dep with the same name took the slot.
-                    // Don't clobber; self_referenced stays false.
-                }
-            }
-        }
-    }
+    // Clean up any legacy project self-link; never create a new one.
+    let self_is_declared = self_package_name.is_some_and(|self_name| {
+        hoisted.contains_key(self_name)
+            || crate::validation::manifest_declares_dependency(project_dir, self_name)
+    });
+    let _ = crate::validation::cleanup_stale_self_link(
+        project_dir,
+        self_package_name,
+        self_is_declared,
+    )?;
 
     // Stage 4: Binary links for hoisted packages (always runs — cheap idempotent check).
     let bin_count = create_bin_links_hoisted(&node_modules, packages, &hoisted)?;
 
     // Hoisted-symmetry — deferred inactive-mode state prune.
-    //
-    // Only after every fallible step above has succeeded (link loop +
-    // bin links) do we wipe `<project>/.lpm/wrappers/`. If this
-    // function returned `Err` earlier, the stale isolated state stays
-    // intact so the user can recover by re-running install or by
-    // reverting to the previous mode. Best-effort wipe.
     let stale_isolated = layout.isolated_wrapper_root();
     if stale_isolated.exists() {
         let _ = std::fs::remove_dir_all(&stale_isolated);
@@ -634,7 +622,7 @@ pub fn link_packages_hoisted(
         symlinked: 0, // hoisted mode uses direct copies, not symlinks
         bin_linked: bin_count,
         skipped: skipped_count,
-        self_referenced,
+        self_referenced: false,
         materialized,
     })
 }
@@ -645,7 +633,6 @@ pub fn link_packages_hoisted(
 struct HoistMetadata {
     hoisted: BTreeMap<String, String>,
     nested: BTreeMap<String, String>,
-    self_ref: Option<String>,
 }
 
 /// Read `.lpm-metadata.json` from a previous hoisted run.
@@ -668,15 +655,9 @@ fn read_hoist_metadata(path: &Path) -> Option<HoistMetadata> {
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
         .collect();
 
-    let self_ref = val
-        .get("self_ref")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
     Some(HoistMetadata {
         hoisted: h,
         nested: n,
-        self_ref,
     })
 }
 
@@ -685,12 +666,10 @@ fn write_hoist_metadata(
     path: &Path,
     hoisted: &BTreeMap<String, String>,
     nested: &BTreeMap<String, String>,
-    self_ref: Option<&str>,
 ) {
     let val = serde_json::json!({
         "hoisted": hoisted,
         "nested": nested,
-        "self_ref": self_ref,
     });
     // Best-effort — failure here only means next install won't be incremental.
     let _ = std::fs::write(path, serde_json::to_string_pretty(&val).unwrap_or_default());
@@ -751,35 +730,28 @@ fn create_bin_links_hoisted(
             continue;
         }
 
-        let (manifest_name, bin_config) = match lpm_workspace::parse_name_and_bin_field(&content) {
-            Ok((name, Some(bin))) => (name, bin),
-            Ok((_, None)) => {
-                for _ in 0..n {
-                    pkg_path.pop();
+        let (manifest_name, entries) =
+            match lpm_workspace::parse_bin_entries_for_dir(&pkg_path, &content, &pkg.name) {
+                Ok((name, entries)) if !entries.is_empty() => (name, entries),
+                Ok(_) => {
+                    for _ in 0..n {
+                        pkg_path.pop();
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "skipping bin links for {}: failed to parse package.json: {e}",
-                    pkg.name
-                );
-                for _ in 0..n {
-                    pkg_path.pop();
+                Err(e) => {
+                    tracing::debug!(
+                        "skipping bin links for {}: failed to parse package.json: {e}",
+                        pkg.name
+                    );
+                    for _ in 0..n {
+                        pkg_path.pop();
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
 
         let pkg_name = manifest_name.as_deref().unwrap_or(&pkg.name);
-        let entries = bin_config.entries(pkg_name);
-
-        if entries.is_empty() {
-            for _ in 0..n {
-                pkg_path.pop();
-            }
-            continue;
-        }
 
         std::fs::create_dir_all(&bin_dir)?;
 
@@ -845,6 +817,7 @@ fn create_bin_links_hoisted(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::path::PathBuf;
 
     #[test]
     fn hoisted_bin_links_recognize_json_escaped_bin_keys_for_string_and_map() {

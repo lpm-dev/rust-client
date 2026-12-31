@@ -9,6 +9,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Typed error for git-based `--affected` change detection.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AffectedError {
+    /// The requested base ref does not exist in this repository (e.g., repo
+    /// uses `master` instead of `main`, or shallow clone hasn't fetched it).
+    #[error("git base ref '{base_ref}' not found: {detail}")]
+    BaseRefNotFound { base_ref: String, detail: String },
+
+    /// Any other git, pattern, or path error.
+    #[error("{0}")]
+    Other(String),
+}
+
 /// Options for git-based workspace change detection.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AffectedOptions<'a> {
@@ -59,7 +72,7 @@ pub fn find_affected_direct_only(
     graph: &WorkspaceGraph,
     workspace_root: &Path,
     base_ref: &str,
-) -> Result<HashSet<usize>, String> {
+) -> Result<HashSet<usize>, AffectedError> {
     find_affected_direct_only_with_options(
         graph,
         workspace_root,
@@ -74,7 +87,7 @@ pub fn find_affected_direct_only_with_options(
     workspace_root: &Path,
     base_ref: &str,
     options: AffectedOptions<'_>,
-) -> Result<HashSet<usize>, String> {
+) -> Result<HashSet<usize>, AffectedError> {
     Ok(
         find_affected_direct_sets_with_options(graph, workspace_root, base_ref, options)?
             .directly_changed(),
@@ -88,16 +101,18 @@ pub fn find_affected_direct_sets_with_options(
     workspace_root: &Path,
     base_ref: &str,
     options: AffectedOptions<'_>,
-) -> Result<AffectedSets, String> {
+) -> Result<AffectedSets, AffectedError> {
     let changed_files = git_diff_files(workspace_root, base_ref)?;
     let changed_files =
-        filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)?;
+        filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)
+            .map_err(AffectedError::Other)?;
 
     if changed_files.is_empty() {
         return Ok(AffectedSets::default());
     }
 
-    let test_matcher = compile_changed_files_test_patterns(options.test_patterns)?;
+    let test_matcher =
+        compile_changed_files_test_patterns(options.test_patterns).map_err(AffectedError::Other)?;
 
     // Index non-empty member relative paths for O(F * depth) ancestor lookup.
     let mut members_by_rel: HashMap<&Path, Vec<usize>> =
@@ -169,7 +184,7 @@ pub fn find_affected(
     graph: &WorkspaceGraph,
     workspace_root: &Path,
     base_ref: &str,
-) -> Result<HashSet<usize>, String> {
+) -> Result<HashSet<usize>, AffectedError> {
     find_affected_with_options(graph, workspace_root, base_ref, AffectedOptions::default())
 }
 
@@ -181,17 +196,19 @@ pub fn find_affected_including_untracked_with_options(
     workspace_root: &Path,
     base_ref: &str,
     options: AffectedOptions<'_>,
-) -> Result<(HashSet<usize>, bool), String> {
+) -> Result<(HashSet<usize>, bool), AffectedError> {
     let mut changed_files = git_diff_files(workspace_root, base_ref)?;
-    changed_files.extend(git_untracked_files(workspace_root)?);
+    changed_files.extend(git_untracked_files(workspace_root).map_err(AffectedError::Other)?);
     let changed_files =
-        filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)?;
+        filter_ignored_changed_files(changed_files, options.changed_files_ignore_patterns)
+            .map_err(AffectedError::Other)?;
 
     if changed_files.is_empty() {
         return Ok((HashSet::new(), false));
     }
 
-    let test_matcher = compile_changed_files_test_patterns(options.test_patterns)?;
+    let test_matcher =
+        compile_changed_files_test_patterns(options.test_patterns).map_err(AffectedError::Other)?;
 
     let mut members_by_rel: HashMap<&Path, Vec<usize>> =
         HashMap::with_capacity(graph.members.len());
@@ -275,16 +292,21 @@ pub fn find_affected_including_untracked_with_options(
     Ok((all_affected, root_changed))
 }
 
-fn git_untracked_files(repo_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
+fn git_command(repo_dir: &Path) -> Command {
+    git_command_with(repo_dir, std::ffi::OsStr::new("git"))
+}
+
+fn git_command_with(repo_dir: &Path, program: &std::ffi::OsStr) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.arg("--no-optional-locks")
         .current_dir(repo_dir)
+        .env("LC_ALL", "C");
+    cmd
+}
+
+fn git_untracked_files(repo_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let output = git_command(repo_dir)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .output()
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if !output.status.success() {
@@ -305,7 +327,7 @@ pub fn find_affected_with_options(
     workspace_root: &Path,
     base_ref: &str,
     options: AffectedOptions<'_>,
-) -> Result<HashSet<usize>, String> {
+) -> Result<HashSet<usize>, AffectedError> {
     let directly_changed =
         find_affected_direct_sets_with_options(graph, workspace_root, base_ref, options)?;
 
@@ -431,48 +453,249 @@ fn record_root_change(root_change_type: &mut Option<ChangeType>, change_type: Ch
     }
 }
 
-/// Get changed files from git diff relative to a base ref.
-fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, String> {
+/// Get changed files from git diff relative to the merge base of `HEAD` and
+/// `base_ref`, including uncommitted working-tree edits while ignoring commits
+/// that only landed on `base_ref`. Commit ranges containing `..` (such as
+/// `HEAD~1..HEAD` or `main...HEAD`) are passed directly to `git diff`.
+fn git_diff_files(repo_dir: &Path, base_ref: &str) -> Result<Vec<PathBuf>, AffectedError> {
+    git_diff_files_with_program(repo_dir, base_ref, std::ffi::OsStr::new("git"))
+}
+
+fn git_diff_files_with_program(
+    repo_dir: &Path,
+    base_ref: &str,
+    git_program: &std::ffi::OsStr,
+) -> Result<Vec<PathBuf>, AffectedError> {
     if base_ref.is_empty() {
-        return Err("base ref must not be empty".into());
+        return Err(AffectedError::Other("base ref must not be empty".into()));
     }
     // Reject refs that look like flags — branch names don't start with "-".
     // This prevents flag injection without relying on `--` positioning.
     if base_ref.starts_with('-') {
-        return Err(format!(
-            "invalid base ref: '{base_ref}' (looks like a flag, not a branch name)"
-        ));
+        return Err(AffectedError::Other(format!(
+            "invalid base ref: '{}' (looks like a flag, not a branch name)",
+            lpm_common::sanitize_terminal_inline(base_ref)
+        )));
     }
 
-    let output = Command::new("git")
-        // base_ref in revision position (before `--`), `--` separates from pathspecs.
-        // Flag injection prevented by the starts_with('-') check above.
+    // Commit ranges (e.g. `HEAD~1..HEAD`, `main...HEAD`) already encode their
+    // own endpoints and are passed directly to `git diff`.
+    if base_ref.contains("..") {
+        return git_diff_against_ref(repo_dir, git_program, base_ref, base_ref);
+    }
+
+    // Fast path (single git process): `git diff --merge-base <base_ref>^{commit}`
+    // peels annotated tags to their commit on Git 2.39+ and compares the working
+    // tree against the merge base of `<base_ref>` and `HEAD`, so commits that
+    // only happened on `<base_ref>` are excluded while uncommitted edits stay visible.
+    // Skip `^{commit}` for `:/<text>` search specs, where Git treats `^{commit}`
+    // as literal search text rather than a peel suffix.
+    let peeled = if base_ref.ends_with("^{commit}") || base_ref.starts_with(":/") {
+        base_ref.to_string()
+    } else {
+        format!("{base_ref}^{{commit}}")
+    };
+    let mb_diff = git_command_with(repo_dir, git_program)
         .args([
-            "--no-optional-locks",
+            "diff",
+            "--merge-base",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--relative",
+            &peeled,
+            "--",
+            ".",
+        ])
+        .output()
+        .map_err(|e| AffectedError::Other(format!("failed to run git diff: {e}")))?;
+
+    if mb_diff.status.success() {
+        return parse_git_z_paths(&mb_diff.stdout).map_err(AffectedError::Other);
+    }
+
+    let diff_stderr = String::from_utf8_lossy(&mb_diff.stderr);
+    let trimmed = diff_stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("no merge base") {
+        return fallback_to_tip_diff_with_warning(repo_dir, git_program, base_ref);
+    }
+
+    // Two-step fallback for criss-cross merges (choosing a single merge base
+    // yields a safe superset of affected files), Git < 2.30 (which exits 129
+    // with usage text rather than recognizing `--merge-base`), and older Git
+    // versions that reject non-commit refs with `--merge-base`.
+    let needs_two_step = mb_diff.status.code() == Some(129)
+        || lower.starts_with("usage: git diff")
+        || lower.contains("--merge-base only works with commits")
+        || lower.contains("multiple merge bases")
+        || lower.contains("unrecognized argument")
+        || lower.contains("invalid option")
+        || lower.contains("unknown option")
+        || lower.contains("unrecognized option");
+    if needs_two_step {
+        return git_changed_files_two_step_merge_base(repo_dir, git_program, base_ref);
+    }
+
+    let display_stderr = if peeled != base_ref {
+        trimmed.replace(&peeled, base_ref)
+    } else {
+        trimmed.to_string()
+    };
+    Err(classify_git_diff_failure(base_ref, &display_stderr))
+}
+
+fn git_changed_files_two_step_merge_base(
+    repo_dir: &Path,
+    git_program: &std::ffi::OsStr,
+    base_ref: &str,
+) -> Result<Vec<PathBuf>, AffectedError> {
+    let mb_output = git_command_with(repo_dir, git_program)
+        .args(["merge-base", "HEAD", base_ref])
+        .output()
+        .map_err(|e| AffectedError::Other(format!("failed to run git merge-base: {e}")))?;
+
+    if mb_output.status.success() {
+        let merge_base = String::from_utf8_lossy(&mb_output.stdout)
+            .trim()
+            .to_string();
+        if !merge_base.is_empty() {
+            return git_diff_against_ref(repo_dir, git_program, &merge_base, base_ref);
+        }
+    }
+
+    let mb_stderr = String::from_utf8_lossy(&mb_output.stderr);
+    let trimmed = mb_stderr.trim();
+    if mb_output.status.code() == Some(1) && trimmed.is_empty() {
+        if git_ref_exists(repo_dir, git_program, base_ref)? {
+            return fallback_to_tip_diff_with_warning(repo_dir, git_program, base_ref);
+        }
+        return Err(AffectedError::BaseRefNotFound {
+            base_ref: base_ref.to_string(),
+            detail: format!("fatal: bad revision '{base_ref}'"),
+        });
+    }
+
+    if trimmed
+        .to_ascii_lowercase()
+        .contains("not a git repository")
+    {
+        return Err(classify_git_diff_failure(base_ref, trimmed));
+    }
+
+    if !git_ref_exists(repo_dir, git_program, base_ref)? {
+        return Err(AffectedError::BaseRefNotFound {
+            base_ref: base_ref.to_string(),
+            detail: first_non_empty_line(trimmed),
+        });
+    }
+
+    Err(classify_git_diff_failure(base_ref, trimmed))
+}
+
+fn git_ref_exists(
+    repo_dir: &Path,
+    git_program: &std::ffi::OsStr,
+    git_ref: &str,
+) -> Result<bool, AffectedError> {
+    let peel = if git_ref.ends_with("^{commit}") || git_ref.starts_with(":/") {
+        git_ref.to_string()
+    } else {
+        format!("{git_ref}^{{commit}}")
+    };
+    let out = git_command_with(repo_dir, git_program)
+        .args(["rev-parse", "--verify", "--quiet", &peel])
+        .output()
+        .map_err(|e| AffectedError::Other(format!("failed to run git rev-parse: {e}")))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stderr.trim();
+    if out.status.code() == Some(1) && trimmed.is_empty() {
+        return Ok(false);
+    }
+    Err(AffectedError::Other(format!(
+        "git rev-parse failed: {}",
+        first_non_empty_line(trimmed)
+    )))
+}
+
+fn fallback_to_tip_diff_with_warning(
+    repo_dir: &Path,
+    git_program: &std::ffi::OsStr,
+    base_ref: &str,
+) -> Result<Vec<PathBuf>, AffectedError> {
+    let safe_ref = lpm_common::sanitize_terminal_inline(base_ref);
+    eprintln!(
+        "warning: no merge base found between HEAD and '{safe_ref}' (shallow clone or unrelated history); falling back to comparing against '{safe_ref}' directly"
+    );
+    git_diff_against_ref(repo_dir, git_program, base_ref, base_ref)
+}
+
+fn git_diff_against_ref(
+    repo_dir: &Path,
+    git_program: &std::ffi::OsStr,
+    diff_ref: &str,
+    requested_base_ref: &str,
+) -> Result<Vec<PathBuf>, AffectedError> {
+    let output = git_command_with(repo_dir, git_program)
+        // diff_ref in revision position (before `--`), `--` separates from pathspecs.
+        .args([
             "diff",
             "--name-only",
             "--no-renames",
             "-z",
             "--relative",
-            base_ref,
+            diff_ref,
             "--",
             ".",
         ])
-        .current_dir(repo_dir)
         .output()
-        .map_err(|e| format!("failed to run git diff: {e}"))?;
+        .map_err(|e| AffectedError::Other(format!("failed to run git diff: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git diff failed: {stderr}"));
+        return Err(classify_git_diff_failure(requested_base_ref, stderr.trim()));
     }
 
-    output
-        .stdout
+    parse_git_z_paths(&output.stdout).map_err(AffectedError::Other)
+}
+
+fn parse_git_z_paths(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
+    stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(git_path)
         .collect()
+}
+
+fn first_non_empty_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("unknown git error")
+        .to_string()
+}
+
+fn classify_git_diff_failure(base_ref: &str, stderr: &str) -> AffectedError {
+    let lower = stderr.to_ascii_lowercase();
+    let detail = first_non_empty_line(stderr);
+
+    if lower.contains("bad revision")
+        || lower.contains("unknown revision")
+        || lower.contains("not a valid object name")
+        || lower.contains("needed a single revision")
+    {
+        return AffectedError::BaseRefNotFound {
+            base_ref: base_ref.to_string(),
+            detail,
+        };
+    }
+
+    AffectedError::Other(format!("git diff failed: {detail}"))
 }
 
 #[cfg(unix)]
@@ -644,7 +867,10 @@ mod tests {
         let result = git_diff_files(dir.path(), "");
         assert!(result.is_err());
         assert!(
-            result.unwrap_err().contains("must not be empty"),
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("must not be empty"),
             "should reject empty base ref"
         );
     }
@@ -654,7 +880,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = git_diff_files(dir.path(), "--output=foo");
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = result.unwrap_err().to_string();
         assert!(
             err.contains("looks like a flag"),
             "should explicitly reject flag-like ref, got: {err}"
@@ -666,7 +892,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = git_diff_files(dir.path(), "-n");
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("looks like a flag"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("looks like a flag")
+        );
     }
 
     // -- Integration test: real git repo --
@@ -1091,7 +1322,8 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            err.contains("invalid changed files ignore pattern"),
+            err.to_string()
+                .contains("invalid changed files ignore pattern"),
             "error should identify the invalid ignore glob: {err}"
         );
     }
@@ -1208,6 +1440,367 @@ mod tests {
             affected,
             HashSet::from([0usize, 1, 2, 3]),
             "transitive dependent web of api-client should be included"
+        );
+    }
+
+    #[test]
+    fn affected_ignores_packages_changed_only_on_the_base_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a1").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+
+        git(root, &["checkout", "-b", "feature"]);
+        std::fs::write(root.join("packages/a/index.js"), "a2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "change a on feature"]);
+
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("packages/b/index.js"), "b2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "change b on main"]);
+
+        git(root, &["checkout", "feature"]);
+
+        let graph = make_graph(
+            &[
+                ("a", &root.join("packages/a").to_string_lossy()),
+                ("b", &root.join("packages/b").to_string_lossy()),
+            ],
+            vec![vec![], vec![]],
+        );
+
+        let affected = find_affected(&graph, root, "main").unwrap();
+        assert_eq!(
+            affected,
+            HashSet::from([0usize]),
+            "only package a changed on feature; package b changed only on main"
+        );
+    }
+
+    #[test]
+    fn affected_still_sees_uncommitted_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a1").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "initial"]);
+
+        git(root, &["checkout", "-b", "feature"]);
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("packages/b/index.js"), "b2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "change b on main"]);
+        git(root, &["checkout", "feature"]);
+
+        // Make an uncommitted tracked edit in package a.
+        std::fs::write(root.join("packages/a/index.js"), "a-dirty").unwrap();
+
+        let graph = make_graph(
+            &[
+                ("a", &root.join("packages/a").to_string_lossy()),
+                ("b", &root.join("packages/b").to_string_lossy()),
+            ],
+            vec![vec![], vec![]],
+        );
+
+        let affected = find_affected(&graph, root, "main").unwrap();
+        assert_eq!(
+            affected,
+            HashSet::from([0usize]),
+            "uncommitted edit in package a must still be detected while base-only b is ignored"
+        );
+    }
+
+    #[test]
+    fn affected_falls_back_to_tip_diff_when_no_merge_base_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "v1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "main commit"]);
+
+        // Create an orphan branch with no common ancestor to simulate a shallow clone
+        // with no merge base.
+        git(root, &["checkout", "--orphan", "shallow-feature"]);
+        std::fs::write(root.join("packages/a/index.js"), "v2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "orphan commit"]);
+
+        let graph = make_graph(
+            &[("a", &root.join("packages/a").to_string_lossy())],
+            vec![vec![]],
+        );
+        let affected = find_affected(&graph, root, "main").unwrap();
+        assert_eq!(affected, HashSet::from([0usize]));
+    }
+
+    #[test]
+    fn affected_classifies_missing_base_ref_as_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "master"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "v1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "init"]);
+
+        let graph = make_graph(
+            &[("a", &root.join("packages/a").to_string_lossy())],
+            vec![vec![]],
+        );
+        let err = find_affected(&graph, root, "main").unwrap_err();
+        assert!(
+            matches!(err, AffectedError::BaseRefNotFound { ref base_ref, .. } if base_ref == "main"),
+            "expected BaseRefNotFound for missing 'main' ref, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn affected_supports_explicit_commit_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a1").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "c1"]);
+
+        std::fs::write(root.join("packages/a/index.js"), "a2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "c2"]);
+
+        let graph = make_graph(
+            &[
+                ("a", &root.join("packages/a").to_string_lossy()),
+                ("b", &root.join("packages/b").to_string_lossy()),
+            ],
+            vec![vec![], vec![]],
+        );
+
+        let affected = find_affected(&graph, root, "HEAD~1..HEAD").unwrap();
+        assert_eq!(affected, HashSet::from([0usize]));
+    }
+
+    #[test]
+    fn affected_handles_criss_cross_merges_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a0").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b0").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+
+        // Create two branches A (main) and B (feat), each with a commit.
+        git(root, &["checkout", "-b", "feat"]);
+        std::fs::write(root.join("packages/a/feat1.js"), "f1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "feat1"]);
+
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("packages/b/main1.js"), "m1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "main1"]);
+
+        // Criss-cross merge: branch main2 merges feat1, while feat merges main1.
+        git(root, &["checkout", "-b", "main-cross", "main"]);
+        git(
+            root,
+            &[
+                "merge",
+                "--no-ff",
+                "feat",
+                "-m",
+                "merge feat into main-cross",
+            ],
+        );
+
+        git(root, &["checkout", "feat"]);
+        git(
+            root,
+            &["merge", "--no-ff", "main", "-m", "merge main into feat"],
+        );
+
+        // Point main at main-cross and make one more commit in package a on feat.
+        git(root, &["branch", "-f", "main", "main-cross"]);
+        std::fs::write(root.join("packages/a/feat2.js"), "f2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "feat2"]);
+
+        let graph = make_graph(
+            &[
+                ("a", &root.join("packages/a").to_string_lossy()),
+                ("b", &root.join("packages/b").to_string_lossy()),
+            ],
+            vec![vec![], vec![]],
+        );
+
+        let affected = find_affected(&graph, root, "main")
+            .expect("criss-cross merge must not fail affected detection");
+        assert!(
+            affected.contains(&0),
+            "package a changed on feat: {affected:?}"
+        );
+    }
+
+    #[test]
+    fn affected_does_not_misclassify_dubious_ownership_as_missing_base_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a0").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+
+        // Simulate git's dubious-ownership error message directly through
+        // classification AND verify `git_ref_exists` propagates exit-128 errors
+        // (such as non-repo / dubious ownership) as `AffectedError::Other`.
+        let classified = classify_git_diff_failure(
+            "main",
+            "fatal: detected dubious ownership in repository at '/tmp/repo'\nTo add an exception for this directory, call:\n\tgit config --global --add safe.directory /tmp/repo",
+        );
+        assert!(
+            matches!(classified, AffectedError::Other(ref msg) if msg.contains("dubious ownership")),
+            "dubious ownership must not be misclassified as BaseRefNotFound: {classified:?}"
+        );
+
+        let non_repo = tempfile::tempdir().unwrap();
+        let err = git_ref_exists(non_repo.path(), std::ffi::OsStr::new("git"), "main")
+            .expect_err("exit-128 git rev-parse error must propagate as AffectedError::Other");
+        assert!(
+            matches!(err, AffectedError::Other(ref msg) if msg.contains("git rev-parse failed")),
+            "expected AffectedError::Other, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn affected_supports_annotated_tags_on_fast_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        git(root, &["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+        std::fs::write(root.join("packages/a/index.js"), "a1").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "v1"]);
+        git(root, &["tag", "-a", "v1.0.0", "-m", "release v1.0.0"]);
+
+        std::fs::write(root.join("packages/a/index.js"), "a2").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "a2"]);
+
+        let graph = make_graph(
+            &[
+                ("a", &root.join("packages/a").to_string_lossy()),
+                ("b", &root.join("packages/b").to_string_lossy()),
+            ],
+            vec![vec![], vec![]],
+        );
+
+        let affected = find_affected(&graph, root, "v1.0.0")
+            .expect("annotated tag base ref must resolve cleanly");
+        assert_eq!(affected, HashSet::from([0usize]));
+
+        // Commit-message search refs (`:/<text>`) must work without `^{commit}` mangling.
+        let affected_search = find_affected(&graph, root, ":/v1")
+            .expect("commit message search base ref `:/v1` must resolve cleanly");
+        assert_eq!(affected_search, HashSet::from([0usize]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn affected_falls_back_to_two_step_merge_base_on_old_git_usage_and_commit_only_errors() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Write to a sibling temporary file, close the descriptor, chmod +x,
+        // and atomically rename into place to avoid ETXTBSY races in parallel runs.
+        fn write_executable_shim(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let tmp_path = dir.join(format!(".{name}.tmp"));
+            let final_path = dir.join(name);
+            {
+                let mut f = std::fs::File::create(&tmp_path).unwrap();
+                f.write_all(body.as_bytes()).unwrap();
+                f.sync_all().unwrap();
+            }
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp_path, &final_path).unwrap();
+            final_path
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("packages/a")).unwrap();
+        std::fs::create_dir_all(root.join("packages/b")).unwrap();
+
+        git(&root, &["init", "-b", "main"]);
+        std::fs::write(root.join("packages/a/index.js"), "a1").unwrap();
+        std::fs::write(root.join("packages/b/index.js"), "b1").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "init"]);
+
+        git(&root, &["checkout", "-b", "feat"]);
+        std::fs::write(root.join("packages/a/index.js"), "a2").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "feat change"]);
+
+        // Advance main on package b; merge-base diff must still report only package a.
+        git(&root, &["checkout", "main"]);
+        std::fs::write(root.join("packages/b/index.js"), "b2").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "main change"]);
+        git(&root, &["checkout", "feat"]);
+
+        // Shim 1: Git < 2.30 exits 129 with `usage: git diff` on `--merge-base`.
+        let shim_old_git = write_executable_shim(
+            dir.path(),
+            "git-old",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--merge-base\" ]; then\n    echo 'usage: git diff [<options>] [<commit>] [--] [<path>...]' >&2\n    exit 129\n  fi\ndone\nexec git \"$@\"\n",
+        );
+
+        let files_old = git_diff_files_with_program(&root, "main", shim_old_git.as_os_str())
+            .expect("exit-129 usage error must fall back to two-step merge-base");
+        assert_eq!(files_old, vec![PathBuf::from("packages/a/index.js")]);
+
+        // Shim 2: Git 2.39 returns `fatal: --merge-base only works with commits`.
+        let shim_commit_only = write_executable_shim(
+            dir.path(),
+            "git-commit-only",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--merge-base\" ]; then\n    echo 'fatal: --merge-base only works with commits' >&2\n    exit 128\n  fi\ndone\nexec git \"$@\"\n",
+        );
+
+        let files_commit_only =
+            git_diff_files_with_program(&root, "main", shim_commit_only.as_os_str())
+                .expect("commit-only --merge-base error must fall back to two-step merge-base");
+        assert_eq!(
+            files_commit_only,
+            vec![PathBuf::from("packages/a/index.js")]
         );
     }
 }

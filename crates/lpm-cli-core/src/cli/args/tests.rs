@@ -288,6 +288,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         action:
             Some(network::SessionsAction::Wait {
                 worktree,
+                all,
                 service,
                 session,
                 timeout,
@@ -297,6 +298,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         panic!("`lpm sessions wait` should select the wait action");
     };
     assert!(worktree);
+    assert!(!all);
     assert_eq!(service.as_deref(), Some("api"));
     assert_eq!(session.as_deref(), Some("a1b2c3d4"));
     assert_eq!(timeout, 12);
@@ -892,6 +894,7 @@ fn info_subcommand_long_version_parses_as_package_version() {
         Some(Commands::Info(registry::InfoArgs {
             package,
             package_version,
+            cwd: None,
         })) => {
             assert_eq!(package, "react");
             assert_eq!(package_version.as_deref(), Some("1.0.0"));
@@ -3252,6 +3255,38 @@ fn dev_tunnel_auth_defaults_false() {
 }
 
 #[test]
+fn dev_options_after_service_name_parse_as_dev_flags_and_global_json() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "dev",
+        "web",
+        "--no-open",
+        "--port",
+        "42822",
+        "--json",
+    ])
+    .unwrap();
+    assert!(
+        cli.json,
+        "--json after a service name must still enable JSON output"
+    );
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Dev(boxed) => {
+            let build::DevArgs {
+                no_open,
+                port,
+                args,
+                ..
+            } = *boxed;
+            assert!(no_open, "--no-open after a service name must be parsed");
+            assert_eq!(port, Some(42822));
+            assert_eq!(args, vec!["web"]);
+        }
+        _ => panic!("expected Dev command"),
+    }
+}
+
+#[test]
 fn tunnel_tunnel_auth_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "tunnel", "start", "--tunnel-auth"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
@@ -4201,4 +4236,41 @@ fn internal_cert_store_args_round_trip_through_cli_parsing() {
         .unwrap();
         assert_eq!(parsed, expected);
     }
+}
+
+#[test]
+fn outdated_accepts_repeatable_allow_registry_env_only_with_sources() {
+    assert!(
+        Cli::try_parse_from([
+            "lpm",
+            "outdated",
+            "--allow-registry-env",
+            "ui.acme.com:ACME_TOKEN",
+        ])
+        .is_err(),
+        "--allow-registry-env on outdated must require --sources"
+    );
+
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "outdated",
+        "--sources",
+        "--allow-registry-env",
+        "ui.acme.com:ACME_TOKEN",
+        "--allow-registry-env",
+        "ui.beta.com:BETA_TOKEN",
+    ])
+    .expect("outdated --sources --allow-registry-env must parse");
+    assert!(matches!(cli.command, Some(Commands::Outdated(_))));
+}
+
+#[test]
+fn info_and_search_accept_cwd_flag() {
+    let info_cli = Cli::try_parse_from(["lpm", "info", "react", "--cwd", "/tmp/project"])
+        .expect("info --cwd must parse");
+    assert!(matches!(info_cli.command, Some(Commands::Info(_))));
+
+    let search_cli = Cli::try_parse_from(["lpm", "search", "react", "--cwd", "/tmp/project"])
+        .expect("search --cwd must parse");
+    assert!(matches!(search_cli.command, Some(Commands::Search(_))));
 }

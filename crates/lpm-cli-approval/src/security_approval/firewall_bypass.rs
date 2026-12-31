@@ -142,18 +142,44 @@ fn update_local_firewall_bypass_rules_if<T, E: From<LpmError>>(
     })?
 }
 
+/// Returns a `ManagedPolicyDenied` error when a managed policy owns the
+/// firewall and therefore disallows adding local bypass rules.
+pub fn local_firewall_bypass_managed_denied_error(
+    effective: &EffectiveAuthorizedPosture,
+) -> Option<LpmError> {
+    let reason = local_firewall_bypass_inactive_reason(effective)?;
+    let policy_path = effective
+        .managed_policy
+        .as_ref()
+        .map_or("managed-policy", |policy| policy.path.as_str());
+    let managed_mode = effective
+        .managed_floors
+        .firewall_mode
+        .filter(|mode| *mode != lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off);
+    let control = if managed_mode.is_some() {
+        lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH
+    } else {
+        lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH
+    };
+    let enforced = managed_mode.map_or_else(
+        || effective.posture.firewall_mode().as_str(),
+        lpm_cli_config::npm_firewall_config::NpmFirewallMode::as_str,
+    );
+    Some(super::approval::managed_policy_denied_error(
+        policy_path,
+        control,
+        enforced,
+        "firewall-bypass",
+        reason,
+        Some("firewall-bypass".to_string()),
+    ))
+}
+
 /// Why rules added here don't apply, when a managed policy owns the firewall.
 pub fn local_firewall_bypass_inactive_reason(
     effective: &EffectiveAuthorizedPosture,
 ) -> Option<String> {
-    let managed = matches!(
-        effective.sources.firewall_mode,
-        PostureSourceKind::ManagedPolicy
-    ) || matches!(
-        effective.sources.firewall_policies,
-        PostureSourceKind::ManagedPolicy
-    );
-    managed.then(|| {
+    effective.managed_floors.owns_firewall().then(|| {
         let path = effective
             .managed_policy
             .as_ref()
@@ -525,9 +551,14 @@ pub fn add_firewall_bypass_rules(
     approval: FirewallBypassApproval<'_>,
 ) -> Result<FirewallBypassAdded, LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if let Some(reason) = local_firewall_bypass_inactive_reason(&effective) {
-        bypass_audit("firewall-bypass-added", false, &approval.rules, &reason);
-        return Err(LpmError::SecurityFloor(reason));
+    if let Some(err) = local_firewall_bypass_managed_denied_error(&effective) {
+        bypass_audit(
+            "firewall-bypass-added",
+            false,
+            &approval.rules,
+            &err.to_string(),
+        );
+        return Err(err);
     }
     let mut approved: Vec<FirewallBypassRule> = Vec::new();
     let mut unapproved = approval.rules.clone();

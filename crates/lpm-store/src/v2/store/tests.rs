@@ -2056,6 +2056,9 @@ fn populate_link_entry_with_fresh_object_rejects_digest_transplant() {
         object_integrity: fresh_a.object_integrity.clone(),
         published_record: None,
         published_record_identity: None,
+        manifest_name: None,
+        manifest_version: None,
+        verified_for: Vec::new(),
     };
     assert!(!fresh_a.object_integrity.as_str().is_empty());
 
@@ -4962,7 +4965,7 @@ fn a_tarball_spelling_one_store_name_entry_twice_for_the_volume_is_refused() {
 
         let error = extracted.unwrap_err().to_string();
         assert!(
-            error.contains("aliases") || error.contains("exists"),
+            error.contains("alias") || error.contains("exists") || error.contains("collision"),
             "{entries:?}: {error}"
         );
     }
@@ -5237,8 +5240,8 @@ fn extract_object_from_bytes_verifies_expected_integrity() {
     let store = Store::at(dir.path());
     let tarball = build_test_tarball(&[("package.json", b"{}")]);
 
-    // Wrong expected SRI (sha512 form) → IntegrityMismatch.
-    let bogus = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    // Wrong expected SRI (valid 64-byte sha512 form) → IntegrityMismatch.
+    let bogus = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
     let err = store
         .extract_object_from_bytes(&tarball, Some(bogus))
         .unwrap_err();
@@ -14148,6 +14151,12 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        has_bundled_node_modules: None,
+        tree_content_digest: None,
+        expected_file_count: None,
+        expected_total_bytes: None,
+        package_json_ino: None,
+        package_json_mtime_nanos: None,
     };
     let err = force_store
         .publish_staged_object(
@@ -14600,6 +14609,12 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        has_bundled_node_modules: None,
+        tree_content_digest: None,
+        expected_file_count: None,
+        expected_total_bytes: None,
+        package_json_ino: None,
+        package_json_mtime_nanos: None,
     };
 
     let record_path = object_record_path(&obj_path).unwrap();
@@ -14937,15 +14952,16 @@ fn source_policy_readonly_hardlink_writes_structural_window_snapshot_and_verifie
     ));
     assert!(record.tree_snapshot.is_valid());
 
-    // Deep verification passes cleanly on an untouched StructuralWindow object.
+    // Deep verification passes cleanly on an untouched StructuralWindow object
+    // and re-hashes actual file contents via the recorded BLAKE3 tree digest.
     let seg = extracted.path.file_name().unwrap().to_str().unwrap();
     let deep = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
     assert!(
         deep.issue.is_none(),
         "expected clean deep verify, got: {deep:?}"
     );
-    assert!(!deep.content_rehashed);
-    assert!(deep.metadata_compared);
+    assert!(deep.content_rehashed);
+    assert!(!deep.metadata_compared);
 
     // Switching to ObjectIntegrityPolicy::Tree recognizes no Tree baseline and
     // cleanly upgrades to Strict + EntryDigestV2.
@@ -15163,7 +15179,8 @@ fn structural_window_linux_hardlink_ctime_bump_stays_healthy_while_writable_bump
         "read-only hardlink ctime bump must stay healthy, got: {after_link:?}"
     );
 
-    // Making the file writable fails closed immediately.
+    // Making a readonly hardlink-shared object file writable must fail closed
+    // immediately even when `tree_content_digest` matches its bytes.
     std::fs::set_permissions(
         extracted.path.join("index.js"),
         std::fs::Permissions::from_mode(0o644),
@@ -15172,7 +15189,7 @@ fn structural_window_linux_hardlink_ctime_bump_stays_healthy_while_writable_bump
     let after_chmod = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
     assert!(
         after_chmod.issue.is_some(),
-        "chmod +w on a readonly StructuralWindow object must fail closed"
+        "chmod +w on a readonly hardlink object must fail closed even with a tree content digest"
     );
 }
 
@@ -15211,7 +15228,11 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
         );
         std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Adding group/other exec bit on a non-executable file fails closed.
+        // For legacy StructuralWindow records without a tree content digest,
+        // adding group/other exec bit on a non-executable file fails closed.
+        let mut legacy_record = read_object_record(&extracted.path).unwrap();
+        legacy_record.tree_content_digest = None;
+        replace_object_record(&extracted.path, &legacy_record).unwrap();
         let index_js = lib_dir.join("index.js");
         let orig_mode = std::fs::symlink_metadata(&index_js)
             .unwrap()
@@ -15228,7 +15249,7 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
                 .unwrap()
                 .issue
                 .is_some(),
-            "mode-only exec bit tampering must fail StructuralWindow deep verify"
+            "mode-only exec bit tampering must fail legacy StructuralWindow deep verify"
         );
     }
 
@@ -15251,4 +15272,1709 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
     );
     sw_bad.package_json_size = Some(42);
     assert!(!sw_bad.is_valid());
+}
+
+#[test]
+fn extracted_and_reusable_objects_record_manifest_name_from_tarball_package_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"actual-pkg-name\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+    assert_eq!(extracted.manifest_name(), Some("actual-pkg-name"));
+
+    let (_, reusable_from_fresh) = extracted.into_reusable();
+    assert_eq!(
+        reusable_from_fresh.manifest_name.as_deref(),
+        Some("actual-pkg-name")
+    );
+
+    let reusable_from_disk = store.reusable_object(&sri).unwrap().expect("warm hit");
+    assert_eq!(
+        reusable_from_disk.manifest_name.as_deref(),
+        Some("actual-pkg-name")
+    );
+}
+
+#[test]
+fn oversized_and_heavily_escaped_manifest_name_is_bounded_and_readable_on_warm_hit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let oversized_escaped = "\\u0001".repeat(2000);
+    let pkg_json = format!("{{\"name\":\"{oversized_escaped}\",\"version\":\"1.0.0\"}}");
+    let tarball = build_test_tarball(&[
+        ("package.json", pkg_json.as_bytes()),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+    let recorded = extracted
+        .manifest_name()
+        .expect("oversized manifest name must still be recorded in bounded form");
+    assert!(
+        recorded.len() <= 256,
+        "recorded manifest_name must be bounded to <= 256 bytes, got {}",
+        recorded.len()
+    );
+
+    let reusable_from_disk = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("bounded ObjectRecord must remain readable under 8 KiB cap");
+    assert_eq!(reusable_from_disk.manifest_name.as_deref(), Some(recorded));
+}
+
+#[test]
+fn schema1_object_record_without_manifest_name_backfills_sidecar_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"legacy-backfilled-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    let empty_materialized = tempfile::tempdir().unwrap();
+    let first_read = store.read_warm_manifest_name(&sri, empty_materialized.path(), true);
+    assert_eq!(first_read.as_deref(), Some("legacy-backfilled-pkg"));
+
+    let updated_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_json.get("manifest_name").and_then(|v| v.as_str()),
+        Some("legacy-backfilled-pkg"),
+        "warm read on schema-1 record without manifest_name must atomically backfill the sidecar"
+    );
+
+    // Subsequent warm read must succeed purely from the backfilled sidecar
+    // without touching package.json (empty materialized dir + missing object package.json).
+    let pkg_json = object_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&object_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        let _ = std::fs::set_permissions(&object_dir, perms);
+        let mut file_perms = std::fs::metadata(&pkg_json).unwrap().permissions();
+        file_perms.set_mode(0o644);
+        let _ = std::fs::set_permissions(&pkg_json, file_perms);
+    }
+    std::fs::remove_file(&pkg_json).unwrap();
+
+    let second_read = store.read_warm_manifest_name(&sri, empty_materialized.path(), true);
+    assert_eq!(
+        second_read.as_deref(),
+        Some("legacy-backfilled-pkg"),
+        "subsequent warm read must use backfilled sidecar without reading package.json"
+    );
+}
+
+#[test]
+fn manifest_name_backfill_skips_when_record_changes_concurrently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"concurrent-swap-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    let initial_record = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(initial_record.manifest_name.is_none());
+
+    // Simulate concurrent adoption / clean_package_root mutation landing on disk
+    // between the initial read and the opportunistic backfill.
+    let mut newer_record = initial_record.clone();
+    newer_record.adopted_link_pkg_dir =
+        Some("links/adopted-key/node_modules/concurrent-swap-pkg".to_string());
+    newer_record.clean_package_root = false;
+    super::super::object_record::replace_object_record(&object_dir, &newer_record).unwrap();
+
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+
+    let after_adoption_swap = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_adoption_swap, newer_record,
+        "backfill must never clobber a concurrently updated adopted record"
+    );
+
+    // Also verify a non-adoption field mutation (e.g. clean_package_root toggled)
+    // prevents stale overwrite.
+    let mut clean_flipped = initial_record.clone();
+    clean_flipped.clean_package_root = !initial_record.clean_package_root;
+    super::super::object_record::replace_object_record(&object_dir, &clean_flipped).unwrap();
+
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+
+    let after_flag_swap = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_flag_swap, clean_flipped,
+        "backfill must skip when clean_package_root changed between read and write"
+    );
+
+    // Holding the in-process move read lock must also cause opportunistic backfill to skip.
+    super::super::object_record::replace_object_record(&object_dir, &initial_record).unwrap();
+    let _held_read = store.object_move_lock(&sri).read().unwrap();
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+    drop(_held_read);
+    let after_contended = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_contended, initial_record,
+        "backfill must skip immediately when object_move_lock is contended"
+    );
+}
+
+#[test]
+fn warm_manifest_name_materialized_fallback_does_not_mutate_global_object_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"canonical-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    // Remove canonical package.json so only the project-local materialized dir has a manifest.
+    let pkg_json = object_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&object_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        let _ = std::fs::set_permissions(&object_dir, perms);
+        let mut file_perms = std::fs::metadata(&pkg_json).unwrap().permissions();
+        file_perms.set_mode(0o644);
+        let _ = std::fs::set_permissions(&pkg_json, file_perms);
+    }
+    std::fs::remove_file(&pkg_json).unwrap();
+
+    let materialized = tempfile::tempdir().unwrap();
+    std::fs::write(
+        materialized.path().join("package.json"),
+        r#"{"name":"project-local-tampered-name","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let observed = store.read_warm_manifest_name(&sri, materialized.path(), true);
+    assert_eq!(
+        observed.as_deref(),
+        Some("project-local-tampered-name"),
+        "caller should still receive the local materialized fallback name"
+    );
+
+    let record_after = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        record_after.manifest_name, None,
+        "materialized_dir fallback must never poison the shared global store ObjectRecord"
+    );
+}
+
+#[test]
+fn manifest_name_backfill_and_security_clean_package_root_update_do_not_clobber_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_disabled = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"coordinated-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store_disabled
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store_disabled.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record = super::super::object_record::read_object_record(&object_dir).unwrap();
+    record.manifest_name = None;
+    record.clean_package_root = true;
+    super::super::object_record::replace_object_record(&object_dir, &record).unwrap();
+
+    // Holding the cross-process adopt lock must block opportunistic manifest_name backfill
+    // AND wait out security cache backfill until the lock is released.
+    let adopt_lock = store_disabled
+        .acquire_object_adopt_write_lock(&sri)
+        .expect("acquire cross-process adopt lock");
+    store_disabled.try_backfill_manifest_name_locked(&sri, &object_dir, &record, "coordinated-pkg");
+    let while_locked = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        while_locked.manifest_name, None,
+        "opportunistic manifest_name backfill must skip when adopt lock is held"
+    );
+
+    let bg_store_root = tmp.path().to_path_buf();
+    let bg_object_dir = object_dir.clone();
+    let bg_sri = sri.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let bg_handle = std::thread::spawn(move || {
+        let store_enabled = Store::at_with_policies(
+            &bg_store_root,
+            ObjectIntegrityPolicy::Source,
+            crate::SecurityAnalysisPolicy::Enabled,
+        );
+        started_tx.send(()).unwrap();
+        store_enabled.backfill_security_cache_if_enabled(&bg_object_dir, &bg_sri);
+    });
+    started_rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let during_adopt_lock = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(
+        during_adopt_lock.clean_package_root,
+        "security backfill must wait on adopt lock instead of mutating ObjectRecord while lock is held"
+    );
+    drop(adopt_lock);
+    bg_handle.join().unwrap();
+
+    let after_bg_security = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(
+        !after_bg_security.clean_package_root,
+        "security backfill must clear clean_package_root once adopt lock is released"
+    );
+
+    // Re-seed clean_package_root = true and verify reusable_object with security analysis
+    // enabled coordinates both manifest_name backfill and clean_package_root invalidation.
+    let mut fresh_record = after_bg_security;
+    fresh_record.manifest_name = None;
+    fresh_record.clean_package_root = true;
+    super::super::object_record::replace_object_record(&object_dir, &fresh_record).unwrap();
+
+    let store_enabled = Store::at_with_policies(
+        tmp.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Enabled,
+    );
+    let reused = store_enabled
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("object should be reusable");
+    assert_eq!(reused.manifest_name.as_deref(), Some("coordinated-pkg"));
+
+    let updated = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        updated.manifest_name.as_deref(),
+        Some("coordinated-pkg"),
+        "security clean_package_root update must preserve backfilled manifest_name"
+    );
+    assert!(
+        !updated.clean_package_root,
+        "manifest_name backfill must never revert clean_package_root back to true"
+    );
+    assert!(
+        std::fs::read(&record_path).is_ok(),
+        "object record must remain valid on disk"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_adopt_lock_does_not_delete_valid_object_during_identity_rewrite() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"readonly-lock-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 42;" as &[u8]),
+    ]);
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
+    let object_dir = object.path;
+    let lock_path = store.paths.object_adopt_lock_path(&sri).unwrap();
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let reused = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Tree)
+        .unwrap();
+
+    let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644));
+
+    assert!(
+        object_dir.is_dir(),
+        "readonly adopt lock failure must never delete a verified valid object"
+    );
+    assert!(
+        reused.is_some(),
+        "valid object must remain reusable when adopt lock is readonly"
+    );
+}
+
+#[test]
+fn deep_verify_passes_after_metadata_only_changes_and_catches_byte_tampering() {
+    #[cfg(windows)]
+    fn restore_writable_dacl(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .open(path)
+            .unwrap();
+        lpm_common::owner_only::protect_file(&file).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"meta-only","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'untouched';\n"),
+    ]);
+    let (extracted, _, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+    let index_js = extracted.path.join("index.js");
+
+    // Touch mtime/ctime without changing bytes or breaking read-only immutability.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let future_time = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&index_js)
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(&index_js)
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
+    }
+
+    let after_meta = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(
+        after_meta.issue.is_none(),
+        "metadata-only changes preserving read-only posture must not trigger false corruption: {after_meta:?}"
+    );
+    assert!(after_meta.content_rehashed);
+    assert!(!after_meta.metadata_compared);
+
+    // Making a read-only hardlink object file writable must fail closed even with unchanged bytes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut ro_record = read_object_record(&extracted.path).unwrap();
+        ro_record.readonly_files = true;
+        replace_object_record(&extracted.path, &ro_record).unwrap();
+        std::fs::set_permissions(
+            extracted.path.join("package.json"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            store
+                .verify_object_dir_deep(&extracted.path, seg)
+                .unwrap()
+                .issue
+                .is_none(),
+            "readonly hardlink object with intact 0444 files must pass deep verify"
+        );
+
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let after_writable = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+        assert!(
+            after_writable.issue.is_some(),
+            "writable file in readonly hardlink object must fail deep verify: {after_writable:?}"
+        );
+        // Restore record flag & permissions for subsequent checks.
+        ro_record.readonly_files = false;
+        replace_object_record(&extracted.path, &ro_record).unwrap();
+        std::fs::set_permissions(
+            extracted.path.join("package.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        // World-writable and setuid regular files must fail closed even on writable objects.
+        let dir_w = tempfile::tempdir().unwrap();
+        let store_w = Store::at(dir_w.path()).with_readonly_hardlink_objects(false);
+        let (ex_w, _, _) = store_w
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let seg_w = ex_w.path.file_name().unwrap().to_str().unwrap();
+        let idx_w = ex_w.path.join("index.js");
+        std::fs::set_permissions(&idx_w, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            store_w
+                .verify_object_dir_deep(&ex_w.path, seg_w)
+                .unwrap()
+                .issue
+                .is_some(),
+            "world-writable file must fail deep verify"
+        );
+        std::fs::set_permissions(&idx_w, std::fs::Permissions::from_mode(0o4444)).unwrap();
+        assert!(
+            store_w
+                .verify_object_dir_deep(&ex_w.path, seg_w)
+                .unwrap()
+                .issue
+                .is_some(),
+            "setuid file must fail deep verify"
+        );
+    }
+    #[cfg(windows)]
+    {
+        restore_writable_dacl(&index_js);
+        let after_writable = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+        assert!(
+            after_writable.issue.is_some(),
+            "writable file in readonly hardlink object must fail deep verify: {after_writable:?}"
+        );
+    }
+
+    // Same-length byte tampering must still fail closed.
+    std::fs::write(&index_js, b"module.exports = 'TAMPERED!';\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let after_tamper = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(after_tamper.content_rehashed);
+    assert!(
+        after_tamper.issue.is_some(),
+        "byte tampering must be detected by deep content verification: {after_tamper:?}"
+    );
+}
+
+#[test]
+fn reusable_object_evicts_incomplete_and_truncated_restored_store_objects() {
+    #[cfg(windows)]
+    fn restore_writable_dacl(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .open(path)
+            .unwrap();
+        lpm_common::owner_only::protect_file(&file).unwrap();
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restore-pkg","version":"1.0.0"}"#,
+        ),
+        ("lib/main.js", b"module.exports = 'express-like';\n"),
+    ]);
+
+    for trust_restored in [false, true] {
+        let _trust = override_trust_restored_store_for_test(Some(trust_restored));
+
+        // Case 1: missing subdirectory/file after restore (directory mtime drifted).
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+        let (extracted, sri, _) = store
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_dir_all(extracted.path.join("lib")).unwrap();
+
+        let reused = store
+            .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused.is_none(),
+            "missing files must evict damaged object (trust_restored={trust_restored})"
+        );
+        assert!(
+            !extracted.path.exists(),
+            "damaged object directory must be evicted from store"
+        );
+
+        // Case 2: emptied/truncated nested file in a restored archive (object_dir mtime drifted
+        // while package.json bytes remain completely untouched).
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::at(dir2.path()).with_readonly_hardlink_objects(true);
+        let (extracted2, sri2, _) = store2
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                extracted2.path.join("lib/main.js"),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+        #[cfg(windows)]
+        restore_writable_dacl(&extracted2.path.join("lib/main.js"));
+        std::fs::write(extracted2.path.join("lib/main.js"), b"").unwrap();
+        // Simulate archive restore producing a new object directory mtime without touching package.json.
+        let restore_probe = extracted2.path.join(".restore-probe");
+        std::fs::write(&restore_probe, b"").unwrap();
+        std::fs::remove_file(&restore_probe).unwrap();
+
+        let reused2 = store2
+            .reusable_object_with_policy(&sri2, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused2.is_none(),
+            "truncated nested file with intact package.json in restored object must be evicted (trust_restored={trust_restored})"
+        );
+        assert!(!extracted2.path.exists());
+
+        // Case 3: tarball legitimately shipping a root `.DS_Store` must remain reusable without
+        // eviction even when another OS metadata file (`Thumbs.db`) is created post-extraction.
+        let ds_tarball = build_test_tarball(&[
+            ("package.json", br#"{"name":"ships-ds","version":"1.0.0"}"#),
+            (".DS_Store", b"shipped-finder-metadata"),
+            ("index.js", b"module.exports = 1;\n"),
+        ]);
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::at(dir3.path()).with_readonly_hardlink_objects(true);
+        let (extracted3, sri3, _) = store3
+            .extract_object_from_bytes_with_policy(&ds_tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(extracted3.path.join("Thumbs.db"), b"os-added-junk").unwrap();
+        let reused3 = store3
+            .reusable_object_with_policy(&sri3, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused3.is_some(),
+            "tarball shipping root .DS_Store plus post-extract Thumbs.db must not be evicted (trust_restored={trust_restored})"
+        );
+        assert!(extracted3.path.exists());
+
+        // Case 3b: unchanged object_dir mtime + drifted object_dir inode/ctime + missing
+        // nested file (simulating a tar restore that preserved dir mtime while omitting
+        // `lib/main.js`, keeping `lib/` so even `object_dir` nlink is unchanged) must evict
+        // even when trust_restored=false.
+        let dir3b = tempfile::tempdir().unwrap();
+        let store3b = Store::at(dir3b.path()).with_readonly_hardlink_objects(true);
+        let (extracted3b, sri3b, _) = store3b
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let orig_dir_mtime = std::fs::symlink_metadata(&extracted3b.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let orig_pkg_mtime = std::fs::symlink_metadata(extracted3b.path.join("package.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            // Restore into a fresh directory (new object_dir inode + new ctime), keep
+            // `lib/` present without `lib/main.js`, and restore original `object_dir`
+            // and `package.json` mtimes.
+            let restored = extracted3b.path.with_extension("restored-copy");
+            std::fs::create_dir_all(restored.join("lib")).unwrap();
+            std::fs::copy(
+                extracted3b.path.join("package.json"),
+                restored.join("package.json"),
+            )
+            .unwrap();
+            let _ = std::fs::File::open(restored.join("package.json"))
+                .and_then(|f| f.set_modified(orig_pkg_mtime));
+            let _ = std::fs::File::open(&restored).and_then(|f| f.set_modified(orig_dir_mtime));
+            std::fs::remove_dir_all(&extracted3b.path).unwrap();
+            std::fs::rename(&restored, &extracted3b.path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            let _ = orig_pkg_mtime;
+            std::fs::remove_dir_all(extracted3b.path.join("lib")).unwrap();
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(extracted3b.path.join("package.json"))
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&extracted3b.path)
+                .unwrap()
+                .set_modified(orig_dir_mtime)
+                .unwrap();
+        }
+        let reused3b = store3b
+            .reusable_object_with_policy(&sri3b, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused3b.is_none(),
+            "restored object with unchanged dir mtime and missing nested file must evict (trust_restored={trust_restored})"
+        );
+        assert!(!extracted3b.path.exists());
+
+        // Case 3c: in-place object_dir ctime drift (same dir inode & nlink & restored mtime,
+        // anchored object_dir_ctime_nanos via force_reverify) with missing nested `lib/main.js`
+        // must also evict cleanly even when trust_restored=false.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir3c = tempfile::tempdir().unwrap();
+            let store3c = Store::at(dir3c.path())
+                .with_readonly_hardlink_objects(true)
+                .with_force_reverify(true);
+            let (extracted3c, sri3c, _) = store3c
+                .extract_object_from_bytes_with_policy(
+                    &tarball,
+                    None,
+                    ObjectIntegrityPolicy::Source,
+                )
+                .unwrap();
+            let rec3c = read_object_record(&extracted3c.path).unwrap();
+            assert!(
+                rec3c.object_dir_ctime_nanos.is_some(),
+                "force_reverify post-rename publish must anchor object_dir_ctime_nanos"
+            );
+            let orig_dir_mtime = std::fs::symlink_metadata(&extracted3c.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let orig_dir_mode = std::fs::symlink_metadata(&extracted3c.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::remove_file(extracted3c.path.join("lib/main.js")).unwrap();
+            // Bump object_dir ctime while keeping same inode, same nlink, and original mtime.
+            std::fs::set_permissions(&extracted3c.path, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(
+                &extracted3c.path,
+                std::fs::Permissions::from_mode(orig_dir_mode),
+            )
+            .unwrap();
+            let _ =
+                std::fs::File::open(&extracted3c.path).and_then(|f| f.set_modified(orig_dir_mtime));
+
+            let reuse_store3c = Store::at(dir3c.path()).with_readonly_hardlink_objects(true);
+            let reused3c = reuse_store3c
+                .reusable_object_with_policy(&sri3c, ObjectIntegrityPolicy::Source)
+                .unwrap();
+            assert!(
+                reused3c.is_none(),
+                "drifted object_dir ctime with unchanged mtime and missing nested file must evict (trust_restored={trust_restored})"
+            );
+            assert!(!extracted3c.path.exists());
+        }
+    }
+
+    // Case 4: self-healing drift refresh updates recorded object_dir_mtime_nanos on writable store.
+    let dir4 = tempfile::tempdir().unwrap();
+    let store4 = Store::at(dir4.path()).with_readonly_hardlink_objects(false);
+    let (extracted4, sri4, _) = store4
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let before_record = read_object_record(&extracted4.path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let drift_probe = extracted4.path.join(".drift-probe");
+    std::fs::write(&drift_probe, b"").unwrap();
+    std::fs::remove_file(&drift_probe).unwrap();
+    let drifted_mtime = std::fs::symlink_metadata(&extracted4.path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i128;
+    assert_ne!(before_record.object_dir_mtime_nanos, Some(drifted_mtime));
+    let reused4 = store4
+        .reusable_object_with_policy(&sri4, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused4.is_some());
+    let healed_record = read_object_record(&extracted4.path).unwrap();
+    assert_eq!(
+        healed_record.object_dir_mtime_nanos,
+        Some(drifted_mtime),
+        "successful completeness walk must self-heal object_dir_mtime_nanos on a writable store"
+    );
+}
+
+#[test]
+fn hardlink_creation_and_removal_triggers_zero_record_rewrites_on_warm_reuse() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"hl-zero-churn","version":"1.0.0"}"#,
+        ),
+        ("lib/main.js", b"module.exports = 'zero-churn';\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let record_path = object_record_path(&extracted.path).unwrap();
+    let before_record = read_object_record(&extracted.path).unwrap();
+    assert!(
+        before_record.object_dir_ctime_nanos.is_none(),
+        "initial pre-rename cold publish must leave object_dir_ctime_nanos unset"
+    );
+
+    #[cfg(unix)]
+    let snapshot_record_identity = |p: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(p).unwrap();
+        (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
+    };
+    #[cfg(not(unix))]
+    let snapshot_record_identity = |p: &Path| {
+        let meta = std::fs::symlink_metadata(p).unwrap();
+        (meta.len(), meta.modified().unwrap())
+    };
+    let initial_identity = snapshot_record_identity(&record_path);
+
+    // Simulate hardlink materialization (`link`) + `rm -rf node_modules` (`unlink`),
+    // both of which bump `objects/<sri>/package.json`'s `st_ctime` on Linux/Unix.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let hardlink_dst = dir.path().join("linked-package.json");
+    std::fs::hard_link(extracted.path.join("package.json"), &hardlink_dst).unwrap();
+
+    let reused_after_link = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused_after_link.is_some());
+    assert_eq!(
+        snapshot_record_identity(&record_path),
+        initial_identity,
+        "creating a hardlink to package.json must trigger 0 object record rewrites on warm reuse"
+    );
+    assert!(
+        read_object_record(&extracted.path)
+            .unwrap()
+            .object_dir_ctime_nanos
+            .is_none(),
+        "hardlink creation must trigger 0 completeness walks or drift refreshes"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_file(&hardlink_dst).unwrap();
+
+    let reused_after_unlink = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused_after_unlink.is_some());
+    assert_eq!(
+        snapshot_record_identity(&record_path),
+        initial_identity,
+        "removing a hardlink to package.json must trigger 0 object record rewrites on warm reuse"
+    );
+    assert!(
+        read_object_record(&extracted.path)
+            .unwrap()
+            .object_dir_ctime_nanos
+            .is_none(),
+        "hardlink removal must trigger 0 completeness walks or drift refreshes"
+    );
+}
+
+#[test]
+fn patched_link_snapshot_and_baseline_resolve_adopted_object_without_in_tree_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"is-odd","version":"3.0.1"}"#),
+        (
+            "index.js",
+            b"module.exports = function(n) { return n % 2 === 1; };\n",
+        ),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths.object_dir(&sri).unwrap();
+    assert_eq!(extracted.path, canonical_object_dir);
+
+    // Simulate a 0.91.0 Linux ext4 adopted object: move `objects/<sri>` into
+    // `links/<key>/node_modules/is-odd` with no in-tree `.lpm-object-integrity`.
+    let digest_hex = "c".repeat(64);
+    let link_key = "is-odd@3.0.1+cccccccccccccccc";
+    let adopted_link_dir = store.paths.links_root().join(link_key);
+    let adopted_pkg_dir = adopted_link_dir.join("node_modules").join("is-odd");
+    std::fs::create_dir_all(adopted_pkg_dir.parent().unwrap()).unwrap();
+    std::fs::rename(&canonical_object_dir, &adopted_pkg_dir).unwrap();
+    assert!(!canonical_object_dir.exists());
+    assert!(!adopted_pkg_dir.join(".lpm-object-integrity").exists());
+
+    let mut record = read_object_record(&canonical_object_dir).unwrap();
+    record.adopted_link_pkg_dir = Some(format!("links/{link_key}/node_modules/is-odd"));
+    record.adopted_link_graph_key_digest = Some(digest_hex.clone());
+    replace_object_record(&canonical_object_dir, &record).unwrap();
+
+    let object_path = store.paths.relative_object_path(&sri).unwrap();
+    let now = lpm_common::Timestamp::now();
+    let meta: crate::v2::link_meta::LinkMeta = serde_json::from_value(serde_json::json!({
+        "schema": 1,
+        "graph_key": link_key,
+        "graph_key_digest_hex": digest_hex,
+        "name": "is-odd",
+        "version": "3.0.1",
+        "source_sri": sri,
+        "object_path": object_path,
+        "deps": [],
+        "platform": { "os": "linux", "cpu": "arm64", "libc": null },
+        "created_at": now,
+        "last_referenced_at": now,
+    }))
+    .unwrap();
+    meta.write_to(&adopted_link_dir).unwrap();
+
+    // Materialize a patched project-local link directory and verify all
+    // snapshot/tree helpers resolve object integrity via the canonical ObjectRecord.
+    let project_link_dir = dir.path().join("project-link");
+    let patched_pkg_dir = project_link_dir.join("node_modules").join("is-odd");
+    std::fs::create_dir_all(&patched_pkg_dir).unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("package.json"),
+        patched_pkg_dir.join("package.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        patched_pkg_dir.join("index.js"),
+        b"module.exports = function(n) { return n % 2 === 1; };\n// PATCHED\n",
+    )
+    .unwrap();
+
+    store
+        .record_patched_link_snapshot(&project_link_dir, &patched_pkg_dir, &sri)
+        .expect("record_patched_link_snapshot must resolve adopted object record without in-tree sidecar");
+    assert!(
+        store.verify_patched_link_snapshot(&project_link_dir, &patched_pkg_dir, &sri),
+        "verify_patched_link_snapshot must succeed for adopted object"
+    );
+
+    // An unpatched copy must match the adopted object tree cleanly.
+    let unpatched_pkg_dir = dir.path().join("unpatched-copy");
+    std::fs::create_dir_all(&unpatched_pkg_dir).unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("package.json"),
+        unpatched_pkg_dir.join("package.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("index.js"),
+        unpatched_pkg_dir.join("index.js"),
+    )
+    .unwrap();
+    assert!(
+        store.verify_project_link_tree_matches_object(&unpatched_pkg_dir, &sri),
+        "verify_project_link_tree_matches_object must resolve adopted object"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_objects_tier_permits_warm_object_reuse_without_chmod() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if lpm_common::current_uid() == 0 {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"ro-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let objects_root = store.paths.objects_root();
+    crate::v2::fs_util::invalidate_hardened_store_tier(&objects_root);
+    std::fs::set_permissions(&objects_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(objects_root.clone());
+
+    let reused = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .expect("read-only 0500 objects tier must allow warm reuse")
+        .expect("cached object must still be reusable");
+    assert_eq!(reused.path, extracted.path);
+    assert_eq!(
+        std::fs::symlink_metadata(&objects_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500,
+        "warm reuse must preserve read-only 0500 mode instead of chmodding back to 0700"
+    );
+}
+
+#[test]
+fn sweep_abandoned_object_staging_removes_only_aged_tmp_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let objects_root = store.paths.objects_root();
+    std::fs::create_dir_all(&objects_root).unwrap();
+
+    let aged = objects_root.join("sha512-aged.tmp.0123456789abcdef");
+    let fresh = objects_root.join("sha512-fresh.tmp.fedcba9876543210");
+    std::fs::create_dir_all(&aged).unwrap();
+    std::fs::write(aged.join("partial.js"), b"partial payload").unwrap();
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("live.js"), b"live payload").unwrap();
+
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(aged.join("partial.js"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::File::open(&aged)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&aged)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    let (removed, freed) = store.sweep_abandoned_object_staging().unwrap();
+    assert_eq!(removed, 1);
+    assert!(freed > 0);
+    assert!(!aged.exists(), "aged staging dir must be swept");
+    assert!(fresh.exists(), "fresh staging dir must be retained");
+}
+
+#[cfg(unix)]
+#[test]
+fn is_store_writable_for_sidecar_update_supports_user_symlinked_v2_root_and_rejects_readonly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_v2 = dir.path().join("real-v2");
+    let sym_v2 = dir.path().join("sym-v2");
+    std::fs::create_dir_all(real_v2.join("objects/.lpm-object-meta")).unwrap();
+    std::os::unix::fs::symlink(&real_v2, &sym_v2).unwrap();
+
+    let store = Store::at(&sym_v2);
+    let obj_dir = store.paths.objects_root().join("sha512-deadbeef");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    assert!(
+        !store.paths.build_entry_locks_root().exists(),
+        "precondition: build-entry-locks does not exist yet"
+    );
+    assert!(
+        store.is_store_writable_for_sidecar_update(&obj_dir),
+        "writable user-owned symlinked store/v2 must allow sidecar updates before build-entry-locks exists"
+    );
+
+    // Making the symlinked v2 target 0555 must block sidecar updates (even as root).
+    std::fs::set_permissions(&real_v2, std::fs::Permissions::from_mode(0o555)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(real_v2);
+    assert!(
+        !store.is_store_writable_for_sidecar_update(&obj_dir),
+        "0555 symlinked store/v2 target must block sidecar updates"
+    );
+}
+
+#[test]
+fn dir_owner_and_mode_writable_enforces_strict_owner_even_for_root() {
+    assert!(!dir_owner_and_mode_writable(1000, 0o700, 0));
+    assert!(dir_owner_and_mode_writable(0, 0o700, 0));
+    assert!(!dir_owner_and_mode_writable(0, 0o555, 0));
+    assert!(dir_owner_and_mode_writable(1000, 0o700, 1000));
+    assert!(!dir_owner_and_mode_writable(1000, 0o555, 1000));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn evict_incomplete_object_preserves_replacement_object_and_skips_when_adopt_lock_held() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"evict-race","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'fresh';\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let obj_dir = extracted.path;
+    let record_path = object_record_path(&obj_dir).unwrap();
+    let old_meta = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let old_identity = (old_meta.dev(), old_meta.ino());
+
+    // Simulate another process replacing `obj_dir` with a freshly published directory
+    // before eviction runs: `evict_incomplete_object_if_identity_matches` must preserve
+    // both the replacement directory and its `<sri>.json` record.
+    let replacement = obj_dir.with_extension("replacement");
+    std::fs::create_dir_all(&replacement).unwrap();
+    std::fs::write(
+        replacement.join("package.json"),
+        br#"{"name":"evict-race","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        replacement.join("index.js"),
+        b"module.exports = 'replacement';\n",
+    )
+    .unwrap();
+    let aside = obj_dir.with_extension("aside");
+    std::fs::rename(&obj_dir, &aside).unwrap();
+    std::fs::rename(&replacement, &obj_dir).unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+
+    let evicted = crate::v2::integrity::evict_incomplete_object_if_identity_matches(
+        &obj_dir,
+        old_identity,
+        "after concurrent replacement",
+    )
+    .unwrap();
+    assert!(
+        !evicted,
+        "eviction must not delete a concurrently replaced object directory"
+    );
+    assert!(
+        obj_dir.is_dir() && record_path.is_file(),
+        "replacement object directory and record must both remain intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(obj_dir.join("index.js")).unwrap(),
+        "module.exports = 'replacement';\n"
+    );
+
+    // Holding a shared lock on `adopt-<sri>.lock` must prevent non-blocking eviction
+    // without deadlocking or removing the object.
+    let current_meta = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let current_identity = (current_meta.dev(), current_meta.ino());
+    let locks_root = store.paths.build_entry_locks_root();
+    std::fs::create_dir_all(locks_root).unwrap();
+    let adopt_lock_path = store.paths.object_adopt_lock_path(&sri).unwrap();
+    let _shared_adopt_lock = lpm_common::acquire_single_file_shared_lock(adopt_lock_path).unwrap();
+    let evicted_while_locked = crate::v2::integrity::evict_incomplete_object_if_identity_matches(
+        &obj_dir,
+        current_identity,
+        "while adopt lock held",
+    )
+    .unwrap();
+    assert!(
+        !evicted_while_locked,
+        "eviction must skip cleanly without deadlocking when adopt lock is held"
+    );
+    assert!(obj_dir.is_dir() && record_path.is_file());
+}
+
+#[test]
+fn warm_reusable_object_propagates_bundled_node_modules_and_owner_writable_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+
+    let plain_tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"plain-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, plain_sri, _) = store.extract_object_from_bytes(&plain_tgz, None).unwrap();
+
+    let bundled_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"bundled-pkg","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/inner/package.json",
+            br#"{"name":"inner","version":"1.0.0"}"#,
+        ),
+    ]);
+    let (_, bundled_sri, _) = store.extract_object_from_bytes(&bundled_tgz, None).unwrap();
+
+    let batch = store.reusable_object_validation_batch();
+    let (plain_reuse, _) = store
+        .reusable_object_with_timings_in_batch(&plain_sri, &batch)
+        .unwrap();
+    let plain_reuse = plain_reuse.expect("plain object must be reusable");
+    assert_eq!(
+        plain_reuse.object_integrity.has_bundled_node_modules(),
+        Some(false)
+    );
+    #[cfg(unix)]
+    assert!(plain_reuse.object_integrity.object_dir_owner_writable());
+
+    let (bundled_reuse, _) = store
+        .reusable_object_with_timings_in_batch(&bundled_sri, &batch)
+        .unwrap();
+    let bundled_reuse = bundled_reuse.expect("bundled object must be reusable");
+    assert_eq!(
+        bundled_reuse.object_integrity.has_bundled_node_modules(),
+        Some(true)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_lazy_conversion_fchmods_writable_object_preserving_anchors_and_refuses_tampered() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let writable_store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"lazy-conv","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 42;\n"),
+    ]);
+    let (obj_dir, sri, _) = writable_store
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    let record_before = crate::v2::object_record::read_object_record(&obj_dir).unwrap();
+    assert!(
+        !record_before.readonly_files,
+        "Copy import method must extract writable store objects"
+    );
+    assert_ne!(
+        std::fs::symlink_metadata(obj_dir.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o222,
+        0
+    );
+
+    let dir_meta_before = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let pkg_meta_before = std::fs::symlink_metadata(obj_dir.join("package.json")).unwrap();
+
+    // Warm reuse under `Auto` lazily converts the verified writable object in place.
+    let auto_store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused = auto_store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("object must remain reusable after lazy conversion");
+    assert!(reused.readonly_files);
+    assert!(
+        !reused.object_integrity.source_known_readonly(),
+        "cross-process warm reuse must not skip per-file mode verification"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir.join("lib"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "directories must remain 0755 during lazy conversion"
+    );
+    let dir_meta_after = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let pkg_meta_after = std::fs::symlink_metadata(obj_dir.join("package.json")).unwrap();
+    assert_eq!(dir_meta_before.ino(), dir_meta_after.ino());
+    assert_eq!(dir_meta_before.nlink(), dir_meta_after.nlink());
+    assert_eq!(
+        dir_meta_before.modified().unwrap(),
+        dir_meta_after.modified().unwrap()
+    );
+    assert_eq!(pkg_meta_before.ino(), pkg_meta_after.ino());
+    assert_eq!(
+        pkg_meta_before.modified().unwrap(),
+        pkg_meta_after.modified().unwrap()
+    );
+    let record_after = crate::v2::object_record::read_object_record(&obj_dir).unwrap();
+    assert!(record_after.readonly_files);
+    assert!(record_after.tree_content_digest.is_some());
+    assert_eq!(record_after.expected_file_count, Some(2));
+
+    // A tampered writable object must be evicted rather than blessed or reused.
+    let dir2 = tempfile::tempdir().unwrap();
+    let writable_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir2, sri2, _) = writable_store2
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir2.join("lib/index.js"), b"module.exports = 99;\n").unwrap();
+    let auto_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    assert!(
+        auto_store2.reusable_object(&sri2).unwrap().is_none(),
+        "tampered writable object must be evicted during lazy conversion"
+    );
+    assert!(
+        !obj_dir2.exists(),
+        "evicted tampered object directory must be removed"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_lazy_conversion_skips_without_evicting_legacy_ctime_drift_and_strips_root_os_junk() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"legacy-drift","version":"1.0.0"}"#,
+        ),
+        ("lib/index.js", b"module.exports = 7;\n"),
+    ]);
+
+    // 1. Legacy record without `tree_content_digest` + drifted metadata/ctime
+    // (as after CI cache tar/untar or `cp -a`) must skip conversion cleanly
+    // without evicting the valid offline store object.
+    let dir1 = tempfile::tempdir().unwrap();
+    let writable_store1 =
+        Store::at(dir1.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir1, sri1, _) = writable_store1
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    let mut legacy_rec = crate::v2::object_record::read_object_record(&obj_dir1).unwrap();
+    legacy_rec.tree_content_digest = None;
+    let drifted_meta = format!("sha256-{}", "0".repeat(64));
+    legacy_rec
+        .tree_snapshot
+        .reset_to_strict_metadata(drifted_meta.clone(), drifted_meta);
+    crate::v2::object_record::replace_object_record(&obj_dir1, &legacy_rec).unwrap();
+    assert!(
+        crate::v2::object_record::read_object_record(&obj_dir1).is_some(),
+        "test fixture must write a syntactically valid legacy ObjectRecord"
+    );
+
+    let auto_store1 =
+        Store::at(dir1.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused1 = auto_store1
+        .reusable_object(&sri1)
+        .unwrap()
+        .expect("legacy record with drifted metadata must stay reusable without eviction");
+    assert!(
+        !reused1.readonly_files,
+        "legacy drifted record must be skipped rather than blindly marked readonly"
+    );
+    assert!(
+        obj_dir1.is_dir(),
+        "legacy drifted object must not be evicted"
+    );
+    assert!(
+        auto_store1
+            .lazy_readonly_conversion_skipped
+            .read()
+            .unwrap()
+            .contains(&sri1),
+        "permanently skipped drifted legacy object must be memoized in-process"
+    );
+    let _adopt_lock_held = auto_store1.try_acquire_object_adopt_lock(&sri1).unwrap();
+    let reused1_again = auto_store1
+        .reusable_object(&sri1)
+        .unwrap()
+        .expect("memoized skipped legacy object remains reusable");
+    assert!(!reused1_again.readonly_files);
+    drop(_adopt_lock_held);
+
+    // 2. Transient I/O error (e.g. a non-regular entry or unreadable subdir
+    // during digest walk) must return Skipped without evicting the object.
+    let dir2 = tempfile::tempdir().unwrap();
+    let writable_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir2, sri2, _) = writable_store2
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    // Place a dangling symlink inside `lib/` so `compute_object_tree_blake3_content_digest`
+    // returns an error (refusing symlinks) rather than a digest mismatch.
+    std::os::unix::fs::symlink("/nonexistent-target", obj_dir2.join("lib/dangling")).unwrap();
+    let auto_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused2 = auto_store2
+        .reusable_object(&sri2)
+        .unwrap()
+        .expect("digest-walk I/O error during lazy conversion must not evict object");
+    assert!(!reused2.readonly_files);
+    assert!(obj_dir2.is_dir());
+
+    // 3. Valid BLAKE3 object with a stray root `.DS_Store` must retry with root
+    // OS junk excluded, strip `.DS_Store`, and convert cleanly instead of evicting.
+    let dir3 = tempfile::tempdir().unwrap();
+    let writable_store3 =
+        Store::at(dir3.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir3, sri3, _) = writable_store3
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir3.join(".DS_Store"), b"finder-junk").unwrap();
+    let auto_store3 =
+        Store::at(dir3.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused3 = auto_store3
+        .reusable_object(&sri3)
+        .unwrap()
+        .expect("valid object with stray root .DS_Store must convert, not evict");
+    assert!(reused3.readonly_files);
+    assert!(!obj_dir3.join(".DS_Store").exists());
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir3.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o444
+    );
+
+    // 4. Legacy no-digest verified record with a root `.DS_Store` must strip
+    // `.DS_Store` before computing `tree_content_digest` and setting `readonly_files = true`.
+    let dir4 = tempfile::tempdir().unwrap();
+    let writable_store4 =
+        Store::at(dir4.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir4, sri4, _) = writable_store4
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir4.join(".DS_Store"), b"legacy-junk").unwrap();
+    let actual_meta4 = crate::v2::tree_hash::compute_tree_metadata_integrities(&obj_dir4).unwrap();
+    let mut rec4 = crate::v2::object_record::read_object_record(&obj_dir4).unwrap();
+    rec4.tree_content_digest = None;
+    rec4.tree_snapshot
+        .reset_to_strict_metadata(actual_meta4.metadata, actual_meta4.metadata_no_ctime);
+    crate::v2::object_record::replace_object_record(&obj_dir4, &rec4).unwrap();
+    let auto_store4 =
+        Store::at(dir4.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused4 = auto_store4
+        .reusable_object(&sri4)
+        .unwrap()
+        .expect("verified legacy no-digest object with root .DS_Store must convert cleanly");
+    assert!(reused4.readonly_files);
+    assert!(
+        !obj_dir4.join(".DS_Store").exists(),
+        "root .DS_Store must be stripped before computing tree_content_digest in no-digest branch"
+    );
+    let rec4_after = crate::v2::object_record::read_object_record(&obj_dir4).unwrap();
+    assert_eq!(rec4_after.expected_file_count, Some(2));
+}
+
+#[test]
+fn extracted_and_reusable_objects_record_manifest_identity_and_verified_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"baz","version":"1.0.0"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 'baz';" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .with_verified_coordinate("baz", "1.0.0")
+        .extract_object_from_bytes_with_fresh_integrity(&tgz, None)
+        .unwrap();
+    assert_eq!(extracted.manifest_name(), Some("baz"));
+    assert_eq!(extracted.manifest_version(), Some("1.0.0"));
+    assert!(extracted.has_verified_for("baz", "1.0.0"));
+    assert!(extracted.matches_requested_identity("baz", "1.0.0"));
+    assert!(!extracted.matches_requested_identity("bar", "1.0.0"));
+    assert!(!extracted.matches_requested_identity("baz", "2.0.0"));
+
+    assert!(store.has_object_or_adopted_for_package(&sri, "baz", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&sri, "bar", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&sri, "baz", "2.0.0"));
+
+    // Recording a second verified coordinate appends without dropping the first.
+    assert!(store.record_verified_for(&sri, "alias-pkg", "1.0.0"));
+    assert!(store.has_object_or_adopted_for_package(&sri, "alias-pkg", "1.0.0"));
+    let reusable = store.reusable_object(&sri).unwrap().unwrap();
+    assert!(reusable.matches_requested_identity("baz", "1.0.0"));
+    assert!(reusable.matches_requested_identity("alias-pkg", "1.0.0"));
+    assert!(!reusable.matches_requested_identity("other-pkg", "1.0.0"));
+
+    // When `verified_for` is non-empty, self-declared tarball manifest fields
+    // alone must never satisfy an unverified coordinate.
+    let lying_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"left","version":"1.0.0"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 'other';" as &[u8]),
+    ]);
+    let (_lying_extracted, lying_sri, _) = store
+        .with_verified_coordinate("other-pkg", "9.0.0")
+        .extract_object_from_bytes_with_fresh_integrity(&lying_tgz, None)
+        .unwrap();
+    let lying_reusable = store.reusable_object(&lying_sri).unwrap().unwrap();
+    assert!(lying_reusable.matches_requested_identity("other-pkg", "9.0.0"));
+    assert!(!lying_reusable.matches_requested_identity("left", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&lying_sri, "left", "1.0.0"));
+
+    // Stripping both manifest_name and manifest_version simulates an older record;
+    // one warm lookup backfills both together.
+    let mut legacy = read_object_record(&extracted.path).unwrap();
+    legacy.manifest_name = None;
+    legacy.manifest_version = None;
+    legacy.verified_for.clear();
+    replace_object_record(&extracted.path, &legacy).unwrap();
+
+    let backfilled = store.reusable_object(&sri).unwrap().unwrap();
+    assert_eq!(backfilled.manifest_name.as_deref(), Some("baz"));
+    assert_eq!(backfilled.manifest_version.as_deref(), Some("1.0.0"));
+    let on_disk = read_object_record(&extracted.path).unwrap();
+    assert_eq!(on_disk.manifest_name.as_deref(), Some("baz"));
+    assert_eq!(on_disk.manifest_version.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn serialized_object_record_is_compatible_with_091_reader_and_round_trips_both_ways() {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Compat091MetadataBasis {
+        #[default]
+        Strict,
+        ClonePreserved,
+    }
+    #[derive(serde::Deserialize)]
+    struct Compat091TreeSnapshot {
+        schema: u32,
+        content_integrity: String,
+        metadata_integrity: String,
+        #[serde(default)]
+        metadata_basis: Compat091MetadataBasis,
+    }
+    #[derive(serde::Deserialize)]
+    struct Compat091ObjectRecord {
+        schema: u32,
+        source_sri: String,
+        object_integrity: String,
+        tree_snapshot: Compat091TreeSnapshot,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"compat-pkg","version":"2.3.4"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 42;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tgz, None)
+        .unwrap();
+    assert!(store.record_verified_for(&sri, "compat-alias", "2.3.4"));
+
+    // Force StructuralWindow on the on-disk record so the wire encoding is
+    // verified deterministically regardless of host filesystem capabilities.
+    let mut sw_record = read_object_record(&extracted.path).unwrap();
+    sw_record.tree_snapshot = TreeSnapshot::for_structural_window(
+        &sw_record.tree_snapshot.content_integrity,
+        &sw_record.tree_snapshot.metadata_integrity,
+        1,
+        2,
+    );
+    replace_object_record(&extracted.path, &sw_record).unwrap();
+
+    // Read raw JSON written to disk.
+    let record_path = object_record_path(&extracted.path).unwrap();
+    let raw = std::fs::read_to_string(&record_path).unwrap();
+    assert!(raw.len() <= 8 * 1024, "record must stay within 8 KiB cap");
+    assert!(
+        !raw.contains("\"metadata_basis\":\"structural_window\""),
+        "wire format must not emit an unknown metadata_basis variant for 0.91 readers: {raw}"
+    );
+
+    // 1. New -> 0.91.0 direction: 0.91.0 deserializes cleanly and matches source integrity.
+    let parsed_091: Compat091ObjectRecord =
+        serde_json::from_str(&raw).expect("0.91 reader must deserialize current ObjectRecord");
+    assert_eq!(parsed_091.schema, 1);
+    assert_eq!(parsed_091.source_sri, sri);
+    assert_eq!(parsed_091.object_integrity, source_object_integrity(&sri));
+    assert_eq!(parsed_091.tree_snapshot.schema, 1);
+    assert_eq!(
+        parsed_091.tree_snapshot.content_integrity,
+        source_object_integrity(&sri)
+    );
+    assert!(!parsed_091.tree_snapshot.metadata_integrity.is_empty());
+    assert!(matches!(
+        parsed_091.tree_snapshot.metadata_basis,
+        Compat091MetadataBasis::Strict
+    ));
+
+    // Current reader still recovers MetadataBasis::StructuralWindow from the same file.
+    let current = read_object_record(&extracted.path).unwrap();
+    assert_eq!(
+        current.tree_snapshot.metadata_basis,
+        crate::v2::integrity::MetadataBasis::StructuralWindow
+    );
+
+    // 2. Legacy pre-fix nightly record with `"metadata_basis": "structural_window"` also loads.
+    let mut legacy_nightly: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let snap_obj = legacy_nightly["tree_snapshot"].as_object_mut().unwrap();
+    snap_obj.remove("structural_window");
+    snap_obj.insert(
+        "metadata_basis".to_string(),
+        serde_json::Value::String("structural_window".to_string()),
+    );
+    std::fs::write(&record_path, serde_json::to_vec(&legacy_nightly).unwrap()).unwrap();
+    let from_nightly = read_object_record(&extracted.path)
+        .expect("legacy structural_window wire variant must still deserialize");
+    assert_eq!(
+        from_nightly.tree_snapshot.metadata_basis,
+        crate::v2::integrity::MetadataBasis::StructuralWindow
+    );
+
+    // 3. 0.91.0 -> New direction: minimal 0.91.0 record loads offline and backfills identity.
+    let minimal_091 = serde_json::json!({
+        "schema": 1,
+        "source_sri": sri,
+        "object_integrity": source_object_integrity(&sri),
+        "tree_snapshot": {
+            "schema": 1,
+            "content_integrity": source_object_integrity(&sri),
+            "metadata_integrity": parsed_091.tree_snapshot.metadata_integrity,
+        }
+    });
+    std::fs::write(&record_path, serde_json::to_vec(&minimal_091).unwrap()).unwrap();
+    let reused = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("0.91.0 object must remain reusable offline by current store");
+    assert!(reused.matches_requested_identity("compat-pkg", "2.3.4"));
+    assert!(!reused.matches_requested_identity("other-pkg", "2.3.4"));
+}
+
+#[test]
+fn fused_cold_extract_seeds_verified_for_in_adopted_record_and_extracted_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let key = arc_key("fused-verified-pkg", "1.0.0");
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"fused-verified-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'fused';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let spec = FusedLinkSpec {
+        graph_key: Arc::clone(&key),
+        deps: Vec::new(),
+        platform: Arc::new(sample_meta_platform()),
+    };
+
+    let res = store
+        .with_verified_coordinate("fused-verified-pkg", "1.0.0")
+        .extract_and_populate_link_from_owned_bytes_timed(tarball, &sri, Some(&sri), &spec)
+        .unwrap();
+    assert!(
+        res.link_entry.is_some(),
+        "scriptless Source-policy package should use fused cold extract"
+    );
+    assert!(
+        res.object.has_verified_for("fused-verified-pkg", "1.0.0"),
+        "fused ExtractedObject must already carry seeded verified_for"
+    );
+    let record = read_object_record(&res.object.path).unwrap();
+    assert!(
+        record.matches_requested_identity("fused-verified-pkg", "1.0.0"),
+        "published adopted ObjectRecord must persist seeded verified_for"
+    );
+    assert!(!record.matches_requested_identity("other-pkg", "1.0.0"));
 }

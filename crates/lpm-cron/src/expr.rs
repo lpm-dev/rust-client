@@ -149,10 +149,15 @@ impl CronExpr {
     /// Human-readable English summary of common cron schedules, falling back
     /// to the normalized expression for complex combinations.
     pub fn describe(&self) -> String {
+        const ALL_DOM_MASK: u32 = !1u32;
+        const ALL_DOW_MASK: u8 = (1u8 << 7) - 1;
+
         let all_minutes = self.minutes == ((1u64 << 60) - 1);
         let all_hours = self.hours == ((1u32 << 24) - 1);
         let all_months = self.months == (((1u16 << 13) - 1) & !1u16);
-        let all_days = self.dom_is_wildcard && self.dow_is_wildcard;
+        let all_dom = self.days_of_month == ALL_DOM_MASK;
+        let all_dow = self.days_of_week == ALL_DOW_MASK;
+        let all_days = all_dom && all_dow;
 
         if all_minutes && all_hours && all_months && all_days {
             return "Every minute".to_string();
@@ -192,7 +197,8 @@ impl CronExpr {
 
         if all_months
             && self.dom_is_wildcard
-            && !self.dow_is_wildcard
+            && all_dom
+            && !all_dow
             && self.hours.count_ones() == 1
             && self.minutes.count_ones() == 1
             && let (Some(hour), Some(minute)) = (
@@ -205,8 +211,9 @@ impl CronExpr {
         }
 
         if all_months
-            && !self.dom_is_wildcard
+            && !all_dom
             && self.dow_is_wildcard
+            && all_dow
             && self.days_of_month.count_ones() == 1
             && self.hours.count_ones() == 1
             && self.minutes.count_ones() == 1
@@ -667,5 +674,48 @@ mod tests {
         // Feb 29 is valid (leap years), and Apr 31 with an explicit weekday still fires on that weekday.
         assert!(CronExpr::parse("0 0 29 2 *").is_ok());
         assert!(CronExpr::parse("0 0 31 4 MON").is_ok());
+    }
+
+    #[test]
+    fn stepped_day_fields_are_not_described_as_every_day() {
+        assert_eq!(
+            CronExpr::parse("0 9 */10 * *").unwrap().describe(),
+            "0 9 */10 * *"
+        );
+        assert_eq!(
+            CronExpr::parse("0 0 */2 * *").unwrap().describe(),
+            "0 0 */2 * *"
+        );
+        assert_eq!(
+            CronExpr::parse("*/10 * */5 * *").unwrap().describe(),
+            "*/10 * */5 * *"
+        );
+        assert_eq!(
+            CronExpr::parse("0 0 */2 * MON").unwrap().describe(),
+            "0 0 */2 * MON"
+        );
+        assert_eq!(
+            CronExpr::parse("0 9 1 * */2").unwrap().describe(),
+            "0 9 1 * */2"
+        );
+        // Restricted full ranges combined with another day field follow Vixie
+        // OR semantics (fire every day) and must not be described as restricted.
+        assert_eq!(
+            CronExpr::parse("0 9 1-31 * MON").unwrap().describe(),
+            "0 9 1-31 * MON"
+        );
+        assert_eq!(
+            CronExpr::parse("0 9 15 * 0-6").unwrap().describe(),
+            "0 9 15 * 0-6"
+        );
+        // Plain monthly and daily schedules still produce human descriptions.
+        assert_eq!(
+            CronExpr::parse("0 9 1 * *").unwrap().describe(),
+            "Monthly on day 1 at 09:00"
+        );
+        assert_eq!(
+            CronExpr::parse("0 9 * * *").unwrap().describe(),
+            "Every day at 09:00"
+        );
     }
 }

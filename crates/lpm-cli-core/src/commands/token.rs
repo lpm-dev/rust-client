@@ -136,10 +136,15 @@ pub async fn run_rotate(
 }
 
 fn locally_managed_bearer(client: &RegistryClient) -> Result<String, LpmError> {
-    let session = client.session().ok_or(LpmError::AuthRequired)?;
-    let source = session.current_source()?.ok_or(LpmError::AuthRequired)?;
+    let missing_session = || {
+        LpmError::CredentialRequired(
+            "`lpm token-rotate` requires a locally stored session. Run `lpm login` first.".into(),
+        )
+    };
+    let session = client.session().ok_or_else(missing_session)?;
+    let source = session.current_source()?.ok_or_else(missing_session)?;
     if source.is_locally_managed() {
-        return session.current_bearer_lazy()?.ok_or(LpmError::AuthRequired);
+        return session.current_bearer_lazy()?.ok_or_else(missing_session);
     }
 
     Err(LpmError::UnsupportedAuthSource {

@@ -15,6 +15,9 @@ use lpm_cli_ui::prompt::PromptResultExt as _;
 /// linked: at a terminal, asks whether to link it; elsewhere refuses with
 /// the command that links it.
 pub fn ensure_folder_linked(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
+    if lpm_runner::dotenv::cron_preloaded_env_for_project(project_dir).is_some() {
+        return Ok(());
+    }
     match lpm_vault::folder_link(project_dir).map_err(vault_error)? {
         Some(FolderLink::Unlinked(unlinked)) => ask_to_link(project_dir, &unlinked, json_output),
         Some(FolderLink::Linked) | None => Ok(()),

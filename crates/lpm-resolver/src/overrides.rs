@@ -348,6 +348,10 @@ pub struct NpmRangeMatcher {
 }
 
 impl NpmRangeMatcher {
+    pub fn overlaps_range(&self, other: &NpmRange) -> bool {
+        self.inner.ranges_overlap(other)
+    }
+
     pub fn parse(input: &str) -> Result<Self, OverrideError> {
         let inner = NpmRange::parse(input).map_err(|e| OverrideError::InvalidRange {
             key: None,
@@ -415,6 +419,26 @@ impl NpmRangeMatcher {
 
     pub fn is_dist_tag(&self) -> bool {
         self.inner.dist_tag().is_some()
+    }
+
+    /// Returns `true` when every version matching `declared` is guaranteed to
+    /// satisfy this override selector range. Fails closed (`false`) for strict
+    /// fallback matchers, dist-tags, or ranges whose containment cannot be proven.
+    pub fn covers_declared_range(&self, declared: &NpmRange) -> bool {
+        !self.has_strict()
+            && !self.is_dist_tag()
+            && declared.dist_tag().is_none()
+            && declared.is_subset_of(&self.inner)
+    }
+
+    /// Returns `true` when some version could satisfy both `declared` and this
+    /// override selector range. Fails closed (`true`) whenever disjointness
+    /// cannot be proven.
+    pub fn may_overlap_declared_range(&self, declared: &NpmRange) -> bool {
+        self.has_strict()
+            || self.is_dist_tag()
+            || declared.dist_tag().is_some()
+            || !declared.is_disjoint_from(&self.inner)
     }
 }
 
@@ -643,12 +667,39 @@ struct OverrideSetInner {
 static EMPTY_OVERRIDE_SET_INNER: std::sync::OnceLock<std::sync::Arc<OverrideSetInner>> =
     std::sync::OnceLock::new();
 
+/// One override that matched a dependency edge during resolution but could not
+/// select its configured target (e.g. unpublished target version) and fell back
+/// to the natural dependency range.
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+pub struct OverrideWarning {
+    pub raw_key: String,
+    pub source: OverrideSource,
+    pub package: String,
+    pub target: String,
+    pub reason: String,
+    #[serde(skip, default)]
+    pub via_root_slots: Vec<String>,
+    #[serde(skip, default)]
+    pub parent_resolution_ids: Vec<lpm_common::ResolutionNodeId>,
+}
+
+impl PartialEq for OverrideWarning {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_key == other.raw_key
+            && self.source == other.source
+            && self.package == other.package
+            && self.target == other.target
+            && self.reason == other.reason
+    }
+}
+
 #[derive(Debug)]
 pub struct OverrideSet {
     inner: std::sync::Arc<OverrideSetInner>,
     /// Apply trace buffer. Populated by `record_hit` during resolution
     /// and drained by `take_hits` after.
     hits: Mutex<Vec<OverrideHit>>,
+    warnings: Mutex<Vec<OverrideWarning>>,
 }
 
 impl OverrideSet {
@@ -673,6 +724,7 @@ impl OverrideSet {
         OverrideSet {
             inner: std::sync::Arc::clone(inner),
             hits: Mutex::new(Vec::new()),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -855,6 +907,7 @@ impl OverrideSet {
                 fingerprint,
             }),
             hits: Mutex::new(Vec::new()),
+            warnings: Mutex::new(Vec::new()),
         })
     }
 
@@ -1523,6 +1576,103 @@ impl OverrideSet {
         })
     }
 
+    /// Returns `true` when an applicable `"-"` removal override may remove
+    /// `(canonical_name, declared_range)` under `(parent_canonical, parent_version)`
+    /// — rejecting only when the removal rule is provably disjoint from
+    /// `declared_range` or a non-removal rule of equal or higher precedence
+    /// provably covers `declared_range`.
+    pub fn removal_covers_declared_dep(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+        declared_range: &NpmRange,
+    ) -> bool {
+        if !self.inner.has_removals {
+            return false;
+        }
+        let Some(candidate_indices) = self.inner.entries_by_target.get(canonical_name) else {
+            return false;
+        };
+
+        let mut best_removal_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_keep_path: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_removal_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+        let mut best_keep_name: Option<(u8, u8, std::cmp::Reverse<usize>)> = None;
+
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    name,
+                    range,
+                } if name == canonical_name
+                    && parent_canonical.is_some_and(|p| p == parent)
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (
+                        entry.source.priority(),
+                        u8::from(parent_range.is_some()) * 2 + u8::from(range.is_some()),
+                        std::cmp::Reverse(idx),
+                    );
+                    if entry.target.is_remove() {
+                        if range
+                            .as_ref()
+                            .is_none_or(|r| r.may_overlap_declared_range(declared_range))
+                            && best_removal_path.is_none_or(|best| key > best)
+                        {
+                            best_removal_path = Some(key);
+                        }
+                    } else if range
+                        .as_ref()
+                        .is_none_or(|r| r.covers_declared_range(declared_range))
+                        && best_keep_path.is_none_or(|best| key > best)
+                    {
+                        best_keep_path = Some(key);
+                    }
+                }
+                OverrideSelector::NameRange { name, range } if name == canonical_name => {
+                    let key = (entry.source.priority(), 1, std::cmp::Reverse(idx));
+                    if entry.target.is_remove() {
+                        if range.may_overlap_declared_range(declared_range)
+                            && best_removal_name.is_none_or(|best| key > best)
+                        {
+                            best_removal_name = Some(key);
+                        }
+                    } else if range.covers_declared_range(declared_range)
+                        && best_keep_name.is_none_or(|best| key > best)
+                    {
+                        best_keep_name = Some(key);
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let key = (entry.source.priority(), 0, std::cmp::Reverse(idx));
+                    if entry.target.is_remove() {
+                        if best_removal_name.is_none_or(|best| key > best) {
+                            best_removal_name = Some(key);
+                        }
+                    } else if best_keep_name.is_none_or(|best| key > best) {
+                        best_keep_name = Some(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(keep_key) = best_keep_path {
+            return best_removal_path.is_some_and(|rem_key| rem_key > keep_key);
+        }
+        if best_removal_path.is_some() {
+            return true;
+        }
+        best_removal_name
+            .is_some_and(|rem_key| best_keep_name.is_none_or(|keep_key| rem_key > keep_key))
+    }
+
     /// Record an applied override. Called from `choose_version` after
     /// the resolver changed the selected version. Unchanged selections are
     /// omitted because reporting them as applied work is misleading.
@@ -1559,6 +1709,37 @@ impl OverrideSet {
         sort_override_hits(&mut hits);
         hits
     }
+
+    pub fn record_warning(&self, warning: OverrideWarning) {
+        let mut warnings = self.warnings.lock();
+        if let Some(existing) = warnings.iter_mut().find(|existing| **existing == warning) {
+            for slot in warning.via_root_slots {
+                if !existing.via_root_slots.contains(&slot) {
+                    existing.via_root_slots.push(slot);
+                }
+            }
+            for parent_id in warning.parent_resolution_ids {
+                if !existing.parent_resolution_ids.contains(&parent_id) {
+                    existing.parent_resolution_ids.push(parent_id);
+                }
+            }
+        } else {
+            warnings.push(warning);
+        }
+    }
+
+    pub fn take_warnings(&self) -> Vec<OverrideWarning> {
+        let mut warnings = std::mem::take(&mut *self.warnings.lock());
+        warnings.sort_by(|a, b| {
+            a.package
+                .cmp(&b.package)
+                .then_with(|| a.raw_key.cmp(&b.raw_key))
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.reason.cmp(&b.reason))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        warnings
+    }
 }
 
 /// Sorts hits by every field, so reports don't depend on the order
@@ -1580,6 +1761,7 @@ impl Clone for OverrideSet {
         OverrideSet {
             inner: std::sync::Arc::clone(&self.inner),
             hits: Mutex::new(self.hits.lock().clone()),
+            warnings: Mutex::new(self.warnings.lock().clone()),
         }
     }
 }
@@ -3210,5 +3392,103 @@ mod tests {
         .expect("mixed workspace and path override must parse");
         assert!(set.has_workspace_override_for("vite"));
         assert_eq!(set.unconditional_workspace_override("vite"), None);
+    }
+
+    #[test]
+    fn removal_covers_declared_dep_checks_leaf_ranges_and_competing_keeps() {
+        let range = |s: &str| NpmRange::parse_registry_spec(s).unwrap();
+        let caret1 = range("^1.0.0");
+
+        // Positive cases: matching, partial-overlap, fallback/dist-tag overlap,
+        // or global removal with a non-covering keep rule.
+        for (label, rules) in [
+            ("ranged name removal", vec![("helper@^1.0.0", "-")]),
+            ("ranged path removal", vec![("alpha>helper@^1.0.0", "-")]),
+            ("partial overlap removal", vec![("helper@>=1.5.0", "-")]),
+            (
+                "hyphen fallback removal",
+                vec![("helper@1.0.0 - 2.0.0", "-")],
+            ),
+            (
+                "global removal with disjoint ranged keep",
+                vec![("helper", "-"), ("helper@^2.0.0", "2.0.1")],
+            ),
+            (
+                "global removal with non-covering partial keep",
+                vec![("helper", "-"), ("helper@^1.2.0", "1.2.0")],
+            ),
+            ("unconditional bare removal", vec![("helper", "-")]),
+            ("scoped bare path removal", vec![("alpha>helper", "-")]),
+        ] {
+            let set = OverrideSet::parse(&map(&rules), &map(&[]), &map(&[])).unwrap();
+            assert!(
+                set.removal_covers_declared_dep(
+                    "helper",
+                    Some("alpha"),
+                    Some(&v("1.0.0")),
+                    &caret1
+                ),
+                "{label} must allow alpha -> helper@^1.0.0"
+            );
+        }
+
+        // Broad/fallback/dist-tag declared ranges with partial or fallback
+        // removal selectors are also accepted.
+        let partial_set =
+            OverrideSet::parse(&map(&[("helper@>=1.5.0", "-")]), &map(&[]), &map(&[])).unwrap();
+        let hyphen_set =
+            OverrideSet::parse(&map(&[("helper@1.0.0 - 2.0.0", "-")]), &map(&[]), &map(&[]))
+                .unwrap();
+        for declared in ["^1.0.0", "*", ">=1.0.0", "latest", "1.0.0 - 2.0.0"] {
+            let r = range(declared);
+            assert!(
+                partial_set.removal_covers_declared_dep(
+                    "helper",
+                    Some("alpha"),
+                    Some(&v("1.0.0")),
+                    &r
+                ),
+                "helper@>=1.5.0 removal must accept declared {declared:?}"
+            );
+            assert!(
+                hyphen_set.removal_covers_declared_dep(
+                    "helper",
+                    Some("alpha"),
+                    Some(&v("1.0.0")),
+                    &r
+                ),
+                "helper@1.0.0 - 2.0.0 removal must accept declared {declared:?}"
+            );
+        }
+
+        // Negative cases: provably disjoint removal range, covering keep rule
+        // of equal/higher precedence, or unrelated parent path must NOT exempt.
+        for (label, rules) in [
+            ("disjoint removal range", vec![("helper@^9.0.0", "-")]),
+            (
+                "global removal preempted by covering ranged keep",
+                vec![("helper", "-"), ("helper@^1.0.0", "1.0.0")],
+            ),
+            (
+                "global removal preempted by covering path keep",
+                vec![("helper", "-"), ("alpha>helper@^1.0.0", "1.0.0")],
+            ),
+            (
+                "global removal preempted by unconditional path keep",
+                vec![("helper", "-"), ("alpha>helper", "1.0.0")],
+            ),
+            ("unrelated parent path", vec![("other>helper", "-")]),
+        ] {
+            let set = OverrideSet::parse(&map(&rules), &map(&[]), &map(&[])).unwrap();
+            assert!(
+                !set.removal_covers_declared_dep(
+                    "helper",
+                    Some("alpha"),
+                    Some(&v("1.0.0")),
+                    &caret1
+                ),
+                "{label} must NOT exempt alpha -> helper@^1.0.0"
+            );
+        }
     }
 }

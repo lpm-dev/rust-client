@@ -28,7 +28,7 @@ pub(super) struct InnerGlobalInstallOptions<'a> {
     pub(super) package_name: &'a str,
     pub(super) package_version: &'a str,
     pub(super) synthetic_project_scope: &'a str,
-    pub(super) trust_root: Option<&'a LpmRoot>,
+    pub(super) authorized_global_trust: Option<lpm_workspace::TrustedDependencies>,
     pub(super) json_format: SyntheticProjectJsonFormat,
     pub(super) suppress_nested_output: bool,
     pub(super) allow_new: bool,
@@ -63,6 +63,49 @@ pub(super) async fn run_inner_global_install(
     }
 }
 
+pub(super) fn global_trust_to_workspace(
+    trust: lpm_global::GlobalTrustedDependencies,
+) -> lpm_workspace::TrustedDependencies {
+    let mut entries = std::collections::HashMap::with_capacity(trust.trusted.len());
+    for (key, binding) in trust.trusted {
+        entries.insert(
+            key,
+            lpm_workspace::TrustedDependencyBinding {
+                integrity: binding.integrity,
+                script_hash: binding.script_hash,
+                provenance_at_approval: binding.provenance_at_approval,
+                ..Default::default()
+            },
+        );
+    }
+    lpm_workspace::TrustedDependencies::Rich(entries)
+}
+
+/// Read `~/.lpm/global/trusted-dependencies.json` once, authorize that exact
+/// snapshot against signed global trust state, and convert it for scoped use.
+pub(super) fn load_and_authorize_scoped_global_trust(
+    root: &LpmRoot,
+    json_output: bool,
+) -> Result<lpm_workspace::TrustedDependencies, LpmError> {
+    let trust = lpm_global::trusted_deps::read_for(root)?;
+    crate::security_approval::ensure_global_trust_candidate_authorized_from_trust(
+        root,
+        &trust,
+        json_output,
+        crate::security_approval::ApprovalSource::GlobalConfig,
+    )?;
+    Ok(global_trust_to_workspace(trust))
+}
+
+#[cfg(test)]
+pub(super) fn load_scoped_global_trust(
+    root: &LpmRoot,
+) -> Result<lpm_workspace::TrustedDependencies, LpmError> {
+    Ok(global_trust_to_workspace(
+        lpm_global::trusted_deps::read_for(root)?,
+    ))
+}
+
 async fn install_into_global_root(
     registry: &RegistryClient,
     options: InnerGlobalInstallOptions<'_>,
@@ -78,10 +121,9 @@ async fn install_into_global_root(
     let install_directory = installs.open_or_create_install(install_leaf)?;
     let pkg_json_value = synthesize_pkg_json(
         options.synthetic_project_scope,
-        options.trust_root,
         options.package_name,
         options.package_version,
-    )?;
+    );
     let pkg_json_body = match options.json_format {
         SyntheticProjectJsonFormat::Compact => serde_json::to_string(&pkg_json_value),
         SyntheticProjectJsonFormat::Pretty => serde_json::to_string_pretty(&pkg_json_value),
@@ -91,10 +133,12 @@ async fn install_into_global_root(
         .as_dir()
         .write("package.json", pkg_json_body.as_bytes())?;
 
+    let scoped_global_trust = options.authorized_global_trust;
+
     let _stdout_gag = crate::output::suppress_stdout(options.suppress_nested_output)
         .map_err(|reason| LpmError::Io(std::io::Error::other(reason)))?;
 
-    crate::commands::install::run_with_options_with_lpm_root(
+    let run_install = crate::commands::install::run_with_options_with_lpm_root(
         registry,
         options.install_root,
         options.suppress_nested_output,
@@ -134,12 +178,22 @@ async fn install_into_global_root(
             .with_before_cutoff_nanos(options.before_cutoff_nanos),
         ),
         lpm_common::LpmRoot::from_env()?,
-    )
-    .await?
+    );
+    let outcome = match scoped_global_trust {
+        Some(trust) => {
+            lpm_cli_install::global_trust_scope::scope_global_trust(
+                options.install_root,
+                trust,
+                run_install,
+            )
+            .await?
+        }
+        None => run_install.await?,
+    };
     // A rerun never installs a committed global package again, so it could
     // not confirm the attribution later: an unconfirmed one fails the
     // install, which the next global command rolls back.
-    .into_result(lpm_common::PoolAttributionRetry::SameCommand)
+    outcome.into_result(lpm_common::PoolAttributionRetry::SameCommand)
 }
 
 /// The global command picking a version, which decides what a missing
@@ -266,6 +320,113 @@ pub(super) fn discover_bin_commands(
     Ok(commands)
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum GlobalBinClassification {
+    NoDeclaredBins,
+    InvalidDeclaredBins {
+        invalid: Vec<(String, String)>,
+    },
+    PendingScriptReview {
+        pending_commands: Vec<String>,
+        blocked_packages: Vec<crate::build_state::BlockedPackage>,
+    },
+    NoMaterializedBins {
+        declared: Vec<String>,
+    },
+    Ready {
+        commands: Vec<String>,
+        pending_commands: Vec<String>,
+        blocked_packages: Vec<crate::build_state::BlockedPackage>,
+    },
+}
+
+pub(super) fn unapproved_blocked_packages_for_install(
+    root: &LpmRoot,
+    install_root: &Path,
+) -> Vec<crate::build_state::BlockedPackage> {
+    let Ok(Some(state)) = crate::build_state::read_build_state_for_approval(install_root) else {
+        return Vec::new();
+    };
+    if state.blocked_packages.is_empty() {
+        return Vec::new();
+    }
+    let trust = lpm_global::trusted_deps::read_for(root).unwrap_or_default();
+    state
+        .blocked_packages
+        .into_iter()
+        .filter(|b| {
+            !matches!(
+                trust.matches_strict(
+                    &b.name,
+                    &b.version,
+                    b.integrity.as_deref(),
+                    b.script_hash.as_deref(),
+                ),
+                lpm_global::GlobalTrustMatch::Strict
+            )
+        })
+        .collect()
+}
+
+pub(super) fn classify_global_bin_commands(
+    root: &LpmRoot,
+    install_root: &Path,
+    package_name: &str,
+) -> Result<GlobalBinClassification, LpmError> {
+    let declared = discover_bin_commands(install_root, package_name)?;
+    if declared.is_empty() {
+        return Ok(GlobalBinClassification::NoDeclaredBins);
+    }
+    let bin_dir = install_root.join("node_modules").join(".bin");
+    let mut valid_declared = Vec::with_capacity(declared.len());
+    let mut invalid = Vec::new();
+    let mut materialized = Vec::with_capacity(declared.len());
+    let mut pending_commands = Vec::new();
+
+    for command in declared {
+        if let Err(reason) = lpm_linker::validate_bin_name(&command, package_name) {
+            tracing::warn!("global install: skipping invalid bin \"{command}\": {reason}");
+            invalid.push((command, reason.to_string()));
+            continue;
+        }
+        valid_declared.push(command.clone());
+        let bin_path = lpm_global::project_command_path(&bin_dir, &command);
+        if is_materialized_bin_command(&bin_path)? {
+            materialized.push(command);
+        } else {
+            tracing::warn!(
+                "global install: bin \"{command}\" was not materialized at {}",
+                bin_path.display()
+            );
+            pending_commands.push(command);
+        }
+    }
+
+    if valid_declared.is_empty() {
+        return Ok(GlobalBinClassification::InvalidDeclaredBins { invalid });
+    }
+
+    let blocked_packages = unapproved_blocked_packages_for_install(root, install_root);
+    if !materialized.is_empty() {
+        return Ok(GlobalBinClassification::Ready {
+            commands: materialized,
+            pending_commands,
+            blocked_packages,
+        });
+    }
+
+    if !blocked_packages.is_empty() {
+        return Ok(GlobalBinClassification::PendingScriptReview {
+            pending_commands,
+            blocked_packages,
+        });
+    }
+
+    Ok(GlobalBinClassification::NoMaterializedBins {
+        declared: valid_declared,
+    })
+}
+
 pub(super) fn discover_materialized_bin_commands(
     install_root: &Path,
     package_name: &str,
@@ -311,12 +472,11 @@ fn sanitize_inner_name(name: &str) -> String {
     name.replace(['@', '/', '.'], "-")
 }
 
-fn synthesize_pkg_json(
+pub(super) fn synthesize_pkg_json(
     synthetic_project_scope: &str,
-    trust_root: Option<&LpmRoot>,
     pkg_name: &str,
     pkg_version: &str,
-) -> Result<serde_json::Value, LpmError> {
+) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("private".into(), serde_json::Value::Bool(true));
     obj.insert(
@@ -334,26 +494,10 @@ fn synthesize_pkg_json(
     );
     obj.insert("dependencies".into(), serde_json::Value::Object(deps));
 
-    if let Some(root) = trust_root {
-        let trust = lpm_global::trusted_deps::read_for(root)?;
-        if !trust.trusted.is_empty() {
-            let mut rich = serde_json::Map::new();
-            for (key, binding) in &trust.trusted {
-                rich.insert(
-                    key.clone(),
-                    serde_json::to_value(binding).unwrap_or(serde_json::Value::Null),
-                );
-            }
-            let mut lpm_block = serde_json::Map::new();
-            lpm_block.insert(
-                "trustedDependencies".into(),
-                serde_json::Value::Object(rich),
-            );
-            obj.insert("lpm".into(), serde_json::Value::Object(lpm_block));
-        }
-    }
-
-    Ok(serde_json::Value::Object(obj))
+    // Host-global script approvals are injected via `global_trust_scope`
+    // rather than copied into the synthetic `package.json`, keeping global
+    // trust separate from project trust authorization.
+    serde_json::Value::Object(obj)
 }
 
 fn is_materialized_bin_command(bin_path: &Path) -> Result<bool, LpmError> {
@@ -393,6 +537,8 @@ mod tests {
         lpm_registry::PackageMetadata {
             name: name.into(),
             description: None,
+            license: None,
+            homepage: None,
             dist_tags,
             versions,
             time: Default::default(),
@@ -667,28 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesize_pkg_json_omits_lpm_block_when_global_trust_is_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = LpmRoot::from_dir(tmp.path());
-
-        let value = synthesize_pkg_json("@lpm-global", Some(&root), "eslint", "9.24.0").unwrap();
-
-        assert!(value.get("lpm").is_none());
-        assert_eq!(
-            value.get("name").and_then(|v| v.as_str()),
-            Some("@lpm-global/eslint")
-        );
-        assert_eq!(
-            value
-                .get("dependencies")
-                .and_then(|d| d.get("eslint"))
-                .and_then(|v| v.as_str()),
-            Some("9.24.0")
-        );
-    }
-
-    #[test]
-    fn synthesize_pkg_json_embeds_global_trust_under_lpm_namespace() {
+    fn synthesize_pkg_json_never_copies_host_global_trust_into_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(tmp.path());
         let mut trust = lpm_global::GlobalTrustedDependencies::default();
@@ -700,32 +825,37 @@ mod tests {
         );
         lpm_global::trusted_deps::write_for(&root, &trust).unwrap();
 
-        let value = synthesize_pkg_json("@lpm-global", Some(&root), "eslint", "9.24.0").unwrap();
-        let lpm_block = value.get("lpm").expect("lpm block must be present");
-        let trusted = lpm_block
-            .get("trustedDependencies")
-            .expect("trustedDependencies must be present");
-        let entry = trusted
-            .get("esbuild@0.25.1")
-            .expect("entry keyed name@version");
+        let value = synthesize_pkg_json("@lpm-global", "eslint", "9.24.0");
+        assert!(
+            value.get("lpm").is_none(),
+            "synthetic package.json must not embed host-global trustedDependencies"
+        );
+        assert_eq!(
+            value.get("name").and_then(|v| v.as_str()),
+            Some("@lpm-global/eslint")
+        );
+        assert_eq!(
+            value
+                .get("dependencies")
+                .and_then(|d| d.get("eslint"))
+                .and_then(|v| v.as_str()),
+            Some("9.24.0")
+        );
 
-        assert_eq!(
-            entry.get("integrity").and_then(|v| v.as_str()),
-            Some("sha512-x")
-        );
-        assert_eq!(
-            entry.get("scriptHash").and_then(|v| v.as_str()),
-            Some("sha256-y")
-        );
+        let scoped = load_scoped_global_trust(&root).unwrap();
+        let lpm_workspace::TrustedDependencies::Rich(entries) = scoped else {
+            panic!("expected Rich trusted dependencies");
+        };
+        let entry = entries
+            .get("esbuild@0.25.1")
+            .expect("scoped trust preserves host-global binding");
+        assert_eq!(entry.integrity.as_deref(), Some("sha512-x"));
+        assert_eq!(entry.script_hash.as_deref(), Some("sha256-y"));
     }
 
     #[test]
     fn synthesize_pkg_json_preserves_scoped_dependency_key() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = LpmRoot::from_dir(tmp.path());
-
-        let value = synthesize_pkg_json("@lpm-global", Some(&root), "@lpm.dev/owner.tool", "1.0.0")
-            .unwrap();
+        let value = synthesize_pkg_json("@lpm-global", "@lpm.dev/owner.tool", "1.0.0");
 
         assert_eq!(
             value.get("name").and_then(|v| v.as_str()),
@@ -742,13 +872,7 @@ mod tests {
 
     #[test]
     fn synthesize_pkg_json_update_scope_omits_trusted_deps() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = LpmRoot::from_dir(tmp.path());
-        let mut trust = lpm_global::GlobalTrustedDependencies::default();
-        trust.insert_strict("esbuild", "0.25.1", None, None);
-        lpm_global::trusted_deps::write_for(&root, &trust).unwrap();
-
-        let value = synthesize_pkg_json("@lpm-global-upgrade", None, "eslint", "9.24.0").unwrap();
+        let value = synthesize_pkg_json("@lpm-global-upgrade", "eslint", "9.24.0");
 
         assert_eq!(
             value.get("name").and_then(|v| v.as_str()),
@@ -759,7 +883,7 @@ mod tests {
 
     #[test]
     fn synthesize_pkg_json_compact_and_pretty_formats_round_trip() {
-        let value = synthesize_pkg_json("@lpm-global-upgrade", None, "eslint", "9.24.0").unwrap();
+        let value = synthesize_pkg_json("@lpm-global-upgrade", "eslint", "9.24.0");
 
         let compact = serde_json::to_string(&value).unwrap();
         let pretty = serde_json::to_string_pretty(&value).unwrap();

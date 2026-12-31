@@ -38,7 +38,7 @@ use supply_chain::SupplyChainTags;
 /// Current schema version for `.lpm-security.json`.
 /// Bump this when adding new tags or changing tag semantics — cached
 /// files with older versions will be automatically re-analyzed.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// Maximum file size for a full scan. Larger source files receive bounded samples.
 const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
@@ -2735,15 +2735,7 @@ fn read_manifest(content: &[u8]) -> Option<(ManifestTags, roles::EntryReferences
     parsed.as_object()?;
     let references = roles::EntryReferences::from_manifest(&parsed);
 
-    // A string, or the deprecated `{ "type": "MIT", "url": ... }` object;
-    // `licence` is the common misspelling.
-    let license_field = |field: &str| {
-        let value = parsed.get(field)?;
-        value
-            .as_str()
-            .or_else(|| value.get("type").and_then(|kind| kind.as_str()))
-    };
-    let license = license_field("license").or_else(|| license_field("licence"));
+    let license = crate::license::extract_manifest_license_expression(&parsed);
     let private_package = parsed
         .get("private")
         .and_then(|v| v.as_bool())
@@ -2768,7 +2760,7 @@ fn read_manifest(content: &[u8]) -> Option<(ManifestTags, roles::EntryReferences
 
     Some((
         manifest::analyze_manifest_with_privacy(
-            license,
+            license.as_deref(),
             private_package,
             dependencies.as_ref(),
             optional_dependencies.as_ref(),
@@ -4144,7 +4136,7 @@ mod tests {
 
         assert_eq!(
             fingerprint,
-            "sha256-b5bec034135c6c51bed7be72c440f035e96a9fdad24520f4508e0c50fb7166aa"
+            "sha256-59bb9695fe4ff7944f645cbe0fa87730142ec578a31f38b79629879df35390d5"
         );
     }
 

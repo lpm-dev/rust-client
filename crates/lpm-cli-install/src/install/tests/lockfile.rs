@@ -256,6 +256,8 @@ fn filter_fixture_package(
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional,
@@ -450,6 +452,7 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
         root: std::path::PathBuf::from("/workspace"),
         root_package,
         members: Vec::new(),
+        skipped_member_symlinks: Vec::new(),
     };
     let mut member_package = lpm_workspace::PackageJson {
         overrides: HashMap::from([("shared-npm".to_string(), "2.0.0".to_string())]),
@@ -749,6 +752,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
                 package: other_pkg,
             },
         ],
+        skipped_member_symlinks: Vec::new(),
     };
 
     let mut catalogs = Vec::new();
@@ -896,6 +900,7 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
         root: root.clone(),
         root_package: root_pkg.clone(),
         members: Vec::new(),
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -1060,6 +1065,8 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,
@@ -1311,6 +1318,7 @@ fn local_override_precedence_normalizes_selectors_evicts_shadowed_and_rejects_pr
                 ..Default::default()
             },
         }],
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let ws_state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -1449,6 +1457,7 @@ fn member_ref_and_catalog_local_overrides_resolve_relative_to_workspace_root_and
             path: member_dir,
             package: member_pkg,
         }],
+        skipped_member_symlinks: Vec::new(),
     };
 
     let root_snap = compute_root_override_snapshots(&workspace)
@@ -1691,6 +1700,7 @@ fn prepare_override_resolution_state_expands_workspace_alias_override_targets() 
                 ..Default::default()
             },
         }],
+        skipped_member_symlinks: Vec::new(),
     };
     let mut catalogs = Vec::new();
     let state = prepare_override_resolution_state(OverrideResolutionInput {
@@ -3322,6 +3332,121 @@ fn current_lockfile_rejects_missing_exact_root_selection() {
 }
 
 #[test]
+fn select_locked_root_package_accepts_override_outside_npm_alias_range() {
+    let source = "registry+https://registry.npmjs.org";
+    let instance_id = lpm_common::PackageInstanceId::derive("x", "2.0.0", source, "root/my-x");
+    let mut lockfile = lpm_lockfile::Lockfile::new();
+    lockfile.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(instance_id),
+        name: "x".to_string(),
+        version: "2.0.0".to_string(),
+        source: Some(source.to_string()),
+        ..Default::default()
+    });
+    lockfile
+        .root_aliases
+        .insert("my-x".to_string(), "x".to_string());
+    lockfile.root_resolutions.insert(
+        "my-x".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(instance_id),
+            package: "x".to_string(),
+            version: "2.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    let mut importer = lpm_lockfile::ImporterSnapshot::default();
+    importer
+        .dependencies
+        .insert("my-x".to_string(), "npm:x@^1.0.0".to_string());
+    importer
+        .overrides
+        .insert("x".to_string(), "2.0.0".to_string());
+    lockfile.importers.insert(".".to_string(), importer);
+
+    let selected = select_locked_root_package(&lockfile, "my-x", "x", "npm:x@^1.0.0")
+        .expect("override targeting canonical aliased package must satisfy frozen lockfile lookup");
+    assert_eq!(selected.name, "x");
+    assert_eq!(selected.version, "2.0.0");
+
+    // Path-scoped override (`some-parent>react`) must NOT allow a stale root alias selection.
+    let react_id = lpm_common::PackageInstanceId::derive("react", "19.0.0", source, "root/compat");
+    let mut path_lockfile = lpm_lockfile::Lockfile::new();
+    path_lockfile.add_package(lpm_lockfile::LockedPackage {
+        instance_id: Some(react_id),
+        name: "react".to_string(),
+        version: "19.0.0".to_string(),
+        source: Some(source.to_string()),
+        ..Default::default()
+    });
+    path_lockfile
+        .root_aliases
+        .insert("compat".to_string(), "react".to_string());
+    path_lockfile.root_resolutions.insert(
+        "compat".to_string(),
+        lpm_lockfile::LockedRootResolution {
+            instance_id: Some(react_id),
+            package: "react".to_string(),
+            version: "19.0.0".to_string(),
+            source: Some(source.to_string()),
+        },
+    );
+    let mut path_importer = lpm_lockfile::ImporterSnapshot::default();
+    path_importer
+        .dependencies
+        .insert("compat".to_string(), "npm:react@18.1.0".to_string());
+    path_importer
+        .overrides
+        .insert("some-parent>react".to_string(), "19.0.0".to_string());
+    path_lockfile
+        .importers
+        .insert(".".to_string(), path_importer);
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@18.1.0").is_none(),
+        "path-scoped override must not satisfy a root alias outside its declared range"
+    );
+
+    // Mismatched NameRange override (`react@17.0.0`) must also be rejected for `npm:react@18.1.0`.
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@17.0.0".to_string(), "19.0.0".to_string());
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@18.1.0").is_none(),
+        "mismatched NameRange override must not satisfy a root alias"
+    );
+
+    // Disjoint NameRange overrides (`react@17.0.0` and `react@^17`) must also be rejected
+    // when the manifest requests a non-exact range like `npm:react@^18.1.0`.
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .is_none(),
+        "disjoint exact NameRange override must not satisfy a caret root alias"
+    );
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@^17".to_string(), "19.0.0".to_string());
+    assert!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .is_none(),
+        "disjoint caret NameRange override must not satisfy a caret root alias"
+    );
+
+    // Overlapping NameRange override (`react@^18`) must still be accepted for `npm:react@^18.1.0`.
+    let imp = path_lockfile.importers.get_mut(".").unwrap();
+    imp.overrides.clear();
+    imp.overrides
+        .insert("react@^18".to_string(), "19.0.0".to_string());
+    assert_eq!(
+        select_locked_root_package(&path_lockfile, "compat", "react", "npm:react@^18.1.0")
+            .map(|p| p.version.as_str()),
+        Some("19.0.0"),
+        "overlapping NameRange override should satisfy a caret root alias"
+    );
+}
+
+#[test]
 fn ambient_root_selection_accepts_exact_workspace_source() {
     let source = "directory+../packages/workspace-lib";
     let instance_id = lpm_common::PackageInstanceId::derive(
@@ -3672,7 +3797,7 @@ fn fresh_resolution_artifact_failure_preserves_existing_project_lockfiles() {
         &client,
         &route_table,
         &packages[0],
-        ArtifactSelection::FreshResolution,
+        ArtifactSelection::fresh_for_project_dir(project_dir),
     );
 
     assert_eq!(
@@ -3693,6 +3818,29 @@ fn fresh_resolution_artifact_failure_preserves_existing_project_lockfiles() {
                     && context.lockfiles_preserved
         ),
         "fresh resolution must retain its own artifact classification: {err}"
+    );
+
+    let fresh_project = tempfile::tempdir().unwrap();
+    let fresh_err = artifact_unavailable_error(
+        &client,
+        &route_table,
+        &packages[0],
+        ArtifactSelection::fresh_for_project_dir(fresh_project.path()),
+    );
+    assert!(
+        matches!(
+            fresh_err,
+            LpmError::ArtifactUnavailable(ref context)
+                if context.kind == lpm_common::ArtifactUnavailableKind::Selected
+                    && !context.lockfiles_preserved
+        ),
+        "fresh project without lpm.lock must report lockfiles_preserved=false: {fresh_err}"
+    );
+    assert!(
+        !fresh_err
+            .to_string()
+            .contains("the existing lpm.lock was preserved"),
+        "{fresh_err}"
     );
 }
 
@@ -3785,6 +3933,7 @@ fn online_lockfile_replay_rejects_workspace_member_identity_substitution() {
                     .expect("parse substitute manifest"),
             },
         ],
+        skipped_member_symlinks: Vec::new(),
     };
     let package = locked_directory_package("expected", "1.0.0", "packages/substitute");
 
@@ -3921,6 +4070,7 @@ fn replay_reaches_a_local_source_only_through_workspace_packages_the_lockfile_in
                     .expect("read member manifest"),
             })
             .collect(),
+        skipped_member_symlinks: Vec::new(),
     };
     let fingerprinted = |name: &str, path: &str, dir: &Path| {
         let mut package = locked_directory_package(name, "1.0.0", path);
@@ -4214,6 +4364,8 @@ fn omit_dev_package(name: &str, source: &str) -> InstallPackage {
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,
@@ -4446,6 +4598,10 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         client: &client,
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
+        allow_cold_unverified_empty_tarball: true,
+        overrides: None,
+        auto_install_peers: true,
+        store_context: None,
         linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
     })
     .expect("ambient peer graph remains replayable");
@@ -6175,6 +6331,8 @@ fn enforce_block_exotic_subdeps_rejects_tampered_lockfile_transitive_exotic_entr
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,
@@ -6450,9 +6608,9 @@ fn locked_versions_partitions_workspace_memo_by_route_table() {
     let custom_routes = RouteTable::new(lpm_registry::RouteMode::Direct, custom_npmrc).unwrap();
 
     let versions_a =
-        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client);
+        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client).unwrap();
     let versions_b =
-        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client);
+        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client).unwrap();
 
     assert_eq!(
         versions_a
@@ -6509,4 +6667,288 @@ fn locked_importer_resolution_mode_matches_reads_metadata_shared() {
         dir.path(),
         lpm_resolver::ResolutionMode::Highest,
     ));
+}
+
+#[test]
+fn frozen_lockfile_registry_route_mismatch_reports_registry_urls_not_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let lockfile = current_leaf_lockfile(
+        "widget",
+        "1.0.0",
+        "registry+https://registry-a.example/secret-token-a",
+    );
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let mut deps = HashMap::new();
+    deps.insert("widget".to_string(), "^1.0.0".to_string());
+    let optional_roots = HashSet::new();
+    let required_members = HashSet::new();
+    let empty_linked = || Arc::new(HashSet::new());
+    let member_copies = ExpectedMemberCopies::default();
+    let client = RegistryClient::new();
+    let gate_stats = GateStats::default();
+    let lpm_root = lpm_common::LpmRoot::from_dir(dir.path().join(".lpm-home"));
+
+    let mirror_npmrc = lpm_registry::NpmrcConfig::parse(
+        "registry=https://mirror-b.example/secret-token-b/\n",
+        "test",
+        &|_| None,
+    );
+    let mirror_routes = RouteTable::new(lpm_registry::RouteMode::Direct, mirror_npmrc).unwrap();
+
+    let err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &mirror_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("registry mismatch must refuse frozen install");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("https://registry-a.example"),
+        "expected locked registry origin in error: {msg}"
+    );
+    assert!(
+        msg.contains("https://mirror-b.example"),
+        "expected active registry origin in error: {msg}"
+    );
+    assert!(
+        !msg.contains("secret-token-a") && !msg.contains("secret-token-b"),
+        "registry diagnostic must redact path segments / path-embedded tokens: {msg}"
+    );
+    assert!(
+        !msg.contains("cannot satisfy the current manifest"),
+        "registry mismatch must not blame package.json / manifest: {msg}"
+    );
+
+    // Same origin with a different registry path must note the path difference without printing path segments.
+    let same_origin_npmrc = lpm_registry::NpmrcConfig::parse(
+        "registry=https://registry-a.example/other-secret-path/\n",
+        "test",
+        &|_| None,
+    );
+    let same_origin_routes =
+        RouteTable::new(lpm_registry::RouteMode::Direct, same_origin_npmrc).unwrap();
+    let same_origin_err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &same_origin_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("same-origin different-path registry mismatch must refuse frozen install");
+    let same_origin_msg = same_origin_err.to_string();
+    assert!(
+        same_origin_msg.contains("https://registry-a.example")
+            && same_origin_msg.contains("different registry path"),
+        "expected same-origin path difference note: {same_origin_msg}"
+    );
+    assert!(
+        !same_origin_msg.contains("secret-token-a")
+            && !same_origin_msg.contains("other-secret-path"),
+        "same-origin diagnostic must never leak path segments: {same_origin_msg}"
+    );
+
+    // Genuine manifest mismatch must keep using the manifest mismatch message.
+    let mut changed_deps = HashMap::new();
+    changed_deps.insert("widget".to_string(), "^2.0.0".to_string());
+    let manifest_err = select_lockfile_install_plan(LockfileSelectionInput {
+        lockfile_path: &lockfile_path,
+        deps: &changed_deps,
+        optional_root_names: &optional_roots,
+        catalog_resolutions: CatalogResolutions::new(&[], 0),
+        workspace: None,
+        client: &client,
+        route_table: &mirror_routes,
+        gate_stats: &gate_stats,
+        frozen_lockfile_active: true,
+        force: false,
+        overrides_changed: false,
+        workspace_root_provider_state_changed: false,
+        importer_snapshot_changed: false,
+        required_member_sources: &required_members,
+        linked_member_dirs: &empty_linked,
+        member_copies: &member_copies,
+        members_copies_reach: None,
+        is_add_invocation: false,
+        overrides: None,
+        auto_install_peers: false,
+        allow_cold_empty_tarball_replay: false,
+        lpm_root: &lpm_root,
+        store_version: lpm_store::StoreVersion::V2,
+        block_exotic_subdeps: false,
+        before_cutoff_nanos: None,
+        workspace_members: &[],
+        json_output: false,
+    })
+    .err()
+    .expect("manifest mismatch must refuse frozen install");
+    assert!(
+        manifest_err
+            .to_string()
+            .contains("cannot satisfy the current manifest"),
+        "genuine manifest mismatch should keep existing message: {manifest_err}"
+    );
+}
+
+#[test]
+fn preferred_locked_versions_keeps_cross_mirror_entries_only_with_valid_integrity() {
+    use lpm_common::integrity::{HashAlgorithm, Integrity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+    let valid_sri = Integrity::from_bytes(HashAlgorithm::Sha512, b"tarball-v1").to_string();
+
+    let mut lockfile = current_leaf_lockfile(
+        "verified-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    );
+    lockfile.packages[0].integrity = Some(valid_sri.clone());
+
+    let mut unverified = current_leaf_lockfile(
+        "unverified-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    );
+    unverified.packages[0].integrity = None;
+    lockfile
+        .root_resolutions
+        .extend(unverified.root_resolutions);
+    lockfile.add_package(unverified.packages.remove(0));
+
+    let mut git_pkg = current_leaf_lockfile(
+        "git-pkg",
+        "1.0.0",
+        "git+https://github.com/org/repo.git#0123456789abcdef0123456789abcdef01234567",
+    );
+    git_pkg.packages[0].integrity = Some(valid_sri);
+    lockfile.root_resolutions.extend(git_pkg.root_resolutions);
+    lockfile.add_package(git_pkg.packages.remove(0));
+
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let mut malformed = current_leaf_lockfile(
+        "malformed-sri-pkg",
+        "1.0.0",
+        "registry+https://registry-a.example",
+    )
+    .packages
+    .remove(0);
+    malformed.integrity = Some("sha512-not-valid-base64!!!".to_string());
+    assert!(
+        !super::super::is_cross_mirror_registry_with_valid_integrity(&malformed),
+        "entries with invalid SRI must not be retained across mirrors"
+    );
+
+    let client = RegistryClient::new();
+    let mirror_npmrc =
+        lpm_registry::NpmrcConfig::parse("registry=https://mirror-b.example/\n", "test", &|_| None);
+    let mirror_routes = RouteTable::new(lpm_registry::RouteMode::Direct, mirror_npmrc).unwrap();
+
+    // Exact locked_versions (used for release-age exemptions) must stay strict.
+    let exact =
+        super::super::locked_versions(dir.path(), &lockfile_path, &mirror_routes, &client).unwrap();
+    assert!(
+        exact
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .is_none(),
+        "release-age locked_versions must NOT carry across registry hosts"
+    );
+
+    // Cross-mirror preferred_locked_versions keeps verified-pkg only.
+    let preferred = super::super::preferred_locked_versions(
+        dir.path(),
+        &lockfile_path,
+        &mirror_routes,
+        &client,
+    )
+    .unwrap();
+    assert_eq!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
+    assert!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("unverified-pkg"))
+            .is_none(),
+        "entries without integrity must not be retained across mirrors"
+    );
+    assert!(
+        preferred
+            .get(&lpm_resolver::CanonicalKey::npm("git-pkg"))
+            .is_none(),
+        "non-registry entries must not be retained across mirrors"
+    );
+
+    let combined = super::super::locked_and_preferred_versions(
+        dir.path(),
+        &lockfile_path,
+        &mirror_routes,
+        &client,
+    )
+    .unwrap();
+    assert!(
+        combined.has_cross_mirror,
+        "cross-mirror lockfile entries must mark has_cross_mirror=true"
+    );
+    assert!(combined.exact.is_empty());
+    assert_eq!(
+        combined
+            .preferred
+            .get(&lpm_resolver::CanonicalKey::npm("verified-pkg"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
 }

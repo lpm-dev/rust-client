@@ -27,6 +27,92 @@ const OBJECT_RECORD_SCHEMA: u32 = 1;
 const OBJECT_RECORD_EXTENSION: &str = ".json";
 const OBJECT_RECORD_MAX_BYTES: u64 = 8 * 1024;
 const SOURCE_SRI_MAX_BYTES: usize = 512;
+pub(crate) const MAX_RECORDED_MANIFEST_NAME_BYTES: usize = 256;
+pub(crate) const MAX_RECORDED_MANIFEST_VERSION_BYTES: usize = 256;
+pub(crate) const MAX_VERIFIED_FOR_ENTRIES: usize = 8;
+pub(crate) const MAX_VERIFIED_FOR_ENTRY_BYTES: usize =
+    MAX_RECORDED_MANIFEST_NAME_BYTES + 1 + MAX_RECORDED_MANIFEST_VERSION_BYTES;
+
+pub(crate) fn clamp_manifest_field(mut value: String, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    value
+}
+
+pub(crate) fn clamp_manifest_name(name: String) -> String {
+    clamp_manifest_field(name, MAX_RECORDED_MANIFEST_NAME_BYTES)
+}
+
+pub(crate) fn clamp_manifest_version(version: String) -> String {
+    clamp_manifest_field(version, MAX_RECORDED_MANIFEST_VERSION_BYTES)
+}
+
+pub(crate) fn valid_verified_for_entry(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.len() > MAX_VERIFIED_FOR_ENTRY_BYTES
+        || entry.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return false;
+    }
+    let Some(at) = entry.rfind('@') else {
+        return false;
+    };
+    at > 0 && at + 1 < entry.len()
+}
+
+pub(crate) fn format_verified_for_entry(name: &str, version: &str) -> Option<String> {
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    let entry = format!("{name}@{version}");
+    valid_verified_for_entry(&entry).then_some(entry)
+}
+
+pub(crate) fn identity_matches_requested(
+    manifest_name: Option<&str>,
+    manifest_version: Option<&str>,
+    verified_for: &[String],
+    name: &str,
+    version: &str,
+) -> bool {
+    if !verified_for.is_empty() {
+        return verified_for.iter().any(|entry| {
+            entry
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                == Some(version)
+        });
+    }
+    manifest_name == Some(name) && manifest_version == Some(version)
+}
+
+/// Cached manifest identity fields carried from an `ObjectRecord` (or read from
+/// `package.json` for legacy in-tree objects) so warm reuse can verify that an
+/// object answers for the requested `(name, version)` without extra disk I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmManifestIdentity {
+    pub manifest_name: Option<String>,
+    pub manifest_version: Option<String>,
+    pub verified_for: Vec<String>,
+}
+
+impl WarmManifestIdentity {
+    pub fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        identity_matches_requested(
+            self.manifest_name.as_deref(),
+            self.manifest_version.as_deref(),
+            &self.verified_for,
+            name,
+            version,
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ObjectRecord {
@@ -66,6 +152,77 @@ pub(crate) struct ObjectRecord {
     /// `package.json` and `stat`ing `binding.gyp` on unpatched CAS objects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_lifecycle_scripts: bool,
+    /// `name` field parsed from the tarball's root `package.json` during cold
+    /// extraction, cached here so warm hits can verify requested-vs-manifest
+    /// identity without re-opening `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_name: Option<String>,
+    /// `version` field parsed from the tarball's root `package.json` during
+    /// cold extraction, cached alongside `manifest_name` so warm hits can
+    /// verify both name and version without re-opening `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_version: Option<String>,
+    /// Bounded list of `name@version` coordinates whose downloaded bytes were
+    /// verified against this object's integrity hash when `package.json` name
+    /// or version differed from the requested coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) verified_for: Vec<String>,
+    /// Whether the extracted package tarball contained a top-level
+    /// `node_modules` directory (bundled dependencies), letting flat hoisting
+    /// skip `stat`ing `<source_dir>/node_modules` on warm hits when `Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) has_bundled_node_modules: Option<bool>,
+    /// Content-only BLAKE3 digest of all extracted directories and regular
+    /// files (relative paths, byte sizes, and file contents — independent of
+    /// timestamps and permission bits). Computed inline during extraction while
+    /// bytes are in memory so `lpm store verify --deep` can verify actual file
+    /// contents without false corruption on metadata-only changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tree_content_digest: Option<String>,
+    /// Total regular package file count recorded at extraction (excluding
+    /// internal store metadata sidecars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_file_count: Option<u64>,
+    /// Total unpacked byte length of regular package files recorded at
+    /// extraction (excluding internal store metadata sidecars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_total_bytes: Option<u64>,
+    /// Root `object_dir` mtime (Unix nanos) captured right before publish, used
+    /// as an O(1) drift signal for restored or externally modified objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_mtime_nanos: Option<i128>,
+    /// Root `object_dir` ctime (Unix nanos). Left unset on initial pre-rename
+    /// cold publication (since `rename(2)` bumps directory `st_ctime`, and cold
+    /// publication avoids a second record write by anchoring `object_dir_ino`,
+    /// `object_dir_nlink`, `object_dir_mtime_nanos`, `package_json_ino`, and
+    /// `package_json_mtime_nanos`). Populated on post-rename verification and
+    /// self-heal (`force_reverify`, `PendingTimestampRefresh`, and
+    /// `.lpm-security.json` backfill). Unlike `package.json` `st_ctime`,
+    /// `object_dir` `st_ctime` is untouched by hardlinking/unlinking child
+    /// package files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_ctime_nanos: Option<i128>,
+    /// Root `object_dir` inode number (Unix). Preserved across same-filesystem
+    /// publish `rename(2)` and untouched by child hardlinks, while changing
+    /// when a cache archive is restored into a new directory (note: bind mounts
+    /// across host/container namespaces may also report distinct inodes, which
+    /// triggers a one-time completeness check and self-heal on writable stores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_ino: Option<u64>,
+    /// Root `object_dir` link count (Unix). Preserved across publish `rename(2)`
+    /// and untouched by child hardlinks, while changing when subdirectories
+    /// (and on APFS, root entries) are removed even if `mtime` is forged back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_nlink: Option<u64>,
+    /// Root `package.json` inode number (Unix). Preserved across publish
+    /// `rename(2)` and child hardlink/unlink, while changing on archive restore
+    /// or replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) package_json_ino: Option<u64>,
+    /// Root `package.json` mtime (Unix nanos). Preserved across publish
+    /// `rename(2)` and child hardlink/unlink, while changing on overwrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) package_json_mtime_nanos: Option<i128>,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -221,7 +378,45 @@ impl ObjectRecord {
             clean_package_root: false,
             no_optional_peers: false,
             no_lifecycle_scripts: false,
+            manifest_name: None,
+            manifest_version: None,
+            verified_for: Vec::new(),
+            has_bundled_node_modules: None,
+            tree_content_digest: None,
+            expected_file_count: None,
+            expected_total_bytes: None,
+            object_dir_mtime_nanos: None,
+            object_dir_ctime_nanos: None,
+            object_dir_ino: None,
+            object_dir_nlink: None,
+            package_json_ino: None,
+            package_json_mtime_nanos: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_content_expectations(
+        mut self,
+        tree_content_digest: Option<String>,
+        expected_file_count: Option<u64>,
+        expected_total_bytes: Option<u64>,
+        object_dir_mtime_nanos: Option<i128>,
+        object_dir_ctime_nanos: Option<i128>,
+        object_dir_ino: Option<u64>,
+        object_dir_nlink: Option<u64>,
+        package_json_ino: Option<u64>,
+        package_json_mtime_nanos: Option<i128>,
+    ) -> Self {
+        self.tree_content_digest = tree_content_digest;
+        self.expected_file_count = expected_file_count;
+        self.expected_total_bytes = expected_total_bytes;
+        self.object_dir_mtime_nanos = object_dir_mtime_nanos;
+        self.object_dir_ctime_nanos = object_dir_ctime_nanos;
+        self.object_dir_ino = object_dir_ino;
+        self.object_dir_nlink = object_dir_nlink;
+        self.package_json_ino = package_json_ino;
+        self.package_json_mtime_nanos = package_json_mtime_nanos;
+        self
     }
 
     pub(crate) fn with_materialization_flags(
@@ -241,6 +436,52 @@ impl ObjectRecord {
         self
     }
 
+    pub(crate) fn with_has_bundled_node_modules(
+        mut self,
+        has_bundled_node_modules: Option<bool>,
+    ) -> Self {
+        self.has_bundled_node_modules = has_bundled_node_modules;
+        self
+    }
+
+    pub(crate) fn with_manifest_name(mut self, manifest_name: Option<String>) -> Self {
+        self.manifest_name = manifest_name
+            .map(clamp_manifest_name)
+            .filter(|name| !name.is_empty());
+        self
+    }
+
+    pub(crate) fn with_manifest_version(mut self, manifest_version: Option<String>) -> Self {
+        self.manifest_version = manifest_version
+            .map(clamp_manifest_version)
+            .filter(|version| !version.is_empty());
+        self
+    }
+
+    pub(crate) fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        identity_matches_requested(
+            self.manifest_name.as_deref(),
+            self.manifest_version.as_deref(),
+            &self.verified_for,
+            name,
+            version,
+        )
+    }
+
+    pub(crate) fn add_verified_for(&mut self, name: &str, version: &str) -> bool {
+        if self.verified_for.len() >= MAX_VERIFIED_FOR_ENTRIES {
+            return false;
+        }
+        let Some(entry) = format_verified_for_entry(name, version) else {
+            return false;
+        };
+        if self.verified_for.iter().any(|existing| existing == &entry) {
+            return false;
+        }
+        self.verified_for.push(entry);
+        true
+    }
+
     fn is_valid(&self) -> bool {
         self.schema == OBJECT_RECORD_SCHEMA
             && !self.source_sri.is_empty()
@@ -248,6 +489,17 @@ impl ObjectRecord {
             && self.source_sri.trim() == self.source_sri
             && valid_sha256_integrity(&self.object_integrity)
             && self.tree_snapshot.is_valid()
+            && self.manifest_name.as_deref().is_none_or(|name| {
+                !name.is_empty() && name.len() <= MAX_RECORDED_MANIFEST_NAME_BYTES
+            })
+            && self.manifest_version.as_deref().is_none_or(|version| {
+                !version.is_empty() && version.len() <= MAX_RECORDED_MANIFEST_VERSION_BYTES
+            })
+            && self.verified_for.len() <= MAX_VERIFIED_FOR_ENTRIES
+            && self
+                .verified_for
+                .iter()
+                .all(|entry| valid_verified_for_entry(entry))
             && self
                 .adopted_link_pkg_dir
                 .as_deref()
@@ -261,6 +513,10 @@ impl ObjectRecord {
                             .bytes()
                             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 })
+            && self
+                .tree_content_digest
+                .as_deref()
+                .is_none_or(super::tree_hash::valid_blake3_tree_digest)
     }
 
     /// Whether both records name the same source, policy identity and tree
@@ -342,20 +598,83 @@ pub(crate) fn read_object_record_with_parent_check(
             return None;
         }
     };
-    match serde_json::from_str::<ObjectRecord>(&text) {
+    parse_valid_object_record(&text)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_meta_dir_fd(object_dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let record_path = object_record_path(object_dir).ok()?;
+    let meta_dir = record_path.parent()?;
+    if !parent_is_real_dir(&record_path) {
+        return None;
+    }
+    let c_path = CString::new(meta_dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    // SAFETY: `fd` is a freshly opened directory descriptor exclusively owned here.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+pub(crate) fn read_object_record_from_meta_dir_fd(
+    meta_dir_fd: std::os::fd::RawFd,
+    object_dir: &Path,
+) -> Option<ObjectRecord> {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let name = object_dir.file_name()?;
+    let mut name_bytes = Vec::with_capacity(name.as_bytes().len() + OBJECT_RECORD_EXTENSION.len());
+    name_bytes.extend_from_slice(name.as_bytes());
+    name_bytes.extend_from_slice(OBJECT_RECORD_EXTENSION.as_bytes());
+    let c_name = CString::new(name_bytes).ok()?;
+    // SAFETY: `meta_dir_fd` is a verified directory fd and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            meta_dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is exclusively owned by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > OBJECT_RECORD_MAX_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(OBJECT_RECORD_MAX_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > OBJECT_RECORD_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    parse_valid_object_record(text)
+}
+
+fn parse_valid_object_record(text: &str) -> Option<ObjectRecord> {
+    match serde_json::from_str::<ObjectRecord>(text) {
         Ok(record) if record.is_valid() => Some(record),
         Ok(_) => {
-            tracing::debug!(
-                target = %path.display(),
-                "virtual store: ignoring object record with invalid values"
-            );
+            tracing::debug!("virtual store: ignoring object record with invalid values");
             None
         }
         Err(error) => {
-            tracing::debug!(
-                target = %path.display(),
-                "virtual store: ignoring malformed object record: {error}"
-            );
+            tracing::debug!("virtual store: ignoring malformed object record: {error}");
             None
         }
     }
@@ -465,6 +784,21 @@ impl RecordFileIdentity {
             mtime_ns: stamp.mtime_ns,
             dir_identity: None,
         }
+    }
+
+    /// Preserve the directory binding from an earlier identity after an atomic
+    /// sidecar replacement (the object directory itself did not move).
+    pub(crate) fn preserve_dir_binding_from(&mut self, previous: Self) {
+        #[cfg(unix)]
+        if self.dir_dev_ino.is_none() {
+            self.dir_dev_ino = previous.dir_dev_ino;
+        }
+        #[cfg(windows)]
+        if self.dir_identity.is_none() {
+            self.dir_identity = previous.dir_identity;
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = previous;
     }
 
     /// Bind this record identity to the pre-rename directory identity captured
@@ -721,6 +1055,317 @@ pub(crate) fn replace_object_record(
     replace_record_bytes(&path, &bytes)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingManifestIdentityBackfill {
+    pub(crate) expected_record: ObjectRecord,
+    pub(crate) manifest_name: Option<String>,
+    pub(crate) manifest_version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTimestampRefresh {
+    pub(crate) expected_record: ObjectRecord,
+    pub(crate) object_dir_mtime_nanos: Option<i128>,
+    pub(crate) object_dir_ctime_nanos: Option<i128>,
+    pub(crate) object_dir_ino: Option<u64>,
+    pub(crate) object_dir_nlink: Option<u64>,
+    pub(crate) package_json_ino: Option<u64>,
+    pub(crate) package_json_mtime_nanos: Option<i128>,
+    pub(crate) clear_readonly_files: bool,
+}
+
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Re-reads the sidecar under
+/// those locks, skips read-only record directories without `chmod`ing them,
+/// and replaces only when `object_dir` is still a real directory and the
+/// on-disk record matches `expected_record` verbatim.
+pub(crate) fn refresh_timestamps_if_unchanged(
+    object_dir: &Path,
+    pending: &PendingTimestampRefresh,
+) {
+    if pending.expected_record.adopted_link_pkg_dir.is_some()
+        || !super::integrity::is_real_directory(object_dir)
+    {
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(record_path) = object_record_path(object_dir)
+        && let Some(meta_dir) = record_path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(meta_dir)
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o200) == 0 {
+            return;
+        }
+    }
+    let Some(mut current) = read_object_record(object_dir) else {
+        return;
+    };
+    if current != pending.expected_record || current.adopted_link_pkg_dir.is_some() {
+        return;
+    }
+    if let Some(m) = pending.object_dir_mtime_nanos {
+        current.object_dir_mtime_nanos = Some(m);
+    }
+    if let Some(c) = pending.object_dir_ctime_nanos {
+        current.object_dir_ctime_nanos = Some(c);
+    }
+    if let Some(i) = pending.object_dir_ino {
+        current.object_dir_ino = Some(i);
+    }
+    if let Some(n) = pending.object_dir_nlink {
+        current.object_dir_nlink = Some(n);
+    }
+    if let Some(i) = pending.package_json_ino {
+        current.package_json_ino = Some(i);
+    }
+    if let Some(m) = pending.package_json_mtime_nanos {
+        current.package_json_mtime_nanos = Some(m);
+    }
+    if pending.clear_readonly_files {
+        current.readonly_files = false;
+    }
+    if current == pending.expected_record || !current.is_valid() {
+        return;
+    }
+    let _ = replace_object_record(object_dir, &current);
+}
+
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Re-reads the sidecar under
+/// those locks and writes only when the canonical `object_dir` is still a real
+/// directory and the record on disk matches `expected_record` verbatim.
+/// Returns `true` iff the updated record was persisted.
+pub(crate) fn backfill_manifest_identity_if_unchanged(
+    object_dir: &Path,
+    expected_record: &ObjectRecord,
+    manifest_name: Option<&str>,
+    manifest_version: Option<&str>,
+) -> bool {
+    if expected_record.adopted_link_pkg_dir.is_some()
+        || !super::integrity::is_real_directory(object_dir)
+    {
+        return false;
+    }
+    let needs_name =
+        expected_record.manifest_name.is_none() && manifest_name.is_some_and(|n| !n.is_empty());
+    let needs_version = expected_record.manifest_version.is_none()
+        && manifest_version.is_some_and(|v| !v.is_empty());
+    if !needs_name && !needs_version {
+        return false;
+    }
+    let Some(current) = read_object_record(object_dir) else {
+        return false;
+    };
+    if current != *expected_record || current.adopted_link_pkg_dir.is_some() {
+        return false;
+    }
+    let mut updated = current;
+    if updated.manifest_name.is_none()
+        && let Some(name) = manifest_name
+    {
+        updated = updated.with_manifest_name(Some(name.to_string()));
+    }
+    if updated.manifest_version.is_none()
+        && let Some(version) = manifest_version
+    {
+        updated = updated.with_manifest_version(Some(version.to_string()));
+    }
+    if updated == *expected_record || !updated.is_valid() {
+        return false;
+    }
+    if updated
+        .to_bytes()
+        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
+    {
+        return false;
+    }
+    replace_object_record(object_dir, &updated).is_ok()
+}
+
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Appends `name@version` to
+/// `verified_for` when the object record is present and does not yet list
+/// `(name, version)` in `verified_for` (staying within the entry and byte caps).
+/// Returns `Some(new_identity)` when the coordinate is recorded (with `Some(id)`
+/// if the sidecar file was replaced atomically), or `None` if persistence failed.
+pub(crate) fn append_verified_for_if_needed(
+    object_dir: &Path,
+    expected_sri: &str,
+    name: &str,
+    version: &str,
+) -> Option<Option<RecordFileIdentity>> {
+    let mut current = read_object_record(object_dir)?;
+    if current.source_sri != expected_sri {
+        return None;
+    }
+    let entry = format_verified_for_entry(name, version)?;
+    if current
+        .verified_for
+        .iter()
+        .any(|existing| existing == &entry)
+    {
+        return Some(None);
+    }
+    if !current.add_verified_for(name, version) || !current.is_valid() {
+        return None;
+    }
+    if current
+        .to_bytes()
+        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
+    {
+        return None;
+    }
+    replace_object_record_with_identity(object_dir, &current).ok()
+}
+
+pub(crate) const VERIFIED_FOR_SIDECAR_EXTENSION: &str = ".verified.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifiedForSidecar {
+    source_sri: String,
+    #[serde(default)]
+    verified_for: Vec<String>,
+}
+
+fn verified_for_sidecar_path(object_dir: &Path) -> Result<PathBuf, LpmError> {
+    let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
+        return Err(LpmError::Store(format!(
+            "virtual-store object dir has no parent or name for its verified-for sidecar: {}",
+            object_dir.display()
+        )));
+    };
+    let mut file_name = OsString::with_capacity(name.len() + VERIFIED_FOR_SIDECAR_EXTENSION.len());
+    file_name.push(name);
+    file_name.push(VERIFIED_FOR_SIDECAR_EXTENSION);
+    let mut path = PathBuf::with_capacity(
+        parent.as_os_str().len() + OBJECT_METADATA_DIR.len() + file_name.len() + 2,
+    );
+    path.push(parent);
+    path.push(OBJECT_METADATA_DIR);
+    path.push(file_name);
+    Ok(path)
+}
+
+/// Read the external `verified_for` sidecar written for v3 file-CAS objects.
+pub(crate) fn read_verified_for_sidecar(object_dir: &Path, expected_sri: &str) -> Vec<String> {
+    let Ok(path) = verified_for_sidecar_path(object_dir) else {
+        return Vec::new();
+    };
+    if !parent_is_real_dir(&path) {
+        return Vec::new();
+    }
+    let Ok((bytes, _)) = lpm_common::read_file_capped_unlinked(&path, OBJECT_RECORD_MAX_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(sidecar) = serde_json::from_slice::<VerifiedForSidecar>(&bytes) else {
+        return Vec::new();
+    };
+    if sidecar.source_sri != expected_sri
+        || sidecar.verified_for.len() > MAX_VERIFIED_FOR_ENTRIES
+        || !sidecar
+            .verified_for
+            .iter()
+            .all(|entry| valid_verified_for_entry(entry))
+    {
+        return Vec::new();
+    }
+    sidecar.verified_for
+}
+
+/// Atomically append `name@version` to the external `verified_for` sidecar for
+/// a v3 file-CAS object (kept outside `objects/<sri>/` so tree hashes and
+/// hardlinks remain untouched).
+pub(crate) fn append_verified_for_sidecar_if_needed(
+    object_dir: &Path,
+    expected_sri: &str,
+    name: &str,
+    version: &str,
+) -> bool {
+    let Some(entry) = format_verified_for_entry(name, version) else {
+        return false;
+    };
+    let Ok(path) = verified_for_sidecar_path(object_dir) else {
+        return false;
+    };
+    let mut verified_for = read_verified_for_sidecar(object_dir, expected_sri);
+    if verified_for.iter().any(|existing| existing == &entry) {
+        return true;
+    }
+    if verified_for.len() >= MAX_VERIFIED_FOR_ENTRIES {
+        return false;
+    }
+    verified_for.push(entry);
+    let sidecar = VerifiedForSidecar {
+        source_sri: expected_sri.to_string(),
+        verified_for,
+    };
+    let Ok(bytes) = serde_json::to_vec(&sidecar) else {
+        return false;
+    };
+    if (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES {
+        return false;
+    }
+    if ensure_record_dir(&path).is_err() {
+        return false;
+    }
+    replace_record_bytes(&path, &bytes).is_ok()
+}
+
+/// Return `record`'s manifest identity when complete (or already backed by
+/// recorded `verified_for` coordinates), or read `object_dir/package.json`
+/// without mutating the sidecar so callers holding read locks can drop them
+/// before attempting a lock-coordinated backfill.
+pub(crate) fn resolve_store_record_manifest_identity_read_only(
+    object_dir: &Path,
+    record: ObjectRecord,
+) -> (
+    WarmManifestIdentity,
+    Option<PendingManifestIdentityBackfill>,
+) {
+    if (record.manifest_name.is_some() && record.manifest_version.is_some())
+        || !record.verified_for.is_empty()
+    {
+        return (
+            WarmManifestIdentity {
+                manifest_name: record.manifest_name,
+                manifest_version: record.manifest_version,
+                verified_for: record.verified_for,
+            },
+            None,
+        );
+    }
+    if record.adopted_link_pkg_dir.is_some() || !super::integrity::is_real_directory(object_dir) {
+        return (
+            WarmManifestIdentity {
+                manifest_name: record.manifest_name,
+                manifest_version: record.manifest_version,
+                verified_for: record.verified_for,
+            },
+            None,
+        );
+    }
+    let (disk_name, disk_version) = super::store::read_manifest_identity_from_dir(object_dir);
+    let resolved_name = record.manifest_name.clone().or(disk_name.clone());
+    let resolved_version = record.manifest_version.clone().or(disk_version.clone());
+    let needs_backfill = (record.manifest_name.is_none() && disk_name.is_some())
+        || (record.manifest_version.is_none() && disk_version.is_some());
+    let pending = needs_backfill.then(|| PendingManifestIdentityBackfill {
+        expected_record: record.clone(),
+        manifest_name: disk_name,
+        manifest_version: disk_version,
+    });
+    (
+        WarmManifestIdentity {
+            manifest_name: resolved_name,
+            manifest_version: resolved_version,
+            verified_for: record.verified_for,
+        },
+        pending,
+    )
+}
+
 /// Replace the record for `object_dir` atomically and return its on-disk file
 /// identity (on Unix) captured from the temporary file before rename so callers
 /// holding the adopt lock can verify post-publish presence via one `lstat`
@@ -755,6 +1400,11 @@ pub(crate) fn replace_object_record_prepared(
 
 pub(crate) fn remove_object_record_best_effort(object_dir: &Path) {
     if let Ok(path) = object_record_path(object_dir)
+        && parent_is_real_dir(&path)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(path) = verified_for_sidecar_path(object_dir)
         && parent_is_real_dir(&path)
     {
         let _ = std::fs::remove_file(path);

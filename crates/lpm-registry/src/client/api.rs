@@ -1,6 +1,6 @@
 use super::transport::{
     Answered, ExchangeDeadline, FailedResponse, MAX_RETRIES, backoff_delay,
-    publish_refusal_is_version_exists, version_exists_error,
+    connection_refused_retry_delay, publish_refusal_is_version_exists, version_exists_error,
 };
 use super::*;
 
@@ -486,8 +486,23 @@ impl RegistryClient {
 
             let url = format!("{}/api/registry/-/whoami", self.base_url);
             let mut response: WhoamiResponse = self
-                .execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .execute_with_recovery(AuthPosture::AuthRequired, || {
+                    self.get_json_same_origin(&url)
+                })
                 .await?;
+            let has_identity = response
+                .profile_username
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+                || response
+                    .username
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty());
+            if !has_identity {
+                return Err(LpmError::Registry(
+                    "registry whoami response did not include an account identity".to_string(),
+                ));
+            }
             let mut next_cursor = response.organizations_next_cursor.take();
             let mut seen_cursors = std::collections::HashSet::new();
             let mut seen_scopes: std::collections::HashSet<String> =
@@ -510,7 +525,7 @@ impl RegistryClient {
                 );
                 let page: WhoamiOrganizationsPage = self
                     .execute_with_recovery(AuthPosture::AuthRequired, || {
-                        self.get_json(&continuation_url)
+                        self.get_json_same_origin(&continuation_url)
                     })
                     .await?;
 
@@ -540,8 +555,10 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<TokenCheckResponse, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/registry/cli/check", self.base_url);
-            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::AuthRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -742,8 +759,10 @@ impl RegistryClient {
             let timeout = tarball_upload_timeout(tarball.len());
             let body = bytes::Bytes::from_owner(SharedTarball(Arc::clone(tarball)));
 
-            let mut last_error = None;
-            for attempt in 0..=MAX_RETRIES {
+            let mut last_error;
+            let mut attempt = 0u32;
+            let mut conn_refused_attempts = 0u32;
+            loop {
                 let progress = UploadProgress::new();
                 let request = client
                     .put(url.clone())
@@ -759,13 +778,21 @@ impl RegistryClient {
                         Err(error) if lpm_http::is_permanent_tls_failure(&error) => {
                             return Err(tarball_upload_network_error(error));
                         }
-                        sent => sent.map_err(tarball_upload_network_error),
+                        Err(error) => {
+                            let conn_refused = lpm_http::is_connection_refused(&error);
+                            Err((tarball_upload_network_error(error), conn_refused))
+                        }
+                        Ok(response) => Ok(response),
                     },
-                    () = progress.stalled(TARBALL_UPLOAD_STALL) => Err(LpmError::Network(format!(
-                        "tarball upload stalled: nothing was sent or answered for {} s",
-                        TARBALL_UPLOAD_STALL.as_secs()
-                    ))),
+                    () = progress.stalled(TARBALL_UPLOAD_STALL) => Err((
+                        LpmError::Network(format!(
+                            "tarball upload stalled: nothing was sent or answered for {} s",
+                            TARBALL_UPLOAD_STALL.as_secs()
+                        )),
+                        false,
+                    )),
                 };
+                let mut conn_refused = false;
                 match sent {
                     Ok(response) => match response.status().as_u16() {
                         200..=299 | 412 => return Ok(()),
@@ -774,11 +801,26 @@ impl RegistryClient {
                         }
                         status => return Err(tarball_upload_refusal(status, response).await),
                     },
-                    Err(error) => last_error = Some(error),
+                    Err((error, refused)) => {
+                        conn_refused = refused;
+                        last_error = Some(error);
+                    }
+                }
+                if conn_refused {
+                    if let Some(delay) = connection_refused_retry_delay(conn_refused_attempts) {
+                        conn_refused_attempts += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    break;
                 }
                 if attempt < MAX_RETRIES {
-                    tokio::time::sleep(backoff_delay(attempt)).await;
+                    let delay = backoff_delay(attempt);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
+                break;
             }
             Err(last_error
                 .unwrap_or_else(|| LpmError::Network("tarball upload failed after retries".into())))
@@ -863,7 +905,7 @@ impl RegistryClient {
                     .await?
                     .post(&url)
                     .bearer_auth(&bearer);
-                let response = self.send_with_retry(req).await?;
+                let response = self.send_with_retry_same_origin(req).await?;
                 if response.status().is_success() {
                     Ok(())
                 } else {
@@ -1149,8 +1191,10 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<PoolStatsResponse, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/registry/pool/stats", self.base_url);
-            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::AuthRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -1214,8 +1258,10 @@ impl RegistryClient {
             } else {
                 format!("{}/api/tunnel/domains", self.base_url)
             };
-            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::SessionRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -1242,7 +1288,7 @@ impl RegistryClient {
             let (response, credentials) = self
                 .execute_with_recovery(AuthPosture::SessionRequired, || async {
                     let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
-                    if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
+                    if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
                         request = request.bearer_auth(bearer);
                     }
                     let (response, credentials) = self
@@ -1316,7 +1362,7 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/tunnel/domains/available", self.base_url);
-            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+            self.get_json_anon_same_origin(&url, AuthPosture::AnonymousPreferred)
                 .await
         })
     }
@@ -1338,8 +1384,10 @@ impl RegistryClient {
                 self.base_url,
                 urlencoding::encode(domain)
             );
-            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::SessionRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 

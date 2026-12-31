@@ -2950,6 +2950,54 @@ fn probe_staged_macos_bundle(
     )))
 }
 
+/// Best-effort cleanup of stale standalone download temp files left behind
+/// when a previous update was killed mid-flight. Called only while the
+/// account-level self-update operation lock is held so a concurrent updater's
+/// files cannot be disturbed. Never deletes `.lpm-bundle-update-*` rollback
+/// recovery directories or files owned by another user.
+fn sweep_stale_staging_artifacts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    #[cfg(unix)]
+    let current_uid = {
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        unsafe { libc::geteuid() }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_staging_temp_file = name_str.starts_with(".lpm.new-")
+            || name_str.starts_with(".lpm.gz.new-")
+            || name_str.starts_with(".lpm.exe.new-")
+            || name_str.starts_with(".lpm.exe.gz.new-")
+            || name_str.starts_with(".lpm-sandbox-helper.exe.new-")
+            || name_str.starts_with(".lpm-release-asset.zip.new-")
+            || name_str.starts_with("..lpm-release-asset.zip.new-")
+            || name_str.starts_with("..lpm-release-asset.zip.gz.new-");
+        if !is_staging_temp_file {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.uid() != current_uid {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// Download and replace the binary in-place for standalone installations.
 ///
 /// Every fetched byte is anchored to the Sigstore-signed `SHA256SUMS.txt`
@@ -2980,9 +3028,17 @@ async fn run_standalone_update(
             .map_err(refused(StandaloneRefusal::Compatibility))?,
     )?;
     #[cfg(target_os = "macos")]
-    let staging_anchor = macos_layout.app_parent.join(".lpm-release-asset.zip");
+    let staging_anchor = {
+        sweep_stale_staging_artifacts(&macos_layout.app_parent);
+        macos_layout.app_parent.join(".lpm-release-asset.zip")
+    };
     #[cfg(not(target_os = "macos"))]
-    let staging_anchor = current_executable.to_path_buf();
+    let staging_anchor = {
+        if let Some(parent) = current_executable.parent() {
+            sweep_stale_staging_artifacts(parent);
+        }
+        current_executable.to_path_buf()
+    };
 
     let assets = verify_and_stage_for_standalone(version, &staging_anchor, human_output)
         .await
@@ -4012,6 +4068,7 @@ async fn fetch_verified_release_manifest(
     };
     let release_metadata = async {
         fetch_github_release(version).await.map_err(|e| match e {
+            LookupError::RateLimited { .. } => LpmError::SelfUpdateRateLimited(e.to_string()),
             LookupError::NotFound(_) => LpmError::SelfUpdate(format!(
                 "GitHub has no release at tag v{version} — cannot anchor the Sigstore replay window"
             )),
@@ -8681,5 +8738,47 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn sweep_stale_staging_artifacts_removes_temp_files_and_preserves_rollback_and_active_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_files = [
+            dir.path().join(".lpm.new-abc123"),
+            dir.path().join(".lpm.gz.new-linux1.gz"),
+            dir.path().join(".lpm.exe.new-win1.exe"),
+            dir.path().join(".lpm.exe.gz.new-win2.gz"),
+            dir.path().join(".lpm-sandbox-helper.exe.new-win3.exe"),
+            dir.path().join(".lpm-release-asset.zip.new-mac1.zip"),
+            dir.path().join("..lpm-release-asset.zip.new-mac2.zip"),
+            dir.path().join("..lpm-release-asset.zip.gz.new-mac3.gz"),
+        ];
+        let rollback_bundle = dir.path().join(".lpm-bundle-update-xyz789");
+        let keep_app = dir.path().join("LPM CLI.app");
+        let keep_other = dir.path().join("unrelated.txt");
+
+        for path in &stale_files {
+            std::fs::write(path, b"partial").unwrap();
+        }
+        std::fs::create_dir_all(rollback_bundle.join("nested")).unwrap();
+        std::fs::write(rollback_bundle.join("nested/file"), b"data").unwrap();
+        std::fs::create_dir_all(&keep_app).unwrap();
+        std::fs::write(&keep_other, b"keep").unwrap();
+
+        sweep_stale_staging_artifacts(dir.path());
+
+        for path in &stale_files {
+            assert!(
+                !path.exists(),
+                "stale staging temp file should be removed: {}",
+                path.display()
+            );
+        }
+        assert!(
+            rollback_bundle.exists(),
+            "bundle update directory must be preserved for rollback recovery"
+        );
+        assert!(keep_app.exists(), "installed app bundle must be preserved");
+        assert!(keep_other.exists(), "unrelated files must be preserved");
     }
 }
