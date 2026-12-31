@@ -70,8 +70,26 @@ fn build_task_graph_nodes(
                 .collect();
             available.sort_unstable();
             available.dedup();
+            if available.is_empty() {
+                return Err(TaskScheduleError::UnknownTask(format!(
+                    "task '{task_name}' is not a script in package.json, a task with a command, or a meta-task with dependsOn in lpm.json. No scripts or tasks are defined (ensure package.json exists or run `lpm init`)."
+                )));
+            }
+            let suggestion = available
+                .iter()
+                .filter_map(|candidate| {
+                    let dist = lpm_common::damerau_levenshtein(
+                        &task_name.to_ascii_lowercase(),
+                        &candidate.to_ascii_lowercase(),
+                    );
+                    let max_dist = if task_name.len() <= 4 { 1 } else { 2 };
+                    (dist <= max_dist).then_some((dist, *candidate))
+                })
+                .min_by_key(|(dist, _)| *dist)
+                .map(|(_, candidate)| format!(" Did you mean `{candidate}`?"))
+                .unwrap_or_default();
             return Err(TaskScheduleError::UnknownTask(format!(
-                "task '{task_name}' is not a script in package.json, a task with a command, or a meta-task with dependsOn in lpm.json. Available: {}",
+                "task '{task_name}' is not a script in package.json, a task with a command, or a meta-task with dependsOn in lpm.json.{suggestion} Available: {}",
                 available.join(", ")
             )));
         }

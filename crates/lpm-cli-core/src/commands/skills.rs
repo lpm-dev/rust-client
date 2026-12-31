@@ -747,6 +747,7 @@ fn require_confirmation(
             command,
             change,
             help: "Review the change with `--dry-run`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     let confirmed = crate::prompt::run_guarded(|| {

@@ -343,6 +343,7 @@ pub(in crate::install) async fn run(
     let mut fetch_handles: HashMap<String, FetchHandle> = HashMap::new();
     let (mut install_packages, ambient_peer_installs) = match graph_source {
         ExperimentalResolverGraphSource::ResolveWorklist => {
+            let fresh_selection = ArtifactSelection::fresh_for_project_dir(project_dir);
             let mut pending: FuturesUnordered<ResolveFuture> = FuturesUnordered::new();
             let mut packages: HashMap<PackageIdentity, PackageDraft> =
                 HashMap::with_capacity(deps.len().saturating_mul(4).max(32));
@@ -431,7 +432,7 @@ pub(in crate::install) async fn run(
                                     force,
                                     fetch_extract_limiter.clone(),
                                     install_accounting,
-                                    ArtifactSelection::FreshResolution,
+                                    fresh_selection,
                                     &mut fetch_handles,
                                     &mut stats,
                                 );
@@ -530,7 +531,7 @@ pub(in crate::install) async fn run(
                 force,
                 fetch_extract_limiter.clone(),
                 install_accounting,
-                ArtifactSelection::FreshResolution,
+                fresh_selection,
                 &mut fetch_handles,
                 &mut stats,
             )?;

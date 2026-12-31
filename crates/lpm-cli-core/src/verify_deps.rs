@@ -1128,6 +1128,19 @@ fn evaluate_freshness(
         return Err(error);
     }
 
+    // Validate project/workspace `lpm.toml` directly so syntax errors or
+    // unknown schema keys surface as config errors rather than falling through
+    // to a misleading "Dependencies are out of date" warning.
+    if effective_project_dir.join("lpm.toml").exists() {
+        lpm_cli_config::project_config::validate_project_toml_dir(&effective_project_dir)?;
+    }
+    if let Some(ws_root) = workspace_root.as_deref()
+        && !lpm_workspace::is_same_directory(ws_root, &effective_project_dir)
+        && ws_root.join("lpm.toml").exists()
+    {
+        lpm_cli_config::project_config::validate_project_toml_dir(ws_root)?;
+    }
+
     let (global, global_valid) = match cached_global.as_ref() {
         Some((cfg, valid)) => (cfg, *valid),
         None => {

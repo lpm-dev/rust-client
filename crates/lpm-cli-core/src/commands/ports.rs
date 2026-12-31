@@ -766,6 +766,7 @@ fn confirm_range_kill(
                 }
             ),
             help: "Check them with `lpm ports list --all`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
 

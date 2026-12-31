@@ -1050,15 +1050,16 @@ fn workspace_install_json_emits_zero_warnings_for_supported_workspace_overrides_
                 .is_none_or(Vec::is_empty),
             "supported workspace:* overrides must not emit top-level warnings on {attempt}: {json:#}"
         );
-        let target_warnings: Vec<&serde_json::Value> = json["targets"]
+        let has_target_warnings = json["targets"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t.get("warnings").and_then(serde_json::Value::as_array))
             .flatten()
-            .collect();
+            .next()
+            .is_some();
         assert!(
-            target_warnings.is_empty(),
+            !has_target_warnings,
             "supported workspace:* overrides must not emit target warnings on {attempt}: {json:#}"
         );
         if attempt == "up-to-date" {
@@ -1300,17 +1301,27 @@ fn missing_command_in_json_mode_emits_a_usage_envelope() {
 }
 
 #[test]
-fn help_and_version_requests_remain_display_output_in_json_mode() {
+fn help_remains_display_output_and_version_emits_json_in_json_mode() {
     let project = TempProject::empty(r#"{"name":"usage-fixture","version":"1.0.0"}"#);
+    let help_output = lpm(&project).args(["--json", "--help"]).output().unwrap();
+    assert!(help_output.status.success(), "{help_output:?}");
+    assert!(!help_output.stdout.is_empty());
+    assert!(serde_json::from_slice::<serde_json::Value>(&help_output.stdout).is_err());
+
     for args in [
-        vec!["--json", "--help"],
         vec!["--json", "-V"],
         vec!["--json", "-v"],
+        vec!["--json", "--version"],
     ] {
         let output = lpm(&project).args(&args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
-        assert!(!output.stdout.is_empty(), "{args:?}");
-        assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_err());
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("version --json must emit valid JSON");
+        assert_eq!(json["success"], true, "{args:?}: {json:#}");
+        assert!(
+            json["version"].as_str().is_some_and(|v| !v.is_empty()),
+            "{args:?}: {json:#}"
+        );
     }
     let output = lpm(&project).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -7140,7 +7151,6 @@ fn verify_filter_no_match_warns_in_json_and_fails_with_fail_if_no_match() {
     assert_eq!(fail_json["success"], false);
     assert_eq!(fail_json["error_code"], "no_packages_matched");
 }
-
 #[test]
 fn affected_with_a_missing_base_ref_suggests_base_and_fetch() {
     let project = TempProject::empty(
@@ -7711,5 +7721,473 @@ async fn skills_sync_reports_a_restored_link() {
     assert!(
         !stderr.contains("already match"),
         "human skills sync after restoring a link must not say links already matched:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn health_404_json_error_reports_http_status_not_unreachable() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name": "health-404", "version": "1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/registry/health"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["health", "--json"])
+        .output()
+        .expect("run lpm health --json against 404 server");
+
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], false);
+    assert_eq!(json["error_code"], "http");
+    let err_msg = json["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("404") && !err_msg.contains("unreachable"),
+        "404 health response must report HTTP 404, not unreachable: {json:#}"
+    );
+    let normalized = serde_json::json!({
+        "success": json["success"],
+        "error_code": json["error_code"],
+        "status_mentioned": err_msg.contains("HTTP 404"),
+        "unreachable_mentioned": err_msg.contains("unreachable"),
+    });
+    insta::assert_json_snapshot!(normalized, @r#"
+    {
+      "success": false,
+      "error_code": "http",
+      "status_mentioned": true,
+      "unreachable_mentioned": false
+    }
+    "#);
+}
+
+#[test]
+fn invalid_release_age_and_query_flag_conflicts_exit_2_with_usage_json() {
+    let project = TempProject::empty(r#"{"name": "usage-json-test", "version": "1.0.0"}"#);
+
+    let bad_age = lpm(&project)
+        .args(["install", "--min-release-age", "1w", "--json"])
+        .output()
+        .expect("run install --min-release-age 1w");
+    assert_eq!(bad_age.status.code(), Some(2));
+    let bad_age_json = parse_json_output(&bad_age.stdout);
+    assert_eq!(bad_age_json["error_code"], "usage");
+    assert!(bad_age_json["hint"].as_str().is_some(), "{bad_age_json:#}");
+    insta::assert_json_snapshot!(
+        bad_age_json,
+        { ".error" => "[usage-error]" },
+        @r#"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "usage",
+      "kind": "invalid_value",
+      "error": "[usage-error]",
+      "hint": "Run `lpm install --help` for command usage."
+    }
+    "#
+    );
+
+    let query_conflict = lpm(&project)
+        .args(["query", ":root", "--explain", "--format", "count", "--json"])
+        .output()
+        .expect("run query --explain --format count");
+    assert_eq!(query_conflict.status.code(), Some(2));
+    let query_json = parse_json_output(&query_conflict.stdout);
+    assert_eq!(query_json["error_code"], "usage");
+    insta::assert_json_snapshot!(query_json, @r#"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "usage",
+      "kind": "argument_conflict",
+      "error": "`--explain` is only supported with `--format list`.",
+      "hint": "Run `lpm query --help` for command usage."
+    }
+    "#);
+}
+
+#[test]
+fn confirmation_required_doctor_fix_json_remains_human_gated_snapshot() {
+    let project = TempProject::empty(r#"{"name": "doctor-fix-rem", "version": "1.0.0"}"#);
+    let output = lpm(&project)
+        .args(["doctor", "--fix", "--json"])
+        .output()
+        .expect("run lpm doctor --fix --json");
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["error_code"], "confirmation_required");
+    assert!(
+        json["error"]["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("--fix --yes")),
+        "expected --fix --yes in help: {json:#}"
+    );
+    assert_eq!(json["remediation"]["actor"], "human");
+    assert!(json["remediation"].get("command").is_none());
+    insta::assert_json_snapshot!(json["remediation"], @r#"
+    {
+      "actor": "human",
+      "summary": "Confirm this operation interactively or pass an explicit approval flag."
+    }
+    "#);
+
+    // Passing `--all` must preserve `--all` in the human confirmation guidance
+    // while keeping remediation human-gated.
+    let all_output = lpm(&project)
+        .args(["doctor", "--all", "--fix", "--json"])
+        .output()
+        .expect("run lpm doctor --all --fix --json");
+    assert!(!all_output.status.success());
+    let all_json = parse_json_output(&all_output.stdout);
+    assert_eq!(all_json["error_code"], "confirmation_required");
+    assert!(
+        all_json["error"]["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("--all --fix --yes")),
+        "expected --all --fix --yes in help: {all_json:#}"
+    );
+    assert_eq!(all_json["remediation"]["actor"], "human");
+    assert!(all_json["remediation"].get("command").is_none());
+}
+
+#[test]
+fn top_level_long_version_flag_succeeds_with_json_and_verbose() {
+    let project = TempProject::empty(r#"{"name": "ver-test", "version": "1.0.0"}"#);
+    for args in [&["--version", "--json"][..], &["--json", "--version"][..]] {
+        let output = lpm(&project)
+            .args(args)
+            .output()
+            .expect("run lpm --version --json");
+        assert!(
+            output.status.success(),
+            "{args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} must keep stderr empty: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json = parse_json_output(&output.stdout);
+        assert_eq!(
+            json["success"], true,
+            "expected success=true for {args:?}: {json:#}"
+        );
+        assert!(
+            json["version"].as_str().is_some_and(|v| !v.is_empty()),
+            "expected version field in JSON for {args:?}: {json:#}"
+        );
+        insta::allow_duplicates! {
+            insta::assert_json_snapshot!(
+                json,
+                { ".version" => "[version]" },
+                @r#"
+            {
+              "success": true,
+              "version": "[version]"
+            }
+            "#
+            );
+        }
+    }
+
+    let verbose_output = lpm(&project)
+        .args(["--verbose", "--version"])
+        .output()
+        .expect("run lpm --verbose --version");
+    assert!(
+        verbose_output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&verbose_output.stdout),
+        String::from_utf8_lossy(&verbose_output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&verbose_output.stdout).starts_with("lpm "),
+        "expected plain version line for --verbose --version"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_command_with_closed_stderr_exits_nonzero_without_rust_panic() {
+    use std::process::Stdio;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "closed-stderr-test",
+            "version": "1.0.0",
+            "scripts": {
+                "bad": "exit 4"
+            }
+        }"#,
+    );
+    // Spawn a failing command whose stderr pipe read end is closed immediately
+    // before the process writes error output.
+    let (reader, writer) = std::io::pipe().expect("create stderr pipe");
+    drop(reader);
+
+    let status = support::lpm_spawnable(&project)
+        .args(["run", "bad"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(writer))
+        .status()
+        .expect("run lpm run bad with closed stderr");
+    assert_ne!(
+        status.code(),
+        Some(0),
+        "failing command with closed stderr must never exit 0"
+    );
+    assert_ne!(
+        status.code(),
+        Some(101),
+        "failing command with closed stderr must never abort with Rust panic exit 101"
+    );
+    assert_eq!(
+        status.code(),
+        Some(4),
+        "failing script with closed stderr should preserve its real non-zero exit code"
+    );
+}
+
+#[test]
+fn vercel_setup_pinned_env_json_omits_target_env_note() {
+    let project = TempProject::empty(r#"{"name": "vercel-setup", "version": "1.0.0"}"#);
+    let output = lpm(&project)
+        .args(["setup", "ci", "vercel", "--env", "staging", "--json"])
+        .output()
+        .expect("run lpm setup ci vercel --env staging --json");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = parse_json_output(&output.stdout);
+    let instruction = json["policy_instruction"].as_str().unwrap_or_default();
+    assert!(
+        !instruction.contains("VERCEL_TARGET_ENV"),
+        "pinned --env must omit VERCEL_TARGET_ENV hint: {instruction}"
+    );
+}
+
+#[test]
+fn failed_workspace_lifecycle_hook_includes_member_package_in_json_error() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "lifecycle-ws",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "node -e \"process.exit(7)\""
+            }
+        }"#,
+    );
+
+    let output = lpm(&project)
+        .args(["install", "--json"])
+        .output()
+        .expect("run lpm install --json with failing workspace postinstall");
+    assert_eq!(output.status.code(), Some(7));
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], false);
+    assert_eq!(json["error_code"], "script");
+    assert_eq!(json["phase"], "postinstall");
+    assert_eq!(json["exit_code"], 7);
+    assert_eq!(json["package"], "@ws/app");
+    insta::assert_json_snapshot!(json, @r#"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "script phase `postinstall` (@ws/app) exited with code 7",
+      "error_code": "script",
+      "phase": "postinstall",
+      "exit_code": 7,
+      "package": "@ws/app"
+    }
+    "#);
+}
+
+#[tokio::test]
+async fn fresh_install_missing_tarball_json_remediation_does_not_mention_locked_pin() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "missing-tarball-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "vanished-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let mock = MockRegistry::start().await;
+    let tarball_url = format!("{}/vanished-pkg/-/vanished-pkg-1.0.0.tgz", mock.url());
+    Mock::given(method("GET"))
+        .and(path("/vanished-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "vanished-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "vanished-pkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": tarball_url,
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            }
+        })))
+        .mount(mock.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vanished-pkg/-/vanished-pkg-1.0.0.tgz"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(mock.server())
+        .await;
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(["install", "--json"])
+        .output()
+        .expect("run lpm install --json against missing tarball");
+    assert!(!output.status.success());
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], false);
+    assert_eq!(json["error_code"], "selected_artifact_unavailable");
+    assert_eq!(json["error"]["kind"], "selected");
+    assert_eq!(json["error"]["lockfiles_preserved"], false);
+    assert!(
+        !json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the existing lpm.lock was preserved"),
+        "fresh install without lpm.lock must not claim lpm.lock was preserved: {json:#}"
+    );
+    let summary = json["remediation"]["summary"].as_str().unwrap_or_default();
+    assert!(
+        !summary.to_ascii_lowercase().contains("locked"),
+        "fresh install remediation must not mention a locked pin: {json:#}"
+    );
+    insta::assert_json_snapshot!(
+        serde_json::json!({
+            "error_code": json["error_code"],
+            "kind": json["error"]["kind"],
+            "lockfiles_preserved": json["error"]["lockfiles_preserved"],
+            "remediation": json["remediation"],
+        }),
+        @r#"
+    {
+      "error_code": "selected_artifact_unavailable",
+      "kind": "selected",
+      "lockfiles_preserved": false,
+      "remediation": {
+        "actor": "agent",
+        "summary": "Verify the requested package version exists on the configured registry and retry."
+      }
+    }
+    "#
+    );
+}
+
+#[tokio::test]
+async fn plugin_update_json_reports_update_check_failed_and_warning_when_github_fails() {
+    use sha2::{Digest, Sha256};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name": "plugin-warn-json", "version": "1.0.0"}"#);
+    let version = lpm_plugin::registry::get_plugin("oxlint")
+        .unwrap()
+        .latest_version;
+    let platform = support::tool_fixtures::current_tool_platform();
+    let dir = project
+        .home()
+        .join(".lpm")
+        .join("plugins")
+        .join("oxlint")
+        .join(version)
+        .join(platform);
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join("oxlint");
+    let content = b"#!/bin/sh\nexit 0\n";
+    std::fs::write(&binary, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hash = hex::encode(Sha256::digest(content));
+    let receipt = lpm_plugin::sidecar::Sidecar::new(
+        "oxlint",
+        version,
+        platform,
+        "oxlint",
+        "https://example.invalid/tool",
+        &hash,
+        &hash,
+        lpm_plugin::sidecar::VerificationSource::Bundled,
+    )
+    .with_current_binary_snapshot(&binary);
+    lpm_plugin::sidecar::write_atomic(&dir.join(".lpm-plugin.json"), &receipt).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/oxc-project/oxc/releases"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let output = lpm(&project)
+        .env("LPM_PLUGIN_GITHUB_API_BASE", server.uri())
+        .args(["plugin", "update", "oxlint", "--json"])
+        .output()
+        .expect("run lpm plugin update oxlint --json");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], true);
+    assert_eq!(json["plugin"], "oxlint");
+    assert_eq!(json["update_check_failed"], true);
+    assert!(
+        json["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("failed to check for oxlint updates")),
+        "expected warning in JSON: {json:#}"
+    );
+    insta::assert_json_snapshot!(
+        json,
+        {
+            ".version" => "[bundled_version]",
+            ".warning" => "[update_check_warning]",
+        },
+        @r#"
+    {
+      "success": true,
+      "plugin": "oxlint",
+      "version": "[bundled_version]",
+      "update_check_failed": true,
+      "warning": "[update_check_warning]"
+    }
+    "#
     );
 }

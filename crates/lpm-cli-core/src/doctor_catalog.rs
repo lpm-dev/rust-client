@@ -2326,6 +2326,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &PACKAGE_JSON_PRESENT,
     &PACKAGE_JSON_MISSING,
     &PACKAGE_JSON_INVALID,
+    &LPM_TOML_INVALID,
     &LINKER_CONFIG_INVALID,
     &LINKER_MODE_RESOLVED,
     &NODE_CONFIG_INVALID,
@@ -2530,6 +2531,18 @@ pub fn all_entries() -> Vec<InventoryRow> {
     rows.shrink_to_fit();
     rows
 }
+
+pub static LPM_TOML_INVALID: CheckEntry = CheckEntry {
+    code: "lpm_toml_invalid",
+    name: "lpm.toml",
+    category: Category::ProjectState,
+    tier: Tier::Fast,
+    description: "The project `lpm.toml` file has invalid syntax or an unsupported key.",
+    when_fires: "A project `lpm.toml` file fails strict TOML or schema validation.",
+    remediation: "Fix the reported syntax or configuration error in `lpm.toml`.",
+    possible_severities: &[Severity::Fail],
+    auto_fix: None,
+};
 
 pub static LINKER_CONFIG_INVALID: CheckEntry = CheckEntry {
     code: "linker_config_invalid",

@@ -27,6 +27,14 @@ pub async fn run(
     allow_unverified: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    if let Some(dir) = output_dir
+        && dir.is_empty()
+    {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "output directory passed to --output / -o cannot be empty".into(),
+        });
+    }
     let (package, version) = normalize_package_version_input("download", package, version)?;
     let context =
         prepare_routed_read_context(client, project_dir, &[package.to_string()], json_output)?;
@@ -67,7 +75,7 @@ pub async fn run(
                     &resolver_policy,
                 )?
             } else {
-                metadata.resolve_version_spec(spec)?
+                metadata.resolve_version_spec_for_lookup(spec, "download")?
             }
         }
         None => {
@@ -87,11 +95,21 @@ pub async fn run(
         }
     };
 
-    let ver = metadata.version(&version_key).ok_or_else(|| {
-        LpmError::NotFound(format!(
-            "version {version_key} not found for {package_name}. Run `lpm info {package_name}` to see its published versions."
-        ))
-    })?;
+    let from_latest_tag = version.is_none()
+        || (version == Some("latest")
+            && metadata.dist_tags.get("latest").map(String::as_str) == Some(version_key.as_str()));
+    let ver = metadata
+        .version(&version_key)
+        .ok_or_else(|| unlisted_download_version(&package_name, &version_key, from_latest_tag))?;
+
+    let deprecation_reason = ver.deprecation_message().map(str::to_string);
+    if let Some(reason) = deprecation_reason.as_deref()
+        && !json_output
+    {
+        install_ui::warn_untrusted(&format!(
+            "{package_name}@{version_key} is deprecated: {reason}"
+        ));
+    }
 
     let tarball_url = ver.tarball_url().ok_or_else(|| {
         LpmError::Registry(format!("no tarball URL for {package_name}@{version_key}"))
@@ -271,8 +289,15 @@ pub async fn run(
         if let Some(socket_firewall_json) = socket_firewall_json {
             json["socket_firewall"] = socket_firewall_json;
         }
-        if !policy_report.warnings.is_empty() {
-            json["warnings"] = serde_json::json!(policy_report.warnings);
+        let mut warnings = policy_report.warnings;
+        if let Some(reason) = deprecation_reason.as_deref() {
+            json["deprecated"] = serde_json::json!(reason);
+            warnings.push(format!(
+                "{package_name}@{version_key} is deprecated: {reason}"
+            ));
+        }
+        if !warnings.is_empty() {
+            json["warnings"] = serde_json::json!(warnings);
         }
         if !policy_report.warning_details.is_empty() {
             json["warning_details"] = serde_json::json!(policy_report.warning_details);
@@ -343,6 +368,18 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+fn unlisted_download_version(package: &str, version: &str, from_latest_tag: bool) -> LpmError {
+    if from_latest_tag {
+        LpmError::Registry(format!(
+            "the registry's `latest` tag for {package} names {version}, which its metadata doesn't list"
+        ))
+    } else {
+        LpmError::NotFound(format!(
+            "version {version} not found for {package}. Run `lpm info {package}` to see its published versions."
+        ))
+    }
 }
 
 fn short_integrity(integrity: &str) -> String {
@@ -469,5 +506,15 @@ mod tests {
         ] {
             assert_eq!(masked_tarball_url(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn explicit_latest_tag_pointing_to_unlisted_version_is_registry_error() {
+        let dangling = super::unlisted_download_version("demo", "9.9.9", true);
+        assert_eq!(dangling.error_code(), "registry");
+        assert!(!dangling.to_string().contains("Run `lpm info demo`"));
+
+        let explicit_missing = super::unlisted_download_version("demo", "9.9.9", false);
+        assert_eq!(explicit_missing.error_code(), "not_found");
     }
 }

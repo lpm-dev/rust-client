@@ -774,6 +774,7 @@ fn ensure_https_locked(
 
     let ca_freshly_installed = if root.generated {
         let fp_hex = cert::fingerprint_hex(&cert::fingerprint_sha256_bytes(&root.cert_pem)?);
+        let skipped_non_interactive = matches!(consent, TrustStoreConsent::Decline);
         let approved = resolve_consent(consent, &root.cert_pem)?;
         if approved {
             tracing::info!("installing CA into system trust store...");
@@ -796,6 +797,11 @@ fn ensure_https_locked(
                     return Err(trust_install_error(e));
                 }
             }
+        } else if skipped_non_interactive {
+            tracing::warn!(
+                "skipped trust-store install (non-interactive); CA files are on disk at {} but browsers will not trust them until you run `lpm cert trust`",
+                root.cert_path.display()
+            );
         } else {
             tracing::warn!(
                 "trust-store install declined; CA files are on disk at {} but browsers will not trust them until you run `lpm cert trust`",
@@ -818,6 +824,7 @@ fn ensure_https_locked(
         }
         warn_if_ca_bytes_expiring_soon(&root.cert_pem, &root.cert_path);
         if !trust::is_ca_installed_bytes_cached(&root.cert_pem, &root.cert_path)? {
+            let skipped_non_interactive = matches!(consent, TrustStoreConsent::Decline);
             let approved = resolve_consent(consent, &root.cert_pem)?;
             if approved {
                 tracing::info!("CA exists but not trusted, installing...");
@@ -842,6 +849,11 @@ fn ensure_https_locked(
                         return Err(trust_install_error(e));
                     }
                 }
+            } else if skipped_non_interactive {
+                tracing::warn!(
+                    "skipped trust-store install (non-interactive); browsers will not trust certificates signed by {}",
+                    root.cert_path.display()
+                );
             } else {
                 tracing::warn!(
                     "trust-store install declined; browsers will not trust certificates signed by {}",

@@ -166,6 +166,7 @@ pub(super) fn spawn_missing_fetches_for_drafts(
     fetch_handles: &mut HashMap<String, FetchHandle>,
     stats: &mut ExperimentalResolverStats,
 ) -> Result<(), LpmError> {
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(project_dir);
     for draft in packages.values() {
         let package = &draft.package;
         if fetch_handles.contains_key(&install_pkg_key(package)) {
@@ -184,7 +185,7 @@ pub(super) fn spawn_missing_fetches_for_drafts(
                 force,
                 fetch_extract_limiter.clone(),
                 install_accounting,
-                ArtifactSelection::FreshResolution,
+                artifact_selection,
                 fetch_handles,
                 stats,
             );

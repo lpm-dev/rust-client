@@ -515,6 +515,8 @@ fn make_package_metadata(name: &str, versions: Vec<VersionMetadata>) -> PackageM
     PackageMetadata {
         name: name.to_string(),
         description: None,
+        license: None,
+        homepage: None,
         dist_tags: HashMap::from([("latest".to_string(), latest_version.clone())]),
         versions: versions
             .into_iter()

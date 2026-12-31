@@ -1675,7 +1675,12 @@ fn uninstall_from_manifest(
 
     let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
         .map_err(|e| LpmError::PackageJson(e.to_string()))?;
-    lpm_common::write_file_atomic(pkg_json_path, updated)?;
+    lpm_common::write_file_atomic(pkg_json_path, updated).map_err(|err| {
+        LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!("{err} at path {}", pkg_json_path.display()),
+        ))
+    })?;
     Ok((result, Some(doc)))
 }
 
@@ -1786,7 +1791,12 @@ fn prune_stale_patched_dependencies(
         }
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
-        lpm_common::write_file_atomic(&pkg_json_path, updated)?;
+        lpm_common::write_file_atomic(&pkg_json_path, updated).map_err(|err| {
+            LpmError::Io(std::io::Error::new(
+                err.kind(),
+                format!("{err} at path {}", pkg_json_path.display()),
+            ))
+        })?;
         let remaining_patches_empty = doc
             .get("lpm")
             .and_then(|lpm| lpm.get("patchedDependencies"))

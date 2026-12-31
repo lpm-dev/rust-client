@@ -595,10 +595,21 @@ async fn run_inner(
                 ));
             }
             lpm_linker::InstallHealth::NodeModulesPresentButNoStore => {
-                checks.push(Check::warn(
-                    &doctor_catalog::NODE_MODULES_NO_STORE,
-                    "exists but no .lpm store — run: lpm install",
-                ));
+                let empty_project_with_lockfile = workspace.is_none()
+                    && package_manifest
+                        .as_deref()
+                        .is_some_and(crate::verify_deps::package_has_no_dependencies);
+                if empty_project_with_lockfile {
+                    checks.push(Check::pass(
+                        &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
+                        "empty (project has no dependencies)",
+                    ));
+                } else {
+                    checks.push(Check::warn(
+                        &doctor_catalog::NODE_MODULES_NO_STORE,
+                        "exists but no .lpm store — run: lpm install",
+                    ));
+                }
             }
             lpm_linker::InstallHealth::NoNodeModules => {
                 checks.push(Check::fail(
@@ -619,6 +630,16 @@ async fn run_inner(
         .await
         .unwrap_or_else(|_| DiagnosticLockfile::load(project_dir));
     checks.extend(check_lockfile_state(&diagnostic_lockfile));
+
+    // 6a. Validate `lpm.toml` schema when present (fast single-file check).
+    if project_dir.join("lpm.toml").exists()
+        && let Err(error) = lpm_cli_config::project_config::validate_project_toml_dir(project_dir)
+    {
+        checks.push(Check::fail(
+            &doctor_catalog::LPM_TOML_INVALID,
+            &format!("invalid lpm.toml: {error}"),
+        ));
+    }
 
     // 6b. Root `.gitignore` coverage for `.lpm/` (Fast) and tracked `.lpm/` state (Extended).
     checks.extend(project_state::check_root_gitignore_covers_lpm(project_dir));
@@ -1191,19 +1212,22 @@ async fn run_inner(
 
         let display_registry_url = install_ui::safe_url_origin(registry_url);
         let registry_check = match registry_health_result {
-            Ok(registry_result) => {
-                let registry_ok = registry_result.is_ok_and(|result| result.unwrap_or(false));
-                if registry_ok {
-                    Check::pass(&doctor_catalog::REGISTRY_REACHABLE, &display_registry_url)
-                } else {
-                    Check::fail(
-                        &doctor_catalog::REGISTRY_UNREACHABLE,
-                        &format!(
-                            "{display_registry_url} — unreachable. Check your network or try again later"
-                        ),
-                    )
-                }
+            Ok(Ok(Ok(probe))) if probe.ok => {
+                Check::pass(&doctor_catalog::REGISTRY_REACHABLE, &display_registry_url)
             }
+            Ok(Ok(Ok(probe))) => Check::fail(
+                &doctor_catalog::REGISTRY_UNREACHABLE,
+                &format!(
+                    "{display_registry_url} — responded with HTTP {} on /api/registry/health",
+                    probe.status
+                ),
+            ),
+            Ok(_) => Check::fail(
+                &doctor_catalog::REGISTRY_UNREACHABLE,
+                &format!(
+                    "{display_registry_url} — unreachable. Check your network or try again later"
+                ),
+            ),
             Err(error) => Check::fail(
                 &doctor_catalog::REGISTRY_UNREACHABLE,
                 &format!("{display_registry_url} — diagnostic worker failed: {error}"),
@@ -1340,7 +1364,7 @@ async fn run_inner(
         progress.settle();
     }
 
-    if fix && self::fix::confirm_before_apply(&checks, json_output, yes)? {
+    if fix && self::fix::confirm_before_apply(&checks, all, json_output, yes)? {
         let report = self::fix::apply(&checks, client, project_dir, json_output).await;
         return Ok(DiagnosticPass::Recheck(report));
     }

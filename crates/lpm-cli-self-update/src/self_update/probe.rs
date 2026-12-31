@@ -155,6 +155,16 @@ fn child_environment_key_allowed(key: &OsStr) -> bool {
             | "NPM_CONFIG_GLOBAL_DIR"
             | "NPM_CONFIG_GLOBAL_BIN_DIR"
             | "NPM_CONFIG_PREFIX"
+            | "NPM_CONFIG_REGISTRY"
+            | "NPM_CONFIG_USERCONFIG"
+            | "NPM_CONFIG_GLOBALCONFIG"
+            | "NPM_CONFIG_CAFILE"
+            | "HOMEBREW_NO_ANALYTICS"
+            | "HOMEBREW_NO_AUTO_UPDATE"
+            | "HOMEBREW_NO_ENV_HINTS"
+            | "HOMEBREW_NO_INSTALL_CLEANUP"
+            | "HOMEBREW_API_DOMAIN"
+            | "HOMEBREW_BOTTLE_DOMAIN"
             | "BUN_INSTALL"
             | "BUN_INSTALL_GLOBAL_DIR"
             | "BUN_INSTALL_GLOBAL_BIN_DIR"
@@ -173,6 +183,20 @@ fn child_environment_key_allowed(key: &OsStr) -> bool {
     ) || key.starts_with("LC_")
 }
 
+fn is_allowed_registry_or_mirror_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
+}
+
 fn child_environment_entry_allowed(
     key: &OsStr,
     value: &OsStr,
@@ -187,6 +211,18 @@ fn child_environment_entry_allowed(
     let key = key.to_string_lossy();
     if matches_ignore_ascii_case(&key, &["HOME", "USERPROFILE"]) {
         return false;
+    }
+    if matches_ignore_ascii_case(
+        &key,
+        &[
+            "NPM_CONFIG_REGISTRY",
+            "HOMEBREW_API_DOMAIN",
+            "HOMEBREW_BOTTLE_DOMAIN",
+        ],
+    ) {
+        return value
+            .to_str()
+            .is_some_and(is_allowed_registry_or_mirror_url);
     }
     if !matches_ignore_ascii_case(
         &key,
@@ -204,6 +240,9 @@ fn child_environment_entry_allowed(
             "NPM_CONFIG_GLOBAL_DIR",
             "NPM_CONFIG_GLOBAL_BIN_DIR",
             "NPM_CONFIG_PREFIX",
+            "NPM_CONFIG_USERCONFIG",
+            "NPM_CONFIG_GLOBALCONFIG",
+            "NPM_CONFIG_CAFILE",
             "BUN_INSTALL",
             "BUN_INSTALL_GLOBAL_DIR",
             "BUN_INSTALL_GLOBAL_BIN_DIR",
@@ -228,9 +267,18 @@ fn child_environment_entry_allowed(
     }
     if matches_ignore_ascii_case(
         &key,
-        &["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"],
+        &[
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "NPM_CONFIG_GLOBALCONFIG",
+            "NPM_CONFIG_CAFILE",
+        ],
     ) {
         return path_is_system_configuration(path);
+    }
+    if key.eq_ignore_ascii_case("NPM_CONFIG_USERCONFIG") {
+        return paths_resolve_to_same_location(path, &account_home.join(".npmrc"));
     }
     if key.eq_ignore_ascii_case("CARGO_HOME") {
         return path_is_specific_ancestor(path, manager_program);
@@ -2122,6 +2170,122 @@ mod tests {
     fn manager_environment_recognizes_platform_temp_variables() {
         for key in ["TEMP", "TMP", "TMPDIR"] {
             assert!(child_environment_key_allowed(OsStr::new(key)), "key {key}");
+        }
+    }
+
+    #[test]
+    fn manager_environment_forwards_safe_npm_and_homebrew_keys_and_enforces_security_bounds() {
+        for key in [
+            "NPM_CONFIG_REGISTRY",
+            "NPM_CONFIG_USERCONFIG",
+            "NPM_CONFIG_GLOBALCONFIG",
+            "NPM_CONFIG_CAFILE",
+            "HOMEBREW_NO_ANALYTICS",
+            "HOMEBREW_NO_AUTO_UPDATE",
+            "HOMEBREW_NO_ENV_HINTS",
+            "HOMEBREW_NO_INSTALL_CLEANUP",
+            "HOMEBREW_API_DOMAIN",
+            "HOMEBREW_BOTTLE_DOMAIN",
+        ] {
+            assert!(child_environment_key_allowed(OsStr::new(key)), "key {key}");
+        }
+        for blocked in [
+            "NPM_CONFIG_STRICT_SSL",
+            "NPM_TOKEN",
+            "GITHUB_TOKEN",
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "LPM_TOKEN",
+        ] {
+            assert!(
+                !child_environment_key_allowed(OsStr::new(blocked)),
+                "blocked key {blocked} must not be forwarded"
+            );
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let npmrc = home.path().join(".npmrc");
+        let arbitrary_home_file = home.path().join("evil-ca.pem");
+        std::fs::write(&npmrc, "").unwrap();
+        std::fs::write(&arbitrary_home_file, "").unwrap();
+        let dummy_exe = home.path().join("lpm");
+        let dummy_mgr = home.path().join("npm");
+
+        assert!(child_environment_entry_allowed(
+            OsStr::new("NPM_CONFIG_USERCONFIG"),
+            npmrc.as_os_str(),
+            None,
+            home.path(),
+            &dummy_exe,
+            &dummy_mgr,
+        ));
+        assert!(
+            !child_environment_entry_allowed(
+                OsStr::new("NPM_CONFIG_USERCONFIG"),
+                arbitrary_home_file.as_os_str(),
+                None,
+                home.path(),
+                &dummy_exe,
+                &dummy_mgr,
+            ),
+            "NPM_CONFIG_USERCONFIG must only allow exact account_home/.npmrc"
+        );
+        for sys_only in ["NPM_CONFIG_CAFILE", "NPM_CONFIG_GLOBALCONFIG"] {
+            assert!(
+                !child_environment_entry_allowed(
+                    OsStr::new(sys_only),
+                    arbitrary_home_file.as_os_str(),
+                    None,
+                    home.path(),
+                    &dummy_exe,
+                    &dummy_mgr,
+                ),
+                "{sys_only} must reject user-writable paths under account_home"
+            );
+        }
+
+        for url_key in [
+            "NPM_CONFIG_REGISTRY",
+            "HOMEBREW_API_DOMAIN",
+            "HOMEBREW_BOTTLE_DOMAIN",
+        ] {
+            assert!(child_environment_entry_allowed(
+                OsStr::new(url_key),
+                OsStr::new("https://registry.example.com"),
+                None,
+                home.path(),
+                &dummy_exe,
+                &dummy_mgr,
+            ));
+            assert!(child_environment_entry_allowed(
+                OsStr::new(url_key),
+                OsStr::new("http://127.0.0.1:4873"),
+                None,
+                home.path(),
+                &dummy_exe,
+                &dummy_mgr,
+            ));
+            assert!(
+                !child_environment_entry_allowed(
+                    OsStr::new(url_key),
+                    OsStr::new("http://registry.example.com"),
+                    None,
+                    home.path(),
+                    &dummy_exe,
+                    &dummy_mgr,
+                ),
+                "{url_key} must reject plaintext non-loopback HTTP"
+            );
+            assert!(
+                !child_environment_entry_allowed(
+                    OsStr::new(url_key),
+                    OsStr::new("https://user:secret@registry.example.com"),
+                    None,
+                    home.path(),
+                    &dummy_exe,
+                    &dummy_mgr,
+                ),
+                "{url_key} must reject embedded credentials"
+            );
         }
     }
 

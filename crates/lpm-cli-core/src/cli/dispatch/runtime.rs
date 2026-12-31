@@ -145,6 +145,11 @@ pub(super) fn run_async_main() -> Result<()> {
                     shut_down(runtime);
                     Ok(())
                 }
+                Err(payload) if crate::cli::is_stderr_broken_pipe_payload(payload.as_ref()) => {
+                    crate::cli::cleanup_after_broken_pipe();
+                    shut_down(runtime);
+                    std::process::exit(crate::cli::stderr_broken_pipe_exit_code());
+                }
                 Err(payload) => {
                     shut_down(runtime);
                     std::panic::resume_unwind(payload);

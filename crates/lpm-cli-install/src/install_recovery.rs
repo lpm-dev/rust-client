@@ -670,6 +670,12 @@ impl Recovery {
         lpm_common::write_file_atomic_in_dir_with(&parent, OsStr::new("package.json"), |file| {
             file.write_all(contents)
         })
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("{err} at path {}", canonical_path.display()),
+            )
+        })
     }
 
     fn write_merging_concurrent_edit(
@@ -760,7 +766,13 @@ impl Recovery {
                 &parent,
                 OsStr::new("package.json"),
                 |file| file.write_all(merged),
-            )?;
+            )
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("{err} at path {}", canonical_path.display()),
+                )
+            })?;
         }
         Ok(())
     }

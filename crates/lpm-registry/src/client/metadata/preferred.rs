@@ -589,6 +589,8 @@ fn parse_preferred_with_selective_min_bytes(
             PackageMetadata {
                 name: parsed_name.into_owned(),
                 description: parse_opt(description)?,
+                license: None,
+                homepage: None,
                 modified,
                 dist_tags,
                 versions,
@@ -705,6 +707,8 @@ fn parse_preferred_with_selective_min_bytes(
             metadata: PackageMetadata {
                 name: name.to_owned(),
                 description: None,
+                license: None,
+                homepage: None,
                 modified: parsed.modified,
                 dist_tags: parsed.dist_tags,
                 versions,
@@ -858,6 +862,8 @@ fn parse_preferred_with_selective_min_bytes(
         metadata: PackageMetadata {
             name: name.to_owned(),
             description: None,
+            license: None,
+            homepage: None,
             modified: parsed.modified,
             dist_tags: parsed.dist_tags,
             versions,

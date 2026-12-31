@@ -76,6 +76,7 @@ fn validate_major_for_mode(major: bool, mode: ResolvedMode) -> Result<(), LpmErr
 			 alongside the safe within-major option — toggle them on individually. \
 			 Pass `-y --major` for batch behavior, or just `lpm upgrade` \
 			 and select the MAJOR rows you want.",
+            agent_command: None,
         });
     }
     Ok(())
@@ -2588,6 +2589,8 @@ mod tests {
         let selected_metadata = Arc::new(PackageMetadata {
             name: "@lpm.dev/test.pkg".into(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::new(),
             versions: HashMap::new(),

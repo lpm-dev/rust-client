@@ -1734,11 +1734,26 @@ fn bare_run_in_a_project_without_scripts_is_not_found() {
 }
 
 #[test]
-fn run_without_a_script_name_refuses_workspace_selection_and_extra_arguments() {
-    let project = TempProject::empty(r#"{"name":"needs-a-script","version":"1.0.0"}"#);
-    for args in [&["run", "--all"][..], &["run", "--", "--flag"][..]] {
-        let output = lpm(&project).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+fn run_without_a_script_name_refuses_workspace_selection_and_allows_leading_dash_script_after_double_dash()
+ {
+    let project = TempProject::empty(
+        r#"{"name":"needs-a-script","version":"1.0.0","scripts":{"-dash":"echo DASH_OK","--flag":"echo FLAG_OK"}}"#,
+    );
+    let output = lpm(&project).args(["run", "--all"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "run --all without a script");
+
+    for (script, expected) in [("-dash", "DASH_OK"), ("--flag", "FLAG_OK")] {
+        let out = lpm(&project).args(["run", "--", script]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "lpm run -- {script} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(expected),
+            "expected {expected} for {script}"
+        );
     }
 }
 

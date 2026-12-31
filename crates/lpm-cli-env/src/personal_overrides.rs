@@ -587,6 +587,7 @@ fn clear(
             command: "lpm env override clear",
             change: format!("remove the personal overrides on {THIS_MACHINE} ({scope})"),
             help: "Check them with `lpm env override list`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     super::links::ensure_folder_linked(project_dir, json_output)?;

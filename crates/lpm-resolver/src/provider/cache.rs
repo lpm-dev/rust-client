@@ -1412,6 +1412,8 @@ mod preferred_provenance_tests {
         let metadata = lpm_registry::PackageMetadata {
             name: "norm-pkg".to_string(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::from([("latest".to_string(), "1.2.3".to_string())]),
             versions,

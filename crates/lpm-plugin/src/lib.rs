@@ -372,6 +372,15 @@ fn emit_verified_checksum_event(
     }
 }
 
+/// Result of updating a managed plugin binary, including any non-fatal
+/// upstream check failure so callers can render color-aware warnings and
+/// structured JSON fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginUpdateOutcome {
+    pub version: String,
+    pub check_error: Option<String>,
+}
+
 /// Update a plugin to the latest version GitHub currently lists.
 ///
 /// Strict ordering: peek upstream, then download-and-verify, then —
@@ -390,24 +399,37 @@ fn emit_verified_checksum_event(
 pub fn update_plugin<'fut>(
     plugin_name: &'fut str,
 ) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
-    Box::pin(async move { update_plugin_with_optional_observer(plugin_name, None, None).await })
+    Box::pin(async move {
+        update_plugin_outcome_with_optional_observer(plugin_name, None, None)
+            .await
+            .map(|outcome| outcome.version)
+    })
+}
+
+pub fn update_plugin_outcome<'fut>(
+    plugin_name: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
+    Box::pin(
+        async move { update_plugin_outcome_with_optional_observer(plugin_name, None, None).await },
+    )
 }
 
 pub fn update_plugin_with_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
     observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, None, Some(observer)).await
+        update_plugin_outcome_with_optional_observer(plugin_name, None, Some(observer)).await
     })
 }
 
 pub fn update_plugin_with_prefetched_latest<'fut>(
     plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), None).await
+        update_plugin_outcome_with_optional_observer(plugin_name, Some(prefetched_latest), None)
+            .await
     })
 }
 
@@ -415,18 +437,22 @@ pub fn update_plugin_with_prefetched_latest_and_observer<'fut, 'obs: 'fut>(
     plugin_name: &'fut str,
     prefetched_latest: Result<String, String>,
     observer: &'fut mut (dyn FnMut(PluginInstallEvent) + Send + 'obs),
-) -> lpm_common::BoxFuture<'fut, Result<String, LpmError>> {
+) -> lpm_common::BoxFuture<'fut, Result<PluginUpdateOutcome, LpmError>> {
     Box::pin(async move {
-        update_plugin_with_optional_observer(plugin_name, Some(prefetched_latest), Some(observer))
-            .await
+        update_plugin_outcome_with_optional_observer(
+            plugin_name,
+            Some(prefetched_latest),
+            Some(observer),
+        )
+        .await
     })
 }
 
-async fn update_plugin_with_optional_observer(
+async fn update_plugin_outcome_with_optional_observer(
     plugin_name: &str,
     prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
-) -> Result<String, LpmError> {
+) -> Result<PluginUpdateOutcome, LpmError> {
     let def = registry::get_plugin(plugin_name)
         .ok_or_else(|| LpmError::Plugin(format!("unknown plugin: '{plugin_name}'")))?;
 
@@ -442,22 +468,17 @@ async fn run_update_under_lock(
     def: &registry::PluginDef,
     prefetched_latest: Option<Result<String, String>>,
     observer: Option<&mut (dyn FnMut(PluginInstallEvent) + Send)>,
-) -> Result<String, LpmError> {
+) -> Result<PluginUpdateOutcome, LpmError> {
     let latest_res = match prefetched_latest {
         Some(res) => res,
         None => versions::peek_latest_from_github(def).await,
     };
-    let target = match latest_res {
-        Ok(v) => v,
+    let (target, check_error) = match latest_res {
+        Ok(v) => (v, None),
         Err(e) => {
-            eprintln!(
-                "  \x1b[33m⚠\x1b[0m Failed to check for {} updates: {e}",
-                def.name,
-            );
-            // Fall back to the already-resolved version. Re-running
-            // ensure-style verification on the existing binary is a
-            // no-op when it's already healthy on disk.
-            versions::get_latest_version(def).await
+            // Fall back to the already-resolved version without printing raw
+            // ANSI directly from the library; callers render structured output.
+            (versions::get_latest_version(def).await, Some(e))
         }
     };
 
@@ -484,7 +505,10 @@ async fn run_update_under_lock(
     // and a follow-up `lpm plugin update` will retry the approval.
     versions::approve_version(def.name, &target)?;
 
-    Ok(target)
+    Ok(PluginUpdateOutcome {
+        version: target,
+        check_error,
+    })
 }
 
 /// Find the newest installed version of a plugin whose binary is

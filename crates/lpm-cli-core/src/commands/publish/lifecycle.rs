@@ -856,6 +856,7 @@ fn require_consent(
                 }
             ),
             help: "Pass `--yes` to run them, or `--ignore-scripts` to skip them. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     let confirmed = cliclack::confirm(crate::prompt::untrusted(format!(

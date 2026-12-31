@@ -556,7 +556,7 @@ fn project_policy_authorization_message(
         source,
         ApprovalSource::CliFlag | ApprovalSource::ApproveScripts
     ) {
-        "approving project lifecycle scripts or capabilities requires a security unlock first"
+        "approving project lifecycle scripts or capabilities requires an interactive terminal or an active `lpm security unlock`"
     } else if syncable_committed {
         "project trust or capability state changed outside an LPM-managed approval flow (committed hash-pinned approvals can be ratified locally with `lpm approve-scripts --sync-committed`, or trusted on clean CI runners with `lpm ci --trust-committed-approvals`)"
     } else {

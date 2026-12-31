@@ -1197,6 +1197,29 @@ fn validate_action_arguments(
     set: Option<&str>,
     custom: bool,
 ) -> Result<(), LpmError> {
+    match action.map(ConfigAction::parse) {
+        Some(Some(ConfigAction::Get)) if key.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message:
+                    "missing configuration key for `lpm config get`; expected `lpm config get <key>`"
+                        .into(),
+            });
+        }
+        Some(Some(ConfigAction::Delete)) if key.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "missing configuration key for `lpm config delete`; expected `lpm config delete <key>`".into(),
+            });
+        }
+        Some(Some(ConfigAction::Set)) if key.is_none() || value.is_none() => {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "missing key or value for `lpm config set`; expected `lpm config set <key> <value>`".into(),
+            });
+        }
+        _ => {}
+    }
     let invalid = match action.map(ConfigAction::parse) {
         None => key.is_some() || value.is_some() || set.is_some() || custom,
         Some(Some(ConfigAction::Get | ConfigAction::Delete)) => {

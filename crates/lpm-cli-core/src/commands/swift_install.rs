@@ -586,6 +586,7 @@ fn select_spm_target(targets: &[String], yes: bool, json_output: bool) -> Result
                     targets.len(),
                 ),
                 help: "Package.swift has more than one target that can use the package. Run it in an interactive terminal to choose one, or pass `--yes` to use the first.",
+                agent_command: None,
             })
         }
         _ => {

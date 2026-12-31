@@ -2370,7 +2370,8 @@ fn execute_member_stage_tasks(
         } else {
             task_name.as_str()
         };
-        let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
+        let rerun_argv =
+            build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, false, &[]);
         let rerun_command = format_rerun_command(&rerun_argv);
         if let Ok(mut writer) = log_writer.lock() {
             writer.write_entry(
@@ -2402,7 +2403,8 @@ fn execute_member_stage_tasks(
                     .or_else(|| scheduled_tasks.first().map(String::as_str))
                     .unwrap_or(stage_name);
                 let message = err.to_string();
-                let rerun_argv = build_rerun_argv(target.filter_spec.as_deref(), script, None, &[]);
+                let rerun_argv =
+                    build_rerun_argv(target.filter_spec.as_deref(), script, None, false, &[]);
                 let rerun_command = format_rerun_command(&rerun_argv);
                 if let Ok(mut writer) = log_writer.lock() {
                     writer.write_entry(
@@ -2529,7 +2531,7 @@ fn execute_member_stage_tasks(
                     task_name.as_str()
                 };
                 let rerun_argv =
-                    build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, &[]);
+                    build_rerun_argv(target.filter_spec.as_deref(), rerun_task, None, false, &[]);
                 let rerun_command = format_rerun_command(&rerun_argv);
                 let tail = compact_failure_tail(&stdout, &stderr).unwrap_or_else(|| {
                     lpm_common::sanitize_terminal_multiline(&err.to_string()).into_owned()

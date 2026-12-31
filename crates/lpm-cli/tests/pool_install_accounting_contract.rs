@@ -279,6 +279,8 @@ async fn failed_install_never_sends_a_pool_accounting_report() {
     let metadata = lpm_registry::PackageMetadata {
         name: package_name.to_string(),
         description: None,
+        license: None,
+        homepage: None,
         dist_tags: HashMap::from([("latest".to_string(), "1.0.0".to_string())]),
         versions: HashMap::from([(
             "1.0.0".to_string(),

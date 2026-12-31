@@ -106,6 +106,7 @@ pub(crate) async fn run(
             command: "lpm init",
             change: "create package.json".into(),
             help: "Run it in an interactive terminal to answer its questions, or pass `--yes` to take the defaults, with `--name` and `--owner` for the package name. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: Some(init_agent_yes_command(options).into_boxed_str()),
         });
     }
 
@@ -633,7 +634,12 @@ pub(crate) fn apply_agents_update(
     transaction
         .snapshot_optional_path_with_bytes(&path, update.original.map(String::into_bytes))?;
     transaction.restore_only_if_unchanged(&path, update.updated.as_bytes())?;
-    lpm_common::write_file_atomic(&path, update.updated)?;
+    lpm_common::write_file_atomic(&path, update.updated).map_err(|err| {
+        LpmError::Io(std::io::Error::new(
+            err.kind(),
+            format!("{err} at path {}", path.display()),
+        ))
+    })?;
     Ok(())
 }
 
@@ -708,6 +714,29 @@ pub(crate) async fn resolve_owner_default(client: &RegistryClient) -> String {
         .unwrap_or_else(|| DEFAULT_OWNER.to_string())
 }
 
+fn init_agent_yes_command(options: InitOptions<'_>) -> String {
+    let mut parts = vec!["lpm".to_string(), "init".to_string()];
+    if let Some(target) = options.target {
+        match target {
+            InitPackageTargetCli::Lpm => parts.push("--lpm".into()),
+            InitPackageTargetCli::Npm => parts.push("--npm".into()),
+        }
+    }
+    if let Some(name) = options.name {
+        parts.push("--name".into());
+        parts.push(crate::commands::run::format::shell_quote_arg(name));
+    }
+    if let Some(owner) = options.owner {
+        parts.push("--owner".into());
+        parts.push(crate::commands::run::format::shell_quote_arg(owner));
+    }
+    if !options.write_agents {
+        parts.push("--no-agents".into());
+    }
+    parts.push("--yes".into());
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,5 +782,87 @@ mod tests {
         assert!(updated.contains("Install dependencies with `lpm install`."));
         assert!(updated.contains("Add source packages with `lpm add <package>`."));
         assert!(updated.contains("Use `--json` when you need machine-readable output"));
+    }
+
+    #[test]
+    fn init_agent_yes_command_preserves_explicit_options_and_parses_through_clap() {
+        use clap::Parser as _;
+
+        let cases = [
+            (
+                InitOptions {
+                    yes: false,
+                    target: None,
+                    name: None,
+                    default_name: None,
+                    owner: None,
+                    write_agents: true,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: None,
+                    name: None,
+                    default_name: None,
+                    owner: None,
+                    write_agents: false,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --no-agents --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: Some(InitPackageTargetCli::Npm),
+                    name: Some("my-lib"),
+                    default_name: None,
+                    owner: None,
+                    write_agents: true,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --npm --name my-lib --yes",
+            ),
+            (
+                InitOptions {
+                    yes: false,
+                    target: Some(InitPackageTargetCli::Lpm),
+                    name: Some("my-lib"),
+                    default_name: None,
+                    owner: Some("acme"),
+                    write_agents: false,
+                    json_output: true,
+                    from_shadcn: None,
+                    force: false,
+                },
+                "lpm init --lpm --name my-lib --owner acme --no-agents --yes",
+            ),
+        ];
+
+        for (options, expected) in cases {
+            let cmd = init_agent_yes_command(options);
+            assert_eq!(cmd, expected);
+            let argv: Vec<&str> = cmd.split_whitespace().collect();
+            let parsed = crate::cli::Cli::try_parse_from(&argv)
+                .unwrap_or_else(|err| panic!("generated command `{cmd}` failed clap parse: {err}"));
+            match parsed.command {
+                Some(crate::cli::Commands::Init(args)) => {
+                    assert!(args.yes, "generated command must pass --yes: {cmd}");
+                    assert_eq!(
+                        args.no_agents, !options.write_agents,
+                        "generated command --no-agents mismatch: {cmd}"
+                    );
+                }
+                _ => panic!("expected Init subcommand for `{cmd}`"),
+            }
+        }
     }
 }

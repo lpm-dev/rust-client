@@ -537,6 +537,8 @@ mod tests {
         lpm_registry::PackageMetadata {
             name: name.into(),
             description: None,
+            license: None,
+            homepage: None,
             dist_tags,
             versions,
             time: Default::default(),

@@ -2805,6 +2805,178 @@ async fn selected_history_falls_back_when_the_declared_body_exceeds_its_bound() 
 }
 
 #[tokio::test]
+async fn get_npm_version_metadata_full_routed_bypasses_warm_abbreviated_cache_on_npm_direct() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let npm_server = MockServer::start().await;
+    let pkg = "huge-direct-pkg";
+    let version = "2.0.0";
+
+    // Abbreviated packument lacks description, license, homepage, bin, devDependencies.
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}")))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "dist-tags": { "latest": version },
+            "versions": {
+                version: {
+                    "name": pkg,
+                    "version": version,
+                    "dist": {
+                        "tarball": format!("{}/{pkg}/-/{pkg}-{version}.tgz", npm_server.uri()),
+                        "shasum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&npm_server)
+        .await;
+
+    // Single-version full document returns all display fields.
+    Mock::given(method("GET"))
+        .and(path(format!("/{pkg}/{version}")))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "version": version,
+            "description": "Direct full single-version description",
+            "license": "MIT",
+            "homepage": "https://direct.example.dev",
+            "bin": { "huge-direct": "./bin/cli.js" },
+            "devDependencies": { "vitest": "^3.0.0" },
+            "dist": {
+                "tarball": format!("{}/{pkg}/-/{pkg}-{version}.tgz", npm_server.uri()),
+                "shasum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        })))
+        .expect(1)
+        .mount(&npm_server)
+        .await;
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    let mut client = RegistryClient::new()
+        .with_npm_registry_url(npm_server.uri())
+        .with_synchronous_cache_writes(true);
+    client.cache_dir = Some(tmp.path().to_path_buf());
+
+    // Warm both in-memory and on-disk abbreviated packument caches first.
+    let abbrev = client
+        .revalidate_npm_metadata_direct_with_timings(pkg)
+        .await
+        .expect("abbreviated packument fetch should succeed");
+    assert!(abbrev.metadata.versions[version].display.is_none());
+
+    // Full display single-version fetch must NOT project from the warm
+    // abbreviated cache; it must fetch GET /<pkg>/<version> directly.
+    let full = client
+        .get_npm_version_metadata_full_routed(pkg, version, crate::UpstreamRoute::NpmDirect)
+        .await
+        .expect("full single-version fetch should succeed");
+    let ver = full.versions.get(version).expect("version entry");
+    assert_eq!(
+        ver.description.as_deref(),
+        Some("Direct full single-version description")
+    );
+    assert_eq!(ver.license(), Some("MIT"));
+    assert_eq!(ver.homepage(), Some("https://direct.example.dev"));
+    assert_eq!(
+        ver.bin_entries()
+            .and_then(|b| b.get("huge-direct"))
+            .map(String::as_str),
+        Some("./bin/cli.js")
+    );
+    assert_eq!(
+        ver.dev_dependencies.get("vitest").map(String::as_str),
+        Some("^3.0.0")
+    );
+}
+
+#[tokio::test]
+async fn get_npm_version_metadata_full_routed_encodes_scoped_custom_registry_and_enforces_version_cap()
+ {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let custom_server = MockServer::start().await;
+    let pkg = "@acme/custom-pkg";
+    let version = "1.4.0";
+
+    Mock::given(method("GET"))
+        .and(path(format!("/{}/{version}", pkg.replacen('/', "%2f", 1))))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": pkg,
+            "version": version,
+            "description": "Scoped custom registry description",
+            "license": "Apache-2.0",
+            "homepage": "https://acme.example.dev",
+            "bin": { "acme-cli": "./bin/acme.js" },
+            "devDependencies": { "typescript": "^5.8.0" },
+            "dist": {
+                "tarball": format!("{}/{pkg}/-/custom-pkg-{version}.tgz", custom_server.uri()),
+                "shasum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        })))
+        .expect(1)
+        .mount(&custom_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/@acme%2foversized/1.0.0"))
+        .and(header("accept", "application/json"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_VERSION_METADATA_BYTES + 1]),
+        )
+        .expect(1)
+        .mount(&custom_server)
+        .await;
+
+    let client = RegistryClient::new();
+    let route = crate::UpstreamRoute::Custom {
+        target: crate::RegistryTarget::from_npmrc_url(&custom_server.uri()).expect("target"),
+        auth: None,
+    };
+
+    let full = client
+        .get_npm_version_metadata_full_routed(pkg, version, route.clone())
+        .await
+        .expect("scoped custom-registry single-version fetch should succeed");
+    let ver = full.versions.get(version).expect("version entry");
+    assert_eq!(
+        ver.description.as_deref(),
+        Some("Scoped custom registry description")
+    );
+    assert_eq!(ver.license(), Some("Apache-2.0"));
+    assert_eq!(ver.homepage(), Some("https://acme.example.dev"));
+    assert_eq!(
+        ver.bin_entries()
+            .and_then(|b| b.get("acme-cli"))
+            .map(String::as_str),
+        Some("./bin/acme.js")
+    );
+    assert_eq!(
+        ver.dev_dependencies.get("typescript").map(String::as_str),
+        Some("^5.8.0")
+    );
+
+    let oversized_err = client
+        .get_npm_version_metadata_full_routed("@acme/oversized", "1.0.0", route)
+        .await
+        .expect_err("single-version response over 4 MiB must be rejected");
+    assert!(
+        oversized_err.to_string().contains("exceeds")
+            || oversized_err.to_string().contains("limit")
+            || oversized_err.to_string().contains("too large"),
+        "expected size-cap error, got: {oversized_err}"
+    );
+
+    custom_server.verify().await;
+}
+
+#[tokio::test]
 async fn get_npm_version_metadata_direct_fetches_and_caches_version_document() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

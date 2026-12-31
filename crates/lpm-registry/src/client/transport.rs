@@ -90,6 +90,13 @@ pub(super) const RATE_LIMIT_LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 const RETRY_ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Result of a single anonymous registry health probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthProbe {
+    pub status: u16,
+    pub ok: bool,
+}
+
 impl RegistryClient {
     // ─── Internal: HTTP transport with retry ────────────────────────
 
@@ -397,6 +404,7 @@ impl RegistryClient {
     ) -> Result<reqwest::Response, LpmError> {
         let mut request = build_request(request)?;
         self.validate_base_url()?;
+        let origin = lpm_common::safe_url_origin(request.url().as_str());
         self.ensure_base_url_scope(request.url().as_str())?;
         self.route_to_npm_transport(&mut request);
         let provider = super::http::TransferClientProvider(self.http.as_ref());
@@ -412,7 +420,12 @@ impl RegistryClient {
             lpm_http::ReplayableRequestError::Client(err) => err,
             lpm_http::ReplayableRequestError::Request(err)
             | lpm_http::ReplayableRequestError::RequestAfterRedirect(err) => {
-                LpmError::Network(lpm_http::error_chain(&err))
+                let chain = lpm_http::error_chain(&err);
+                if !origin.is_empty() && !chain.contains(&origin) {
+                    LpmError::Network(format!("{origin}: {chain}"))
+                } else {
+                    LpmError::Network(chain)
+                }
             }
             other => LpmError::Network(other.to_string()),
         })
@@ -422,7 +435,7 @@ impl RegistryClient {
     /// Diagnostic callers apply their own whole-operation deadline.
     pub fn diagnostic_health_check_once<'fut>(
         &'fut self,
-    ) -> lpm_common::BoxFuture<'fut, Result<bool, LpmError>> {
+    ) -> lpm_common::BoxFuture<'fut, Result<HealthProbe, LpmError>> {
         Box::pin(async move {
             let raw_url = format!("{}/api/registry/health", self.base_url);
             let mut parsed = reqwest::Url::parse(&raw_url).map_err(|error| {
@@ -438,11 +451,14 @@ impl RegistryClient {
             let request = self
                 .build_get_with_posture(&url, AuthPosture::AnonymousOnly)
                 .await?;
-            Ok(self
+            let status = self
                 .send_once_following_in_scope_redirects(request)
                 .await?
-                .status()
-                .is_success())
+                .status();
+            Ok(HealthProbe {
+                status: status.as_u16(),
+                ok: status.is_success(),
+            })
         })
     }
 

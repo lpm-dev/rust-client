@@ -639,6 +639,7 @@ async fn run_prune(
                 trust_entry_word(stale.len())
             ),
             help: "Preview them with `--dry-run`, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     let initial_workspace_root = discover_workspace_root(project_dir)?;

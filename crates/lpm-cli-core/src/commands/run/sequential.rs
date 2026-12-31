@@ -155,7 +155,7 @@ pub(super) fn run_tasks_sequential(
                 emit_untracked_outputs_notice(script, &hit.untracked_outputs, json_output);
                 cache_notice.untracked_outputs = hit.untracked_outputs;
                 if !hit.stdout.is_empty() {
-                    print_task_stdout(&hit.stdout, json_output);
+                    print_task_stdout(&hit.stdout, json_output)?;
                 }
                 if !hit.stderr.is_empty() {
                     print_captured_stderr(&hit.stderr);
@@ -244,7 +244,7 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if !captured.stdout_truncated
+                    if !captured.output_truncated()
                         && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                     {
                         let outcome = try_cache_store_with_context(
@@ -303,7 +303,7 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if !captured.stdout_truncated
+                    if !captured.output_truncated()
                         && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                     {
                         let outcome = try_cache_store_with_context(
@@ -399,7 +399,7 @@ pub(super) fn run_tasks_sequential(
                     if lpm_runner::script::is_hidden_script_name(script) {
                         (None, None)
                     } else {
-                        let argv = build_rerun_argv(None, script, env_mode, extra_args);
+                        let argv = build_rerun_argv(None, script, env_mode, no_cache, extra_args);
                         let cmd = format_rerun_command(&argv);
                         (Some(cmd), Some(argv))
                     };

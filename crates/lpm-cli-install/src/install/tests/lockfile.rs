@@ -3797,7 +3797,7 @@ fn fresh_resolution_artifact_failure_preserves_existing_project_lockfiles() {
         &client,
         &route_table,
         &packages[0],
-        ArtifactSelection::FreshResolution,
+        ArtifactSelection::fresh_for_project_dir(project_dir),
     );
 
     assert_eq!(
@@ -3818,6 +3818,29 @@ fn fresh_resolution_artifact_failure_preserves_existing_project_lockfiles() {
                     && context.lockfiles_preserved
         ),
         "fresh resolution must retain its own artifact classification: {err}"
+    );
+
+    let fresh_project = tempfile::tempdir().unwrap();
+    let fresh_err = artifact_unavailable_error(
+        &client,
+        &route_table,
+        &packages[0],
+        ArtifactSelection::fresh_for_project_dir(fresh_project.path()),
+    );
+    assert!(
+        matches!(
+            fresh_err,
+            LpmError::ArtifactUnavailable(ref context)
+                if context.kind == lpm_common::ArtifactUnavailableKind::Selected
+                    && !context.lockfiles_preserved
+        ),
+        "fresh project without lpm.lock must report lockfiles_preserved=false: {fresh_err}"
+    );
+    assert!(
+        !fresh_err
+            .to_string()
+            .contains("the existing lpm.lock was preserved"),
+        "{fresh_err}"
     );
 }
 

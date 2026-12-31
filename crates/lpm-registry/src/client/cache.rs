@@ -3936,6 +3936,12 @@ struct SparseVersionMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     deprecated: &'a Option<serde_json::Value>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     dependencies: &'a HashMap<String, String>,
@@ -3998,6 +4004,7 @@ impl<'a> From<&'a VersionMetadata> for SparseVersionMetadata<'a> {
             version,
             publication_status,
             description,
+            display,
             deprecated,
             dependencies,
             dev_dependencies,
@@ -4028,6 +4035,9 @@ impl<'a> From<&'a VersionMetadata> for SparseVersionMetadata<'a> {
             version: version.as_str(),
             publication_status,
             description,
+            license: display.as_deref().and_then(|d| d.license.as_deref()),
+            homepage: display.as_deref().and_then(|d| d.homepage.as_deref()),
+            bin: display.as_deref().map(|d| &d.bin).filter(|b| !b.is_empty()),
             deprecated,
             dependencies,
             dev_dependencies,
@@ -4075,6 +4085,10 @@ struct SparsePackageMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    license: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     modified: &'a Option<String>,
     #[serde(rename = "dist-tags", skip_serializing_if = "HashMap::is_empty")]
     dist_tags: &'a HashMap<String, String>,
@@ -4103,6 +4117,8 @@ impl<'a> From<&'a PackageMetadata> for SparsePackageMetadata<'a> {
         let PackageMetadata {
             name,
             description,
+            license,
+            homepage,
             modified,
             dist_tags,
             versions,
@@ -4117,6 +4133,8 @@ impl<'a> From<&'a PackageMetadata> for SparsePackageMetadata<'a> {
         Self {
             name: name.as_str(),
             description,
+            license,
+            homepage,
             modified,
             dist_tags,
             versions: SparseVersionMap(versions),
@@ -4783,6 +4801,8 @@ mod pending_write_budget_tests {
         let metadata = PackageMetadata {
             name: "compressible".to_owned(),
             description: Some("compressible test package".to_owned()),
+            license: None,
+            homepage: None,
             modified: Some("2025-01-02T00:00:00Z".to_owned()),
             dist_tags: HashMap::from([("latest".to_owned(), "1.0.199".to_owned())]),
             versions,
@@ -5053,6 +5073,8 @@ mod pending_write_budget_tests {
         let pkg = PackageMetadata {
             name: "shape-test".to_string(),
             description: None,
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags: HashMap::new(),
             versions: HashMap::from([(
@@ -5440,6 +5462,8 @@ mod metadata_cache_schema_tests {
         let PackageMetadata {
             name: _,
             description: _,
+            license: _,
+            homepage: _,
             modified: _,
             dist_tags: _,
             versions: _,
@@ -5458,6 +5482,7 @@ mod metadata_cache_schema_tests {
             name: _,
             version: _,
             description: _,
+            display: _,
             deprecated: _,
             dependencies: _,
             dev_dependencies: _,
@@ -6093,6 +6118,8 @@ mod timeline_tests {
         let pkg = PackageMetadata {
             name: "sparse-pkg".to_string(),
             description: Some("middle field omitted elsewhere".to_string()),
+            license: None,
+            homepage: None,
             modified: None,
             dist_tags,
             versions,

@@ -199,6 +199,7 @@ pub(super) async fn vars_pull(
                     "overwrite the local secrets of {project_name} with the cloud vault"
                 ),
                 help: "Compare them with `lpm env diff`, then run it again with `--yes`. It asks only in an interactive terminal.",
+                agent_command: None,
             });
         }
         super::SyncConfirmation::Ask => {

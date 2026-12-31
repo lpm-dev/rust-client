@@ -285,7 +285,7 @@ pub(super) fn run_with_loaded_context(
                 if reserve_stdout {
                     print_captured_stderr(&hit.stdout);
                 } else {
-                    print_captured_stdout(&hit.stdout);
+                    print_captured_stdout(&hit.stdout)?;
                 }
             }
             if !hit.stderr.is_empty() {
@@ -348,7 +348,7 @@ pub(super) fn run_with_loaded_context(
             }
         };
         let duration_ms = start.elapsed().as_millis() as u64;
-        if !output.stdout_truncated
+        if !output.output_truncated()
             && let (Some(context), Some(task)) = (cache_context.as_ref(), &task_marker)
         {
             let _ = try_cache_store_with_context(

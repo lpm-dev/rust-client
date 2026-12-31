@@ -6,13 +6,37 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) fn extract_and_publish(archive: &Path, target: &Path) -> Result<Vec<PathBuf>, LpmError> {
+    if target.as_os_str().is_empty() {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "output directory passed to --output / -o cannot be empty".into(),
+        });
+    }
+    if let Ok(metadata) = std::fs::metadata(target)
+        && !metadata.is_dir()
+    {
+        return Err(LpmError::ProjectFile(format!(
+            "download output path '{}' already exists and is not a directory",
+            target.display()
+        )));
+    }
     let stage = tempfile::tempdir()?;
     let mut files = lpm_extractor::extract_tarball_from_file(archive, stage.path())?;
     files.sort_unstable();
     files.dedup();
     let source = Dir::open_ambient_dir(stage.path(), cap_std::ambient_authority())?;
-    std::fs::create_dir_all(target)?;
-    let output = Dir::open_ambient_dir(target, cap_std::ambient_authority())?;
+    std::fs::create_dir_all(target).map_err(|error| {
+        LpmError::ProjectFile(format!(
+            "cannot create download output directory '{}': {error}",
+            target.display()
+        ))
+    })?;
+    let output = Dir::open_ambient_dir(target, cap_std::ambient_authority()).map_err(|error| {
+        LpmError::ProjectFile(format!(
+            "cannot open download output directory '{}': {error}",
+            target.display()
+        ))
+    })?;
     publish_files_with(&source, &output, &files, target, std::io::copy)?;
     Ok(files)
 }
@@ -219,5 +243,48 @@ mod tests {
             std::fs::read(target.path().join("keep")).unwrap(),
             b"original"
         );
+    }
+
+    #[test]
+    fn download_output_rejects_empty_path_and_existing_regular_file_with_clear_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy_archive = dir.path().join("archive.tgz");
+        std::fs::write(&dummy_archive, b"").unwrap();
+
+        let empty_err = extract_and_publish(&dummy_archive, Path::new("")).unwrap_err();
+        assert_eq!(empty_err.error_code(), "usage");
+
+        let blocking_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"hello").unwrap();
+        let file_err = extract_and_publish(&dummy_archive, &blocking_file).unwrap_err();
+        assert_eq!(file_err.error_code(), "project_file");
+        assert!(
+            file_err
+                .to_string()
+                .contains(&blocking_file.display().to_string()),
+            "{file_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real-dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            let dir_link = dir.path().join("dir-link");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            let symlink_dir_err = extract_and_publish(&dummy_archive, &dir_link).unwrap_err();
+            assert!(
+                !symlink_dir_err.to_string().contains("not a directory"),
+                "symlink to directory must pass directory check before archive extraction: {symlink_dir_err}"
+            );
+
+            let file_link = dir.path().join("file-link");
+            std::os::unix::fs::symlink(&blocking_file, &file_link).unwrap();
+            let symlink_file_err = extract_and_publish(&dummy_archive, &file_link).unwrap_err();
+            assert_eq!(symlink_file_err.error_code(), "project_file");
+            assert!(
+                symlink_file_err.to_string().contains("not a directory"),
+                "symlink to regular file must still be rejected as non-directory: {symlink_file_err}"
+            );
+        }
     }
 }

@@ -27,6 +27,20 @@ pub(super) fn maybe_emit_network_fs_warning(root: &lpm_common::LpmRoot) {
     let _ = std::fs::File::create(&marker);
 }
 
+/// Print the CLI version in JSON (`{"success":true,"version":"..."}`) or plain
+/// text with any cached update notice.
+pub(super) fn print_version_output(json: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "success": true,
+            "version": crate::build_version::version(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        print_version_with_notice();
+    }
+}
+
 /// Print `lpm <version>` followed (when applicable) by the cached
 /// "update available" notice. Replaces clap's auto `--version` handler.
 ///
@@ -85,7 +99,12 @@ fn is_valid_color_choice_str(value: &str) -> bool {
     matches!(value, "auto" | "always" | "never")
 }
 
-pub(super) fn argv_requests_top_level_version<I, S>(args: I) -> bool
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TopLevelVersionRequest {
+    pub(super) json: bool,
+}
+
+pub(super) fn argv_requests_top_level_version<I, S>(args: I) -> Option<TopLevelVersionRequest>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -94,45 +113,100 @@ where
     let _program = args.next();
 
     let mut saw_version = false;
+    let mut saw_json = false;
+    let mut saw_verbose = false;
+    let mut saw_insecure = false;
+    let mut saw_registry = false;
+    let mut saw_token = false;
     let mut saw_color = false;
     while let Some(arg) = args.next() {
-        let Some(value) = arg.as_ref().to_str() else {
-            return false;
-        };
+        let value = arg.as_ref().to_str()?;
         match value {
             "--version" | "-V" | "-v" => {
                 if saw_version {
-                    return false;
+                    return None;
                 }
                 saw_version = true;
             }
+            "--json" => {
+                if saw_json {
+                    return None;
+                }
+                saw_json = true;
+            }
+            "--verbose" => {
+                if saw_verbose {
+                    return None;
+                }
+                saw_verbose = true;
+            }
+            "--insecure" => {
+                if saw_insecure {
+                    return None;
+                }
+                saw_insecure = true;
+            }
+            "--registry" => {
+                if saw_registry {
+                    return None;
+                }
+                let next = args.next()?;
+                let next_str = next.as_ref().to_str()?;
+                if next_str.is_empty() || next_str.starts_with('-') {
+                    return None;
+                }
+                saw_registry = true;
+            }
+            "--token" => {
+                if saw_token {
+                    return None;
+                }
+                let next = args.next()?;
+                let next_str = next.as_ref().to_str()?;
+                if next_str.is_empty() || next_str.starts_with('-') {
+                    return None;
+                }
+                saw_token = true;
+            }
+            _ if value.starts_with("--registry=") => {
+                let raw = &value["--registry=".len()..];
+                if saw_registry || raw.is_empty() {
+                    return None;
+                }
+                saw_registry = true;
+            }
+            _ if value.starts_with("--token=") => {
+                let raw = &value["--token=".len()..];
+                if saw_token || raw.is_empty() {
+                    return None;
+                }
+                saw_token = true;
+            }
             "--color" => {
                 if saw_color {
-                    return false;
+                    return None;
                 }
-                let Some(choice) = args.next() else {
-                    return false;
-                };
+                let choice = args.next()?;
                 if !choice
                     .as_ref()
                     .to_str()
                     .is_some_and(is_valid_color_choice_str)
                 {
-                    return false;
+                    return None;
                 }
                 saw_color = true;
             }
             _ if value.starts_with("--color=") => {
                 if saw_color || !is_valid_color_choice_str(&value["--color=".len()..]) {
-                    return false;
+                    return None;
                 }
                 saw_color = true;
             }
-            _ => return false,
+            _ => return None,
         }
     }
 
-    saw_version
+    saw_version.then_some(TopLevelVersionRequest { json: saw_json })
 }
 
 /// Match bare `lpm internal-ts-transform [--persistent]` before clap or Tokio
@@ -717,13 +791,72 @@ pub(super) fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
         .any(|arg| arg.as_os_str() == std::ffi::OsStr::new("--json"))
 }
 
-/// The `--help` an argument error points to: the subcommand's, when the
-/// arguments name one of LPM's own.
+/// The `--help` an argument error points to: the deepest nested subcommand
+/// matched in `args`, when the arguments name one of LPM's own.
 pub(super) fn clap_help_hint_from_argv(args: &[std::ffi::OsString]) -> Option<String> {
     use clap::CommandFactory as _;
-    let cli = super::args::Cli::command();
-    subcommand_from_argv(args, |name| cli.find_subcommand(name).is_some())
-        .map(|command| format!("Run `lpm {command} --help` for command usage."))
+    let mut cli = super::args::Cli::command();
+    cli.build();
+    let path = subcommand_path_from_argv(args, &cli);
+    if path.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Run `lpm {} --help` for command usage.",
+            path.join(" ")
+        ))
+    }
+}
+
+pub(super) fn subcommand_path_from_argv<'a>(
+    args: &'a [std::ffi::OsString],
+    root: &clap::Command,
+) -> Vec<&'a str> {
+    let mut current = root;
+    let mut path: Vec<&'a str> = Vec::new();
+    let mut skip_next = false;
+    let mut may_be_a_value = false;
+
+    for arg in args
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_os_str() != std::ffi::OsStr::new("--"))
+    {
+        let Some(value) = arg.to_str() else {
+            may_be_a_value = false;
+            continue;
+        };
+
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+
+        match value {
+            "--json" | "--recursive" | "-r" | "--verbose" | "--insecure" | "-V" | "-v" => {
+                may_be_a_value = false;
+            }
+            "--registry" | "--token" | "--color" => {
+                skip_next = true;
+                may_be_a_value = false;
+            }
+            _ if value.starts_with('-') => may_be_a_value = !value.contains('='),
+            token => {
+                if let Some(sub) = current.get_subcommands().find(|sub| {
+                    sub.get_name() == token || sub.get_all_aliases().any(|a| a == token)
+                }) {
+                    path.push(token);
+                    current = sub;
+                    may_be_a_value = false;
+                } else if std::mem::take(&mut may_be_a_value) {
+                    // Skip probable value of a preceding option.
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    path
 }
 
 /// The subcommand an argument list names: its first argument that isn't a
@@ -952,6 +1085,29 @@ pub(super) fn cli_script_policy_override(
         .map_err(lpm_common::LpmError::Internal)
 }
 
+pub(super) fn parse_cli_min_release_age(raw: &str) -> Result<u64, lpm_common::LpmError> {
+    crate::release_age_config::parse_duration(raw).map_err(|error| match error {
+        lpm_common::LpmError::Config(message) => lpm_common::LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message,
+        },
+        other => other,
+    })
+}
+
+pub(super) fn validate_cli_min_release_age_excludes(
+    excludes: &[String],
+) -> Result<Vec<String>, lpm_common::LpmError> {
+    crate::release_age_config::validate_release_age_excludes("--min-release-age-exclude", excludes)
+        .map_err(|error| match error {
+            lpm_common::LpmError::Config(message) => lpm_common::LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message,
+            },
+            other => other,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_install_global_overrides_with_excludes(
     allow_new: bool,
@@ -971,13 +1127,10 @@ pub(super) fn build_install_global_overrides_with_excludes(
     let resolved_policy =
         crate::script_policy_config::resolve_script_policy(cli_policy_override, &global_policy_cfg);
     let min_release_age_override = match min_release_age {
-        Some(s) => Some(crate::release_age_config::parse_duration(s)?),
+        Some(s) => Some(parse_cli_min_release_age(s)?),
         None => None,
     };
-    let min_release_age_exclude = crate::release_age_config::validate_release_age_excludes(
-        "--min-release-age-exclude",
-        &min_release_age_exclude,
-    )?;
+    let min_release_age_exclude = validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
     let drift_ignore_policy = crate::provenance_fetch::DriftIgnorePolicy::from_cli(
         ignore_provenance_drift,
         ignore_provenance_drift_all,
@@ -1831,19 +1984,31 @@ mod tests {
 
     #[test]
     fn top_level_version_flags_are_handled_before_clap() {
-        for fast in [
-            &["lpm", "--version"][..],
-            &["lpm", "-V"][..],
-            &["lpm", "-v"][..],
-            &["lpm", "--color=never", "-V"][..],
-            &["lpm", "-v", "--color", "always"][..],
-            &["lpm", "--color", "auto", "--version"][..],
-            &["lpx", "--version"][..],
-            &["lpx", "-V"][..],
-            &["lpx", "-v"][..],
+        for (fast, expected_json) in [
+            (&["lpm", "--version"][..], false),
+            (&["lpm", "-V"][..], false),
+            (&["lpm", "-v"][..], false),
+            (&["lpm", "--color=never", "-V"][..], false),
+            (&["lpm", "-v", "--color", "always"][..], false),
+            (&["lpm", "--color", "auto", "--version"][..], false),
+            (&["lpm", "--version", "--json"][..], true),
+            (&["lpm", "--json", "--version"][..], true),
+            (&["lpm", "--verbose", "--version"][..], false),
+            (&["lpm", "--insecure", "--version"][..], false),
+            (
+                &["lpm", "--registry", "https://registry.example", "--version"][..],
+                false,
+            ),
+            (&["lpm", "-V", "--json"][..], true),
+            (&["lpx", "--version"][..], false),
+            (&["lpx", "-V"][..], false),
+            (&["lpx", "-v"][..], false),
         ] {
-            assert!(
+            assert_eq!(
                 argv_requests_top_level_version(fast.iter().copied()),
+                Some(TopLevelVersionRequest {
+                    json: expected_json
+                }),
                 "expected fast version path for {fast:?}"
             );
         }
@@ -1853,11 +2018,17 @@ mod tests {
             &["lpm", "-V", "--self-update-probe-executable", "/bin/lpm"][..],
             &["lpm", "-V", "--color=invalid"][..],
             &["lpm", "-V", "-v"][..],
-            &["lpm", "-V", "--json"][..],
+            &["lpm", "--version", "--json", "--json"][..],
+            &["lpm", "--version", "--verbose", "--verbose"][..],
+            &["lpm", "--version", "--registry="][..],
+            &["lpm", "--version", "--token="][..],
+            &["lpm", "--registry", "--verbose", "--version"][..],
+            &["lpm", "--token", "--json", "--version"][..],
             &["lpx", "cowsay", "--version"][..],
         ] {
-            assert!(
-                !argv_requests_top_level_version(slow.iter().copied()),
+            assert_eq!(
+                argv_requests_top_level_version(slow.iter().copied()),
+                None,
                 "expected clap path for {slow:?}"
             );
         }
@@ -2966,6 +3137,87 @@ mod tests {
             }
             _ => panic!("expected Bundle command"),
         }
+
+        let leading_dash_after_sep = parse(&["lpm", "bundle", "--", "-entry.ts"]);
+        match leading_dash_after_sep.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["-entry.ts"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let trailing_after_sep = parse(&["lpm", "bundle", "--", "-entry.ts", "--json"]);
+        assert!(
+            !trailing_after_sep.json,
+            "`--json` after `--` must stay forwarded rather than turning on LPM JSON mode"
+        );
+        match trailing_after_sep.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["-entry.ts", "--json"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let short_flag_attached_paths = [
+            &["lpm", "bundle", "--", "-c./rolldown.config.mjs"][..],
+            &["lpm", "bundle", "--", "-o./dist/out.js"][..],
+        ];
+        for raw in short_flag_attached_paths {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Bundle(args)) => {
+                    assert_eq!(args.args, vec![raw[3]]);
+                }
+                _ => panic!("expected Bundle command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "check", "--", "-p./tsconfig.json"][..],
+            &["lpm", "check", "--", "-c.oxlintrc.json"][..],
+        ] {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Check(args)) => {
+                    assert_eq!(args.args, vec![raw[3]]);
+                }
+                _ => panic!("expected Check command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "bundle", "--entry", "-entry.ts"][..],
+            &["lpm", "bundle", "--entry=-entry.ts"][..],
+        ] {
+            let parsed = parse(raw);
+            match parsed.command {
+                Some(Commands::Bundle(args)) => {
+                    assert_eq!(args.entry.as_deref(), Some("-entry.ts"));
+                }
+                _ => panic!("expected Bundle command for {raw:?}"),
+            }
+        }
+
+        for raw in [
+            &["lpm", "bundle", "--entry", "--json"][..],
+            &["lpm", "bundle", "--entry", "--minify"][..],
+        ] {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            let err = match super::super::args::Cli::try_parse_from(argv) {
+                Ok(_) => panic!("option-like `--*` value for --entry must be rejected: {raw:?}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.exit_code(), 2, "{raw:?}: {err}");
+        }
+
+        let passthrough_flags =
+            parse(&["lpm", "bundle", "src/index.ts", "--", "--external", "react"]);
+        match passthrough_flags.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.args, vec!["src/index.ts", "--", "--external", "react"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
     }
 
     #[test]
@@ -3143,5 +3395,34 @@ mod tests {
             }
             _ => panic!("expected Check command"),
         }
+    }
+
+    #[test]
+    fn nested_subcommand_help_hint_points_to_deepest_subcommand() {
+        let args: Vec<std::ffi::OsString> = [
+            "lpm",
+            "security",
+            "protect",
+            "enable",
+            "--firewall",
+            "invalid",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        assert_eq!(
+            clap_help_hint_from_argv(&args).as_deref(),
+            Some("Run `lpm security protect enable --help` for command usage.")
+        );
+
+        let bypass_args: Vec<std::ffi::OsString> =
+            ["lpm", "firewall", "bypass", "add", "--ttl", "bad"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        assert_eq!(
+            clap_help_hint_from_argv(&bypass_args).as_deref(),
+            Some("Run `lpm firewall bypass add --help` for command usage.")
+        );
     }
 }

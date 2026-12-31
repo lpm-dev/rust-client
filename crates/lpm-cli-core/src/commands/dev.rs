@@ -1296,6 +1296,7 @@ fn build_consent(yes: bool, non_interactive: bool) -> lpm_cert::TrustStoreConsen
                 command: "lpm dev",
                 change: "install the LPM local development CA in your system trust store".into(),
                 help: "Run `lpm cert trust` first, or run it again with `--yes`. It asks only in an interactive terminal.",
+                agent_command: None,
             });
         }
         eprintln!();
@@ -3883,6 +3884,7 @@ fn confirm_hosts_file_update(
             command: "lpm dev",
             change: format!("add {} to the hosts file", plan.hosts.join(", ")),
             help: "Use `.localhost` hosts, which need no hosts file entry, or run it again with `--yes`. It asks only in an interactive terminal.",
+            agent_command: None,
         });
     }
 

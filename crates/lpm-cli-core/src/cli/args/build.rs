@@ -169,7 +169,7 @@ pub(crate) struct BundleArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
     /// Entry file to bundle.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_bundle_entry_value)]
     pub(crate) entry: Option<String>,
     /// Output directory for bundled files.
     #[arg(long)]
@@ -192,6 +192,15 @@ pub(crate) struct BundleArgs {
     /// Extra arguments passed through to rolldown.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
+}
+
+fn parse_bundle_entry_value(raw: &str) -> Result<String, String> {
+    if raw.starts_with("--") {
+        return Err(format!(
+            "`{raw}` looks like a flag rather than an entry path; pass a file path (or `./{raw}` if the filename starts with `--`)"
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 #[derive(Args)]

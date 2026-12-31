@@ -194,6 +194,8 @@ fn test_metadata(name: &str) -> PackageMetadata {
     PackageMetadata {
         name: name.to_string(),
         description: Some("test package".to_string()),
+        license: None,
+        homepage: None,
         dist_tags: {
             let mut m = std::collections::HashMap::new();
             m.insert("latest".to_string(), "1.0.0".to_string());

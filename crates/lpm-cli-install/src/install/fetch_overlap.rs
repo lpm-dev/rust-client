@@ -52,6 +52,7 @@ struct WorkspaceFetchRequestContext {
     fetch_extract_limiter: FetchExtractLimiter,
     install_accounting: ManagedInstallAccounting,
     streaming_fetch: bool,
+    artifact_selection: ArtifactSelection,
 }
 
 struct WorkspaceFetchPool {
@@ -224,7 +225,7 @@ async fn run_workspace_fetch_overlap_hub(
                         shared_pool.fetch_extract_limiter.clone(),
                         context.install_accounting,
                         context.streaming_fetch,
-                        ArtifactSelection::FreshResolution,
+                        context.artifact_selection,
                         None,
                     ),
                 )
@@ -462,6 +463,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
     min_selected: usize,
 ) -> FetchOverlapJoin {
     let mut streaming_lane = streaming_lane;
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(&project_dir);
     let task = async move {
         let mut seen = HashSet::new();
         let mut buffered = Vec::new();
@@ -522,6 +524,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                                     dependency_engine_policy.as_ref(),
                                     omit_optional,
                                     streaming_fetch,
+                                    artifact_selection,
                                     &mut seen,
                                     &mut tasks,
                                     &mut stats,
@@ -546,6 +549,7 @@ pub(super) fn spawn_fetch_overlap_dispatcher(
                         dependency_engine_policy.as_ref(),
                         omit_optional,
                         streaming_fetch,
+                        artifact_selection,
                         &mut seen,
                         &mut tasks,
                         &mut stats,
@@ -594,6 +598,7 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
     omit_optional: bool,
     streaming_fetch: bool,
 ) -> FetchOverlapJoin {
+    let artifact_selection = ArtifactSelection::fresh_for_project_dir(&project_dir);
     let context = Arc::new(WorkspaceFetchRequestContext {
         client,
         route_table,
@@ -606,6 +611,7 @@ pub(super) fn spawn_workspace_fetch_overlap_dispatcher(
         fetch_extract_limiter,
         install_accounting,
         streaming_fetch,
+        artifact_selection,
     });
     let task = async move {
         let mut seen = HashSet::new();
@@ -999,6 +1005,7 @@ fn dispatch_selected_event(
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     omit_optional: bool,
     streaming_fetch: bool,
+    artifact_selection: ArtifactSelection,
     seen: &mut HashSet<String>,
     tasks: &mut tokio::task::JoinSet<FetchOverlapTaskStatus>,
     stats: &mut FetchOverlapStats,
@@ -1024,7 +1031,7 @@ fn dispatch_selected_event(
     }
     if !admit(
         &package,
-        ArtifactSelection::FreshResolution,
+        artifact_selection,
         seen,
         route_table,
         client,
@@ -1060,7 +1067,7 @@ fn dispatch_selected_event(
         fetch_extract_limiter,
         install_accounting,
         streaming_fetch,
-        ArtifactSelection::FreshResolution,
+        artifact_selection,
         None,
         tasks,
         stats,
@@ -1540,7 +1547,9 @@ mod tests {
                         None,
                         ManagedInstallAccounting,
                         true,
-                        ArtifactSelection::FreshResolution,
+                        ArtifactSelection::FreshResolution {
+                            lockfiles_preserved: false,
+                        },
                         None,
                         None,
                     )
@@ -1628,7 +1637,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             Some(Arc::clone(&lane)),
             None,
         )
@@ -1687,7 +1698,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             None,
             None,
         )
@@ -1752,7 +1765,9 @@ mod tests {
             None,
             ManagedInstallAccounting,
             true,
-            ArtifactSelection::FreshResolution,
+            ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
             None,
             None,
         )
@@ -2222,6 +2237,9 @@ mod tests {
             fetch_extract_limiter: None,
             install_accounting: ManagedInstallAccounting,
             streaming_fetch: false,
+            artifact_selection: ArtifactSelection::FreshResolution {
+                lockfiles_preserved: false,
+            },
         });
         let make = |seq: u64, size: u64, name: &str| {
             let mut package = workspace_fetch_package(

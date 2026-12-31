@@ -817,6 +817,7 @@ fn pack_watch_admission_keeps_tsdown_path_and_negation_semantics() {
 #[test]
 fn pack_wrapper_values_cannot_become_tsdown_options() {
     let project = TempProject::empty(r#"{"name":"wrapper-values"}"#);
+    project.write_file("--watch", "{}");
     let marker = project.home().join("calls");
     seed_fake_tsdown(&project, &marker);
     let output = lpm(&project)

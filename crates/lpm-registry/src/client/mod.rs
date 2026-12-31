@@ -85,17 +85,17 @@ pub use self::public_npm::PublicNpmAccess;
 pub use self::second_factor::SecondFactorProof;
 pub use self::state::{
     AdaptiveDownloadedTarball, BufferedTarball, CompressedTarballSpoolReservation,
-    DEFAULT_PREFER_OFFLINE_MAX_STALENESS, DownloadedTarball, FanOutStats, HttpClients,
-    MetadataFreshness, PackageMetadataFetchError, PackageMetadataFetchTimings, RegistryClient,
-    TimedDirectResolution, TimedPackageMetadata, TimedPreferredMetadata, TimedPreferredResolution,
-    TimedReleaseTimeMetadata,
+    DEFAULT_PREFER_OFFLINE_MAX_STALENESS, DownloadedTarball, FanOutStats,
+    FullPackageMetadataOutcome, HttpClients, MetadataFreshness, PackageMetadataFetchError,
+    PackageMetadataFetchTimings, RegistryClient, TimedDirectResolution, TimedPackageMetadata,
+    TimedPreferredMetadata, TimedPreferredResolution, TimedReleaseTimeMetadata,
 };
 pub use self::tarball::{
     MAX_COMPRESSED_TARBALL_SIZE, MAX_COMPRESSED_TARBALL_SPOOL_BYTES, MAX_IN_MEMORY_TARBALL_BYTES,
     TARBALL_BODY_ATTEMPTS, TarballBodyError, TarballBodyRetry,
     effective_max_in_memory_tarball_bytes, reserve_compressed_tarball_spool,
 };
-pub use self::transport::{RefusedAnswer, SentCredentials};
+pub use self::transport::{HealthProbe, RefusedAnswer, SentCredentials};
 pub use self::url_gate::{
     GateDecision, evaluate_cached_url, evaluate_cached_url_for_package, is_http_url, is_https_url,
     is_localhost_url,

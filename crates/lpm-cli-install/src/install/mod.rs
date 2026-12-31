@@ -5062,7 +5062,10 @@ async fn run_with_options_under_store_lock_inner(
             fetch_extract_limiter.clone(),
             install_accounting,
             streaming_fetch,
-            ArtifactSelection::from_used_lockfile(used_lockfile),
+            ArtifactSelection::from_lockfile_state(
+                used_lockfile,
+                workspace_lockfile::active_lockfile_path(project_dir).exists(),
+            ),
             streaming_fetch.then(|| v2_streaming_lane.clone()),
             None,
         ));

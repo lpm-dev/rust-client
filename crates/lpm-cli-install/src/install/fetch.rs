@@ -499,15 +499,24 @@ pub(super) const V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE: std::time::Duration =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ArtifactSelection {
     LockfileReplay,
-    FreshResolution,
+    FreshResolution { lockfiles_preserved: bool },
 }
 
 impl ArtifactSelection {
-    pub(super) fn from_used_lockfile(used_lockfile: bool) -> Self {
+    pub(super) fn from_lockfile_state(used_lockfile: bool, lockfile_existed: bool) -> Self {
         if used_lockfile {
             Self::LockfileReplay
         } else {
-            Self::FreshResolution
+            Self::FreshResolution {
+                lockfiles_preserved: lockfile_existed,
+            }
+        }
+    }
+
+    pub(super) fn fresh_for_project_dir(project_dir: &Path) -> Self {
+        Self::FreshResolution {
+            lockfiles_preserved: super::workspace_lockfile::active_lockfile_path(project_dir)
+                .exists(),
         }
     }
 }
@@ -4174,6 +4183,10 @@ pub(super) async fn run_online_fetch_phase(
                 reason: String,
             },
         }
+        let artifact_selection = ArtifactSelection::from_lockfile_state(
+            used_lockfile,
+            super::workspace_lockfile::active_lockfile_path(project_dir).exists(),
+        );
         let rolling_min_bytes = v2_streaming_lane.rolling_min_bytes();
         let fetch_tasks = to_download.into_iter().map(|p| {
             let pkg_key = install_pkg_key(&p);
@@ -4570,7 +4583,7 @@ pub(super) async fn run_online_fetch_phase(
                         store_v2_arg,
                         &p,
                         queue_wait_ms,
-                        ArtifactSelection::from_used_lockfile(used_lockfile),
+                        artifact_selection,
                         &gate_stats_c,
                         permit,
                         &fetch_extract_limiter_c,
@@ -8368,19 +8381,26 @@ pub(super) fn artifact_unavailable_error(
     selection: ArtifactSelection,
 ) -> LpmError {
     invalidate_metadata_routed(client, route_table, &package.name, &package.version);
-    let (kind, suggested_command) = match selection {
+    let (kind, lockfiles_preserved, suggested_command) = match selection {
         ArtifactSelection::LockfileReplay => (
             lpm_common::ArtifactUnavailableKind::Pinned,
+            true,
             upgrade_command_for_root_links(package.is_direct, package.root_link_names.as_deref()),
         ),
-        ArtifactSelection::FreshResolution => (lpm_common::ArtifactUnavailableKind::Selected, None),
+        ArtifactSelection::FreshResolution {
+            lockfiles_preserved,
+        } => (
+            lpm_common::ArtifactUnavailableKind::Selected,
+            lockfiles_preserved,
+            None,
+        ),
     };
     LpmError::ArtifactUnavailable(Box::new(lpm_common::ArtifactUnavailableErrorContext {
         package: package.name.clone(),
         version: package.version.clone(),
         source: sanitized_source_identity(package),
         kind,
-        lockfiles_preserved: true,
+        lockfiles_preserved,
         suggested_command,
     }))
 }

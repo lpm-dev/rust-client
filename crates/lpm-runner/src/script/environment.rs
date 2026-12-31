@@ -60,10 +60,13 @@ pub(super) fn print_env_context(loaded: &LoadedEnv) {
         parts.push(override_str);
     }
 
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
     if parts.is_empty() {
-        eprintln!("  {} {}", "Env:".dimmed(), env_label.bold());
+        let _ = writeln!(stderr, "  {} {}", "Env:".dimmed(), env_label.bold());
     } else {
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "  {} {} ({})",
             "Env:".dimmed(),
             env_label.bold(),

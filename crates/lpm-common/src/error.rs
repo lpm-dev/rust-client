@@ -10,6 +10,47 @@ fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
         {
             return "Check the package name and version.";
         }
+        if lower.contains("proxy error")
+            || lower.contains("proxy authentication")
+            || lower.contains("proxy connect")
+            || lower.contains("via proxy")
+            || lower.contains("upstream proxy")
+            || lower.contains("proxy returned")
+            || lower.contains("blocked by firewall")
+            || lower.contains("corporate firewall")
+            || lower.contains("login page")
+            || lower.contains("captive portal")
+            || lower.contains("returned html")
+            || lower.contains("returned an html")
+            || lower.contains("html page")
+            || lower.contains("text/html")
+            || lower.contains("<html")
+            || lower.contains("<!doctype html")
+            || lower.contains("registry mirror")
+            || lower.contains("unexpected eof")
+            || lower.contains("eof while parsing")
+            || lower.contains("truncated")
+            || lower.contains("timed out")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed")
+            || lower.contains("connection aborted")
+            || lower.contains("failed to connect")
+            || lower.contains("unable to connect")
+            || lower.contains("error sending request")
+            || lower.contains("dns error")
+            || lower.contains("failed to lookup address")
+            || lower.contains("name resolution")
+            || lower.contains("no such host")
+            || lower.contains("could not resolve host")
+            || lower.contains("invalid json")
+            || lower.contains("empty response")
+            || lower.contains("empty metadata")
+            || lower.contains("missing required")
+            || lower.contains("network error")
+        {
+            return "Check your network connection, proxy, captive portal, or registry URL (.npmrc / --registry), then retry.";
+        }
     }
     "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
 }
@@ -407,13 +448,24 @@ impl fmt::Display for ArtifactUnavailableErrorContext {
                     )
                 }
             }
-            ArtifactUnavailableKind::Selected => write!(
-                f,
-                "selected artifact {} is unavailable from {}; the existing lpm.lock was preserved \
-                 and no new lockfile was written",
-                self.package_request(),
-                self.source,
-            ),
+            ArtifactUnavailableKind::Selected => {
+                if self.lockfiles_preserved {
+                    write!(
+                        f,
+                        "selected artifact {} is unavailable from {}; the existing lpm.lock was preserved \
+                         and no new lockfile was written",
+                        self.package_request(),
+                        self.source,
+                    )
+                } else {
+                    write!(
+                        f,
+                        "selected artifact {} is unavailable from {}; no lockfile was written",
+                        self.package_request(),
+                        self.source,
+                    )
+                }
+            }
         }
     }
 }
@@ -690,7 +742,9 @@ pub enum LpmError {
     #[error("invalid version range: {0}")]
     #[diagnostic(
         code(lpm::invalid_version_range),
-        help("Examples: ^1.0.0, ~1.2.3, >=1.0.0 <2.0.0, 1.x, *")
+        help(
+            "Examples: ^1.0.0, ~1.2.3, >=1.0.0 <2.0.0, 1.x, *, or a dist-tag such as latest or next"
+        )
     )]
     InvalidVersionRange(String),
 
@@ -750,7 +804,9 @@ pub enum LpmError {
     #[error("network error: {0}")]
     #[diagnostic(
         code(lpm::network),
-        help("Check your internet connection, or try again in a moment.")
+        help(
+            "Check your network connection, proxy, and registry URL (.npmrc / --registry), or try again in a moment."
+        )
     )]
     Network(String),
 
@@ -927,6 +983,9 @@ pub enum LpmError {
         change: String,
         /// What to check, or run instead, before passing `--yes`.
         help: &'static str,
+        /// Optional complete, non-destructive `--yes` command safe for automated
+        /// remediation. Always `None` for destructive or trust-gated commands.
+        agent_command: Option<Box<str>>,
     },
 
     /// The user answered "no" at a confirmation, and the command stopped
@@ -1136,11 +1195,15 @@ pub enum LpmError {
         stderr: String,
     },
 
-    #[error("script phase `{phase}` exited with code {code}")]
+    #[error(
+        "script phase `{phase}`{} exited with code {code}",
+        script_phase_package_suffix(package.as_deref().map(ScriptPackageName::as_str))
+    )]
     #[diagnostic(code(lpm::script))]
     ScriptPhase {
         phase: String,
         code: i32,
+        package: Option<Box<ScriptPackageName>>,
         stdout: String,
         stderr: String,
     },
@@ -1743,6 +1806,41 @@ fn integrity_subject_suffix(subject: Option<&str>) -> String {
     subject
         .map(|subject| format!(" for {subject}"))
         .unwrap_or_default()
+}
+
+/// Thin-pointer wrapper for optional package names inside `LpmError::ScriptPhase`
+/// so adding `package` does not grow `LpmError` past downstream `Result` size budgets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ScriptPackageName(String);
+
+impl ScriptPackageName {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ScriptPackageName {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for ScriptPackageName {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+fn script_phase_package_suffix(package: Option<&str>) -> String {
+    match package {
+        Some(pkg) if !pkg.is_empty() => format!(" ({pkg})"),
+        _ => String::new(),
+    }
 }
 
 /// How to give a one-time password to a command that takes `--otp`.
@@ -2423,6 +2521,7 @@ mod tests {
             command: "lpm ports kill",
             change: "kill 2 processes listening on ports 3000-3001".into(),
             help: "Check them with `lpm ports`, then run it again with `--yes`.",
+            agent_command: None,
         };
         assert_eq!(
             error.to_string(),
@@ -2566,6 +2665,7 @@ mod tests {
                 command: "lpm unpublish",
                 change: "unpublish @lpm.dev/acme.kit@1.2.3".into(),
                 help: "Check the version.",
+                agent_command: None,
             },
             LpmError::BrowserApprovalRequired {
                 action: "publish".into(),
@@ -2622,6 +2722,7 @@ mod tests {
             LpmError::ScriptPhase {
                 phase: "pretest".into(),
                 code: 42,
+                package: None,
                 stdout: String::new(),
                 stderr: String::new(),
             },
@@ -2882,6 +2983,23 @@ mod tests {
                 .to_string()
                 .contains("Update the requested version range")
         );
+
+        let captive_portal = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "ms".into(),
+            requested: "^2.0.0".into(),
+            dependency: "ms".into(),
+            required_by: None,
+            reason: "received HTML instead of JSON — a proxy, firewall, login page or mirror may have answered".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        let help = captive_portal.help().unwrap().to_string();
+        assert!(
+            help.contains("network") && help.contains("proxy") && !help.contains("version range"),
+            "captive portal fetch error must suggest network/proxy check, got: {help}"
+        );
     }
 
     #[test]
@@ -3000,6 +3118,7 @@ mod tests {
                 command: "lpm unpublish",
                 change: "unpublish @lpm.dev/acme.kit@1.2.3".into(),
                 help: "Check the version.",
+                agent_command: None,
             }
             .error_code(),
             "confirmation_required"
@@ -3630,5 +3749,38 @@ mod tests {
             !help.contains("package.json scripts or lpm.json tasks"),
             "dependency build error should not point users at project scripts: {help}"
         );
+    }
+
+    #[test]
+    fn fetch_failed_help_does_not_misclassify_package_names_as_proxy_or_html_errors() {
+        let pkg_name_err = ResolutionErrorContext {
+            package: "http-proxy".into(),
+            requested: "^1.0.0".into(),
+            dependency: "http-proxy".into(),
+            required_by: None,
+            kind: ResolutionFailureKind::FetchFailed,
+            reason: "failed to resolve http-proxy and html-entities (connect-redis)".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        };
+        let help = resolution_error_help(&pkg_name_err);
+        assert!(
+            !help.contains("captive portal"),
+            "package names containing proxy/html/connect must not trigger proxy/HTML help: {help}"
+        );
+
+        let html_err = ResolutionErrorContext {
+            package: "lodash".into(),
+            requested: "^4.0.0".into(),
+            dependency: "lodash".into(),
+            required_by: None,
+            kind: ResolutionFailureKind::FetchFailed,
+            reason: "registry returned an HTML page instead of JSON".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        };
+        assert!(resolution_error_help(&html_err).contains("captive portal"));
     }
 }

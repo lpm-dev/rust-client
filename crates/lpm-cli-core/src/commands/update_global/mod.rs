@@ -753,6 +753,8 @@ fn compact_metadata_for_version(
     Ok(PackageMetadata {
         name: metadata.name.clone(),
         description: None,
+        license: None,
+        homepage: None,
         modified: metadata.modified.clone(),
         dist_tags,
         versions,

@@ -1,11 +1,15 @@
 use crate::commands::registry_reads::{
-    normalize_package_version_input, prepare_direct_read_context,
+    fetch_routed_single_version_metadata, normalize_package_version_input,
+    prepare_direct_read_context, revalidate_routed_full_package_metadata,
     revalidate_routed_package_metadata,
 };
 use crate::install_ui;
 use lpm_common::LpmError;
-use lpm_registry::{PackageMetadataFetchTimings, RegistryClient};
+use lpm_registry::{FullPackageMetadataOutcome, PackageMetadataFetchTimings, RegistryClient};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+
+const DEFAULT_VERSION_DISPLAY_LIMIT: usize = 20;
 
 pub async fn run(
     client: &RegistryClient,
@@ -17,18 +21,47 @@ pub async fn run(
 ) -> Result<(), LpmError> {
     let (package, version) = normalize_package_version_input("info", package, version)?;
     let context = prepare_direct_read_context(client, project_dir, package, json_output)?;
-    let (_package_ref, result) = revalidate_routed_package_metadata(&context, package).await?;
-    let metadata = result.metadata;
-    let cache = result.timings;
+    let (_package_ref, outcome) =
+        revalidate_routed_full_package_metadata(&context, package).await?;
+    let (mut metadata, cache, fell_back_to_abbreviated) = match outcome {
+        FullPackageMetadataOutcome::Full(result) => (result.metadata, result.timings, false),
+        FullPackageMetadataOutcome::ExceededSizeCap => {
+            let (_pkg_ref, abbrev) = revalidate_routed_package_metadata(&context, package).await?;
+            (abbrev.metadata, abbrev.timings, true)
+        }
+    };
     let version_key = match version {
-        Some(spec) => Some(metadata.resolve_version_spec(spec)?),
+        Some(spec) => Some(metadata.resolve_version_spec_for_lookup(spec, "info")?),
         None => metadata.latest_version_tag().map(str::to_string),
     };
+    if fell_back_to_abbreviated
+        && let Some(key) = version_key.as_deref()
+        && let Ok(single) = fetch_routed_single_version_metadata(&context, package, key).await
+    {
+        if let Some(full_ver) = single.versions.get(key) {
+            if metadata.description.is_none() {
+                metadata.description = full_ver.description.clone();
+            }
+            if metadata.license.is_none() {
+                metadata.license = full_ver.license().map(str::to_string);
+            }
+            if metadata.homepage.is_none() {
+                metadata.homepage = full_ver.homepage().map(str::to_string);
+            }
+            metadata.versions.insert(key.to_string(), full_ver.clone());
+        }
+        for (ver, ts) in single.time {
+            metadata.time.entry(ver).or_insert(ts);
+        }
+    }
     let selected_version = match version_key.as_deref() {
         Some(key) => {
+            let from_latest_tag = version.is_none()
+                || (version == Some("latest")
+                    && metadata.dist_tags.get("latest").map(String::as_str) == Some(key));
             let selected = metadata
                 .version(key)
-                .ok_or_else(|| unlisted_version(package, key, version.is_none()))?;
+                .ok_or_else(|| unlisted_version(package, key, from_latest_tag))?;
             if selected.version != key {
                 return Err(LpmError::Registry(format!(
                     "inconsistent version metadata for {package}@{key}: entry declares {}",
@@ -63,7 +96,9 @@ pub async fn run(
         print_field("metadata", &cache_diagnostics_text(cache));
     }
 
-    if let Some(desc) = &metadata.description
+    if let Some(desc) = selected_version
+        .and_then(|v| v.description.as_deref())
+        .or(metadata.description.as_deref())
         && !desc.is_empty()
     {
         print_field("description", desc);
@@ -76,6 +111,18 @@ pub async fn run(
             print_field_value("deprecated", install_ui::yellow(reason));
         }
 
+        if let Some(license) = ver.license().or(metadata.license.as_deref())
+            && !license.is_empty()
+        {
+            print_field("license", license);
+        }
+
+        if let Some(homepage) = ver.homepage().or(metadata.homepage.as_deref())
+            && !homepage.is_empty()
+        {
+            print_field("homepage", homepage);
+        }
+
         if let Some(eco) = &ver.ecosystem {
             print_field("ecosystem", eco);
         }
@@ -84,10 +131,22 @@ pub async fn run(
             print_field("integrity", &short_integrity(integrity.as_ref()));
         }
 
+        if let Some(bin) = ver.bin_entries() {
+            println!();
+            println!("{}", install_ui::section("bin"));
+            print_name_value_rows(bin);
+        }
+
         if !ver.dependencies.is_empty() {
             println!();
             println!("{}", install_ui::section("dependencies"));
             print_name_value_rows(&ver.dependencies);
+        }
+
+        if !ver.dev_dependencies.is_empty() {
+            println!();
+            println!("{}", install_ui::section("dev dependencies"));
+            print_name_value_rows(&ver.dev_dependencies);
         }
 
         if !ver.peer_dependencies.is_empty() {
@@ -96,6 +155,16 @@ pub async fn run(
             print_name_value_rows(&ver.peer_dependencies);
         }
     } else {
+        if let Some(license) = metadata.license.as_deref()
+            && !license.is_empty()
+        {
+            print_field("license", license);
+        }
+        if let Some(homepage) = metadata.homepage.as_deref()
+            && !homepage.is_empty()
+        {
+            print_field("homepage", homepage);
+        }
         print_field(
             "version",
             "No default version. Use --version to select a version.",
@@ -110,52 +179,60 @@ pub async fn run(
         print_field("downloads", &downloads.to_string());
     }
 
-    // All versions
-    let mut versions: Vec<&str> = metadata.version_list();
-    versions.sort();
-    if !versions.is_empty() {
+    let sorted_versions = sort_versions_semver(metadata.version_list());
+    if !sorted_versions.is_empty() {
+        let (shown_versions, omitted_count) =
+            select_display_versions(&sorted_versions, &metadata.dist_tags, verbose);
+        let tags_by_version = dist_tags_by_version(&metadata.dist_tags);
         println!();
         println!(
             "{}",
-            install_ui::section(&format!("versions ({})", versions.len()))
+            install_ui::section(&format!("versions ({})", sorted_versions.len()))
         );
+        if omitted_count > 0 {
+            println!(
+                "{}",
+                crate::install_ui::terminal_line!(
+                    "  {}",
+                    install_ui::dim(&format!(
+                        "... and {omitted_count} older versions (pass --verbose or --json for all)"
+                    ))
+                )
+            );
+        }
         let latest = metadata.latest_version_tag().unwrap_or("");
-        for v in &versions {
+        for v in &shown_versions {
             let is_deprecated = is_version_deprecated(&metadata, v);
-            if *v == latest && is_deprecated {
-                println!(
-                    "{}",
-                    crate::install_ui::terminal_line!(
-                        "  {:<12} {} {}",
-                        v,
-                        install_ui::status_ok("(latest)"),
-                        install_ui::yellow("(deprecated)")
-                    )
-                );
-            } else if *v == latest {
-                println!(
-                    "{}",
-                    crate::install_ui::terminal_line!(
-                        "  {:<12} {}",
-                        v,
-                        install_ui::status_ok("(latest)")
-                    )
-                );
-            } else if is_deprecated {
-                println!(
-                    "{}",
-                    crate::install_ui::terminal_line!(
-                        "  {:<12} {}",
-                        install_ui::dim(v),
-                        install_ui::yellow("(deprecated)")
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    crate::install_ui::terminal_line!("  {}", install_ui::dim(v))
-                );
+            let extra_tags: Vec<&str> = tags_by_version
+                .get(*v)
+                .map(|tags| {
+                    tags.iter()
+                        .copied()
+                        .filter(|tag| *tag != "latest")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut suffixes = Vec::new();
+            if *v == latest {
+                suffixes.push(install_ui::status_ok("(latest)"));
             }
+            for tag in extra_tags {
+                suffixes.push(install_ui::dim(&format!("({tag})")));
+            }
+            if is_deprecated {
+                suffixes.push(install_ui::yellow("(deprecated)"));
+            }
+            let mut line = if suffixes.is_empty() {
+                crate::install_ui::terminal_line!("  {}", install_ui::dim(v))
+            } else if *v == latest {
+                crate::install_ui::terminal_line!("  {:<12}", v)
+            } else {
+                crate::install_ui::terminal_line!("  {}", install_ui::dim(&format!("{v:<12}")))
+            };
+            for suffix in suffixes {
+                line = crate::install_ui::terminal_line!("{} {}", line, suffix);
+            }
+            println!("{line}");
         }
     }
 
@@ -169,6 +246,58 @@ pub async fn run(
     println!();
     install_ui::done("Loaded package metadata");
     Ok(())
+}
+
+fn sort_versions_semver(mut versions: Vec<&str>) -> Vec<&str> {
+    versions.sort_by(
+        |a, b| match (lpm_semver::Version::parse(a), lpm_semver::Version::parse(b)) {
+            (Ok(va), Ok(vb)) => va.cmp(&vb).then_with(|| a.cmp(b)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+            (Err(_), Err(_)) => a.cmp(b),
+        },
+    );
+    versions
+}
+
+fn select_display_versions<'a>(
+    sorted_versions: &[&'a str],
+    dist_tags: &std::collections::HashMap<String, String>,
+    verbose: bool,
+) -> (Vec<&'a str>, usize) {
+    if verbose || sorted_versions.len() <= DEFAULT_VERSION_DISPLAY_LIMIT {
+        return (sorted_versions.to_vec(), 0);
+    }
+    let tail_start = sorted_versions
+        .len()
+        .saturating_sub(DEFAULT_VERSION_DISPLAY_LIMIT);
+    let tagged: HashSet<&str> = dist_tags.values().map(String::as_str).collect();
+    let shown: Vec<&'a str> = sorted_versions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, version)| {
+            if idx >= tail_start || tagged.contains(*version) {
+                Some(*version)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let omitted = sorted_versions.len().saturating_sub(shown.len());
+    (shown, omitted)
+}
+
+fn dist_tags_by_version<'a>(
+    dist_tags: &'a std::collections::HashMap<String, String>,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut map: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    for (tag, version) in dist_tags {
+        map.entry(version.as_str()).or_default().push(tag.as_str());
+    }
+    for tags in map.values_mut() {
+        tags.sort_unstable();
+    }
+    map
 }
 
 fn is_version_deprecated(metadata: &lpm_registry::PackageMetadata, version: &str) -> bool {
@@ -355,5 +484,34 @@ mod tests {
         assert!(is_version_deprecated(&metadata, "2.0.0"));
         assert!(!is_version_deprecated(&metadata, "3.0.0"));
         assert!(!is_version_deprecated(&metadata, "4.0.0"));
+    }
+
+    #[test]
+    fn info_sorts_versions_by_semver_and_caps_default_text_listing() {
+        let sorted = sort_versions_semver(vec!["1.0.10", "1.0.2", "1.0.1", "1.10.0", "1.2.0"]);
+        assert_eq!(sorted, vec!["1.0.1", "1.0.2", "1.0.10", "1.2.0", "1.10.0"]);
+
+        let many: Vec<String> = (0..35).map(|i| format!("1.0.{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let sorted_many = sort_versions_semver(refs);
+        let mut tags = std::collections::HashMap::new();
+        tags.insert("legacy".to_string(), "1.0.0".to_string());
+        tags.insert("latest".to_string(), "1.0.34".to_string());
+
+        let (shown, omitted) = select_display_versions(&sorted_many, &tags, false);
+        assert!(
+            shown.contains(&"1.0.0"),
+            "dist-tagged version must remain visible"
+        );
+        assert!(
+            shown.contains(&"1.0.34"),
+            "newest version must remain visible"
+        );
+        assert_eq!(shown.len(), 21);
+        assert_eq!(omitted, 14);
+
+        let (verbose_shown, verbose_omitted) = select_display_versions(&sorted_many, &tags, true);
+        assert_eq!(verbose_shown.len(), 35);
+        assert_eq!(verbose_omitted, 0);
     }
 }

@@ -91,6 +91,33 @@ pub fn set_strict_scrub_env(strict: bool) {
     PROJECT_COMMAND_ENV_CONFIGURED.store(true, Ordering::Relaxed);
 }
 
+/// Restores all three process-global inherited-env policy flags on drop.
+pub struct ScopedStrictScrubEnv {
+    prev_strict: bool,
+    prev_explicit: bool,
+    prev_configured: bool,
+}
+
+impl Drop for ScopedStrictScrubEnv {
+    fn drop(&mut self) {
+        STRICT_SCRUB_ENV.store(self.prev_strict, Ordering::Relaxed);
+        EXPLICIT_SCRUB_ENV_FLAG.store(self.prev_explicit, Ordering::Relaxed);
+        PROJECT_COMMAND_ENV_CONFIGURED.store(self.prev_configured, Ordering::Relaxed);
+    }
+}
+
+/// Temporarily override strict inherited-env scrubbing and restore the exact
+/// prior policy state (including unconfigured default strict scrubbing) on drop.
+pub fn scope_strict_scrub_env(strict: bool) -> ScopedStrictScrubEnv {
+    let guard = ScopedStrictScrubEnv {
+        prev_strict: STRICT_SCRUB_ENV.load(Ordering::Relaxed),
+        prev_explicit: EXPLICIT_SCRUB_ENV_FLAG.load(Ordering::Relaxed),
+        prev_configured: PROJECT_COMMAND_ENV_CONFIGURED.load(Ordering::Relaxed),
+    };
+    set_strict_scrub_env(strict);
+    guard
+}
+
 pub(crate) fn inherited_env_is_stripped(name: &str) -> bool {
     lpm_common::child_env::inherited_env_is_stripped_with_policy(name, active_child_env_policy())
 }
@@ -278,6 +305,7 @@ struct DrainedStream {
     stopped_early: bool,
 }
 
+#[cfg(test)]
 fn drain_captured_stream_with_masker<R: std::io::Read>(
     reader: R,
     masker: lpm_common::secret_mask::ActiveStreamMasker,
@@ -290,6 +318,7 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
     .output
 }
 
+#[cfg(test)]
 fn drain_captured_stream_with_masker_until<R: std::io::Read>(
     mut reader: R,
     mut masker: lpm_common::secret_mask::ActiveStreamMasker,
@@ -1805,9 +1834,509 @@ pub struct CapturedOutput {
     pub stdout: String,
     /// Captured stderr (also streamed to terminal).
     pub stderr: String,
-    /// True when live stdout forwarding stopped early (such as on `BrokenPipe`),
-    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    /// True when live stdout forwarding stopped early (such as on `BrokenPipe`
+    /// or an orphaned post-exit pipe), leaving `stdout` incomplete and
+    /// unsuitable for task-cache storage.
     pub stdout_truncated: bool,
+    /// True when stderr capture stopped early (such as an orphaned post-exit
+    /// pipe), leaving `stderr` incomplete and unsuitable for task-cache storage.
+    pub stderr_truncated: bool,
+}
+
+impl CapturedOutput {
+    /// True when either stdout or stderr capture is incomplete and must not be
+    /// stored in the task cache.
+    pub const fn output_truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
+}
+
+/// Bounded post-exit idle grace for piped output reader threads so an orphaned
+/// background descendant that inherited stdio file descriptors cannot hang
+/// `lpm run` after the script process has exited, while still draining active
+/// output or slow downstream pagers without truncation.
+const POST_EXIT_PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Absolute post-exit deadline so a continuously writing orphaned background
+/// descendant that keeps resetting the idle timer cannot hang `lpm run`
+/// indefinitely. In-flight downstream stdio writes of already-read chunks are
+/// still allowed to finish before abandoning the pipe.
+const POST_EXIT_PIPE_DRAIN_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Maximum post-exit bytes for which blocked downstream `write_stdio` time is
+/// exempted from `POST_EXIT_PIPE_DRAIN_CAP`. Covers OS pipe buffer drain from
+/// an already-exited child under a slow pager, while preventing an endlessly
+/// writing background descendant from bypassing the post-exit deadline.
+const POST_EXIT_PIPE_ALLOWANCE_BYTES: usize = 1024 * 1024;
+
+struct StreamBufferState {
+    captured: String,
+    rolling_tail: RollingTail,
+    pending: Vec<u8>,
+    masker: lpm_common::secret_mask::ActiveStreamMasker,
+    finished: bool,
+    stopped_early: bool,
+    rendering_chunk: bool,
+    last_activity: std::time::Instant,
+    wait_start: Option<std::time::Instant>,
+    stdio_entered_at: Option<std::time::Instant>,
+    post_exit_stdio_time: std::time::Duration,
+    post_exit_bytes_read: usize,
+}
+
+fn push_captured_line_into(captured: &mut String, rolling_tail: &mut RollingTail, line: &str) {
+    if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
+        rolling_tail.push(line);
+    } else {
+        push_capped_line(captured, line);
+    }
+}
+
+impl StreamBufferState {
+    fn ingest_masked_bytes(&mut self, bytes: &[u8], mut lines_out: Option<&mut Vec<String>>) {
+        let mut remaining = bytes;
+        while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+            self.pending.extend_from_slice(&remaining[..newline]);
+            let line = String::from_utf8_lossy(&self.pending);
+            push_captured_line_into(&mut self.captured, &mut self.rolling_tail, &line);
+            if let Some(out) = lines_out.as_deref_mut() {
+                out.push(line.into_owned());
+            }
+            self.pending.clear();
+            remaining = &remaining[newline + 1..];
+        }
+        if !remaining.is_empty() && self.pending.len() < MAX_CAPTURED_STREAM_BYTES {
+            let keep = remaining
+                .len()
+                .min(MAX_CAPTURED_STREAM_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&remaining[..keep]);
+        }
+    }
+
+    fn flush_pending(&mut self, mut lines_out: Option<&mut Vec<String>>) {
+        if self.masker.is_active() {
+            let mut tail = Vec::new();
+            self.masker.finish(&mut tail);
+            if !tail.is_empty() {
+                self.ingest_masked_bytes(&tail, lines_out.as_deref_mut());
+            }
+        }
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            let line = String::from_utf8_lossy(&pending);
+            push_captured_line_into(&mut self.captured, &mut self.rolling_tail, &line);
+            if let Some(out) = lines_out {
+                out.push(line.into_owned());
+            }
+        }
+    }
+}
+
+struct SharedStreamCapture {
+    state: std::sync::Mutex<StreamBufferState>,
+    ready: std::sync::Condvar,
+    writing_to_stdio: std::sync::atomic::AtomicBool,
+    waiter_active: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl SharedStreamCapture {
+    fn new(masker: lpm_common::secret_mask::ActiveStreamMasker) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamBufferState {
+                captured: String::with_capacity(OUTPUT_READ_CHUNK_BYTES),
+                rolling_tail: RollingTail::default(),
+                pending: Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES),
+                masker,
+                finished: false,
+                stopped_early: false,
+                rendering_chunk: false,
+                last_activity: std::time::Instant::now(),
+                wait_start: None,
+                stdio_entered_at: None,
+                post_exit_stdio_time: std::time::Duration::ZERO,
+                post_exit_bytes_read: 0,
+            }),
+            ready: std::sync::Condvar::new(),
+            writing_to_stdio: std::sync::atomic::AtomicBool::new(false),
+            waiter_active: std::sync::atomic::AtomicBool::new(false),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn ingest_chunk(
+        &self,
+        bytes: &[u8],
+        masked_scratch: &mut Vec<u8>,
+        mut lines_out: Option<&mut Vec<String>>,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        guard.last_activity = std::time::Instant::now();
+        if guard.wait_start.is_some() {
+            guard.post_exit_bytes_read = guard.post_exit_bytes_read.saturating_add(bytes.len());
+        }
+        if guard.masker.is_active() {
+            masked_scratch.clear();
+            guard.masker.feed(bytes, masked_scratch);
+            if !masked_scratch.is_empty() {
+                guard.ingest_masked_bytes(masked_scratch, lines_out.as_deref_mut());
+            }
+        } else {
+            guard.ingest_masked_bytes(bytes, lines_out.as_deref_mut());
+        }
+        if lines_out.is_some_and(|out| !out.is_empty()) {
+            guard.rendering_chunk = true;
+        }
+        true
+    }
+
+    fn flush_at_eof(&self, mut lines_out: Option<&mut Vec<String>>) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        guard.flush_pending(lines_out.as_deref_mut());
+        if lines_out.is_some_and(|out| !out.is_empty()) {
+            guard.rendering_chunk = true;
+        }
+        true
+    }
+
+    fn finish_chunk_render(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rendering_chunk = false;
+        guard.last_activity = std::time::Instant::now();
+        if self.waiter_active.load(std::sync::atomic::Ordering::SeqCst) {
+            self.ready.notify_all();
+        }
+    }
+
+    fn finish(&self, stopped_early: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rendering_chunk = false;
+        guard.finished = true;
+        guard.stopped_early |= stopped_early;
+        self.ready.notify_all();
+    }
+
+    fn write_stdio<F>(&self, write: F) -> std::ops::ControlFlow<()>
+    where
+        F: FnOnce() -> std::ops::ControlFlow<()>,
+    {
+        self.writing_to_stdio
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.waiter_active.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .stdio_entered_at
+                .get_or_insert_with(std::time::Instant::now);
+        }
+        struct ResetGuard<'a>(&'a SharedStreamCapture);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                if self
+                    .0
+                    .waiter_active
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    let mut guard = self
+                        .0
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now = std::time::Instant::now();
+                    if let Some(entered) = guard.stdio_entered_at.take() {
+                        let start = guard.wait_start.map_or(entered, |ws| entered.max(ws));
+                        guard.post_exit_stdio_time = guard
+                            .post_exit_stdio_time
+                            .saturating_add(now.saturating_duration_since(start));
+                    }
+                    guard.last_activity = now;
+                    self.0
+                        .writing_to_stdio
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.0.ready.notify_all();
+                } else {
+                    self.0
+                        .writing_to_stdio
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if self
+                        .0
+                        .waiter_active
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let mut guard = self
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let now = std::time::Instant::now();
+                        if let Some(entered) = guard.stdio_entered_at.take() {
+                            let start = guard.wait_start.map_or(entered, |ws| entered.max(ws));
+                            guard.post_exit_stdio_time = guard
+                                .post_exit_stdio_time
+                                .saturating_add(now.saturating_duration_since(start));
+                        }
+                        guard.last_activity = now;
+                        self.0.ready.notify_all();
+                    }
+                }
+            }
+        }
+        let _reset = ResetGuard(self);
+        write()
+    }
+}
+
+struct ChunkRenderGuard<'a>(&'a SharedStreamCapture);
+
+impl Drop for ChunkRenderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_chunk_render();
+    }
+}
+
+fn drain_into_shared_capture<R: std::io::Read>(
+    mut reader: R,
+    shared: &SharedStreamCapture,
+    mut render: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) {
+    let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
+    let mut masked_scratch = Vec::new();
+    let mut lines = Vec::new();
+    let mut stopped_early = false;
+
+    loop {
+        if shared.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            stopped_early = true;
+            break;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        lines.clear();
+        if !shared.ingest_chunk(&chunk[..read], &mut masked_scratch, Some(&mut lines)) {
+            stopped_early = true;
+            break;
+        }
+        if !lines.is_empty() {
+            let _render_guard = ChunkRenderGuard(shared);
+            for line in &lines {
+                if render(line).is_break() {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+        if stopped_early {
+            break;
+        }
+    }
+
+    if stopped_early {
+        drop(reader);
+        shared.finish(true);
+        return;
+    }
+
+    lines.clear();
+    if shared.flush_at_eof(Some(&mut lines)) && !lines.is_empty() {
+        let _render_guard = ChunkRenderGuard(shared);
+        for line in &lines {
+            if render(line).is_break() {
+                shared.finish(true);
+                return;
+            }
+        }
+    }
+
+    shared.finish(false);
+}
+
+fn drain_into_shared_capture_only<R: std::io::Read>(mut reader: R, shared: &SharedStreamCapture) {
+    let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
+    let mut masked_scratch = Vec::new();
+    let mut stopped_early = false;
+
+    loop {
+        if shared.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            stopped_early = true;
+            break;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if !shared.ingest_chunk(&chunk[..read], &mut masked_scratch, None) {
+            stopped_early = true;
+            break;
+        }
+    }
+
+    if stopped_early {
+        drop(reader);
+        shared.finish(true);
+        return;
+    }
+
+    let _ = shared.flush_at_eof(None);
+    shared.finish(false);
+}
+
+fn wait_for_shared_capture(
+    shared: &SharedStreamCapture,
+    handle: std::thread::JoinHandle<()>,
+    child_exited_at: std::time::Instant,
+    idle_grace: std::time::Duration,
+    absolute_cap: std::time::Duration,
+    post_exit_pipe_allowance: usize,
+    mut on_cancel_flush: impl FnMut(&str),
+) -> DrainedStream {
+    shared
+        .waiter_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    struct WaiterGuard<'a>(&'a SharedStreamCapture);
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            self.0
+                .waiter_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _waiter_guard = WaiterGuard(shared);
+
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wait_start = std::time::Instant::now();
+    guard.wait_start = Some(wait_start);
+    guard.post_exit_stdio_time = std::time::Duration::ZERO;
+    guard.post_exit_bytes_read = 0;
+    guard.stdio_entered_at = shared
+        .writing_to_stdio
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then_some(wait_start);
+
+    loop {
+        if guard.finished {
+            let mut flushed_lines = Vec::new();
+            if shared.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                guard.flush_pending(Some(&mut flushed_lines));
+            }
+            let mut output = std::mem::take(&mut guard.captured);
+            std::mem::take(&mut guard.rolling_tail).append_to(&mut output);
+            let stopped_early = guard.stopped_early;
+            drop(guard);
+            let _ = handle.join();
+            for line in &flushed_lines {
+                on_cancel_flush(line);
+            }
+            return DrainedStream {
+                output,
+                stopped_early,
+            };
+        }
+
+        let now = std::time::Instant::now();
+        let in_stdio = shared
+            .writing_to_stdio
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let exempt_stdio = guard.post_exit_bytes_read <= post_exit_pipe_allowance;
+        let elapsed_for_cap = if exempt_stdio {
+            let current_stdio = if in_stdio {
+                let entered = *guard.stdio_entered_at.get_or_insert(now);
+                now.saturating_duration_since(entered.max(wait_start))
+            } else {
+                guard.stdio_entered_at = None;
+                std::time::Duration::ZERO
+            };
+            let total_stdio = guard.post_exit_stdio_time.saturating_add(current_stdio);
+            now.saturating_duration_since(wait_start)
+                .saturating_sub(total_stdio)
+        } else {
+            if !in_stdio {
+                guard.stdio_entered_at = None;
+            }
+            now.saturating_duration_since(wait_start)
+        };
+
+        let already_cancelled = shared.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        let cap_exceeded = elapsed_for_cap >= absolute_cap;
+        let idle_since = guard.last_activity.max(child_exited_at);
+        let elapsed_idle = now.saturating_duration_since(idle_since);
+        let idle_exceeded = !in_stdio && !guard.rendering_chunk && elapsed_idle >= idle_grace;
+
+        if already_cancelled || cap_exceeded || idle_exceeded {
+            if !already_cancelled {
+                shared
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if guard.rendering_chunk || in_stdio {
+                let (next, _) = shared
+                    .ready
+                    .wait_timeout(guard, idle_grace)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+                continue;
+            }
+            let mut flushed_lines = Vec::new();
+            guard.flush_pending(Some(&mut flushed_lines));
+            let mut output = std::mem::take(&mut guard.captured);
+            std::mem::take(&mut guard.rolling_tail).append_to(&mut output);
+            drop(guard);
+            for line in &flushed_lines {
+                on_cancel_flush(line);
+            }
+            return DrainedStream {
+                output,
+                stopped_early: true,
+            };
+        }
+
+        if in_stdio || guard.rendering_chunk {
+            let wait_dur = if in_stdio && exempt_stdio {
+                idle_grace
+            } else {
+                idle_grace.min(absolute_cap.saturating_sub(elapsed_for_cap))
+            };
+            let (next, _) = shared
+                .ready
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            continue;
+        }
+
+        let remaining = idle_grace
+            .saturating_sub(elapsed_idle)
+            .min(absolute_cap.saturating_sub(elapsed_for_cap));
+        let (next, _) = shared
+            .ready
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
+    }
 }
 
 /// Spawn a shell command with tee-captured stdout/stderr.
@@ -1843,19 +2372,17 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    // Tee stdout: read from pipe, write to terminal + capped buffer.
+    // Tee stdout: read from pipe, write to terminal + single capped buffer.
     // Stop reading and close the child pipe immediately if stdout breaks so
     // pipelines like `lpm run <long-script> | head -2` terminate promptly.
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> DrainedStream {
-        child_stdout.map_or_else(
-            || DrainedStream {
-                output: String::new(),
-                stopped_early: false,
-            },
-            |stdout| {
-                drain_captured_stream_with_masker_until(stdout, stdout_masker, |line| {
-                    let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture(stdout, &stdout_capture_reader, |line| {
+                let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+                stdout_capture_reader.write_stdio(|| {
                     if reserve_stdout {
                         let _ = std::io::Write::write_fmt(
                             &mut std::io::stderr().lock(),
@@ -1874,46 +2401,84 @@ pub fn spawn_shell_tee_with_reserved_stdout(
                         }
                     }
                 })
-            },
-        )
+            });
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    // Tee stderr: read from pipe, write to terminal + capped buffer
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
+    // Tee stderr: read from pipe, write to terminal + single capped buffer.
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture(stderr, &stderr_capture_reader, |line| {
                 let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr().lock(),
-                    format_args!("{sanitized}\n"),
-                );
-            })
-        })
+                stderr_capture_reader.write_stdio(|| {
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr().lock(),
+                        format_args!("{sanitized}\n"),
+                    );
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
     let DrainedStream {
         output: stdout,
         stopped_early: stdout_truncated,
-    } = stdout_handle.join().unwrap_or_else(|_| {
-        tracing::warn!("stdout reader thread panicked");
-        DrainedStream {
-            output: String::new(),
-            stopped_early: true,
-        }
-    });
-    let stderr = stderr_handle.join().unwrap_or_else(|_| {
-        tracing::warn!("stderr reader thread panicked");
-        String::new()
-    });
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+            if reserve_stdout {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr().lock(),
+                    format_args!("{sanitized}\n"),
+                );
+            } else {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stdout().lock(),
+                    format_args!("{sanitized}\n"),
+                );
+            }
+        },
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr().lock(),
+                format_args!("{sanitized}\n"),
+            );
+        },
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
         stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -1962,30 +2527,60 @@ pub fn spawn_command_capture(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |_| {})
-        })
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture_only(stdout, &stdout_capture_reader);
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |_| {})
-        })
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture_only(stderr, &stderr_capture_reader);
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let DrainedStream {
+        output: stdout,
+        stopped_early: stdout_truncated,
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |_| {},
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |_| {},
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
-        stdout_truncated: false,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -2037,23 +2632,44 @@ fn styled_output_prefix(prefix: &str, color: &str) -> String {
 }
 
 /// Replay captured output with the same prefixes as live task output.
-pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
+/// Routes stdout lines to `stdout` unless `to_stderr` is true.
+pub fn print_prefixed_stream(output: &str, prefix: &str, color: &str, to_stderr: bool) {
     use std::io::Write as _;
     let prefix = styled_output_prefix(prefix, color);
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    let mut stderr = std::io::stderr().lock();
     let preserve_sgr = lpm_common::color::enabled();
-    for line in masked.lines() {
-        if writeln!(
-            stderr,
-            "{prefix} {}",
-            sanitize_prefixed_task_line(line, preserve_sgr)
-        )
-        .is_err()
-        {
-            break;
+    if to_stderr {
+        let mut stderr = std::io::stderr().lock();
+        for line in masked.lines() {
+            if writeln!(
+                stderr,
+                "{prefix} {}",
+                sanitize_prefixed_task_line(line, preserve_sgr)
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
+    } else {
+        let mut stdout = std::io::stdout().lock();
+        for line in masked.lines() {
+            if writeln!(
+                stdout,
+                "{prefix} {}",
+                sanitize_prefixed_task_line(line, preserve_sgr)
+            )
+            .is_err()
+            {
+                break;
+            }
         }
     }
+}
+
+/// Replay captured output to stdout with the same prefixes as live task output.
+pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
+    print_prefixed_stream(output, prefix, color, false);
 }
 
 /// Spawn a shell command with prefixed output — each line gets a `[prefix]` tag.
@@ -2080,42 +2696,92 @@ pub fn spawn_shell_prefixed(
     let child_stderr = child.stderr.take();
 
     let prefix_out = styled_output_prefix(prefix, color);
+    let prefix_out_flush = prefix_out.clone();
     let prefix_err = prefix_out.clone();
+    let prefix_err_flush = prefix_out.clone();
 
-    // Prefixed stdout reader
-    let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+    // Prefixed stdout reader writes child stdout to stdout.
+    let stdout_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stdout_capture_reader = std::sync::Arc::clone(&stdout_capture);
+    let stdout_handle = std::thread::spawn(move || match child_stdout {
+        Some(stdout) => {
+            drain_into_shared_capture(stdout, &stdout_capture_reader, |line| {
                 use std::io::Write as _;
                 let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
-                let _ = writeln!(std::io::stderr().lock(), "{prefix_out} {safe_line}");
-            })
-        })
+                stdout_capture_reader.write_stdio(|| {
+                    match writeln!(std::io::stdout().lock(), "{prefix_out} {safe_line}") {
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                            std::ops::ControlFlow::Break(())
+                        }
+                        _ => std::ops::ControlFlow::Continue(()),
+                    }
+                })
+            });
+        }
+        None => stdout_capture_reader.finish(false),
     });
 
-    // Prefixed stderr reader
-    let stderr_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        child_stderr.map_or_else(String::new, |stderr| {
-            drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
+    // Prefixed stderr reader keeps child stderr on stderr.
+    let stderr_capture =
+        SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+    let stderr_capture_reader = std::sync::Arc::clone(&stderr_capture);
+    let stderr_handle = std::thread::spawn(move || match child_stderr {
+        Some(stderr) => {
+            drain_into_shared_capture(stderr, &stderr_capture_reader, |line| {
                 use std::io::Write as _;
                 let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
-                let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
-            })
-        })
+                stderr_capture_reader.write_stdio(|| {
+                    let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        }
+        None => stderr_capture_reader.finish(false),
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
+    let child_exited_at = std::time::Instant::now();
 
-    let stdout = stdout_handle.join().unwrap_or_else(|_| String::new());
-    let stderr = stderr_handle.join().unwrap_or_else(|_| String::new());
+    let DrainedStream {
+        output: stdout,
+        stopped_early: stdout_truncated,
+    } = wait_for_shared_capture(
+        &stdout_capture,
+        stdout_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            use std::io::Write as _;
+            let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+            let _ = writeln!(std::io::stdout().lock(), "{prefix_out_flush} {safe_line}");
+        },
+    );
+    let DrainedStream {
+        output: stderr,
+        stopped_early: stderr_truncated,
+    } = wait_for_shared_capture(
+        &stderr_capture,
+        stderr_handle,
+        child_exited_at,
+        POST_EXIT_PIPE_DRAIN_GRACE,
+        POST_EXIT_PIPE_DRAIN_CAP,
+        POST_EXIT_PIPE_ALLOWANCE_BYTES,
+        |line| {
+            use std::io::Write as _;
+            let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
+            let _ = writeln!(std::io::stderr().lock(), "{prefix_err_flush} {safe_line}");
+        },
+    );
 
     Ok(CapturedOutput {
         status,
         stdout,
         stderr,
-        stdout_truncated: false,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -3071,6 +3737,61 @@ mod tests {
         assert!(
             result.stdout.contains("prefixed-line"),
             "captured output should contain the original text"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_and_prefixed_commands_return_promptly_when_background_child_holds_pipes_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs = empty_envs();
+
+        let start = std::time::Instant::now();
+        let captured = spawn_shell_capture(&ShellCommand {
+            command: "echo before-bg; (sleep 5) &",
+            cwd: dir.path(),
+            path: &path,
+            envs: &envs,
+            remove_envs: &[],
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(captured.status.success());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "spawn_shell_capture hung waiting on backgrounded pipe holder: {elapsed:?}"
+        );
+        assert!(
+            captured.stdout.contains("before-bg"),
+            "already-printed output must be retained: {:?}",
+            captured.stdout
+        );
+
+        let start_prefixed = std::time::Instant::now();
+        let prefixed = spawn_shell_prefixed(
+            &ShellCommand {
+                command: "echo prefixed-bg; (sleep 5) &",
+                cwd: dir.path(),
+                path: &path,
+                envs: &envs,
+                remove_envs: &[],
+            },
+            "bg",
+            "36",
+            None,
+        )
+        .unwrap();
+        let elapsed_prefixed = start_prefixed.elapsed();
+        assert!(prefixed.status.success());
+        assert!(
+            elapsed_prefixed < std::time::Duration::from_secs(2),
+            "spawn_shell_prefixed hung waiting on backgrounded pipe holder: {elapsed_prefixed:?}"
+        );
+        assert!(
+            prefixed.stdout.contains("prefixed-bg"),
+            "already-printed output must be retained: {:?}",
+            prefixed.stdout
         );
     }
 
@@ -7350,6 +8071,398 @@ mod tests {
             status.success(),
             "exact-fit process.title orphan PTY helper failed: {status} ({})",
             String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn shared_capture_drains_active_stream_and_slow_stdio_past_idle_grace() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let idle_grace = std::time::Duration::from_millis(120);
+        let absolute_cap = std::time::Duration::from_secs(5);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (stdio_started_tx, stdio_started_rx) = std::sync::mpsc::channel();
+        let (stdio_release_tx, stdio_release_rx) = std::sync::mpsc::channel();
+        let first_line_blocked = std::sync::atomic::AtomicBool::new(false);
+
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |_| {
+                reader_shared.write_stdio(|| {
+                    if !first_line_blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stdio_started_tx.send(());
+                        let _ = stdio_release_rx.recv();
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        tx.send(b"line-1\n").unwrap();
+        stdio_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader should enter slow stdio write");
+
+        let feeder = std::thread::spawn(move || {
+            // Keep the first stdio write blocked well past `idle_grace` so the
+            // waiter must honor `writing_to_stdio` without truncating.
+            std::thread::sleep(std::time::Duration::from_millis(220));
+            let _ = stdio_release_tx.send(());
+            let _ = tx.send(b"line-2\n");
+            let _ = tx.send(b"line-3\n");
+            drop(tx);
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            idle_grace,
+            absolute_cap,
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |_| {},
+        );
+        feeder.join().unwrap();
+        assert!(
+            !drained.stopped_early,
+            "active stream with slow downstream stdio must never truncate"
+        );
+        assert_eq!(drained.output, "line-1\nline-2\nline-3\n");
+    }
+
+    #[test]
+    fn shared_capture_does_not_charge_blocked_stdio_write_against_absolute_cap() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let idle_grace = std::time::Duration::from_millis(200);
+        let absolute_cap = std::time::Duration::from_millis(150);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (stdio_started_tx, stdio_started_rx) = std::sync::mpsc::channel();
+        let (stdio_release_tx, stdio_release_rx) = std::sync::mpsc::channel();
+        let first_line_blocked = std::sync::atomic::AtomicBool::new(false);
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delivered_reader = std::sync::Arc::clone(&delivered);
+
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    if !first_line_blocked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stdio_started_tx.send(());
+                        let _ = stdio_release_rx.recv();
+                    }
+                    delivered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        tx.send(b"line-1\n").unwrap();
+        stdio_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader should enter blocked stdio write");
+
+        let feeder = std::thread::spawn(move || {
+            // Block in write_stdio longer than absolute_cap, then deliver the rest of the stream.
+            std::thread::sleep(std::time::Duration::from_millis(260));
+            let _ = stdio_release_tx.send(());
+            let _ = tx.send(b"line-2\nline-3\n");
+            drop(tx);
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            idle_grace,
+            absolute_cap,
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |_| {},
+        );
+        feeder.join().unwrap();
+        assert!(
+            !drained.stopped_early,
+            "blocked write_stdio lasting longer than absolute_cap must not truncate"
+        );
+        assert_eq!(drained.output, "line-1\nline-2\nline-3\n");
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![
+                "line-1".to_string(),
+                "line-2".to_string(),
+                "line-3".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_capture_abandons_idle_orphaned_pipe_and_flushes_unterminated_line() {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        struct ChannelReader(std::sync::mpsc::Receiver<&'static [u8]>);
+        impl std::io::Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.recv() {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        let secret = "super-secret-token-value-12345";
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::value("TEST_SECRET", secret),
+        ]);
+        let masker = lpm_common::secret_mask::ActiveStreamMasker::from_pattern_set(patterns);
+
+        tx.send(b"initial\nERR-NO-NEWLINE").unwrap();
+        let emitted_after_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let emitted_clone = std::sync::Arc::clone(&emitted_after_cancel);
+        let shared = SharedStreamCapture::new(masker);
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ChannelReader(rx), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    if line == "late" {
+                        emitted_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let mut flushed_to_live = Vec::new();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_secs(5),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| flushed_to_live.push(line.to_owned()),
+        );
+        assert!(drained.stopped_early);
+        assert_eq!(drained.output, "initial\nERR-NO-NEWLINE\n");
+        assert_eq!(flushed_to_live, vec!["ERR-NO-NEWLINE".to_string()]);
+        let _ = tx.send(b"late\n");
+        drop(tx);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !emitted_after_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "detached reader must not write to stdio after idle cancellation"
+        );
+    }
+
+    #[test]
+    fn shared_capture_bounds_continuously_writing_orphan_with_live_stdio_writes() {
+        let stop_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct ContinuousReader(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl std::io::Read for ContinuousReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                let msg = b"tick-a\ntick-b\n";
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rendered_reader = std::sync::Arc::clone(&rendered);
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let writer_stop = std::sync::Arc::clone(&stop_writer);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(ContinuousReader(writer_stop), &reader_shared, |line| {
+                reader_shared.write_stdio(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    rendered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let wait_start = std::time::Instant::now();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            wait_start,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(160),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| rendered.lock().unwrap().push(line.to_owned()),
+        );
+        stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            drained.stopped_early,
+            "continuous background writer with active write_stdio must still hit absolute_cap"
+        );
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(2),
+            "absolute post-exit cap must bound continuous background writers promptly"
+        );
+        let rendered_lines = rendered.lock().unwrap();
+        assert_eq!(
+            rendered_lines.len() % 2,
+            0,
+            "every ingested chunk must finish rendering all complete lines before cancelling: {rendered_lines:?}"
+        );
+        assert!(drained.output.contains("tick-a\ntick-b\n"));
+    }
+
+    #[test]
+    fn shared_capture_caps_slow_stdio_orphan_once_post_exit_pipe_allowance_is_exceeded() {
+        let stop_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct EndlessFastReader(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl std::io::Read for EndlessFastReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                let msg = b"flood-line-0123456789\n";
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let writer_stop = std::sync::Arc::clone(&stop_writer);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(EndlessFastReader(writer_stop), &reader_shared, |_| {
+                reader_shared.write_stdio(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::ops::ControlFlow::Continue(())
+                })
+            });
+        });
+
+        let wait_start = std::time::Instant::now();
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            wait_start,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(160),
+            64,
+            |_| {},
+        );
+        stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            drained.stopped_early,
+            "continuous post-exit writer exceeding pipe allowance must cancel despite slow write_stdio"
+        );
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(2),
+            "slow-stdio orphan past pipe allowance must cancel near absolute_cap, took {:?}",
+            wait_start.elapsed()
+        );
+        assert!(drained.output.contains("flood-line-0123456789\n"));
+    }
+
+    #[test]
+    fn shared_capture_does_not_truncate_second_stream_caught_between_chunk_writes_after_idle_grace()
+    {
+        struct TwoChunkReader {
+            step: usize,
+        }
+        impl std::io::Read for TwoChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                let msg: &[u8] = match self.step {
+                    1 => b"stderr-1\nstderr-2\n",
+                    2 => b"stderr-3\n",
+                    _ => return Ok(0),
+                };
+                buf[..msg.len()].copy_from_slice(msg);
+                Ok(msg.len())
+            }
+        }
+
+        let shared =
+            SharedStreamCapture::new(lpm_common::secret_mask::ActiveStreamMasker::capture_active());
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let (between_writes_tx, between_writes_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let rendered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rendered_reader = std::sync::Arc::clone(&rendered);
+        let handle = std::thread::spawn(move || {
+            drain_into_shared_capture(TwoChunkReader { step: 0 }, &reader_shared, |line| {
+                let _ = reader_shared.write_stdio(|| {
+                    rendered_reader.lock().unwrap().push(line.to_owned());
+                    std::ops::ControlFlow::Continue(())
+                });
+                if line == "stderr-1" {
+                    let _ = between_writes_tx.send(());
+                    let _ = resume_rx.recv();
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        });
+
+        between_writes_rx.recv().unwrap();
+        let child_exited_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(300))
+            .unwrap_or_else(std::time::Instant::now);
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = resume_tx.send(());
+        });
+
+        let drained = wait_for_shared_capture(
+            &shared,
+            handle,
+            child_exited_at,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_secs(2),
+            POST_EXIT_PIPE_ALLOWANCE_BYTES,
+            |line| rendered.lock().unwrap().push(line.to_owned()),
+        );
+        release_thread.join().unwrap();
+
+        assert!(
+            !drained.stopped_early,
+            "second stream actively rendering a chunk must not be cancelled as idle"
+        );
+        assert_eq!(drained.output, "stderr-1\nstderr-2\nstderr-3\n");
+        assert_eq!(
+            *rendered.lock().unwrap(),
+            vec!["stderr-1", "stderr-2", "stderr-3"]
         );
     }
 }

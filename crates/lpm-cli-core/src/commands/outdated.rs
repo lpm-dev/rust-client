@@ -68,6 +68,8 @@ impl OutdatedProjection {
         PackageMetadata {
             name: self.name,
             description: None,
+            license: None,
+            homepage: None,
             modified: self.modified,
             dist_tags: self.dist_tags,
             versions,
@@ -1477,6 +1479,8 @@ mod tests {
         let metadata = PackageMetadata {
             name: "demo".to_string(),
             description: None,
+            license: None,
+            homepage: None,
             modified: Some("2025-01-01T00:00:00.000Z".to_string()),
             dist_tags,
             versions,

@@ -80,6 +80,12 @@ struct ResolverMetadataWire {
 
     #[serde(default)]
     pub ecosystem: Option<String>,
+
+    #[serde(default, deserialize_with = "deserialize_ignored_opt")]
+    pub license: Option<String>,
+
+    #[serde(default, deserialize_with = "deserialize_ignored_opt")]
+    pub homepage: Option<String>,
 }
 
 fn deserialize_versions<'de, D: serde::Deserializer<'de>>(
@@ -141,6 +147,12 @@ struct ResolverFullMetadataWire {
 
     #[serde(default)]
     pub ecosystem: Option<String>,
+
+    #[serde(default, deserialize_with = "deserialize_ignored_opt")]
+    pub license: Option<String>,
+
+    #[serde(default, deserialize_with = "deserialize_ignored_opt")]
+    pub homepage: Option<String>,
 }
 
 fn deserialize_ignored_opt<'de, D: serde::Deserializer<'de>, T>(

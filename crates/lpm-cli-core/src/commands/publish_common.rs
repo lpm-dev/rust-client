@@ -1451,6 +1451,15 @@ pub(crate) fn open_tarball_source_file(
     archive_path: &str,
 ) -> Result<(std::fs::File, u64), LpmError> {
     open_source_file_nofollow(source_root, relative).map_err(|error| match error {
+        SourceFileOpenError::Unreachable(Some(io_err))
+            if archive_path == "package.json"
+                && io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            LpmError::NotFound(
+                "no package.json found in current directory. Change to your project folder or run `lpm init`."
+                    .into(),
+            )
+        }
         SourceFileOpenError::Unreachable(_) | SourceFileOpenError::NotRegularFile => {
             unsafe_publish_file_error(archive_path)
         }

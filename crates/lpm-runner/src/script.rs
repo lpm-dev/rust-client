@@ -1662,6 +1662,7 @@ fn script_phase_error(
     LpmError::ScriptPhase {
         phase: phase.to_string(),
         code: shell::exit_code(status),
+        package: None,
         stdout,
         stderr,
     }
@@ -1673,9 +1674,21 @@ pub struct ScriptOutput {
     pub stdout: String,
     /// Captured stderr (also displayed to terminal in real-time).
     pub stderr: String,
-    /// True when live stdout capture stopped early (such as on `BrokenPipe`),
-    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    /// True when live stdout capture stopped early (such as on `BrokenPipe`
+    /// or an orphaned post-exit pipe), leaving `stdout` incomplete and
+    /// unsuitable for task-cache storage.
     pub stdout_truncated: bool,
+    /// True when stderr capture stopped early (such as an orphaned post-exit
+    /// pipe), leaving `stderr` incomplete and unsuitable for task-cache storage.
+    pub stderr_truncated: bool,
+}
+
+impl ScriptOutput {
+    /// True when either stdout or stderr capture is incomplete and must not be
+    /// stored in the task cache.
+    pub const fn output_truncated(&self) -> bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
 }
 
 /// Run a script with tee-captured stdout/stderr.
@@ -1724,9 +1737,15 @@ pub fn run_script_captured_with_reserved_stdout(
 
 fn without_echoed_output(error: LpmError) -> LpmError {
     match error {
-        LpmError::ScriptPhase { phase, code, .. } => LpmError::ScriptPhase {
+        LpmError::ScriptPhase {
             phase,
             code,
+            package,
+            ..
+        } => LpmError::ScriptPhase {
+            phase,
+            code,
+            package,
             stdout: String::new(),
             stderr: String::new(),
         },
@@ -1814,6 +1833,7 @@ pub fn run_package_script_bounded(
                     stdout: String::new(),
                     stderr: String::new(),
                     stdout_truncated: false,
+                    stderr_truncated: false,
                 })
             }
         },
@@ -2009,6 +2029,7 @@ fn run_script_with_output_at_path_and_config_bounded(
         stdout: String::new(),
         stderr: String::new(),
         stdout_truncated: false,
+        stderr_truncated: false,
     };
     for (phase, declared_command) in phases {
         let Some(declared_command) = declared_command else {
@@ -2064,6 +2085,7 @@ fn run_script_with_output_at_path_and_config_bounded(
                 return Err(LpmError::ScriptPhase {
                     phase: phase.to_string(),
                     code,
+                    package: None,
                     stdout: output.stdout,
                     stderr: output.stderr,
                 });
@@ -2071,6 +2093,7 @@ fn run_script_with_output_at_path_and_config_bounded(
             Err(error) => return Err(error),
         };
         output.stdout_truncated |= captured.stdout_truncated;
+        output.stderr_truncated |= captured.stderr_truncated;
         shell::append_capped_output(&mut output.stdout, &captured.stdout);
         shell::append_capped_output(&mut output.stderr, &captured.stderr);
         if !captured.status.success() {
@@ -2279,6 +2302,7 @@ fn run_command_buffered_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -2493,6 +2517,7 @@ fn run_command_prefixed_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -3450,6 +3475,7 @@ fn run_command_captured_named_with_config(
         stdout: captured.stdout,
         stderr: captured.stderr,
         stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -4612,6 +4638,7 @@ mod tests {
                         stdout: "PRE_LOG\n".into(),
                         stderr: "PRE_ERROR\n".into(),
                         stdout_truncated: false,
+                        stderr_truncated: false,
                     })
                 } else {
                     Err(LpmError::ExitCode(143))

@@ -347,7 +347,7 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .arg(&tag_ref)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(LpmError::Usage {
             kind: lpm_common::UsageKind::ValueValidation,
@@ -362,7 +362,7 @@ fn ensure_tag_available(project_dir: &Path, tag: &str) -> Result<(), LpmError> {
         .arg(&tag_ref)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     match output.status.code() {
         Some(0) => Err(LpmError::Release(format!(
             "git tag `{tag}` already exists; refusing to create a partial version commit"
@@ -385,7 +385,14 @@ fn format_message(template: &str, version: &str) -> String {
 }
 
 fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
-    git(project_dir, ["rev-parse", "--is-inside-work-tree"])?;
+    git(project_dir, ["rev-parse", "--is-inside-work-tree"]).map_err(|error| match error {
+        LpmError::Release(message) if !message.contains("--no-git-tag-version") => {
+            LpmError::Release(format!(
+                "{message}. Run inside a git repository or pass --no-git-tag-version to only edit package.json"
+            ))
+        }
+        other => other,
+    })?;
     let output = Command::new("git")
         .arg("status")
         .arg("--porcelain")
@@ -399,7 +406,7 @@ fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
         .arg(":(top,exclude,glob)**/.lpm/.publish.lock.writer-queue")
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(git_error("status --porcelain", output));
     }
@@ -411,13 +418,23 @@ fn ensure_clean_git(project_dir: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+fn map_git_spawn_error(error: std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        LpmError::Release(
+            "git is required for `lpm version` unless --no-git-tag-version is passed (git was not found on PATH)".into(),
+        )
+    } else {
+        LpmError::Io(error)
+    }
+}
+
 fn git<'a>(project_dir: &Path, args: impl IntoIterator<Item = &'a str>) -> Result<(), LpmError> {
     let args: Vec<&str> = args.into_iter().collect();
     let output = Command::new("git")
         .args(&args)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -434,7 +451,7 @@ fn git_stdout<'a>(
         .args(&args)
         .current_dir(project_dir)
         .output()
-        .map_err(LpmError::Io)?;
+        .map_err(map_git_spawn_error)?;
     if !output.status.success() {
         return Err(git_error(&args.join(" "), output));
     }
@@ -448,4 +465,23 @@ fn git_error(command: &str, output: std::process::Output) -> LpmError {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
     LpmError::Release(format!("git {command} failed: {detail}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_missing_git_error_names_git_and_no_git_tag_version() {
+        let missing = map_git_spawn_error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No such file or directory",
+        ));
+        assert_eq!(missing.error_code(), "release");
+        let msg = missing.to_string();
+        assert!(
+            msg.contains("git") && msg.contains("--no-git-tag-version"),
+            "{msg}"
+        );
+    }
 }

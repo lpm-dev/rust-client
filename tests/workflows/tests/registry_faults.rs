@@ -250,8 +250,8 @@ async fn fresh_resolution_artifact_failure_exercises_fetch_overlap() {
     assert!(
         stderr.contains("Selected artifact unavailable")
             && stderr.contains(&format!("{package_name}@{version}"))
-            && stderr.contains("preserved"),
-        "fresh resolution error should identify the selected artifact and preservation contract, got:\n{stderr}"
+            && stderr.contains("not written"),
+        "fresh resolution error should identify the selected artifact and no-lockfile contract, got:\n{stderr}"
     );
 }
 
@@ -294,7 +294,7 @@ async fn selected_artifact_json_error_exposes_stable_preservation_contract() {
     assert_eq!(envelope["error"]["package"], package_name);
     assert_eq!(envelope["error"]["version"], version);
     assert_eq!(envelope["error"]["kind"], "selected");
-    assert_eq!(envelope["error"]["lockfiles_preserved"], true);
+    assert_eq!(envelope["error"]["lockfiles_preserved"], false);
     assert!(envelope["error"]["suggested_command"].is_null());
     assert!(
         envelope.get("next_steps").is_none(),
@@ -967,4 +967,115 @@ async fn concurrent_publish_allows_one_winner_for_the_same_package_version() {
         })
         .count();
     assert_eq!(put_count, 2, "registry must observe both publish attempts");
+}
+
+#[tokio::test]
+async fn workspace_member_selected_artifact_failure_reports_root_lockfile_preserved() {
+    let registry = FaultRegistry::start().await;
+    let good_pkg = "fault-ws-good";
+    let missing_pkg = "fault-ws-missing";
+    let version = "1.0.0";
+
+    let good_tarball = make_tarball(good_pkg, version);
+    let good_tarball_path = FaultRegistry::tarball_path(good_pkg, version);
+    let good_meta = registry.package_metadata(good_pkg, version, &good_tarball);
+
+    let missing_tarball = make_tarball(missing_pkg, version);
+    let missing_tarball_path = FaultRegistry::tarball_path(missing_pkg, version);
+    let missing_meta = registry.package_metadata(missing_pkg, version, &missing_tarball);
+
+    registry
+        .with_batch_metadata(vec![good_meta.clone(), missing_meta.clone()])
+        .await;
+    registry
+        .with_package_metadata_reply(good_pkg, MetadataReply::Ok(good_meta))
+        .await;
+    registry
+        .with_tarball_reply(&good_tarball_path, TarballReply::Bytes(good_tarball))
+        .await;
+    registry
+        .with_package_metadata_reply(missing_pkg, MetadataReply::Ok(missing_meta))
+        .await;
+    registry
+        .with_tarball_reply(&missing_tarball_path, missing_tarball_reply())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "fault-ws-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{
+                "name": "fault-ws-app",
+                "version": "1.0.0",
+                "dependencies": {{ "{good_pkg}": "{version}" }}
+            }}"#
+        ),
+    );
+
+    // Seed an existing root workspace lpm.lock via a successful initial install.
+    let initial = install(&project, &registry);
+    assert!(
+        initial.status.success(),
+        "initial workspace install should succeed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&initial.stdout),
+        String::from_utf8_lossy(&initial.stderr),
+    );
+    assert!(
+        project.file_exists("lpm.lock"),
+        "initial workspace install must write root lpm.lock"
+    );
+    let original_lock = project.read_file("lpm.lock");
+
+    // Add a new dependency whose tarball 404s and run install from the member
+    // directory where no member-local lpm.lock exists.
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{
+                "name": "fault-ws-app",
+                "version": "1.0.0",
+                "dependencies": {{
+                    "{good_pkg}": "{version}",
+                    "{missing_pkg}": "{version}"
+                }}
+            }}"#
+        ),
+    );
+    let member_dir = project.path().join("packages/app");
+    let output = lpm_with_registry(&project, &registry.url())
+        .current_dir(&member_dir)
+        .args(["install", "--json", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run workspace member install with 404 tarball");
+    assert!(
+        !output.status.success(),
+        "workspace member install must fail on 404 tarball"
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "expected JSON error envelope: {error}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )
+        });
+    assert_eq!(
+        envelope["error_code"], "selected_artifact_unavailable",
+        "{envelope:#}"
+    );
+    assert_eq!(
+        envelope["error"]["lockfiles_preserved"], true,
+        "workspace member install must detect and report root lpm.lock preservation: {envelope:#}"
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        original_lock,
+        "root workspace lpm.lock must remain untouched on failure"
+    );
 }

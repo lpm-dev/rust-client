@@ -440,6 +440,8 @@ mod tests {
         lpm_registry::PackageMetadata {
             name: name.to_string(),
             description: None,
+            license: None,
+            homepage: None,
             dist_tags: std::collections::HashMap::from([("latest".to_string(), latest.clone())]),
             versions: versions
                 .into_iter()

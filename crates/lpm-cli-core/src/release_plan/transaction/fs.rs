@@ -906,7 +906,12 @@ pub(in crate::release_plan) fn write_manifest_target_durable(
     target: &ManifestTarget,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    write_relative_file_durable(&target.parent, &target.file_name, bytes)
+    write_relative_file_durable(&target.parent, &target.file_name, bytes).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("{error} at path {}", target.display.display()),
+        )
+    })
 }
 
 pub(in crate::release_plan) fn write_relative_file_durable(

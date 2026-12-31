@@ -513,6 +513,11 @@ pub(crate) fn run_ci_platform(
                     "This build command pulls the env {env} in every deployment environment, so a preview build would need a policy that lets preview builds read {env}. Every push to any branch builds a preview: allow that only if {env} holds nothing more than such builds may read, or leave out --env so each environment pulls the env named after it."
                 ),
             };
+            let target_env_note = if requested_env.is_none() {
+                " The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables."
+            } else {
+                ""
+            };
             (
                 "Vercel OIDC Setup",
                 "vercel.json",
@@ -524,7 +529,7 @@ pub(crate) fn run_ci_platform(
                     "lpm env oidc allow --allow-server-decryption --provider=vercel --team=<team-slug> --project=<project-name> --vercel-env=production --env={env_mode}"
                 ),
                 format!(
-                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds} The build reads VERCEL_TARGET_ENV, which Vercel sets when the project exposes system environment variables. To install private @lpm.dev packages, add a read policy for this project under Settings, Tokens on lpm.dev and set LPM_OIDC_READ_POLICY_ID to its ID in the project's environment variables."
+                    "Set the policy ID returned by `lpm env oidc allow` as LPM_OIDC_POLICY_ID in the Vercel project's Production environment variables. {other_builds}{target_env_note} To install private @lpm.dev packages, add a read policy for this project under Settings, Tokens on lpm.dev and set LPM_OIDC_READ_POLICY_ID to its ID in the project's environment variables."
                 ),
             )
         }

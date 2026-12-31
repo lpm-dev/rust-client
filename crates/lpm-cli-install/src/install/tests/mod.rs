@@ -129,6 +129,7 @@ fn make_metadata(versions: &[&str], latest: &str) -> lpm_registry::PackageMetada
                 name: "@lpm.dev/acme.swift-logger".to_string(),
                 version: v.to_string(),
                 description: None,
+                display: None,
                 deprecated: None,
                 engines: HashMap::new(),
                 dependencies: Default::default(),
@@ -164,6 +165,8 @@ fn make_metadata(versions: &[&str], latest: &str) -> lpm_registry::PackageMetada
     lpm_registry::PackageMetadata {
         name: "@lpm.dev/acme.swift-logger".to_string(),
         description: None,
+        license: None,
+        homepage: None,
         dist_tags,
         versions: version_map,
         time: Default::default(),

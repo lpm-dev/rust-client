@@ -119,6 +119,7 @@ fn confirmation_required(
         command,
         change,
         help: "Read the review, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+        agent_command: None,
     };
     if !json_output {
         return error;

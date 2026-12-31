@@ -1373,7 +1373,7 @@ fn try_run_external_shortcut_sync_inner(
             ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
             return Ok(None);
         }
-        return Err(missing_external_shortcut_error(command_name));
+        return Err(missing_external_shortcut_error(project_dir, command_name));
     }
 
     ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
@@ -1475,7 +1475,7 @@ pub async fn run_external_shortcut(
             .await?;
         }
         if !lpm_runner::script::local_bin_exists(project_dir, command_name) {
-            return Err(missing_external_shortcut_error(command_name));
+            return Err(missing_external_shortcut_error(project_dir, command_name));
         }
     }
 
@@ -1549,6 +1549,13 @@ fn npm_command_suggestion(command_name: &str) -> Option<&'static str> {
         "prune" => Some("lpm install` or `lpm cache prune"),
         "x" => Some("lpm dlx` or `lpm exec"),
         "adduser" => Some("lpm login"),
+        "t" => Some("lpm test"),
+        "explain" => Some("lpm why"),
+        "import" => Some("lpm migrate"),
+        "global" => Some("lpm install -g` or `lpm global ls"),
+        "bin" => Some("lpm exec <cmd>` to run binaries in `node_modules/.bin"),
+        "root" => Some("lpm ls` to inspect installed packages in `node_modules"),
+        "node" => Some("lpm exec -- node` or `lpm use node"),
         _ => None,
     }
 }
@@ -1602,7 +1609,54 @@ fn damerau_levenshtein_chars(a: &[char], b: &[char]) -> usize {
     prev[n]
 }
 
+fn nearest_project_script_or_task(
+    project_dir: &Path,
+    command_name: &str,
+) -> Option<(usize, String)> {
+    let a_chars: Vec<char> = command_name.chars().collect();
+    if a_chars.len() < 2 {
+        return None;
+    }
+    let max_dist = if a_chars.len() <= 4 { 1 } else { 2 };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(scripts) = lpm_runner::script::list_scripts(project_dir) {
+        candidates.extend(scripts.into_iter().map(|script| script.name));
+    }
+    if let Ok(Some(cfg)) = lpm_runner::lpm_json::read_lpm_json_detailed(project_dir) {
+        for (name, task) in cfg.tasks {
+            if task.command.is_some() || !task.depends_on.is_empty() {
+                candidates.push(name);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let mut best: Option<(usize, String)> = None;
+    let mut b_chars: Vec<char> = Vec::new();
+    for name in candidates {
+        if name.starts_with('.') {
+            continue;
+        }
+        b_chars.clear();
+        b_chars.extend(name.chars());
+        if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein_chars(&a_chars, &b_chars);
+        if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
+            best = Some((dist, name));
+        }
+    }
+    best
+}
+
+#[cfg(test)]
 fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
+    nearest_cli_subcommand_with_distance(command_name).map(|(_, cmd)| cmd)
+}
+
+fn nearest_cli_subcommand_with_distance(command_name: &str) -> Option<(usize, String)> {
     use clap::CommandFactory as _;
     let a_chars: Vec<char> = command_name.chars().collect();
     if a_chars.len() < 3 || is_common_project_script_name(command_name) {
@@ -1627,13 +1681,29 @@ fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
             best = Some((dist, name.to_owned()));
         }
     }
-    best.map(|(_, name)| format!("lpm {name}"))
+    best.map(|(dist, name)| (dist, format!("lpm {name}")))
 }
 
-fn missing_external_shortcut_error(command_name: &str) -> LpmError {
+fn missing_external_shortcut_error(project_dir: &Path, command_name: &str) -> LpmError {
     let suggestion = npm_command_suggestion(command_name)
         .map(str::to_owned)
-        .or_else(|| nearest_cli_subcommand(command_name));
+        .or_else(|| {
+            let script_match = nearest_project_script_or_task(project_dir, command_name)
+                .map(|(dist, name)| (dist, format!("lpm run {name}")));
+            let cli_match = nearest_cli_subcommand_with_distance(command_name);
+            match (script_match, cli_match) {
+                (Some((sd, s)), Some((cd, c))) => {
+                    if sd <= cd {
+                        Some(s)
+                    } else {
+                        Some(c)
+                    }
+                }
+                (Some((_, s)), None) => Some(s),
+                (None, Some((_, c))) => Some(c),
+                (None, None) => None,
+            }
+        });
     let hint = match suggestion {
         Some(cmd) => format!(" Did you mean `{cmd}`?"),
         None => String::new(),

@@ -1016,13 +1016,9 @@ pub fn try_single_test_or_bench_sync(
             "--watch cannot be combined with --json for lpm {}",
             tool.label()
         );
-        return Err(if enabled_watch_option(args, &["--watch"]) {
-            LpmError::Usage {
-                kind: UsageKind::ArgumentConflict,
-                message,
-            }
-        } else {
-            LpmError::Plugin(message)
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message,
         });
     }
 
@@ -1133,16 +1129,9 @@ async fn run_single_runner(
             "--watch cannot be combined with --json for lpm {}",
             tool.label()
         );
-        return Err(if enabled_watch_option(args, &["--watch"]) {
-            LpmError::Usage {
-                kind: UsageKind::ArgumentConflict,
-                message,
-            }
-        } else {
-            // `-w` and `--watchAll` mean watch only to the runner package.json
-            // picks: jest reads `-w` as `--maxWorkers`, and only jest has
-            // `--watchAll`.
-            LpmError::Plugin(message)
+        return Err(LpmError::Usage {
+            kind: UsageKind::ArgumentConflict,
+            message,
         });
     }
 

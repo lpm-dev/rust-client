@@ -5,17 +5,30 @@ use std::sync::Arc;
 
 use super::cache::CompletedTaskCacheIdentity;
 
-pub(super) fn print_captured_stdout(output: &str) {
+fn write_captured_stdout<W: std::io::Write>(writer: &mut W, output: &str) -> Result<(), LpmError> {
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    print!(
+    let result = write!(
+        writer,
         "{}",
         lpm_common::sanitize_task_output_block(&masked, lpm_common::color::enabled())
-    );
+    )
+    .and_then(|()| writer.flush());
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(LpmError::Io(err)),
+    }
+}
+
+pub(super) fn print_captured_stdout(output: &str) -> Result<(), LpmError> {
+    write_captured_stdout(&mut std::io::stdout().lock(), output)
 }
 
 pub(super) fn print_captured_stderr(output: &str) {
+    use std::io::Write as _;
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    eprint!(
+    let _ = write!(
+        std::io::stderr().lock(),
         "{}",
         lpm_common::sanitize_task_output_block(&masked, lpm_common::color::enabled())
     );
@@ -277,6 +290,7 @@ pub(crate) fn build_rerun_argv(
     filter: Option<&str>,
     task_name: &str,
     env_mode: Option<&str>,
+    no_cache: bool,
     extra_args: &[String],
 ) -> Vec<String> {
     let mut argv = vec!["lpm".to_string(), "run".to_string()];
@@ -291,10 +305,19 @@ pub(crate) fn build_rerun_argv(
         argv.push("--env".to_string());
         argv.push(env_mode.to_string());
     }
-    argv.push(task_name.to_string());
-    if !extra_args.is_empty() {
+    if no_cache {
+        argv.push("--no-cache".to_string());
+    }
+    if task_name.starts_with('-') {
         argv.push("--".to_string());
+        argv.push(task_name.to_string());
         argv.extend(sanitize_extra_args_for_rerun(extra_args));
+    } else {
+        argv.push(task_name.to_string());
+        if !extra_args.is_empty() {
+            argv.push("--".to_string());
+            argv.extend(sanitize_extra_args_for_rerun(extra_args));
+        }
     }
     argv
 }
@@ -749,11 +772,12 @@ pub(super) fn task_failure(error: &LpmError) -> (Option<i32>, Option<String>) {
     }
 }
 
-pub(super) fn print_task_stdout(output: &str, json_output: bool) {
+pub(super) fn print_task_stdout(output: &str, json_output: bool) -> Result<(), LpmError> {
     if json_output {
         print_captured_stderr(output);
+        Ok(())
     } else {
-        print_captured_stdout(output);
+        print_captured_stdout(output)
     }
 }
 
@@ -799,5 +823,116 @@ mod tests {
             };
             assert_eq!(task_failure(&error), (Some(code), None));
         }
+    }
+
+    #[test]
+    fn build_rerun_argv_preserves_no_cache_flag_when_set() {
+        let _env_lock =
+            crate::test_env::ScopedEnv::set(std::iter::empty::<(&str, std::ffi::OsString)>());
+        let _scrub_guard = lpm_runner::shell::scope_strict_scrub_env(false);
+        let with_no_cache = build_rerun_argv(Some("web"), "build", Some("prod"), true, &[]);
+        assert_eq!(
+            with_no_cache,
+            vec![
+                "lpm",
+                "run",
+                "--filter",
+                "web",
+                "--env",
+                "prod",
+                "--no-cache",
+                "build"
+            ]
+        );
+
+        let cached = build_rerun_argv(None, "test", None, false, &["--watch".into()]);
+        assert_eq!(cached, vec!["lpm", "run", "test", "--", "--watch"]);
+
+        let leading_dash =
+            build_rerun_argv(None, "-dash", None, true, &["--flag".into(), "1".into()]);
+        assert_eq!(
+            leading_dash,
+            vec!["lpm", "run", "--no-cache", "--", "-dash", "--flag", "1"]
+        );
+    }
+
+    #[test]
+    fn write_captured_stdout_ignores_broken_pipe_and_propagates_other_io_errors() {
+        struct FailingWriter {
+            write_err: Option<std::io::ErrorKind>,
+            flush_err: Option<std::io::ErrorKind>,
+            flushed: bool,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(kind) = self.write_err {
+                    Err(std::io::Error::new(kind, "simulated write failure"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed = true;
+                if let Some(kind) = self.flush_err {
+                    Err(std::io::Error::new(kind, "simulated flush failure"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut ok_writer = FailingWriter {
+            write_err: None,
+            flush_err: None,
+            flushed: false,
+        };
+        write_captured_stdout(&mut ok_writer, "hello\n").expect("write + flush should succeed");
+        assert!(ok_writer.flushed, "write_captured_stdout must flush stdout");
+
+        write_captured_stdout(
+            &mut FailingWriter {
+                write_err: Some(std::io::ErrorKind::BrokenPipe),
+                flush_err: None,
+                flushed: false,
+            },
+            "hello\n",
+        )
+        .expect("BrokenPipe on write should be tolerated");
+
+        write_captured_stdout(
+            &mut FailingWriter {
+                write_err: None,
+                flush_err: Some(std::io::ErrorKind::BrokenPipe),
+                flushed: false,
+            },
+            "hello\n",
+        )
+        .expect("BrokenPipe on flush should be tolerated");
+
+        let write_err = write_captured_stdout(
+            &mut FailingWriter {
+                write_err: Some(std::io::ErrorKind::WriteZero),
+                flush_err: None,
+                flushed: false,
+            },
+            "hello\n",
+        )
+        .expect_err("non-BrokenPipe write error must propagate");
+        assert!(
+            matches!(write_err, LpmError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WriteZero)
+        );
+
+        let flush_err = write_captured_stdout(
+            &mut FailingWriter {
+                write_err: None,
+                flush_err: Some(std::io::ErrorKind::StorageFull),
+                flushed: false,
+            },
+            "hello\n",
+        )
+        .expect_err("non-BrokenPipe flush error must propagate");
+        assert!(
+            matches!(flush_err, LpmError::Io(io_err) if io_err.kind() == std::io::ErrorKind::StorageFull)
+        );
     }
 }

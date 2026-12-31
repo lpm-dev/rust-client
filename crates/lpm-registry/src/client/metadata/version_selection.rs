@@ -332,6 +332,8 @@ impl<'de> Visitor<'de> for SingleVersionPackumentSeed {
         Ok(super::PackageMetadata {
             name: self.expected_name,
             description,
+            license: None,
+            homepage: None,
             modified,
             dist_tags,
             versions,

@@ -8,8 +8,8 @@ pub(crate) use runtime::{
 
 use crate::{
     auth, auth_storage_notice, color_policy, commands, engine_check, install_state,
-    lpm_skills_config, output, privilege, provenance_fetch, release_age_config, save_spec,
-    script_policy_config, security_approval, tool_pin_validation, update_check,
+    lpm_skills_config, output, privilege, provenance_fetch, save_spec, script_policy_config,
+    security_approval, tool_pin_validation, update_check,
 };
 
 type LockedPackagesSet = std::sync::Arc<std::collections::HashSet<(String, String)>>;
@@ -466,10 +466,11 @@ use super::helpers::{
     command_enforces_package_manager_check, command_may_exchange_for_reads,
     command_needs_global_state, command_will_write_lockfile,
     ensure_install_project_state_not_in_lpm_home, install_omit_policy_from_cli,
-    maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
-    project_relative_path, project_root_for, project_root_for_state, remove_created_manifest,
-    resolve_install_project_dir, resolve_tunnel_bearer, should_suppress_update_banner,
-    spawn_background_update_check, tunnel_action_auth_mode, uninstall_project_root_for,
+    maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, parse_cli_min_release_age,
+    print_version_output, project_relative_path, project_root_for, project_root_for_state,
+    remove_created_manifest, resolve_install_project_dir, resolve_tunnel_bearer,
+    should_suppress_update_banner, spawn_background_update_check, tunnel_action_auth_mode,
+    uninstall_project_root_for, validate_cli_min_release_age_excludes,
 };
 
 struct CliEnvHost;
@@ -576,8 +577,8 @@ pub(crate) fn run() -> Result<()> {
         std::env::args_os(),
     ));
 
-    if argv_requests_top_level_version(std::env::args_os()) {
-        print_version_with_notice();
+    if let Some(version_req) = argv_requests_top_level_version(std::env::args_os()) {
+        print_version_output(version_req.json);
         return Ok(());
     }
 
@@ -1172,7 +1173,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             }
             return SyncDispatch::Handled(Ok(()));
         }
-        print_version_with_notice();
+        print_version_output(cli.json);
         return SyncDispatch::Handled(Ok(()));
     }
 
@@ -2517,9 +2518,11 @@ async fn async_main(
             // resolver walks the full precedence chain inside
             // `run_with_options`.
             let min_release_age_override: Option<u64> = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
 
             // canonicalize
             // `--ignore-provenance-drift <pkg>` + `--ignore-provenance-drift-all`
@@ -2644,6 +2647,12 @@ async fn async_main(
                     cli_strict_hoist,
                     async {
                     if packages.is_empty() {
+                if !cwd.join("package.json").exists() {
+                    return Err(lpm_common::LpmError::NotFound(format!(
+                        "no package.json found in {} or above. Change to your project folder or run `lpm init`.",
+                        cwd.display()
+                    )));
+                }
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
                 )
@@ -4453,9 +4462,11 @@ async fn async_main(
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             commands::run::dlx(
                 client,
                 &cwd,
@@ -4499,9 +4510,11 @@ async fn async_main(
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
             let min_release_age_override = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             let raw_argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
             let extra_args = strip_first_double_dash_separator_if_unconsumed(&args, &raw_argv);
             commands::run::dlx(
@@ -5124,9 +5137,11 @@ async fn async_main(
             };
 
             let min_release_age_override: Option<u64> = match min_release_age.as_deref() {
-                Some(s) => Some(release_age_config::parse_duration(s)?),
+                Some(s) => Some(parse_cli_min_release_age(s)?),
                 None => None,
             };
+            let min_release_age_exclude =
+                validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
             let drift_ignore_policy = provenance_fetch::DriftIgnorePolicy::from_cli(
                 ignore_provenance_drift,
                 ignore_provenance_drift_all,
@@ -5388,6 +5403,12 @@ async fn async_main(
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
             let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_task(&cwd)?;
+            if lpm_config.is_none() && !cwd.join("package.json").exists() {
+                return Err(lpm_common::LpmError::NotFound(format!(
+                    "no package.json found in {} or above. Change to your project folder or run `lpm init`.",
+                    cwd.display()
+                )));
+            }
             let runtime_spec = |runtime| {
                 lpm_config
                     .as_ref()

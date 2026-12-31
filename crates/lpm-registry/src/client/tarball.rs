@@ -573,11 +573,15 @@ impl RegistryClient {
         let mut compressed_size = 0u64;
         let mut spilled: Option<(TarballSpool, CompressedTarballSpoolReservation)> = None;
         let mut memory_permit = Some(memory_permit);
+        let safe_origin = lpm_common::safe_url_origin(response.url().as_str());
+        let artifact_label = Self::tarball_artifact_label(response.url());
 
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "failed to read tarball chunk: {error}"
-            )))
+            TarballBodyError::Transport(Self::tarball_chunk_read_error(
+                &artifact_label,
+                &safe_origin,
+                &error,
+            ))
         })? {
             compressed_size += chunk.len() as u64;
             if compressed_size > max_compressed_size {
@@ -662,11 +666,15 @@ impl RegistryClient {
         let mut hasher = Sha512::new();
         let mut spool = TarballSpool::create()?;
 
+        let safe_origin = lpm_common::safe_url_origin(response.url().as_str());
+        let artifact_label = Self::tarball_artifact_label(response.url());
         let mut compressed_size = 0;
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            TarballBodyError::Transport(LpmError::Network(format!(
-                "failed to read tarball chunk: {error}"
-            )))
+            TarballBodyError::Transport(Self::tarball_chunk_read_error(
+                &artifact_label,
+                &safe_origin,
+                &error,
+            ))
         })? {
             compressed_size += chunk.len() as u64;
             if compressed_size > max_compressed_size {
@@ -693,6 +701,28 @@ impl RegistryClient {
             compressed_size,
             spool_reservation,
         )?)
+    }
+
+    fn tarball_artifact_label(url: &reqwest::Url) -> String {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or("tarball")
+            .to_string()
+    }
+
+    fn tarball_chunk_read_error(artifact: &str, origin: &str, error: &reqwest::Error) -> LpmError {
+        let kind = if error.is_timeout() {
+            "timed out while reading tarball"
+        } else {
+            "failed to read tarball chunk"
+        };
+        let chain = lpm_http::error_chain(error);
+        if origin.is_empty() {
+            LpmError::Network(format!("{kind} for {artifact}: {chain}"))
+        } else {
+            LpmError::Network(format!("{kind} for {artifact} from {origin}: {chain}"))
+        }
     }
 
     /// Download a tarball to a temp file with a custom size limit.

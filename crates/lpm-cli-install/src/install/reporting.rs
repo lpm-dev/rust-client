@@ -852,13 +852,22 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         changed_direct.sort();
 
         if !changed_direct.is_empty() {
+            // Only show `(vX available)` when every displayed direct dependency
+            // has a known latest version so users are never misled into reading
+            // unannotated outdated packages as current.
+            let all_have_latest_hint = changed_direct
+                .iter()
+                .all(|(name, _)| latest_versions.contains_key(name));
             eprintln!();
             for (name, version) in &changed_direct {
-                let hint = latest_versions.get(name).and_then(|latest| {
-                    let installed = lpm_semver::Version::parse(version).ok()?;
-                    let candidate = lpm_semver::Version::parse(latest).ok()?;
-                    (candidate > installed).then(|| format!("(v{latest} available)"))
-                });
+                let hint = all_have_latest_hint
+                    .then(|| latest_versions.get(name))
+                    .flatten()
+                    .and_then(|latest| {
+                        let installed = lpm_semver::Version::parse(version).ok()?;
+                        let candidate = lpm_semver::Version::parse(latest).ok()?;
+                        (candidate > installed).then(|| format!("(v{latest} available)"))
+                    });
                 install_ui::plus(name, version, hint.as_deref());
             }
         }

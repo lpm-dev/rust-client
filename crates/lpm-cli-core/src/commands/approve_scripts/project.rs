@@ -1397,6 +1397,7 @@ async fn run_under_store_lock(context: RunContext<'_>) -> Result<(), LpmError> {
             command: "lpm approve-scripts",
             change: "approve every blocked package at once".into(),
             help: super::approve_without_asking_help(false, dry_run),
+            agent_command: None,
         });
     }
 

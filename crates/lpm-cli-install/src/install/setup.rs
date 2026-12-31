@@ -166,20 +166,24 @@ pub(super) fn prepare_install_setup_context(
         .map_err(|e| LpmError::PackageJson(format!("failed to read package.json: {e}")))?;
     pkg.validate_dependency_specs_at(Some(&pkg_json_path))
         .map_err(LpmError::PackageJson)?;
+    let discovered_workspace_root =
+        crate::workspace_discovery_cache::find_workspace_root(input.project_dir)
+            .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?;
     if input
         .project_dir
         .join("pnpm-workspace.yaml")
         .symlink_metadata()
         .is_ok()
-        && crate::workspace_discovery_cache::find_workspace_root(input.project_dir)
-            .map_err(|e| LpmError::Workspace(format!("failed to inspect workspace: {e}")))?
-            .is_none()
+        && discovered_workspace_root.is_none()
     {
         lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
             input.project_dir,
             &mut pkg,
         )
         .map_err(|e| LpmError::Workspace(format!("failed to read pnpm-workspace.yaml: {e}")))?;
+    }
+    if discovered_workspace_root.is_none() {
+        validate_standalone_workspace_and_catalog_specs(&pkg, input.project_dir)?;
     }
 
     let (
@@ -852,6 +856,35 @@ pub(super) fn resolve_dedupe_peer_dependents_for_project(project_dir: &Path) -> 
     resolve_dedupe_peer_dependents(project_dir, pkg.as_ref(), None, &cfg)
 }
 
+fn validate_standalone_workspace_and_catalog_specs(
+    pkg: &lpm_workspace::PackageJson,
+    project_dir: &Path,
+) -> Result<(), LpmError> {
+    // Lockfile resolution still resolves `devDependencies` and
+    // `optionalDependencies` even under `--omit=dev`/`--omit=optional`, so
+    // validate all three sections while continuing to skip `peerDependencies`.
+    for (dep_name, spec) in pkg
+        .dependencies
+        .iter()
+        .chain(pkg.dev_dependencies.iter())
+        .chain(pkg.optional_dependencies.iter())
+    {
+        if spec.starts_with("workspace:") {
+            return Err(LpmError::Workspace(format!(
+                "dependency `{dep_name}` uses the `workspace:` protocol (`{spec}`), but no workspace was found from {}. Add a `workspaces` field to the root package.json (or a `pnpm-workspace.yaml`), or replace the specifier with a registry version.",
+                project_dir.display()
+            )));
+        }
+        if spec.starts_with("catalog:") && pkg.catalogs.is_empty() {
+            return Err(LpmError::Workspace(format!(
+                "dependency `{dep_name}` uses the `catalog:` protocol (`{spec}`), but no workspace catalog was found from {}. Run from a workspace that defines a catalog, or replace the specifier with a version range.",
+                project_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,6 +906,57 @@ mod tests {
             extra_declared_deps: &[],
             emit_notices: false,
         }
+    }
+
+    #[test]
+    fn standalone_validation_allows_local_catalogs_and_peer_workspace_while_rejecting_dev_and_optional_workspace()
+     {
+        let project = tempfile::tempdir().unwrap();
+
+        let mut with_catalogs = lpm_workspace::PackageJson::default();
+        with_catalogs
+            .dependencies
+            .insert("lodash".into(), "catalog:".into());
+        with_catalogs.catalogs.insert(
+            "default".into(),
+            HashMap::from([("lodash".into(), "^4.17.21".into())]),
+        );
+        validate_standalone_workspace_and_catalog_specs(&with_catalogs, project.path())
+            .expect("standalone package.json catalogs must be allowed");
+
+        let mut missing_catalogs = lpm_workspace::PackageJson::default();
+        missing_catalogs
+            .dependencies
+            .insert("lodash".into(), "catalog:".into());
+        let err =
+            validate_standalone_workspace_and_catalog_specs(&missing_catalogs, project.path())
+                .unwrap_err();
+        assert!(matches!(err, LpmError::Workspace(_)), "{err:?}");
+
+        let mut peer_ws = lpm_workspace::PackageJson::default();
+        peer_ws
+            .peer_dependencies
+            .insert("shared".into(), "workspace:*".into());
+        validate_standalone_workspace_and_catalog_specs(&peer_ws, project.path())
+            .expect("peerDependencies using workspace:* must not fail standalone install");
+
+        let mut dev_ws = lpm_workspace::PackageJson::default();
+        dev_ws
+            .dev_dependencies
+            .insert("local-tool".into(), "workspace:*".into());
+        assert!(matches!(
+            validate_standalone_workspace_and_catalog_specs(&dev_ws, project.path()),
+            Err(LpmError::Workspace(_))
+        ));
+
+        let mut opt_cat = lpm_workspace::PackageJson::default();
+        opt_cat
+            .optional_dependencies
+            .insert("opt-lib".into(), "catalog:".into());
+        assert!(matches!(
+            validate_standalone_workspace_and_catalog_specs(&opt_cat, project.path()),
+            Err(LpmError::Workspace(_))
+        ));
     }
 
     #[test]

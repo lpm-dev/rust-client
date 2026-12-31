@@ -188,6 +188,28 @@ fn finish_pack(
     outcome.into_result()
 }
 
+fn validate_explicit_pack_paths(project_dir: &Path, options: &PackOptions) -> Result<(), LpmError> {
+    if let Some(config) = options.config.as_deref() {
+        let path = project_dir.join(config);
+        if !path.exists() {
+            return Err(LpmError::ProjectFile(format!(
+                "explicit --config path does not exist: {}",
+                config
+            )));
+        }
+    }
+    if let Some(tsconfig) = options.tsconfig.as_deref() {
+        let path = project_dir.join(tsconfig);
+        if !path.exists() {
+            return Err(LpmError::ProjectFile(format!(
+                "explicit --tsconfig path does not exist: {}",
+                tsconfig
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Synchronous fast path for single-package `lpm pack`.
 pub fn pack_sync(
     project_dir: &Path,
@@ -201,6 +223,7 @@ pub fn pack_sync(
             message: "--watch cannot be combined with --json for lpm pack".into(),
         });
     }
+    validate_explicit_pack_paths(project_dir, options)?;
     let boundary = super::tool_runtime::boundary(project_dir)?;
     let runtimes = InstalledRuntimes::new(&boundary)?;
     let path = runtimes.path_for(project_dir)?;
@@ -235,6 +258,7 @@ pub async fn pack(
             message: "--watch cannot be combined with --json for lpm pack".into(),
         });
     }
+    validate_explicit_pack_paths(project_dir, options)?;
     let boundary = super::tool_runtime::boundary(project_dir)?;
     let runtimes = InstalledRuntimes::new(&boundary)?;
     let path = runtimes.path_for(project_dir)?;
@@ -358,7 +382,7 @@ fn resolve_local_pack_binary(project_dir: &Path, boundary: &Path) -> Result<Path
     lpm_runner::script::resolve_local_bin_path_bounded(project_dir, boundary, "tsdown").map_err(
         |error| match error {
             LpmError::NotFound(message) => LpmError::NotFound(format!(
-                "{}. Install tsdown with `lpm install -D tsdown`",
+                "{}. Install tsdown with `lpm install -D tsdown`. To inspect a publishable tarball like `npm pack`, run `lpm publish --dry-run`",
                 message.trim_end_matches('.')
             )),
             error => error,
@@ -471,6 +495,7 @@ async fn pack_workspace(
             continue;
         }
         let result = (|| {
+            validate_explicit_pack_paths(&member.path, options)?;
             let path = runtimes.path_for(&member.path)?;
             let entry = resolve_local_pack_binary(&member.path, &workspace.root)?;
             Ok::<_, LpmError>((entry, path))
@@ -620,4 +645,52 @@ fn result_order(graph: &lpm_task::graph::WorkspaceGraph) -> Vec<usize> {
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_pack_options() -> PackOptions {
+        PackOptions {
+            entry: None,
+            out_dir: None,
+            config: None,
+            tsconfig: None,
+            target: None,
+            format: None,
+            platform: None,
+            dts: false,
+            minify: false,
+            sourcemap: false,
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pack_rejects_missing_explicit_config_and_tsconfig_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_tsconfig = PackOptions {
+            tsconfig: Some("tsconfig.biuld.json".to_string()),
+            ..empty_pack_options()
+        };
+        let err = validate_explicit_pack_paths(dir.path(), &missing_tsconfig).unwrap_err();
+        assert_eq!(err.error_code(), "project_file");
+        assert!(err.to_string().contains("tsconfig.biuld.json"), "{err}");
+
+        let missing_config = PackOptions {
+            config: Some("tsdown.nope.ts".to_string()),
+            ..empty_pack_options()
+        };
+        let err = validate_explicit_pack_paths(dir.path(), &missing_config).unwrap_err();
+        assert_eq!(err.error_code(), "project_file");
+        assert!(err.to_string().contains("tsdown.nope.ts"), "{err}");
+
+        std::fs::write(dir.path().join("tsconfig.build.json"), "{}").unwrap();
+        let present = PackOptions {
+            tsconfig: Some("tsconfig.build.json".to_string()),
+            ..empty_pack_options()
+        };
+        assert!(validate_explicit_pack_paths(dir.path(), &present).is_ok());
+    }
 }

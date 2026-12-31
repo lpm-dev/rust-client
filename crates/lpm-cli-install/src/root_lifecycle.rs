@@ -317,6 +317,10 @@ impl RootProjectLifecycle {
             Err(LpmError::ExitCode(code)) => Err(LpmError::ScriptPhase {
                 phase: script.phase.to_string(),
                 code,
+                package: self
+                    .package_name
+                    .as_deref()
+                    .map(|name| Box::new(lpm_common::error::ScriptPackageName::new(name))),
                 stdout: String::new(),
                 stderr: String::new(),
             }),

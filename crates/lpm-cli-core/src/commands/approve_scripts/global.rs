@@ -301,6 +301,7 @@ async fn run_global_under_store_lock(
                 aggregate.rows.len()
             ),
             help: super::approve_without_asking_help(true, dry_run),
+            agent_command: None,
         });
     }
     run_global_interactive(

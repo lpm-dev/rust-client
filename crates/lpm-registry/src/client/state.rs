@@ -436,6 +436,16 @@ pub struct TimedPackageMetadata {
     pub timings: PackageMetadataFetchTimings,
 }
 
+/// Outcome of fetching a full packument for display commands (`lpm info`):
+/// either the full document fit under the size cap, or it exceeded the cap so
+/// the caller should fall back to the abbreviated packument plus a single
+/// resolved version document.
+#[derive(Debug)]
+pub enum FullPackageMetadataOutcome {
+    Full(Box<TimedPackageMetadata>),
+    ExceededSizeCap,
+}
+
 /// Resolver metadata with independent version and platform-field coverage.
 #[derive(Debug)]
 pub struct TimedPreferredMetadata {

@@ -210,17 +210,28 @@ pub(super) fn run_tasks_parallel(
             match task.handle.join() {
                 Ok(Ok((result, stdout, stderr, cache_identity))) => {
                     if stream && !json_output && result.cached {
-                        for output in [&stdout, &stderr] {
-                            lpm_runner::shell::print_prefixed_output(
-                                output,
+                        if !stdout.is_empty() {
+                            lpm_runner::shell::print_prefixed_stream(
+                                &stdout,
                                 &label(&result.name),
                                 &task.color,
+                                false,
+                            );
+                        }
+                        if !stderr.is_empty() {
+                            lpm_runner::shell::print_prefixed_stream(
+                                &stderr,
+                                &label(&result.name),
+                                &task.color,
+                                true,
                             );
                         }
                     } else if !stream || json_output {
                         // Cached tasks have no live process to render their output.
-                        if !stdout.is_empty() {
-                            print_task_stdout(&stdout, json_output);
+                        if !stdout.is_empty()
+                            && let Err(error) = print_task_stdout(&stdout, json_output)
+                        {
+                            preparation_error.get_or_insert(error);
                         }
                         if !stderr.is_empty() && result.success {
                             print_captured_stderr(&stderr);
@@ -267,7 +278,8 @@ pub(super) fn run_tasks_parallel(
                         if lpm_runner::script::is_hidden_script_name(&name) {
                             (None, None)
                         } else {
-                            let argv = build_rerun_argv(None, &name, env_mode, extra_args);
+                            let argv =
+                                build_rerun_argv(None, &name, env_mode, no_cache, extra_args);
                             let cmd = format_rerun_command(&argv);
                             (Some(cmd), Some(argv))
                         };
@@ -402,7 +414,7 @@ pub(super) fn run_tasks_parallel(
                     emit_untracked_outputs_notice(task_name, &hit.untracked_outputs, json_output);
                     cache_notice.untracked_outputs = hit.untracked_outputs;
                     if !hit.stdout.is_empty() {
-                        print_task_stdout(&hit.stdout, json_output);
+                        print_task_stdout(&hit.stdout, json_output)?;
                     }
                     if !hit.stderr.is_empty() {
                         print_captured_stderr(&hit.stderr);
@@ -468,7 +480,7 @@ pub(super) fn run_tasks_parallel(
                 ) {
                     Ok(output) => {
                         let duration_ms = start.elapsed().as_millis() as u64;
-                        if !output.stdout_truncated
+                        if !output.output_truncated()
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         {
                             let outcome = try_cache_store_with_context(
@@ -532,7 +544,9 @@ pub(super) fn run_tasks_parallel(
                             if lpm_runner::script::is_hidden_script_name(task_name) {
                                 (None, None)
                             } else {
-                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let argv = build_rerun_argv(
+                                    None, task_name, env_mode, no_cache, extra_args,
+                                );
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
@@ -569,7 +583,7 @@ pub(super) fn run_tasks_parallel(
                 ) {
                     Ok(output) => {
                         let duration_ms = start.elapsed().as_millis() as u64;
-                        if !output.stdout_truncated
+                        if !output.output_truncated()
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         {
                             let outcome = try_cache_store_with_context(
@@ -633,7 +647,9 @@ pub(super) fn run_tasks_parallel(
                             if lpm_runner::script::is_hidden_script_name(task_name) {
                                 (None, None)
                             } else {
-                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let argv = build_rerun_argv(
+                                    None, task_name, env_mode, no_cache, extra_args,
+                                );
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
@@ -705,7 +721,9 @@ pub(super) fn run_tasks_parallel(
                             if lpm_runner::script::is_hidden_script_name(task_name) {
                                 (None, None)
                             } else {
-                                let argv = build_rerun_argv(None, task_name, env_mode, extra_args);
+                                let argv = build_rerun_argv(
+                                    None, task_name, env_mode, no_cache, extra_args,
+                                );
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
@@ -937,7 +955,7 @@ pub(super) fn run_tasks_parallel(
 
                 match result {
                     Ok(output) => {
-                        let cache_identity = if !output.stdout_truncated
+                        let cache_identity = if !output.output_truncated()
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         {
                             let duration_ms = start.elapsed().as_millis() as u64;
@@ -1018,7 +1036,8 @@ pub(super) fn run_tasks_parallel(
                             if lpm_runner::script::is_hidden_script_name(&name) {
                                 (None, None)
                             } else {
-                                let argv = build_rerun_argv(None, &name, mode.as_deref(), &args);
+                                let argv =
+                                    build_rerun_argv(None, &name, mode.as_deref(), no_cache, &args);
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };

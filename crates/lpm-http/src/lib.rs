@@ -2630,10 +2630,19 @@ fn without_spans(text: &str, mut spans: Vec<std::ops::Range<usize>>) -> std::bor
 
 fn format_reqwest_error_without_url_secrets(error: &reqwest::Error) -> String {
     let mut rendered = error.to_string();
-    if let Some(url) = error.url()
-        && let Some(sanitized) = sanitize_parsed_url_secrets(url)
-    {
-        rendered = rendered.replace(url.as_str(), &sanitized);
+    if let Some(url) = error.url() {
+        if let Some(sanitized) = sanitize_parsed_url_secrets(url) {
+            rendered = rendered.replace(url.as_str(), &sanitized);
+        }
+        if let Some(host) = url.host_str() {
+            let origin = match url.port() {
+                Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                None => format!("{}://{host}", url.scheme()),
+            };
+            if !rendered.contains(&origin) {
+                rendered = format!("{rendered} ({origin})");
+            }
+        }
     }
     redact_urls_in_text(&rendered).into_owned()
 }

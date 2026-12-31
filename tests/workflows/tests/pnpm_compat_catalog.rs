@@ -1822,3 +1822,61 @@ fn output_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     )
 }
+
+#[test]
+fn standalone_install_with_omit_dev_rejects_dev_workspace_and_missing_catalog_cleanly() {
+    for (manifest, expected_fragment) in [
+        (
+            r#"{
+                "name": "standalone-dev-ws",
+                "version": "1.0.0",
+                "devDependencies": { "local-tool": "workspace:*" }
+            }"#,
+            "workspace:",
+        ),
+        (
+            r#"{
+                "name": "standalone-dev-cat",
+                "version": "1.0.0",
+                "devDependencies": { "lodash": "catalog:" }
+            }"#,
+            "catalog:",
+        ),
+    ] {
+        let project = TempProject::empty(manifest);
+        let output = lpm(&project)
+            .args([
+                "install",
+                "--omit=dev",
+                "--json",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("run standalone lpm install --omit=dev");
+        assert!(
+            !output.status.success(),
+            "standalone install with {expected_fragment} in devDependencies must fail cleanly:\n{}",
+            output_text(&output)
+        );
+        assert_ne!(
+            output.status.code(),
+            Some(101),
+            "must never panic with exit 101:\n{}",
+            output_text(&output)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON error envelope: {e}\n{}",
+                output_text(&output)
+            )
+        });
+        assert_eq!(json["error_code"], "workspace", "{json:#}");
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(expected_fragment)),
+            "error should mention {expected_fragment}: {json:#}"
+        );
+    }
+}

@@ -110,6 +110,7 @@ pub(super) async fn env_delete_cloud(
                      including its platform connections and OIDC policies (local values on this machine will be kept)"
                 ),
                 help: "Re-run with `--yes` to confirm deletion.",
+                agent_command: None,
             });
         }
         let confirmed = cliclack::confirm(format!(

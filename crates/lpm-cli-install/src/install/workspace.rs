@@ -1685,6 +1685,7 @@ pub fn confirm_multi_member_mutation(
                     manifests.len(),
                 ),
                 help: "No input was received on stdin. Check the members listed above, then run it again with `--yes`.",
+                agent_command: None,
             });
         }
         Ok(_) => {}

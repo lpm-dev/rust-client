@@ -94,6 +94,7 @@ fn confirmed(target: &ReleaseTarget, yes: bool, json_output: bool) -> Result<boo
             command: COMMAND,
             change: format!("unpublish {target}"),
             help: "Check the version, then run it again with `--yes`. It asks only in an interactive terminal, and never with `--json`.",
+            agent_command: None,
         });
     }
     cliclack::confirm(crate::prompt::untrusted(format!(

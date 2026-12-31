@@ -1248,6 +1248,7 @@ pub async fn run_workspace(
     }
     let start = std::time::Instant::now();
     let succeeded = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
     let failed_flag = AtomicBool::new(false);
     let mut completed_task_identities: Vec<
         Option<HashMap<String, Arc<CompletedTaskCacheIdentity>>>,
@@ -1364,6 +1365,7 @@ pub async fn run_workspace(
                     &report,
                     refreshed || refresh_skipped,
                     env_mode,
+                    no_cache,
                     extra_args,
                 );
                 collect_workspace_cache_notices(
@@ -1376,6 +1378,7 @@ pub async fn run_workspace(
                 if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    failed.fetch_add(1, Ordering::Relaxed);
                     failed_flag.store(true, Ordering::Relaxed);
                 }
             }
@@ -1490,6 +1493,7 @@ pub async fn run_workspace(
                         &report,
                         refreshed || refresh_skipped,
                         env_mode,
+                        no_cache,
                         extra_args,
                     );
                     collect_workspace_cache_notices(
@@ -1503,6 +1507,7 @@ pub async fn run_workspace(
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
                     } else {
+                        failed.fetch_add(1, Ordering::Relaxed);
                         failed_flag.store(true, Ordering::Relaxed);
                         false
                     }
@@ -1514,6 +1519,7 @@ pub async fn run_workspace(
     let summary = WorkspaceRunSummary {
         total,
         succeeded: succeeded.load(Ordering::Relaxed),
+        failed: failed.load(Ordering::Relaxed),
         has_failed: failed_flag.load(Ordering::Relaxed),
         interrupted: signals.is_stopped(),
         elapsed: start.elapsed(),
@@ -1542,6 +1548,7 @@ pub async fn run_workspace(
 struct WorkspaceRunSummary {
     total: usize,
     succeeded: usize,
+    failed: usize,
     has_failed: bool,
     interrupted: bool,
     elapsed: std::time::Duration,
@@ -1641,12 +1648,21 @@ fn finalize_workspace_run(
         lpm_common::secret_mask::mask_json_values_only(&mut json);
         emit_json(&json)?;
     } else if !interrupted {
-        install_ui::done_untrusted(&format!(
-            "{} packages, {} succeeded ({:.1}s)",
-            summary.total,
-            summary.succeeded,
-            summary.elapsed.as_secs_f64()
-        ));
+        if summary.has_failed {
+            install_ui::failed_untrusted(&format_workspace_failure_summary(
+                summary.total,
+                summary.succeeded,
+                summary.failed,
+                summary.elapsed,
+            ));
+        } else {
+            install_ui::done_untrusted(&format!(
+                "{} packages, {} succeeded ({:.1}s)",
+                summary.total,
+                summary.succeeded,
+                summary.elapsed.as_secs_f64()
+            ));
+        }
     }
 
     signal_result?;
@@ -1654,6 +1670,26 @@ fn finalize_workspace_run(
         Err(LpmError::ExitCode(1))
     } else {
         Ok(())
+    }
+}
+
+fn format_workspace_failure_summary(
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    elapsed: std::time::Duration,
+) -> String {
+    let skipped = total.saturating_sub(succeeded.saturating_add(failed));
+    if skipped > 0 {
+        format!(
+            "{total} packages, {succeeded} succeeded, {failed} failed, {skipped} skipped ({:.1}s)",
+            elapsed.as_secs_f64()
+        )
+    } else {
+        format!(
+            "{total} packages, {succeeded} succeeded, {failed} failed ({:.1}s)",
+            elapsed.as_secs_f64()
+        )
     }
 }
 
@@ -1721,6 +1757,7 @@ fn collect_failed_task_summaries(
     report: &TaskRunReport,
     refreshed: bool,
     env_mode: Option<&str>,
+    no_cache: bool,
     extra_args: &[String],
 ) {
     let mut added_any = false;
@@ -1735,6 +1772,7 @@ fn collect_failed_task_summaries(
                     Some(member_name),
                     &result.name,
                     env_mode,
+                    no_cache,
                     extra_args,
                 );
                 let rerun_command = super::format::format_rerun_command(&rerun_argv);
@@ -1862,6 +1900,7 @@ fn run_workspace_package(
                 Some(member_name),
                 &scripts[0],
                 env_mode,
+                no_cache,
                 extra_args,
             );
             let cmd = super::format::format_rerun_command(&argv);
@@ -2477,6 +2516,7 @@ mod tests {
             WorkspaceRunSummary {
                 total: 3,
                 succeeded: 1,
+                failed: 0,
                 has_failed: false,
                 interrupted: true,
                 elapsed: std::time::Duration::from_millis(42),
@@ -2578,5 +2618,19 @@ mod tests {
             parallel_build_dag.is_linear_chain(),
             "with --parallel and explicit ^build dependency, app must still wait for lib"
         );
+    }
+
+    #[test]
+    fn workspace_failure_summary_counts_failed_and_unstarted_skipped_separately() {
+        let fail_fast =
+            format_workspace_failure_summary(5, 1, 1, std::time::Duration::from_millis(1200));
+        assert_eq!(
+            fail_fast,
+            "5 packages, 1 succeeded, 1 failed, 3 skipped (1.2s)"
+        );
+
+        let all_ran =
+            format_workspace_failure_summary(3, 1, 2, std::time::Duration::from_millis(500));
+        assert_eq!(all_ran, "3 packages, 1 succeeded, 2 failed (0.5s)");
     }
 }

@@ -1092,7 +1092,7 @@ async fn diagnostic_health_check_follows_in_scope_redirect_within_registry_base(
 
     let client = RegistryClient::new().with_base_url(format!("{}/lpm", server.uri()));
     assert!(
-        client.diagnostic_health_check_once().await.unwrap(),
+        client.diagnostic_health_check_once().await.unwrap().ok,
         "in-scope canonical health redirect should report healthy"
     );
     server.verify().await;

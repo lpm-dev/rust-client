@@ -2715,6 +2715,7 @@ pub(super) async fn vars_platform_push(
                     diff.removed_count()
                 ),
                 help: "Review the changes in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal.",
+                agent_command: None,
             });
         }
         super::SyncConfirmation::Ask => {
@@ -3218,6 +3219,7 @@ pub(super) async fn vars_platform_pull(
                     values.len()
                 ),
                 help: "Review the keys in an interactive terminal, then run it again with `--yes`. It asks only in an interactive terminal.",
+                agent_command: None,
             });
         }
         super::SyncConfirmation::Ask => {

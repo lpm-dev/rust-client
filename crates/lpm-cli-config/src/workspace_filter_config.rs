@@ -52,11 +52,20 @@ pub fn format_no_match_hint_with_root(
             looks_like_bare_name(raw) && matched_root.is_none_or(|root| raw.trim() != root)
         })
         .map(|raw| {
-            format!(
-                "    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (suffix-after-scope)",
-                format!("*{raw}*"),
-                format!("*/{raw}"),
-            )
+            if raw.starts_with('@') {
+                let scope_prefix = raw.split('/').next().unwrap_or(raw);
+                format!(
+                    "    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (all packages in '{scope_prefix}')",
+                    format!("*{raw}*"),
+                    format!("{scope_prefix}/*"),
+                )
+            } else {
+                format!(
+                    "    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (suffix-after-scope)",
+                    format!("*{raw}*"),
+                    format!("*/{raw}"),
+                )
+            }
         })
         .collect();
 
@@ -349,6 +358,19 @@ mod tests {
         assert!(
             !sanitized.contains('\x1b'),
             "terminal control characters must be sanitized from root hint: {sanitized:?}"
+        );
+    }
+
+    #[test]
+    fn scoped_bare_filter_hint_does_not_suggest_invalid_star_slash_at_scope() {
+        let hint = format_no_match_hint(&["@acme/wbe".to_string()]).expect("expected hint");
+        assert!(
+            !hint.contains("*/@acme/wbe"),
+            "must not suggest invalid scoped glob: {hint}"
+        );
+        assert!(
+            hint.contains("@acme/*"),
+            "should suggest scope glob: {hint}"
         );
     }
 }

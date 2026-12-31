@@ -82,6 +82,20 @@ pub struct PackageMetadata {
 
     #[serde(default)]
     pub ecosystem: Option<String>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "version_metadata::deserialize_optional_license"
+    )]
+    pub license: Option<String>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "version_metadata::deserialize_optional_string_lenient"
+    )]
+    pub homepage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -206,6 +220,41 @@ pub struct VersionMetadata {
 
     #[serde(default, rename = "_qualityScore")]
     pub quality_score: Option<u32>,
+
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Box<VersionDisplayMetadata>>,
+}
+
+/// Display-only metadata fields boxed on [`VersionMetadata`] so resolver and
+/// install hot paths do not pay per-version struct bloat for fields only read
+/// by inspection commands such as `lpm info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionDisplayMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bin: HashMap<String, String>,
+}
+
+impl VersionMetadata {
+    pub fn license(&self) -> Option<&str> {
+        self.display.as_deref().and_then(|d| d.license.as_deref())
+    }
+
+    pub fn homepage(&self) -> Option<&str> {
+        self.display.as_deref().and_then(|d| d.homepage.as_deref())
+    }
+
+    pub fn bin_entries(&self) -> Option<&HashMap<String, String>> {
+        self.display
+            .as_deref()
+            .map(|d| &d.bin)
+            .filter(|bin| !bin.is_empty())
+    }
 }
 
 /// Static behavioral analysis tags — what the package code does.
@@ -643,6 +692,60 @@ impl PackageMetadata {
         self.resolve_version_spec_with_preference(spec, false)
     }
 
+    /// Resolve a user-supplied version spec for standalone lookup commands
+    /// (`lpm info`, `lpm download`). Unknown dist-tags and unmatched ranges
+    /// return `NotFound` errors with available tags or versions rather than
+    /// dependency-tree resolution advice.
+    pub fn resolve_version_spec_for_lookup(
+        &self,
+        spec: &str,
+        command_name: &str,
+    ) -> Result<String, lpm_common::LpmError> {
+        if let Some(v) = self.dist_tags.get(spec) {
+            return Ok(v.clone());
+        }
+        if self.versions.contains_key(spec) {
+            return Ok(spec.to_string());
+        }
+        if looks_like_dist_tag(spec) && lpm_semver::VersionReq::parse(spec).is_err() {
+            let mut tags: Vec<&str> = self.dist_tags.keys().map(String::as_str).collect();
+            tags.sort_unstable();
+            let detail = if tags.is_empty() {
+                format!(
+                    "unknown dist-tag '{spec}' for '{}' (no dist-tags are published)",
+                    self.name
+                )
+            } else {
+                format!(
+                    "unknown dist-tag '{spec}' for '{}'. Available dist-tags: {}",
+                    self.name,
+                    tags.join(", ")
+                )
+            };
+            return Err(lpm_common::LpmError::NotFound(detail));
+        }
+        match self.resolve_version_spec_with_preference(spec, false) {
+            Ok(version) => Ok(version),
+            Err(lpm_common::LpmError::Resolution(context))
+                if context.kind == lpm_common::ResolutionFailureKind::NoMatchingVersion =>
+            {
+                let next_step = if command_name == "info" {
+                    format!(
+                        "Run `lpm info {}` without a version to see published versions.",
+                        self.name
+                    )
+                } else {
+                    format!("Run `lpm info {}` to see published versions.", self.name)
+                };
+                Err(lpm_common::LpmError::NotFound(format!(
+                    "{}. {next_step}",
+                    context.reason
+                )))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub fn resolve_version_spec_with_preference(
         &self,
         spec: &str,
@@ -662,10 +765,10 @@ impl PackageMetadata {
                 "could not parse version token '{spec}': {e}"
             ))
         })?;
-        let mut versions: Vec<lpm_semver::Version> = self
+        let mut versions: Vec<(String, lpm_semver::Version)> = self
             .versions
             .keys()
-            .filter_map(|s| lpm_semver::Version::parse(s).ok())
+            .filter_map(|s| lpm_semver::Version::parse(s).ok().map(|v| (s.clone(), v)))
             .collect();
         if versions.is_empty() {
             return Err(lpm_common::LpmError::Registry(format!(
@@ -673,16 +776,87 @@ impl PackageMetadata {
                 self.name
             )));
         }
-        let selected = if prefer_lowest {
-            versions.iter().filter(|v| req.matches(v)).min()
-        } else {
-            let refs: Vec<&lpm_semver::Version> = versions.iter().collect();
-            lpm_semver::max_satisfying(&refs, &req)
+
+        let is_deprecated = |raw: &str| {
+            self.versions
+                .get(raw)
+                .is_some_and(|meta| meta.deprecation_message().is_some())
         };
+
+        let matching: Vec<&(String, lpm_semver::Version)> =
+            versions.iter().filter(|(_, v)| req.matches(v)).collect();
+
+        let selected: Option<String> = if matching.is_empty() {
+            // Wildcard specs on all-prerelease packages fall back to dist-tags.latest,
+            // matching `lpm install` and npm behavior.
+            if matches!(spec.trim(), "*" | "x" | "X") {
+                self.latest_version_tag()
+                    .filter(|tag| self.versions.contains_key(*tag))
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        } else if prefer_lowest {
+            matching
+                .iter()
+                .filter(|(raw, _)| !is_deprecated(raw))
+                .min_by(|(_, a), (_, b)| a.cmp(b))
+                .or_else(|| matching.iter().min_by(|(_, a), (_, b)| a.cmp(b)))
+                .map(|(raw, _)| raw.clone())
+        } else {
+            let has_non_deprecated = matching.iter().any(|(raw, _)| !is_deprecated(raw));
+            let latest_in_range = self
+                .latest_version_tag()
+                .filter(|tag| self.versions.contains_key(*tag))
+                .and_then(|tag| {
+                    lpm_semver::Version::parse(tag)
+                        .ok()
+                        .filter(|v| req.matches(v))
+                        .map(|_| tag)
+                });
+            if let Some(latest_tag) = latest_in_range
+                && (!is_deprecated(latest_tag) || !has_non_deprecated)
+            {
+                Some(latest_tag.to_string())
+            } else if has_non_deprecated {
+                let non_deprecated_refs: Vec<&lpm_semver::Version> = matching
+                    .iter()
+                    .filter(|(raw, _)| !is_deprecated(raw))
+                    .map(|(_, v)| v)
+                    .collect();
+                lpm_semver::max_satisfying(&non_deprecated_refs, &req).and_then(|best| {
+                    matching
+                        .iter()
+                        .find(|(raw, v)| v == best && !is_deprecated(raw))
+                        .map(|(raw, _)| raw.clone())
+                })
+            } else {
+                let all_refs: Vec<&lpm_semver::Version> = matching.iter().map(|(_, v)| v).collect();
+                lpm_semver::max_satisfying(&all_refs, &req).and_then(|best| {
+                    matching
+                        .iter()
+                        .find(|(_, v)| v == best)
+                        .map(|(raw, _)| raw.clone())
+                })
+            }
+        };
+
         match selected {
-            Some(v) => Ok(v.to_string()),
+            Some(v) => Ok(v),
             None => {
-                versions.sort();
+                versions.sort_by(|(_, a), (_, b)| a.cmp(b));
+                let newest_stable = self
+                    .latest_version_tag()
+                    .filter(|tag| self.versions.contains_key(*tag))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        versions
+                            .iter()
+                            .rev()
+                            .find(|(_, v)| !v.is_prerelease())
+                            .map(|(raw, _)| raw.clone())
+                    })
+                    .or_else(|| versions.last().map(|(raw, _)| raw.clone()));
                 let reason = format!(
                     "no version of '{}' satisfies '{}'. Available: {}",
                     self.name,
@@ -691,7 +865,7 @@ impl PackageMetadata {
                         .iter()
                         .rev()
                         .take(5)
-                        .map(|v| v.to_string())
+                        .map(|(raw, _)| raw.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
@@ -704,13 +878,27 @@ impl PackageMetadata {
                         kind: lpm_common::ResolutionFailureKind::NoMatchingVersion,
                         reason,
                         available_versions: Some(versions.len()),
-                        newest_version: versions.last().map(ToString::to_string),
+                        newest_version: newest_stable,
                         derivation: None,
                     },
                 )))
             }
         }
     }
+}
+
+fn looks_like_dist_tag(spec: &str) -> bool {
+    let mut bytes = spec.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if matches!(first, b'v' | b'V') && bytes.clone().next().is_some_and(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 impl VersionMetadata {
@@ -3362,5 +3550,166 @@ mod tests {
         .unwrap();
         assert!(with_reason.is_deprecated());
         assert_eq!(with_reason.deprecation_message(), Some("use v2 instead"));
+    }
+
+    #[test]
+    fn range_resolution_prefers_latest_when_in_range_and_skips_deprecated_versions() {
+        let json = r#"{
+            "name": "demo",
+            "dist-tags": { "latest": "1.9.0", "next": "2.0.0-alpha.1" },
+            "versions": {
+                "1.8.0": { "name": "demo", "version": "1.8.0" },
+                "1.9.0": { "name": "demo", "version": "1.9.0" },
+                "1.10.0": { "name": "demo", "version": "1.10.0" },
+                "1.11.0": { "name": "demo", "version": "1.11.0", "deprecated": "broken" }
+            }
+        }"#;
+        let m: PackageMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(m.resolve_version_spec("^1").unwrap(), "1.9.0");
+        assert_eq!(m.resolve_version_spec(">=1.10.0").unwrap(), "1.10.0");
+        assert_eq!(m.resolve_version_spec(">=1.11.0").unwrap(), "1.11.0");
+    }
+
+    #[test]
+    fn range_resolution_wildcard_falls_back_to_latest_when_all_versions_are_prereleases() {
+        let json = r#"{
+            "name": "pre-only",
+            "dist-tags": { "latest": "1.0.0-rc.2" },
+            "versions": {
+                "1.0.0-rc.1": { "name": "pre-only", "version": "1.0.0-rc.1" },
+                "1.0.0-rc.2": { "name": "pre-only", "version": "1.0.0-rc.2" }
+            }
+        }"#;
+        let m: PackageMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(m.resolve_version_spec("*").unwrap(), "1.0.0-rc.2");
+    }
+
+    #[test]
+    fn lookup_resolution_lists_available_dist_tags_and_avoids_dependency_tree_hint() {
+        let m = metadata_for_resolver_tests();
+        let unknown_tag = m
+            .resolve_version_spec_for_lookup("nosuchtag", "info")
+            .unwrap_err();
+        assert_eq!(unknown_tag.error_code(), "not_found");
+        let tag_msg = unknown_tag.to_string();
+        assert!(tag_msg.contains("nosuchtag"), "{tag_msg}");
+        assert!(tag_msg.contains("beta, canary, latest"), "{tag_msg}");
+
+        let missing_ver = m
+            .resolve_version_spec_for_lookup("99.0.0", "download")
+            .unwrap_err();
+        assert_eq!(missing_ver.error_code(), "not_found");
+        assert!(
+            !missing_ver
+                .to_string()
+                .contains("change the package that requires it")
+        );
+    }
+
+    #[test]
+    fn no_matching_version_newest_version_prefers_latest_or_stable_over_prerelease() {
+        let m = metadata_for_resolver_tests();
+        let err = m.resolve_version_spec("99.0.0").unwrap_err();
+        let lpm_common::LpmError::Resolution(ctx) = err else {
+            panic!("expected Resolution error");
+        };
+        assert_eq!(ctx.newest_version.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn full_metadata_deserializes_license_homepage_bin_and_dev_dependencies() {
+        let json = r#"{
+            "name": "rich-pkg",
+            "description": "Rich package",
+            "license": { "type": "MIT" },
+            "homepage": "https://example.dev/rich-pkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "rich-pkg",
+                    "version": "1.0.0",
+                    "license": "Apache-2.0",
+                    "homepage": "https://example.dev/v1",
+                    "bin": "./cli.js",
+                    "devDependencies": { "vitest": "^3.0.0" }
+                }
+            }
+        }"#;
+        let m: PackageMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(m.license.as_deref(), Some("MIT"));
+        assert_eq!(m.homepage.as_deref(), Some("https://example.dev/rich-pkg"));
+        let v = m.version("1.0.0").unwrap();
+        assert_eq!(v.license(), Some("Apache-2.0"));
+        assert_eq!(v.homepage(), Some("https://example.dev/v1"));
+        assert_eq!(
+            v.bin_entries()
+                .and_then(|bin| bin.get("rich-pkg"))
+                .map(String::as_str),
+            Some("./cli.js")
+        );
+        assert_eq!(
+            v.dev_dependencies.get("vitest").map(String::as_str),
+            Some("^3.0.0")
+        );
+
+        let mut de = serde_json::Deserializer::from_str(
+            r#"{
+                "name": "rich-pkg",
+                "version": "1.0.0",
+                "license": "Apache-2.0",
+                "homepage": "https://example.dev/v1",
+                "bin": "./cli.js",
+                "devDependencies": { "vitest": "^3.0.0" }
+            }"#,
+        );
+        let resolver_v: VersionMetadata =
+            deserialize_version_without_dev_dependencies(&mut de).unwrap();
+        assert!(
+            resolver_v.display.is_none(),
+            "resolver version deserialization must skip display-only metadata"
+        );
+        assert!(resolver_v.dev_dependencies.is_empty());
+    }
+
+    #[test]
+    fn version_metadata_display_fields_round_trip_flat_through_serde_json() {
+        let raw = serde_json::json!({
+            "name": "demo-cli",
+            "version": "1.2.3",
+            "description": "Demo package",
+            "license": "Apache-2.0",
+            "homepage": "https://demo.example.dev",
+            "bin": { "demo": "./bin/demo.js" }
+        });
+        let parsed: VersionMetadata = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.license(), Some("Apache-2.0"));
+        assert_eq!(parsed.homepage(), Some("https://demo.example.dev"));
+        assert_eq!(
+            parsed
+                .bin_entries()
+                .and_then(|b| b.get("demo"))
+                .map(String::as_str),
+            Some("./bin/demo.js")
+        );
+
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized.get("display").is_none(),
+            "VersionMetadata must serialize display fields flat without a nested `display` wrapper: {serialized:#}"
+        );
+        assert_eq!(serialized["license"], "Apache-2.0");
+        assert_eq!(serialized["homepage"], "https://demo.example.dev");
+        assert_eq!(serialized["bin"]["demo"], "./bin/demo.js");
+
+        let round_tripped: VersionMetadata = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_tripped.license(), Some("Apache-2.0"));
+        assert_eq!(round_tripped.homepage(), Some("https://demo.example.dev"));
+        assert_eq!(
+            round_tripped
+                .bin_entries()
+                .and_then(|b| b.get("demo"))
+                .map(String::as_str),
+            Some("./bin/demo.js")
+        );
     }
 }

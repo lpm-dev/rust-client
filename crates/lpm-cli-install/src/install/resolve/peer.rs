@@ -52,6 +52,7 @@ pub(super) async fn drain_ambient_peer_installs(
         return Ok(());
     }
 
+    let fresh_selection = ArtifactSelection::fresh_for_project_dir(project_dir);
     let mut ambient_done = HashSet::new();
     loop {
         let plans = ambient_peer_plans(
@@ -161,7 +162,7 @@ pub(super) async fn drain_ambient_peer_installs(
                         force,
                         fetch_extract_limiter.clone(),
                         install_accounting,
-                        ArtifactSelection::FreshResolution,
+                        fresh_selection,
                         fetch_handles,
                         stats,
                     );

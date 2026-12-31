@@ -2746,19 +2746,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     let store_v2 = store_v2.cloned();
                     async move {
                         let (cas_path, integrity_sri) = tokio::task::spawn_blocking(move || {
-                            materialize_local_tarball_streaming(
-                            &abs_path,
-                            MAX_LOCAL_TARBALL_BYTES,
-                            &store,
-                            store_v2.as_ref(),
-                        )
-                        .map_err(|error| match error {
-                            LpmError::Io(io_err) => LpmError::PackageJson(format!(
-                                "dep '{local_name}' file: tarball at {} is unreadable: {io_err}",
-                                abs_path.display()
-                            )),
-                            other => other,
-                        })
+                            materialize_local_tarball_streaming_for_dep(
+                                Some(&local_name),
+                                &abs_path,
+                                MAX_LOCAL_TARBALL_BYTES,
+                                &store,
+                                store_v2.as_ref(),
+                            )
                         })
                         .await
                         .map_err(|error| {
@@ -3270,7 +3264,8 @@ pub(super) fn validate_local_tarball_raw_path(raw_path: &str) -> Result<(), Stri
 
 /// Stream-hash a local `.tgz` file with a hard byte ceiling (64 KiB buffer)
 /// and extract it into the active store without buffering the archive in RAM.
-pub(super) fn materialize_local_tarball_streaming(
+fn materialize_local_tarball_streaming_for_dep(
+    dep_name: Option<&str>,
     abs_path: &Path,
     limit: u64,
     store: &PackageStore,
@@ -3279,11 +3274,19 @@ pub(super) fn materialize_local_tarball_streaming(
     use sha2::Digest as _;
     use std::io::Read as _;
 
+    let map_read_io = |io_err: std::io::Error| match dep_name {
+        Some(local_name) => LpmError::PackageJson(format!(
+            "dep '{local_name}' file: tarball at {} is unreadable: {io_err}",
+            abs_path.display()
+        )),
+        None => LpmError::Io(io_err),
+    };
+
     let (mut file, metadata) =
-        lpm_common::open_regular_file_nonblocking(abs_path).map_err(LpmError::Io)?;
+        lpm_common::open_regular_file_nonblocking(abs_path).map_err(map_read_io)?;
     let declared_len = metadata.len();
     if declared_len > limit {
-        return Err(LpmError::Io(std::io::Error::new(
+        return Err(map_read_io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("file is {declared_len} bytes; exceeds local-tarball ceiling of {limit} bytes"),
         )));
@@ -3297,12 +3300,12 @@ pub(super) fn materialize_local_tarball_streaming(
         let mut bytes = Vec::with_capacity(declared_len as usize);
         let mut buf = [0u8; 64 * 1024];
         loop {
-            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            let n = file.read(&mut buf).map_err(map_read_io)?;
             if n == 0 {
                 break;
             }
             if (bytes.len() as u64).saturating_add(n as u64) > limit {
-                return Err(LpmError::Io(std::io::Error::new(
+                return Err(map_read_io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("file exceeds local-tarball ceiling of {limit} bytes while reading"),
                 )));
@@ -3327,13 +3330,13 @@ pub(super) fn materialize_local_tarball_streaming(
     let mut buf = [0u8; 64 * 1024];
     let mut total_read = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(LpmError::Io)?;
+        let n = file.read(&mut buf).map_err(map_read_io)?;
         if n == 0 {
             break;
         }
         total_read = total_read.saturating_add(n as u64);
         if total_read > limit {
-            return Err(LpmError::Io(std::io::Error::new(
+            return Err(map_read_io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("file exceeds local-tarball ceiling of {limit} bytes while reading"),
             )));

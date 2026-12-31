@@ -1895,9 +1895,10 @@ pub(crate) async fn run(
         "clap requires a selector unless --count, and rejects both"
     );
     if explain && format != QueryFormat::List {
-        return Err(LpmError::Query(
-            "`--explain` is only supported with `--format list`.".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--explain` is only supported with `--format list`.".into(),
+        });
     }
     let store_version = lpm_store::StoreVersion::from_env();
     let (selector_raw, selector) = selector.map(QuerySelector::into_parts).unzip();
@@ -1913,14 +1914,17 @@ pub(crate) async fn run(
     }
     let filter_requirements = QueryDataRequirements::for_filter(selector.as_ref(), count_mode);
     if filter_requirements.diff_fields.any() && against.is_none() {
-        return Err(LpmError::Query(
-            "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`.".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::MissingRequiredArgument,
+            message: "`:added` and `:changed` selectors require `--against <lockfile|git-ref>`."
+                .into(),
+        });
     }
     if against.is_some() && !filter_requirements.diff_fields.any() {
-        return Err(LpmError::Query(
-            "`--against` requires a diff selector (`:added` or `:changed`).".into(),
-        ));
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--against` requires a diff selector (`:added` or `:changed`).".into(),
+        });
     }
     let display_requirements = if from_lockfile {
         QueryDataRequirements::default()

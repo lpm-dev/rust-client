@@ -151,16 +151,19 @@ async fn health_human_output_uses_slim_warning_for_unhealthy_registry() {
         "unhealthy health should render the registry URL row, got:\n{stderr}"
     );
     assert!(
-        stderr.contains("Status") && stderr.contains("● unreachable"),
-        "unhealthy health should render the unreachable status row, got:\n{stderr}"
+        stderr.contains("Status") && stderr.contains("● HTTP 503"),
+        "unhealthy health should render the HTTP status row, got:\n{stderr}"
     );
     assert!(
         stderr.contains("Response") && stderr.contains(" ms"),
         "unhealthy health should render the response-time row, got:\n{stderr}"
     );
     assert!(
-        stderr.contains(&format!("! Registry at {} is unreachable", mock.url())),
-        "unhealthy health should use the slim warning line, got:\n{stderr}"
+        stderr.contains(&format!(
+            "! Registry at {} responded with HTTP 503",
+            mock.url()
+        )),
+        "unhealthy health should use the slim warning line with HTTP status, got:\n{stderr}"
     );
     assert!(
         !stderr.contains("◆") && !stderr.contains("│"),
@@ -188,12 +191,12 @@ async fn health_json_exits_nonzero_when_registry_returns_unhealthy_status() {
 
     let json = parse_json_output(&output.stdout);
     assert_eq!(json["success"], false, "{json:#}");
-    assert_eq!(json["error_code"], "network", "{json:#}");
+    assert_eq!(json["error_code"], "http", "{json:#}");
     assert!(
         json["error"]
             .as_str()
-            .is_some_and(|error| error.contains("is unreachable")),
-        "the JSON error must explain the failed health status: {json:#}"
+            .is_some_and(|error| error.contains("HTTP 304")),
+        "the JSON error must explain the failed health HTTP status: {json:#}"
     );
     insta::with_settings!({
         filters => vec![(r"http://127\.0\.0\.1:\d+", "[registry-url]")],
