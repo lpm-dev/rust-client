@@ -335,18 +335,31 @@ pub fn read_build_state_for_approval(project_dir: &Path) -> Result<Option<BuildS
     Ok(Some(state))
 }
 
-/// Atomically write `state` to `<project_dir>/.lpm/build-state.json`.
-///
-/// A crash before replacement leaves the previous state file intact rather
-/// than corrupting it.
-pub fn write_build_state(project_dir: &Path, state: &BuildState) -> Result<(), LpmError> {
-    let write_start = std::time::Instant::now();
-    lpm_common::ensure_project_state_dir(project_dir)?;
+fn build_state_semantically_equal(existing: &BuildState, candidate: &BuildState) -> bool {
+    existing.state_version == candidate.state_version
+        && existing.authentication_tag.is_some()
+        && existing.blocked_set_fingerprint == candidate.blocked_set_fingerprint
+        && existing.blocked_packages == candidate.blocked_packages
+        && existing.drift_ignore_override == candidate.drift_ignore_override
+        && existing.pending_trusted_packages == candidate.pending_trusted_packages
+}
 
-    let target = build_state_path(project_dir);
+fn write_build_state_if_changed(
+    project_dir: &Path,
+    state: &BuildState,
+    existing: Option<&BuildState>,
+) -> Result<(), LpmError> {
+    let write_start = std::time::Instant::now();
     let mut authenticated = state.clone();
     authenticated.blocked_set_fingerprint =
         compute_blocked_set_fingerprint(&authenticated.blocked_packages);
+    if existing.is_some_and(|prev| build_state_semantically_equal(prev, &authenticated)) {
+        return Ok(());
+    }
+
+    lpm_common::ensure_project_state_dir(project_dir)?;
+
+    let target = build_state_path(project_dir);
     authenticated.authentication_tag = None;
     authenticated.authentication_tag = Some(sign_build_state(&authenticated)?);
     let json = serde_json::to_string_pretty(&authenticated)
@@ -362,6 +375,16 @@ pub fn write_build_state(project_dir: &Path, state: &BuildState) -> Result<(), L
     })?;
     record_write_timing(write_start.elapsed());
     Ok(())
+}
+
+/// Atomically write `state` to `<project_dir>/.lpm/build-state.json`, skipping
+/// the write when the existing authenticated file is semantically unchanged.
+///
+/// A crash before replacement leaves the previous state file intact rather
+/// than corrupting it.
+pub fn write_build_state(project_dir: &Path, state: &BuildState) -> Result<(), LpmError> {
+    let existing = read_build_state(project_dir);
+    write_build_state_if_changed(project_dir, state, existing.as_ref())
 }
 
 /// Write an empty authenticated v2 [`BuildState`] (zero blocked and zero
@@ -1425,7 +1448,7 @@ pub fn capture_blocked_set_after_install_with_options(
         pending_trusted_packages,
     };
 
-    write_build_state(project_dir, &state)?;
+    write_build_state_if_changed(project_dir, &state, previous.as_ref())?;
 
     Ok(BlockedSetCapture {
         state,
@@ -2220,6 +2243,37 @@ mod tests {
         assert_eq!(recovered.blocked_packages, original.blocked_packages);
     }
 
+    #[test]
+    fn write_build_state_skips_rewrite_when_authenticated_state_is_unchanged() {
+        let dir = tempdir().unwrap();
+        let initial = make_state(vec![]);
+        write_build_state(dir.path(), &initial).unwrap();
+        let path = build_state_path(dir.path());
+        let first_bytes = std::fs::read(&path).unwrap();
+
+        let mut repeated = make_state(vec![]);
+        repeated.captured_at = "2099-01-01T00:00:00Z".to_string();
+        write_build_state(dir.path(), &repeated).unwrap();
+        let second_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            first_bytes, second_bytes,
+            "semantically unchanged build state must skip rewriting build-state.json"
+        );
+
+        let changed = make_state(vec![make_blocked(
+            "esbuild",
+            "0.25.1",
+            Some("sha512-x"),
+            Some("sha256-y"),
+        )]);
+        write_build_state(dir.path(), &changed).unwrap();
+        let third_bytes = std::fs::read(&path).unwrap();
+        assert_ne!(
+            second_bytes, third_bytes,
+            "changed blocked packages must rewrite build-state.json"
+        );
+    }
+
     // ── compute_blocked_set_fingerprint ──────────────────────────────
 
     #[test]
@@ -2799,28 +2853,46 @@ mod tests {
     }
 
     #[test]
-    fn capture_writes_state_file_on_every_call_even_when_silent() {
+    fn capture_coalesces_unchanged_silent_state_file_and_rewrites_on_change() {
         let project = tempdir().unwrap();
         let store_root = tempdir().unwrap();
         let store = fake_store_at(store_root.path());
 
-        // First call: silent (no installed packages), but state file written
+        // First call: silent (no installed packages), writes initial authenticated state file.
         let cap1 = capture_blocked_set_after_install(project.path(), &store, &[], &empty_policy())
             .unwrap();
         assert!(!cap1.should_emit_warning);
-        assert!(read_build_state(project.path()).is_some());
+        let first_state = read_build_state(project.path()).expect("initial state written");
 
-        // Captured_at is updated even if fingerprint is unchanged
-        let captured_at_1 = read_build_state(project.path()).unwrap().captured_at;
-
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-
+        // Second identical call skips redundant rewrite so unchanged state is coalesced.
         let _ = capture_blocked_set_after_install(project.path(), &store, &[], &empty_policy())
             .unwrap();
-        let captured_at_2 = read_build_state(project.path()).unwrap().captured_at;
+        let second_state = read_build_state(project.path()).expect("state preserved");
+        assert_eq!(
+            first_state.captured_at, second_state.captured_at,
+            "unchanged build state must coalesce without rewriting build-state.json"
+        );
+
+        // When a blocked package appears, the file is rewritten with the new blocked set.
+        store_pkg_with_scripts(
+            &store,
+            "esbuild",
+            "0.25.1",
+            &serde_json::json!({ "postinstall": "node install.js" }),
+        );
+        let cap3 = capture_blocked_set_after_install(
+            project.path(),
+            &store,
+            &[("esbuild".to_string(), "0.25.1".to_string(), None)],
+            &empty_policy(),
+        )
+        .unwrap();
+        assert!(cap3.should_emit_warning);
+        let third_state = read_build_state(project.path()).expect("changed state written");
+        assert_eq!(third_state.blocked_packages.len(), 1);
         assert_ne!(
-            captured_at_1, captured_at_2,
-            "captured_at must refresh on every install"
+            first_state.blocked_set_fingerprint,
+            third_state.blocked_set_fingerprint
         );
     }
 

@@ -542,6 +542,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         let ms = resolve_start.elapsed().as_millis();
                         resolver_stage_timing = outcome.resolver_stage_timing;
                         ambient_peer_installs_for_lockfile = outcome.ambient_peer_installs;
+                        peer_warnings = outcome.peer_warnings;
+                        resolver_providers = outcome.resolver_providers;
                         (
                             outcome.packages,
                             ms,

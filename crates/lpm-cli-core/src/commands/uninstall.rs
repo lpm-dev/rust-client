@@ -2610,43 +2610,83 @@ struct PreUninstallFreshness {
     pre_lock_content: String,
 }
 
-fn read_lockfile_content_for_install_hash(
-    project_dir: &Path,
-    lockfile_path: &Path,
-) -> Option<String> {
-    let raw = lpm_common::read_text_file_capped(
-        lockfile_path,
-        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
-    )
-    .ok()?;
-    let lockfile_dir = lockfile_path.parent()?;
-    if let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml(&raw)
-        && lockfile.has_workspace_projections()
-    {
-        let importer = if lpm_workspace::is_same_directory(project_dir, lockfile_dir) {
-            ".".to_string()
-        } else {
-            let canon_proj = std::fs::canonicalize(project_dir).ok()?;
-            let canon_root = std::fs::canonicalize(lockfile_dir).ok()?;
-            canon_proj
-                .strip_prefix(&canon_root)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
-        if let Ok(projected) = lockfile.project_importer(&importer)
-            && let Ok(toml) = projected.to_toml()
-        {
-            return Some(toml);
-        }
-    }
-    Some(raw)
+struct ParsedLockfileEntry {
+    raw: String,
+    parsed: Option<lpm_lockfile::Lockfile>,
+    canonical_lock_dir: Option<PathBuf>,
 }
 
-fn capture_pre_uninstall_freshness(
+#[derive(Default)]
+struct ParsedLockfileCache {
+    entries: HashMap<PathBuf, ParsedLockfileEntry>,
+    #[cfg(test)]
+    parse_count: usize,
+}
+
+impl ParsedLockfileCache {
+    fn read_lockfile_content_for_install_hash(
+        &mut self,
+        project_dir: &Path,
+        lockfile_path: &Path,
+    ) -> Option<String> {
+        if !self.entries.contains_key(lockfile_path) {
+            let raw = lpm_common::read_text_file_capped(
+                lockfile_path,
+                lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+            )
+            .ok()?;
+            let lockfile_dir = lockfile_path.parent()?;
+            let parsed = lpm_lockfile::Lockfile::from_toml(&raw)
+                .ok()
+                .filter(lpm_lockfile::Lockfile::has_workspace_projections);
+            let canonical_lock_dir = parsed
+                .as_ref()
+                .and_then(|_| std::fs::canonicalize(lockfile_dir).ok());
+            #[cfg(test)]
+            {
+                self.parse_count += 1;
+            }
+            self.entries.insert(
+                lockfile_path.to_path_buf(),
+                ParsedLockfileEntry {
+                    raw,
+                    parsed,
+                    canonical_lock_dir,
+                },
+            );
+        }
+        let entry = self.entries.get(lockfile_path)?;
+        let lockfile_dir = lockfile_path.parent()?;
+        if let Some(lockfile) = entry.parsed.as_ref() {
+            let importer = if lpm_workspace::is_same_directory(project_dir, lockfile_dir) {
+                ".".to_string()
+            } else {
+                let canon_proj = std::fs::canonicalize(project_dir).ok()?;
+                let canon_root = entry.canonical_lock_dir.as_deref()?;
+                canon_proj
+                    .strip_prefix(canon_root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            };
+            if let Ok(projected) = lockfile.project_importer(&importer)
+                && let Ok(toml) = projected.to_toml()
+            {
+                return Some(toml);
+            }
+        }
+        Some(entry.raw.clone())
+    }
+
+    fn invalidate(&mut self, lockfile_path: &Path) {
+        self.entries.remove(lockfile_path);
+    }
+}
+
+fn capture_pre_uninstall_manifest_state(
     member_dir: &Path,
     manifest_path: &Path,
-) -> Option<PreUninstallFreshness> {
+) -> Option<(String, String, PathBuf)> {
     let original_install_hash = lpm_common::read_text_file_capped(
         &member_dir.join(".lpm").join("install-hash"),
         lpm_common::STATE_FILE_SIZE_CAP_BYTES,
@@ -2656,7 +2696,18 @@ fn capture_pre_uninstall_freshness(
         lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
             .ok()?;
     let lockfile_path = workspace_lockfile::active_lockfile_path(member_dir);
-    let pre_lock_content = read_lockfile_content_for_install_hash(member_dir, &lockfile_path)?;
+    Some((original_install_hash, pre_pkg_content, lockfile_path))
+}
+
+fn finish_pre_uninstall_freshness(
+    member_dir: &Path,
+    manifest_path: &Path,
+    pre_state: Option<(String, String, PathBuf)>,
+    lockfile_cache: &mut ParsedLockfileCache,
+) -> Option<PreUninstallFreshness> {
+    let (original_install_hash, pre_pkg_content, lockfile_path) = pre_state?;
+    let pre_lock_content =
+        lockfile_cache.read_lockfile_content_for_install_hash(member_dir, &lockfile_path)?;
     Some(PreUninstallFreshness {
         member_dir: member_dir.to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
@@ -2667,9 +2718,17 @@ fn capture_pre_uninstall_freshness(
     })
 }
 
-fn try_refresh_untouched_workspace_dir_after_uninstall(dir: &Path) {
+fn try_refresh_untouched_workspace_dir_after_uninstall(
+    dir: &Path,
+    lockfile_cache: &mut ParsedLockfileCache,
+) {
     let manifest_path = dir.join("package.json");
-    let Some(snapshot) = capture_pre_uninstall_freshness(dir, &manifest_path) else {
+    let Some(pre_state) = capture_pre_uninstall_manifest_state(dir, &manifest_path) else {
+        return;
+    };
+    let Some(snapshot) =
+        finish_pre_uninstall_freshness(dir, &manifest_path, Some(pre_state), lockfile_cache)
+    else {
         return;
     };
     let _ = lpm_cli_install::install_state::refresh_install_hash_from_snapshot_after_uninstall(
@@ -2683,15 +2742,18 @@ fn try_refresh_untouched_workspace_dir_after_uninstall(dir: &Path) {
     );
 }
 
-fn try_refresh_install_hash_after_uninstall(snapshot: &PreUninstallFreshness) {
+fn try_refresh_install_hash_after_uninstall(
+    snapshot: &PreUninstallFreshness,
+    lockfile_cache: &mut ParsedLockfileCache,
+) {
     let Ok(post_pkg_content) = lpm_common::read_text_file_capped(
         &snapshot.manifest_path,
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) else {
         return;
     };
-    let Some(post_lock_content) =
-        read_lockfile_content_for_install_hash(&snapshot.member_dir, &snapshot.lockfile_path)
+    let Some(post_lock_content) = lockfile_cache
+        .read_lockfile_content_for_install_hash(&snapshot.member_dir, &snapshot.lockfile_path)
     else {
         return;
     };
@@ -2740,13 +2802,20 @@ fn uninstall_selected_targets(
         });
     }
 
+    let mut pre_lockfile_cache = ParsedLockfileCache::default();
     for manifest_path in ordered_manifests {
         let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
-        let pre_freshness = capture_pre_uninstall_freshness(member_dir, manifest_path);
+        let pre_manifest_state = capture_pre_uninstall_manifest_state(member_dir, manifest_path);
         let (per_member, updated_doc) =
             uninstall_from_manifest(manifest_path, packages, json_output)?;
 
         if !per_member.removed.is_empty() {
+            let pre_freshness = finish_pre_uninstall_freshness(
+                member_dir,
+                manifest_path,
+                pre_manifest_state,
+                &mut pre_lockfile_cache,
+            );
             let lockfile = workspace_lockfile::read_project(member_dir).ok();
             let mut manifest_cache = InstalledManifestCache::new(member_dir);
             let per_member_versions = locked_package_versions_from_lockfile(
@@ -2777,7 +2846,9 @@ fn uninstall_selected_targets(
                 entry.1.extend(shared.dropped_keys);
                 entry.2 |= shared.strict_hoist;
             }
+            pre_lockfile_cache.invalidate(&workspace_lockfile::active_lockfile_path(member_dir));
             if let Some(snapshot) = pre_freshness {
+                pre_lockfile_cache.invalidate(&snapshot.lockfile_path);
                 freshness_snapshots.push(snapshot);
             }
         }
@@ -3349,9 +3420,10 @@ pub async fn run(
             delete_unreferenced_patch_files(&pending_patch_file_deletions, workspace.as_ref());
         }
         if !freshness_snapshots.is_empty() {
+            let mut post_lockfile_cache = ParsedLockfileCache::default();
             let mut refreshed_dirs: HashSet<PathBuf> = HashSet::new();
             for snapshot in &freshness_snapshots {
-                try_refresh_install_hash_after_uninstall(snapshot);
+                try_refresh_install_hash_after_uninstall(snapshot, &mut post_lockfile_cache);
                 refreshed_dirs.insert(snapshot.member_dir.clone());
             }
             if let Some(ws) = workspace.as_ref() {
@@ -3361,14 +3433,20 @@ pub async fn run(
                     .iter()
                     .any(|d| lpm_workspace::is_same_directory(d, &ws.root))
                 {
-                    try_refresh_untouched_workspace_dir_after_uninstall(&ws.root);
+                    try_refresh_untouched_workspace_dir_after_uninstall(
+                        &ws.root,
+                        &mut post_lockfile_cache,
+                    );
                 }
                 for member in &ws.members {
                     if !refreshed_dirs
                         .iter()
                         .any(|d| lpm_workspace::is_same_directory(d, &member.path))
                     {
-                        try_refresh_untouched_workspace_dir_after_uninstall(&member.path);
+                        try_refresh_untouched_workspace_dir_after_uninstall(
+                            &member.path,
+                            &mut post_lockfile_cache,
+                        );
                     }
                 }
             }
@@ -5826,5 +5904,54 @@ let package = Package(
             &pkg_json,
             &["@lpm.dev/acme.opt".into()]
         ));
+    }
+
+    #[test]
+    fn parsed_lockfile_cache_parses_workspace_lockfile_once_across_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member_a = root.join("packages/a");
+        let member_b = root.join("packages/b");
+        std::fs::create_dir_all(&member_a).unwrap();
+        std::fs::create_dir_all(&member_b).unwrap();
+
+        let mut union = lpm_lockfile::Lockfile::new();
+        let mut lock_a = lpm_lockfile::Lockfile::new();
+        lock_a
+            .importers
+            .insert(".".to_string(), lpm_lockfile::ImporterSnapshot::default());
+        let mut lock_b = lpm_lockfile::Lockfile::new();
+        lock_b
+            .importers
+            .insert(".".to_string(), lpm_lockfile::ImporterSnapshot::default());
+        union.absorb_importer("packages/a", lock_a).unwrap();
+        union.absorb_importer("packages/b", lock_b).unwrap();
+        let lock_path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lock_path).unwrap();
+
+        let mut cache = ParsedLockfileCache::default();
+        let first = cache
+            .read_lockfile_content_for_install_hash(&member_a, &lock_path)
+            .expect("member a projection");
+        let second = cache
+            .read_lockfile_content_for_install_hash(&member_b, &lock_path)
+            .expect("member b projection");
+        let third = cache
+            .read_lockfile_content_for_install_hash(root, &lock_path)
+            .expect("root projection");
+
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
+        assert!(!third.is_empty());
+        assert_eq!(
+            cache.parse_count, 1,
+            "workspace lockfile must be read and parsed only once across all members"
+        );
+
+        cache.invalidate(&lock_path);
+        let _ = cache
+            .read_lockfile_content_for_install_hash(&member_a, &lock_path)
+            .expect("re-read after invalidate");
+        assert_eq!(cache.parse_count, 2);
     }
 }

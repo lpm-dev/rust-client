@@ -152,6 +152,37 @@ fn sync_cap_file(file: &cap_std::fs::File, options: AtomicWriteOptions) -> io::R
     }
 }
 
+/// Issue an ordering barrier on a directory entry without forcing a full media
+/// flush (`F_BARRIERFSYNC` on macOS, `sync_data` on other Unix platforms).
+pub fn sync_cap_dir_ordered(directory: &cap_std::fs::Dir) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let dir = directory.open(".")?;
+        barrier_fsync_raw_fd(dir.as_raw_fd(), || dir.sync_all())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = directory.open(".")?;
+        match dir.sync_data() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+                }) =>
+            {
+                dir.sync_all()
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(())
+    }
+}
+
 /// Rewrite `path` through a same-directory temporary file and atomic replace.
 ///
 /// Readers of `path` observe either the previous complete file or the new

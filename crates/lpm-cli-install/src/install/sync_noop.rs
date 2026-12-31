@@ -3157,8 +3157,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 declared_linker,
                 declared_strict_hoist,
                 react_native_auto_hoisted:
-                    crate::linker_config::package_depends_on_react_native_or_expo(current_pkg)
-                        .is_some(),
+                    crate::linker_config::package_auto_hoists_for_react_native(
+                        current_pkg,
+                        (!is_root).then_some(&watch_snapshot.root_package),
+                    ),
                 nm_dir_stamp,
                 local_store_dir_stamp,
                 manifest_stamp,

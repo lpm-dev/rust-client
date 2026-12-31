@@ -707,7 +707,8 @@ pub(super) fn split_peer_context_nodes(
 ) {
     // Workspace union graphs hold multiple importers simultaneously; never
     // split nodes across importers in the union graph (per-importer projection
-    // delegates to isolated resolution when a single importer needs splitting).
+    // splits single-importer graphs in place and falls back to isolated
+    // resolution only when projection invariants cannot be preserved).
     if state.union_declarations.is_some()
         || state.nodes.len() <= 1
         || state.recorded_peer_requirements.is_empty()

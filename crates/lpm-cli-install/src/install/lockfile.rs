@@ -8307,6 +8307,49 @@ pub(super) fn filter_dependency_engine_packages_silent(
     Ok(skipped_count)
 }
 
+/// Like [`filter_dependency_engine_packages_for_install`], but returns
+/// `KeepWithWarning` and `Skip` messages to the caller instead of emitting
+/// them immediately so consolidated warm replay can emit them identically to
+/// serial per-target replay only after committing to the consolidated path.
+pub(super) fn filter_dependency_engine_packages_collecting(
+    packages: &mut Vec<InstallPackage>,
+    policy: &crate::engine_check::DependencyEnginePolicy,
+    ambient_peer_installs: &[String],
+) -> Result<(usize, Vec<crate::engine_check::DependencyEngineWarning>), LpmError> {
+    let mut skipped: Option<Vec<bool>> = None;
+    let mut skipped_count = 0usize;
+    let mut warnings = Vec::new();
+    for (index, package) in packages.iter().enumerate() {
+        let Some(required) = package.node_engine.as_deref() else {
+            continue;
+        };
+        match policy.decide_dependency(
+            &package.name,
+            &package.version,
+            required,
+            package.optional,
+        )? {
+            crate::engine_check::DependencyEngineDecision::Keep => {}
+            crate::engine_check::DependencyEngineDecision::KeepWithWarning(warning) => {
+                warnings.push(crate::engine_check::DependencyEngineWarning::Mismatch(
+                    warning,
+                ));
+            }
+            crate::engine_check::DependencyEngineDecision::Skip(warning) => {
+                warnings.push(crate::engine_check::DependencyEngineWarning::Skipped(
+                    warning,
+                ));
+                skipped.get_or_insert_with(|| vec![false; packages.len()])[index] = true;
+                skipped_count += 1;
+            }
+        }
+    }
+    if let Some(skipped) = skipped {
+        prune_after_skipping(packages, &skipped, ambient_peer_installs);
+    }
+    Ok((skipped_count, warnings))
+}
+
 pub(super) fn lockfile_satisfies_fast_path_with_packages(
     lockfile: &lpm_lockfile::Lockfile,
     packages: &[&lpm_lockfile::LockedPackage],

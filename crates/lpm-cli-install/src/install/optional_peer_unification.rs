@@ -94,6 +94,14 @@ impl AppliedOptionalPeerUnification {
     }
 }
 
+const MAX_UNIFICATION_PASSES: usize = 8;
+
+#[derive(Debug)]
+struct UnificationPass {
+    rules: HashMap<ConsumerBaseKey, Vec<UnifiedOptionalPeerRule>>,
+    consumer_optional_sets: HashMap<ConsumerBaseKey, HashSet<Vec<String>>>,
+}
+
 /// Workspace-wide index of strictly conflict-free `@types/*` optional peer
 /// bindings, scoped to a single [`lpm_common::platform::TargetPlatform`] and
 /// the exact set of participating workspace importers.
@@ -101,8 +109,7 @@ impl AppliedOptionalPeerUnification {
 pub(super) struct WorkspaceOptionalPeerIndex {
     target_platform: lpm_common::platform::TargetPlatform,
     eligible_importers: HashSet<PathBuf>,
-    rules: HashMap<ConsumerBaseKey, Vec<UnifiedOptionalPeerRule>>,
-    consumer_optional_sets: HashMap<ConsumerBaseKey, HashSet<Vec<String>>>,
+    passes: Vec<UnificationPass>,
 }
 
 fn normalize_importer_dir(path: &Path) -> PathBuf {
@@ -136,7 +143,13 @@ fn effective_member_linker_mode(project_dir: &Path) -> Option<lpm_linker::Linker
     .ok()
     .and_then(|raw| serde_json::from_str::<lpm_workspace::PackageJson>(&raw).ok())
     .unwrap_or_default();
-    crate::linker_config::resolve_effective_linker(None, &pkg, &cfg, project_dir).ok()
+    crate::linker_config::resolve_effective_linker(
+        crate::linker_config::current_linker_override(),
+        &pkg,
+        &cfg,
+        project_dir,
+    )
+    .ok()
 }
 
 fn filter_engine_packages_with_policy(
@@ -510,203 +523,55 @@ impl WorkspaceOptionalPeerIndex {
     fn from_importer_graphs(
         target_platform: lpm_common::platform::TargetPlatform,
         eligible_importers: HashSet<PathBuf>,
-        importers: Vec<(Vec<InstallPackage>, Arc<UnsharedPackages>)>,
+        mut importers: Vec<(Vec<InstallPackage>, Arc<UnsharedPackages>)>,
     ) -> Option<Self> {
         if importers.len() < 2 {
             return None;
         }
 
-        struct ObservedBinding {
-            provider_key: ProviderCanonicalKey,
-            provider_instance_id: PackageInstanceId,
-            closure: Vec<(InstallPackage, [u8; 32])>,
-        }
-        enum BindingState {
-            Unique(Box<ObservedBinding>),
-            Conflict,
-        }
+        // Capture originally observed `(ConsumerBaseKey, optional_locals)` pairs
+        // during Pass 0 (reusing its Tarjan SCC digests) so later bottom-up
+        // passes only converge importers onto consumer states that already
+        // existed in at least one importer, never synthesizing an unobserved
+        // third GraphKey.
+        let mut original_consumer_optional_sets: Option<
+            HashMap<ConsumerBaseKey, HashSet<Vec<String>>>,
+        > = None;
+        let mut passes: Vec<UnificationPass> = Vec::new();
+        let empty_workspace_members: HashSet<String> = HashSet::new();
 
-        let mut consumer_importers: HashMap<ConsumerBaseKey, HashSet<usize>> = HashMap::new();
-        let mut consumer_optional_sets: HashMap<ConsumerBaseKey, HashSet<Vec<String>>> =
-            HashMap::new();
-        let mut bound_importers: HashMap<(ConsumerBaseKey, String), HashSet<usize>> =
-            HashMap::new();
-        let mut bindings: HashMap<(ConsumerBaseKey, String), BindingState> = HashMap::new();
-
-        for (importer_idx, (packages, unshared)) in importers.iter().enumerate() {
-            let mut by_id: HashMap<PackageInstanceId, usize> =
-                HashMap::with_capacity(packages.len());
-            for (idx, pkg) in packages.iter().enumerate() {
-                if let Some(id) = pkg.instance_id {
-                    by_id.insert(id, idx);
-                }
-            }
-            let extra_aliases = collect_package_aliases(packages, &by_id);
-            let eligible: Vec<bool> = packages
-                .iter()
-                .enumerate()
-                .map(|(idx, pkg)| {
-                    package_is_unification_eligible(pkg, unshared, &extra_aliases[idx])
-                })
-                .collect();
-            let exact_digests = compute_exact_graph_digests(packages, &by_id, &eligible);
-            let mut closure_hashes: Vec<Option<[u8; 32]>> = vec![None; packages.len()];
-            let mut closure_state: Vec<u8> = vec![0; packages.len()];
-
-            for (idx, pkg) in packages.iter().enumerate() {
-                if !eligible[idx] {
-                    continue;
-                }
-                let Some(base_key) = consumer_base_key(pkg, packages, &by_id, &exact_digests)
-                else {
-                    continue;
-                };
-                consumer_importers
-                    .entry(base_key.clone())
-                    .or_default()
-                    .insert(importer_idx);
-                let mut observed_optional_locals: Vec<String> = pkg
-                    .peers
-                    .iter()
-                    .filter(|p| p.optional)
-                    .map(|p| p.local_name.clone())
-                    .collect();
-                observed_optional_locals.sort_unstable();
-                consumer_optional_sets
-                    .entry(base_key.clone())
-                    .or_default()
-                    .insert(observed_optional_locals);
-
-                for peer in &pkg.peers {
-                    if !peer.optional {
-                        continue;
-                    }
-                    let slot_key = (base_key.clone(), peer.local_name.clone());
-                    bound_importers
-                        .entry(slot_key.clone())
-                        .or_default()
-                        .insert(importer_idx);
-
-                    if matches!(bindings.get(&slot_key), Some(BindingState::Conflict)) {
-                        continue;
-                    }
-                    let Some(&provider_idx) = pkg
-                        .peer_targets
-                        .get(&peer.local_name)
-                        .and_then(|id| by_id.get(id))
-                    else {
-                        bindings.insert(slot_key, BindingState::Conflict);
-                        continue;
-                    };
-                    let provider_pkg = &packages[provider_idx];
-                    // Default-on unification is strictly restricted to type-only
-                    // `@types/*` optional peer providers so runtime packages
-                    // (`next`, `expo-router`, `jiti`, DB drivers, etc.) are never
-                    // exposed to an importer that did not install them.
-                    if !is_type_only_optional_peer_provider(&provider_pkg.name) {
-                        bindings.insert(slot_key, BindingState::Conflict);
-                        continue;
-                    }
-                    let Some(closure_hash) = compute_eligible_closure_hash(
-                        provider_idx,
-                        packages,
-                        &by_id,
-                        &eligible,
-                        &mut closure_hashes,
-                        &mut closure_state,
-                    ) else {
-                        bindings.insert(slot_key, BindingState::Conflict);
-                        continue;
-                    };
-                    let Some(provider_sri) = provider_pkg.integrity.as_deref() else {
-                        bindings.insert(slot_key, BindingState::Conflict);
-                        continue;
-                    };
-                    let Some(provider_id) = provider_pkg.instance_id else {
-                        bindings.insert(slot_key, BindingState::Conflict);
-                        continue;
-                    };
-                    let provider_key = ProviderCanonicalKey {
-                        name: provider_pkg.name.clone(),
-                        version: provider_pkg.version.clone(),
-                        source_sri: provider_sri.to_owned(),
-                        closure_hash,
-                    };
-
-                    match bindings.get(&slot_key) {
-                        Some(BindingState::Unique(existing))
-                            if existing.provider_key == provider_key => {}
-                        Some(BindingState::Unique(_)) => {
-                            bindings.insert(slot_key, BindingState::Conflict);
-                        }
-                        Some(BindingState::Conflict) => {}
-                        None => {
-                            let Some(closure) = extract_sanitized_closure(
-                                provider_idx,
-                                packages,
-                                &by_id,
-                                &eligible,
-                                &closure_hashes,
-                            ) else {
-                                bindings.insert(slot_key, BindingState::Conflict);
-                                continue;
-                            };
-                            bindings.insert(
-                                slot_key,
-                                BindingState::Unique(Box::new(ObservedBinding {
-                                    provider_key,
-                                    provider_instance_id: provider_id,
-                                    closure,
-                                })),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut rules: HashMap<ConsumerBaseKey, Vec<UnifiedOptionalPeerRule>> = HashMap::new();
-        for ((base_key, local_name), state) in bindings {
-            let BindingState::Unique(binding) = state else {
-                continue;
+        for _ in 0..MAX_UNIFICATION_PASSES {
+            let Some(pass) =
+                discover_unification_pass(&importers, &mut original_consumer_optional_sets)
+            else {
+                break;
             };
-            let total_importers = consumer_importers.get(&base_key).map_or(0, HashSet::len);
-            let binding_importers = bound_importers
-                .get(&(base_key.clone(), local_name.clone()))
-                .map_or(0, HashSet::len);
-            if total_importers < 2 || binding_importers == 0 || binding_importers >= total_importers
-            {
-                continue;
+            let mut any_changed = false;
+            for (packages, unshared) in &mut importers {
+                let applied = apply_unification_pass(
+                    &pass,
+                    unshared,
+                    packages,
+                    None,
+                    &empty_workspace_members,
+                );
+                if !applied.injected_consumer_edges.is_empty() {
+                    any_changed = true;
+                }
             }
-            rules
-                .entry(base_key)
-                .or_default()
-                .push(UnifiedOptionalPeerRule {
-                    local_name,
-                    provider_key: binding.provider_key,
-                    provider_instance_id: binding.provider_instance_id,
-                    closure: binding.closure,
-                });
+            if !any_changed {
+                break;
+            }
+            passes.push(pass);
         }
-        // Retain only base keys whose combined unified optional-peer set
-        // already exists on at least one importer so disjoint optional-peer
-        // sets (`[Q1]` vs `[Q2]`) never synthesize a brand-new third GraphKey.
-        rules.retain(|base_key, list| {
-            list.sort_by(|a, b| a.local_name.cmp(&b.local_name));
-            let combined: Vec<String> = list.iter().map(|r| r.local_name.clone()).collect();
-            consumer_optional_sets
-                .get(base_key)
-                .is_some_and(|sets| sets.contains(&combined))
-        });
-        if rules.is_empty() {
+
+        if passes.is_empty() {
             return None;
         }
-        consumer_optional_sets.retain(|base_key, _| rules.contains_key(base_key));
         Some(Self {
             target_platform,
             eligible_importers,
-            rules,
-            consumer_optional_sets,
+            passes,
         })
     }
 
@@ -722,7 +587,34 @@ impl WorkspaceOptionalPeerIndex {
         packages_for_lockfile: &mut Option<Vec<InstallPackage>>,
         workspace_member_names: &HashSet<String>,
     ) -> AppliedOptionalPeerUnification {
-        if self.rules.is_empty()
+        self.apply_to_importer_inner(
+            project_dir,
+            packages,
+            Some(packages_for_lockfile),
+            workspace_member_names,
+        )
+    }
+
+    /// Apply conflict-free `@types/*` optional-peer unification to one
+    /// importer's `packages` without snapshotting a pre-unification clone for
+    /// lockfile persistence (for replay paths that never rewrite `lpm.lock`).
+    pub(super) fn apply_to_importer_without_lockfile_snapshot(
+        &self,
+        project_dir: &Path,
+        packages: &mut Vec<InstallPackage>,
+        workspace_member_names: &HashSet<String>,
+    ) -> AppliedOptionalPeerUnification {
+        self.apply_to_importer_inner(project_dir, packages, None, workspace_member_names)
+    }
+
+    fn apply_to_importer_inner(
+        &self,
+        project_dir: &Path,
+        packages: &mut Vec<InstallPackage>,
+        mut packages_for_lockfile: Option<&mut Option<Vec<InstallPackage>>>,
+        workspace_member_names: &HashSet<String>,
+    ) -> AppliedOptionalPeerUnification {
+        if self.passes.is_empty()
             || packages.is_empty()
             || self.target_platform != lpm_common::platform::TargetPlatform::effective()
             || !self
@@ -732,6 +624,46 @@ impl WorkspaceOptionalPeerIndex {
             return AppliedOptionalPeerUnification::default();
         }
         let unshared = UnsharedPackages::for_project(project_dir);
+        let mut combined = AppliedOptionalPeerUnification::default();
+        for pass in &self.passes {
+            let applied = apply_unification_pass(
+                pass,
+                &unshared,
+                packages,
+                packages_for_lockfile.as_deref_mut(),
+                workspace_member_names,
+            );
+            combined
+                .injected_provider_ids
+                .extend(applied.injected_provider_ids);
+            combined
+                .injected_consumer_edges
+                .extend(applied.injected_consumer_edges);
+        }
+        combined
+    }
+}
+
+fn discover_unification_pass(
+    importers: &[(Vec<InstallPackage>, Arc<UnsharedPackages>)],
+    original_consumer_optional_sets: &mut Option<HashMap<ConsumerBaseKey, HashSet<Vec<String>>>>,
+) -> Option<UnificationPass> {
+    struct ObservedBinding {
+        provider_key: ProviderCanonicalKey,
+        provider_instance_id: PackageInstanceId,
+        closure: Vec<(InstallPackage, [u8; 32])>,
+    }
+    enum BindingState {
+        Unique(Box<ObservedBinding>),
+        Conflict,
+    }
+
+    let mut consumer_importers: HashMap<ConsumerBaseKey, HashSet<usize>> = HashMap::new();
+    let mut consumer_optional_sets: HashMap<ConsumerBaseKey, HashSet<Vec<String>>> = HashMap::new();
+    let mut bound_importers: HashMap<(ConsumerBaseKey, String), HashSet<usize>> = HashMap::new();
+    let mut bindings: HashMap<(ConsumerBaseKey, String), BindingState> = HashMap::new();
+
+    for (importer_idx, (packages, unshared)) in importers.iter().enumerate() {
         let mut by_id: HashMap<PackageInstanceId, usize> = HashMap::with_capacity(packages.len());
         for (idx, pkg) in packages.iter().enumerate() {
             if let Some(id) = pkg.instance_id {
@@ -742,396 +674,684 @@ impl WorkspaceOptionalPeerIndex {
         let eligible: Vec<bool> = packages
             .iter()
             .enumerate()
-            .map(|(idx, pkg)| package_is_unification_eligible(pkg, &unshared, &extra_aliases[idx]))
+            .map(|(idx, pkg)| package_is_unification_eligible(pkg, unshared, &extra_aliases[idx]))
             .collect();
+        let exact_digests = compute_exact_graph_digests(packages, &by_id, &eligible);
         let mut closure_hashes: Vec<Option<[u8; 32]>> = vec![None; packages.len()];
         let mut closure_state: Vec<u8> = vec![0; packages.len()];
-        for idx in 0..packages.len() {
-            if eligible[idx] {
-                let _ = compute_eligible_closure_hash(
-                    idx,
+
+        for (idx, pkg) in packages.iter().enumerate() {
+            if !eligible[idx] {
+                continue;
+            }
+            let Some(base_key) = consumer_base_key(pkg, packages, &by_id, &exact_digests) else {
+                continue;
+            };
+            consumer_importers
+                .entry(base_key.clone())
+                .or_default()
+                .insert(importer_idx);
+            let mut observed_optional_locals: Vec<String> = pkg
+                .peers
+                .iter()
+                .filter(|p| p.optional)
+                .map(|p| p.local_name.clone())
+                .collect();
+            observed_optional_locals.sort_unstable();
+            consumer_optional_sets
+                .entry(base_key.clone())
+                .or_default()
+                .insert(observed_optional_locals);
+
+            for peer in &pkg.peers {
+                if !peer.optional {
+                    continue;
+                }
+                let slot_key = (base_key.clone(), peer.local_name.clone());
+                bound_importers
+                    .entry(slot_key.clone())
+                    .or_default()
+                    .insert(importer_idx);
+
+                if matches!(bindings.get(&slot_key), Some(BindingState::Conflict)) {
+                    continue;
+                }
+                let Some(&provider_idx) = pkg
+                    .peer_targets
+                    .get(&peer.local_name)
+                    .and_then(|id| by_id.get(id))
+                else {
+                    bindings.insert(slot_key, BindingState::Conflict);
+                    continue;
+                };
+                let provider_pkg = &packages[provider_idx];
+                // Default-on unification is strictly restricted to type-only
+                // `@types/*` optional peer providers so runtime packages
+                // (`next`, `expo-router`, `jiti`, DB drivers, etc.) are never
+                // exposed to an importer that did not install them.
+                if !is_type_only_optional_peer_provider(&provider_pkg.name) {
+                    bindings.insert(slot_key, BindingState::Conflict);
+                    continue;
+                }
+                let Some(closure_hash) = compute_eligible_closure_hash(
+                    provider_idx,
                     packages,
                     &by_id,
                     &eligible,
                     &mut closure_hashes,
                     &mut closure_state,
-                );
-            }
-        }
-
-        // Track every package name already present in Importer B (including
-        // workspace member dependencies and root alias local names), along with
-        // the exact `(version, sri, closure_hash)` triple of each existing node.
-        #[derive(Clone, Eq, Hash, PartialEq)]
-        enum ExistingNameEntry {
-            Registry {
-                version: String,
-                sri: String,
-                closure_hash: Option<[u8; 32]>,
-            },
-            Opaque,
-        }
-        let mut names_present: HashMap<String, HashSet<ExistingNameEntry>> =
-            HashMap::with_capacity(packages.len() + workspace_member_names.len());
-        for member_name in workspace_member_names {
-            names_present
-                .entry(member_name.clone())
-                .or_default()
-                .insert(ExistingNameEntry::Opaque);
-        }
-        for (idx, pkg) in packages.iter().enumerate() {
-            let entry = if eligible[idx]
-                && let Some(sri) = pkg.integrity.as_deref()
-            {
-                ExistingNameEntry::Registry {
-                    version: pkg.version.clone(),
-                    sri: sri.to_owned(),
-                    closure_hash: closure_hashes[idx],
-                }
-            } else {
-                ExistingNameEntry::Opaque
-            };
-            names_present
-                .entry(pkg.name.clone())
-                .or_default()
-                .insert(entry);
-            if let Some(root_links) = pkg.root_link_names.as_deref() {
-                for alias in root_links {
-                    if alias != &pkg.name {
-                        names_present
-                            .entry(alias.clone())
-                            .or_default()
-                            .insert(ExistingNameEntry::Opaque);
-                    }
-                }
-            }
-        }
-        let mut planned_by_id: HashMap<PackageInstanceId, [u8; 32]> =
-            HashMap::with_capacity(packages.len());
-        for (idx, pkg) in packages.iter().enumerate() {
-            if let (Some(id), Some(hash)) = (pkg.instance_id, closure_hashes[idx]) {
-                planned_by_id.insert(id, hash);
-            }
-        }
-
-        let exact_digests = compute_exact_graph_digests(packages, &by_id, &eligible);
-        struct PlannedBinding<'a> {
-            consumer_idx: usize,
-            consumer_id: PackageInstanceId,
-            rule: &'a UnifiedOptionalPeerRule,
-        }
-        let mut planned: Vec<PlannedBinding<'_>> = Vec::new();
-        for (idx, pkg) in packages.iter().enumerate() {
-            if !eligible[idx] {
-                continue;
-            }
-            let Some(consumer_id) = pkg.instance_id else {
-                continue;
-            };
-            let Some(base_key) = consumer_base_key(pkg, packages, &by_id, &exact_digests) else {
-                continue;
-            };
-            let Some(candidate_rules) = self.rules.get(&base_key) else {
-                continue;
-            };
-            let Some(observed_sets) = self.consumer_optional_sets.get(&base_key) else {
-                continue;
-            };
-            // Every existing optional peer on `pkg` must already be part of
-            // `candidate_rules`; if `pkg` carries any runtime or conflicting
-            // optional peer outside the unified set, applying `@types/*` rules
-            // would synthesize an unobserved third GraphKey.
-            let candidate_locals: HashSet<&str> = candidate_rules
-                .iter()
-                .map(|r| r.local_name.as_str())
-                .collect();
-            if pkg
-                .peers
-                .iter()
-                .filter(|peer| peer.optional)
-                .any(|peer| !candidate_locals.contains(peer.local_name.as_str()))
-            {
-                continue;
-            }
-
-            // Collect every missing rule for this consumer and verify the
-            // resulting optional-peer set matches an observed importer binding
-            // set atomically (all-or-nothing per consumer).
-            let mut missing_rules: Vec<&UnifiedOptionalPeerRule> = Vec::new();
-            let mut resulting_optional_locals: Vec<String> = pkg
-                .peers
-                .iter()
-                .filter(|peer| peer.optional)
-                .map(|peer| peer.local_name.clone())
-                .collect();
-            let mut consumer_blocked = false;
-            for rule in candidate_rules {
-                if pkg
-                    .peers
-                    .iter()
-                    .any(|peer| peer.local_name == rule.local_name)
-                {
-                    continue;
-                }
-                if pkg
-                    .dependencies
-                    .iter()
-                    .any(|(local, _)| local == &rule.local_name)
-                {
-                    consumer_blocked = true;
-                    break;
-                }
-                resulting_optional_locals.push(rule.local_name.clone());
-                missing_rules.push(rule);
-            }
-            if consumer_blocked || missing_rules.is_empty() {
-                continue;
-            }
-            resulting_optional_locals.sort_unstable();
-            if !observed_sets.contains(&resulting_optional_locals) {
-                continue;
-            }
-
-            // Stage all missing rules for `pkg` into temporary maps so partial
-            // conflicts reject the consumer atomically without leaving behind
-            // half-applied rules that would synthesize an unobserved GraphKey.
-            let mut stage_planned_by_id: HashMap<PackageInstanceId, [u8; 32]> = HashMap::new();
-            let mut stage_names_present: HashMap<String, HashSet<ExistingNameEntry>> =
-                HashMap::new();
-            let mut all_rules_ok = true;
-            for &rule in &missing_rules {
-                // Collect aliases referenced within `rule.closure` (plus the
-                // aliased optional-peer `local_name` on the provider root) so
-                // `unsharedPackages` rules matching an alias are honored.
-                let closure_pkgs: Vec<InstallPackage> =
-                    rule.closure.iter().map(|(n, _)| n.clone()).collect();
-                let mut closure_by_id: HashMap<PackageInstanceId, usize> =
-                    HashMap::with_capacity(closure_pkgs.len());
-                for (c_idx, node) in closure_pkgs.iter().enumerate() {
-                    if let Some(id) = node.instance_id {
-                        closure_by_id.insert(id, c_idx);
-                    }
-                }
-                let mut closure_aliases = collect_package_aliases(&closure_pkgs, &closure_by_id);
-                if let Some(&root_c_idx) = closure_by_id.get(&rule.provider_instance_id)
-                    && rule.local_name != closure_pkgs[root_c_idx].name
-                {
-                    closure_aliases[root_c_idx].push(rule.local_name.clone());
-                }
-
-                let closure_ok =
-                    rule.closure
-                        .iter()
-                        .enumerate()
-                        .all(|(c_idx, (node, node_closure_hash))| {
-                            if !package_is_unification_eligible(
-                                node,
-                                &unshared,
-                                &closure_aliases[c_idx],
-                            ) {
-                                return false;
-                            }
-                            if !node
-                                .platform
-                                .as_ref()
-                                .is_none_or(lpm_resolver::is_platform_compatible)
-                            {
-                                return false;
-                            }
-                            let Some(node_id) = node.instance_id else {
-                                return false;
-                            };
-                            let Some(node_sri) = node.integrity.as_deref() else {
-                                return false;
-                            };
-                            if let Some(&existing_idx) = by_id.get(&node_id) {
-                                if closure_hashes[existing_idx] != Some(*node_closure_hash) {
-                                    return false;
-                                }
-                            } else if let Some(&planned_hash) = stage_planned_by_id
-                                .get(&node_id)
-                                .or_else(|| planned_by_id.get(&node_id))
-                                && planned_hash != *node_closure_hash
-                            {
-                                return false;
-                            }
-                            let expected = ExistingNameEntry::Registry {
-                                version: node.version.clone(),
-                                sri: node_sri.to_owned(),
-                                closure_hash: Some(*node_closure_hash),
-                            };
-                            if let Some(existing_set) = names_present.get(&node.name)
-                                && !existing_set.iter().all(|entry| entry == &expected)
-                            {
-                                return false;
-                            }
-                            if let Some(staged_set) = stage_names_present.get(&node.name)
-                                && !staged_set.iter().all(|entry| entry == &expected)
-                            {
-                                return false;
-                            }
-                            true
-                        });
-                if !closure_ok {
-                    all_rules_ok = false;
-                    break;
-                }
-                for (node, node_closure_hash) in &rule.closure {
-                    if let (Some(node_id), Some(node_sri)) =
-                        (node.instance_id, node.integrity.as_deref())
-                    {
-                        stage_planned_by_id.insert(node_id, *node_closure_hash);
-                        stage_names_present
-                            .entry(node.name.clone())
-                            .or_default()
-                            .insert(ExistingNameEntry::Registry {
-                                version: node.version.clone(),
-                                sri: node_sri.to_owned(),
-                                closure_hash: Some(*node_closure_hash),
-                            });
-                    }
-                }
-            }
-            if !all_rules_ok {
-                continue;
-            }
-            for (node_id, hash) in stage_planned_by_id {
-                planned_by_id.insert(node_id, hash);
-            }
-            for (name, entries) in stage_names_present {
-                names_present.entry(name).or_default().extend(entries);
-            }
-            for rule in missing_rules {
-                planned.push(PlannedBinding {
-                    consumer_idx: idx,
-                    consumer_id,
-                    rule,
-                });
-            }
-        }
-
-        // Reject any consumer whose transitive dependency/peer closure reaches
-        // another mutated consumer: mutating a child `D` changes `D`'s real
-        // GraphKey digest, which could cause `P`'s GraphKey to diverge from the
-        // observed provider set and synthesize an unobserved third GraphKey.
-        let planned_consumers: HashSet<usize> = planned.iter().map(|b| b.consumer_idx).collect();
-        if planned_consumers.len() > 1 {
-            let mut blocked_consumers: HashSet<usize> = HashSet::new();
-            for &consumer_idx in &planned_consumers {
-                let mut visited: HashSet<usize> = HashSet::new();
-                let mut stack: Vec<usize> = Vec::new();
-                let pkg = &packages[consumer_idx];
-                for &next_id in pkg
-                    .dependency_targets
-                    .values()
-                    .chain(pkg.peer_targets.values())
-                {
-                    if let Some(&child_idx) = by_id.get(&next_id)
-                        && visited.insert(child_idx)
-                    {
-                        stack.push(child_idx);
-                    }
-                }
-                // Also inspect proposed injected provider closures so a planned
-                // `P -> @types/a -> D` injection cannot overlap a planned
-                // mutation of existing `D`.
-                for binding in planned.iter().filter(|b| b.consumer_idx == consumer_idx) {
-                    for (node, _) in &binding.rule.closure {
-                        if let Some(node_id) = node.instance_id
-                            && let Some(&child_idx) = by_id.get(&node_id)
-                            && visited.insert(child_idx)
-                        {
-                            stack.push(child_idx);
-                        }
-                        for &next_id in node
-                            .dependency_targets
-                            .values()
-                            .chain(node.peer_targets.values())
-                        {
-                            if let Some(&child_idx) = by_id.get(&next_id)
-                                && visited.insert(child_idx)
-                            {
-                                stack.push(child_idx);
-                            }
-                        }
-                    }
-                }
-                while let Some(cur) = stack.pop() {
-                    if cur != consumer_idx && planned_consumers.contains(&cur) {
-                        blocked_consumers.insert(consumer_idx);
-                        break;
-                    }
-                    let cur_pkg = &packages[cur];
-                    for &next_id in cur_pkg
-                        .dependency_targets
-                        .values()
-                        .chain(cur_pkg.peer_targets.values())
-                    {
-                        if let Some(&next_idx) = by_id.get(&next_id)
-                            && visited.insert(next_idx)
-                        {
-                            stack.push(next_idx);
-                        }
-                    }
-                }
-            }
-            if !blocked_consumers.is_empty() {
-                planned.retain(|b| !blocked_consumers.contains(&b.consumer_idx));
-            }
-        }
-
-        if planned.is_empty() {
-            return AppliedOptionalPeerUnification::default();
-        }
-
-        if packages_for_lockfile.is_none() {
-            *packages_for_lockfile = Some(packages.clone());
-        }
-
-        let mut applied = AppliedOptionalPeerUnification::default();
-        let mut to_append: Vec<InstallPackage> = Vec::new();
-        let mut known_ids: HashSet<PackageInstanceId> = by_id.keys().copied().collect();
-
-        for binding in planned {
-            let rule = binding.rule;
-            for (node, _) in &rule.closure {
-                let Some(node_id) = node.instance_id else {
+                ) else {
+                    bindings.insert(slot_key, BindingState::Conflict);
                     continue;
                 };
-                if known_ids.insert(node_id) {
-                    applied.injected_provider_ids.insert(node_id);
-                    to_append.push(node.clone());
+                let Some(provider_sri) = provider_pkg.integrity.as_deref() else {
+                    bindings.insert(slot_key, BindingState::Conflict);
+                    continue;
+                };
+                let Some(provider_id) = provider_pkg.instance_id else {
+                    bindings.insert(slot_key, BindingState::Conflict);
+                    continue;
+                };
+                let provider_key = ProviderCanonicalKey {
+                    name: provider_pkg.name.clone(),
+                    version: provider_pkg.version.clone(),
+                    source_sri: provider_sri.to_owned(),
+                    closure_hash,
+                };
+
+                match bindings.get(&slot_key) {
+                    Some(BindingState::Unique(existing))
+                        if existing.provider_key == provider_key => {}
+                    Some(BindingState::Unique(_)) => {
+                        bindings.insert(slot_key, BindingState::Conflict);
+                    }
+                    Some(BindingState::Conflict) => {}
+                    None => {
+                        let Some(closure) = extract_sanitized_closure(
+                            provider_idx,
+                            packages,
+                            &by_id,
+                            &eligible,
+                            &closure_hashes,
+                        ) else {
+                            bindings.insert(slot_key, BindingState::Conflict);
+                            continue;
+                        };
+                        bindings.insert(
+                            slot_key,
+                            BindingState::Unique(Box::new(ObservedBinding {
+                                provider_key,
+                                provider_instance_id: provider_id,
+                                closure,
+                            })),
+                        );
+                    }
                 }
             }
-            let consumer = &mut packages[binding.consumer_idx];
-            if !consumer
+        }
+    }
+
+    let mut rules: HashMap<ConsumerBaseKey, Vec<UnifiedOptionalPeerRule>> = HashMap::new();
+    for ((base_key, local_name), state) in bindings {
+        let BindingState::Unique(binding) = state else {
+            continue;
+        };
+        let total_importers = consumer_importers.get(&base_key).map_or(0, HashSet::len);
+        let binding_importers = bound_importers
+            .get(&(base_key.clone(), local_name.clone()))
+            .map_or(0, HashSet::len);
+        if total_importers < 2 || binding_importers == 0 || binding_importers >= total_importers {
+            continue;
+        }
+        rules
+            .entry(base_key)
+            .or_default()
+            .push(UnifiedOptionalPeerRule {
+                local_name,
+                provider_key: binding.provider_key,
+                provider_instance_id: binding.provider_instance_id,
+                closure: binding.closure,
+            });
+    }
+    // Retain only base keys whose combined unified optional-peer set already
+    // existed in the original unmutated workspace so disjoint optional-peer
+    // sets (`[Q1]` vs `[Q2]`) or cross-pass mutations never synthesize a
+    // brand-new unobserved GraphKey.
+    rules.retain(|base_key, list| {
+        list.sort_by(|a, b| a.local_name.cmp(&b.local_name));
+        let combined: Vec<String> = list.iter().map(|r| r.local_name.clone()).collect();
+        let in_current = consumer_optional_sets
+            .get(base_key)
+            .is_some_and(|sets| sets.contains(&combined));
+        if !in_current {
+            return false;
+        }
+        original_consumer_optional_sets.as_ref().is_none_or(|orig| {
+            orig.get(base_key)
+                .is_some_and(|sets| sets.contains(&combined))
+        })
+    });
+    if rules.is_empty() {
+        return None;
+    }
+    if original_consumer_optional_sets.is_none() {
+        *original_consumer_optional_sets = Some(consumer_optional_sets.clone());
+    }
+    consumer_optional_sets.retain(|base_key, _| rules.contains_key(base_key));
+    Some(UnificationPass {
+        rules,
+        consumer_optional_sets,
+    })
+}
+
+fn apply_unification_pass(
+    pass: &UnificationPass,
+    unshared: &UnsharedPackages,
+    packages: &mut Vec<InstallPackage>,
+    packages_for_lockfile: Option<&mut Option<Vec<InstallPackage>>>,
+    workspace_member_names: &HashSet<String>,
+) -> AppliedOptionalPeerUnification {
+    if pass.rules.is_empty() || packages.is_empty() {
+        return AppliedOptionalPeerUnification::default();
+    }
+    let mut by_id: HashMap<PackageInstanceId, usize> = HashMap::with_capacity(packages.len());
+    for (idx, pkg) in packages.iter().enumerate() {
+        if let Some(id) = pkg.instance_id {
+            by_id.insert(id, idx);
+        }
+    }
+    let extra_aliases = collect_package_aliases(packages, &by_id);
+    let eligible: Vec<bool> = packages
+        .iter()
+        .enumerate()
+        .map(|(idx, pkg)| package_is_unification_eligible(pkg, unshared, &extra_aliases[idx]))
+        .collect();
+    let mut closure_hashes: Vec<Option<[u8; 32]>> = vec![None; packages.len()];
+    let mut closure_state: Vec<u8> = vec![0; packages.len()];
+    for idx in 0..packages.len() {
+        if eligible[idx] {
+            let _ = compute_eligible_closure_hash(
+                idx,
+                packages,
+                &by_id,
+                &eligible,
+                &mut closure_hashes,
+                &mut closure_state,
+            );
+        }
+    }
+
+    // Track every package name already present in Importer B (including
+    // workspace member dependencies and root alias local names), along with
+    // the exact `(version, sri, closure_hash)` triple of each existing node.
+    #[derive(Clone, Eq, Hash, PartialEq)]
+    enum ExistingNameEntry {
+        Registry {
+            version: String,
+            sri: String,
+            closure_hash: Option<[u8; 32]>,
+        },
+        Opaque,
+    }
+    let mut names_present: HashMap<String, HashSet<ExistingNameEntry>> =
+        HashMap::with_capacity(packages.len() + workspace_member_names.len());
+    for member_name in workspace_member_names {
+        names_present
+            .entry(member_name.clone())
+            .or_default()
+            .insert(ExistingNameEntry::Opaque);
+    }
+    for (idx, pkg) in packages.iter().enumerate() {
+        let entry = if eligible[idx]
+            && let Some(sri) = pkg.integrity.as_deref()
+        {
+            ExistingNameEntry::Registry {
+                version: pkg.version.clone(),
+                sri: sri.to_owned(),
+                closure_hash: closure_hashes[idx],
+            }
+        } else {
+            ExistingNameEntry::Opaque
+        };
+        names_present
+            .entry(pkg.name.clone())
+            .or_default()
+            .insert(entry);
+        if let Some(root_links) = pkg.root_link_names.as_deref() {
+            for alias in root_links {
+                if alias != &pkg.name {
+                    names_present
+                        .entry(alias.clone())
+                        .or_default()
+                        .insert(ExistingNameEntry::Opaque);
+                }
+            }
+        }
+    }
+    let mut planned_by_id: HashMap<PackageInstanceId, [u8; 32]> =
+        HashMap::with_capacity(packages.len());
+    for (idx, pkg) in packages.iter().enumerate() {
+        if let (Some(id), Some(hash)) = (pkg.instance_id, closure_hashes[idx]) {
+            planned_by_id.insert(id, hash);
+        }
+    }
+
+    let exact_digests = compute_exact_graph_digests(packages, &by_id, &eligible);
+    struct PlannedBinding<'a> {
+        consumer_idx: usize,
+        consumer_id: PackageInstanceId,
+        rule: &'a UnifiedOptionalPeerRule,
+    }
+    let mut planned: Vec<PlannedBinding<'_>> = Vec::new();
+    for (idx, pkg) in packages.iter().enumerate() {
+        if !eligible[idx] {
+            continue;
+        }
+        let Some(consumer_id) = pkg.instance_id else {
+            continue;
+        };
+        let Some(base_key) = consumer_base_key(pkg, packages, &by_id, &exact_digests) else {
+            continue;
+        };
+        let Some(candidate_rules) = pass.rules.get(&base_key) else {
+            continue;
+        };
+        let Some(observed_sets) = pass.consumer_optional_sets.get(&base_key) else {
+            continue;
+        };
+        // Every existing optional peer on `pkg` must already be part of
+        // `candidate_rules`; if `pkg` carries any runtime or conflicting
+        // optional peer outside the unified set, applying `@types/*` rules
+        // would synthesize an unobserved third GraphKey.
+        let candidate_locals: HashSet<&str> = candidate_rules
+            .iter()
+            .map(|r| r.local_name.as_str())
+            .collect();
+        if pkg
+            .peers
+            .iter()
+            .filter(|peer| peer.optional)
+            .any(|peer| !candidate_locals.contains(peer.local_name.as_str()))
+        {
+            continue;
+        }
+
+        // Collect every missing rule for this consumer and verify the
+        // resulting optional-peer set matches an observed importer binding
+        // set atomically (all-or-nothing per consumer).
+        let mut missing_rules: Vec<&UnifiedOptionalPeerRule> = Vec::new();
+        let mut resulting_optional_locals: Vec<String> = pkg
+            .peers
+            .iter()
+            .filter(|peer| peer.optional)
+            .map(|peer| peer.local_name.clone())
+            .collect();
+        let mut consumer_blocked = false;
+        for rule in candidate_rules {
+            if pkg
                 .peers
                 .iter()
                 .any(|peer| peer.local_name == rule.local_name)
             {
-                consumer.peers.push(
-                    lpm_common::PeerEdge::registry(
-                        &rule.local_name,
-                        &rule.provider_key.name,
-                        &rule.provider_key.version,
-                    )
-                    .optional(true),
-                );
-                consumer
-                    .peers
-                    .sort_by(|left, right| left.local_name.cmp(&right.local_name));
-                consumer
-                    .peer_targets
-                    .insert(rule.local_name.clone(), rule.provider_instance_id);
-                applied
-                    .injected_consumer_edges
-                    .push((binding.consumer_id, rule.local_name.clone()));
+                continue;
+            }
+            if pkg
+                .dependencies
+                .iter()
+                .any(|(local, _)| local == &rule.local_name)
+            {
+                consumer_blocked = true;
+                break;
+            }
+            resulting_optional_locals.push(rule.local_name.clone());
+            missing_rules.push(rule);
+        }
+        if consumer_blocked || missing_rules.is_empty() {
+            continue;
+        }
+        resulting_optional_locals.sort_unstable();
+        if !observed_sets.contains(&resulting_optional_locals) {
+            continue;
+        }
+
+        // Stage all missing rules for `pkg` into temporary maps so partial
+        // conflicts reject the consumer atomically without leaving behind
+        // half-applied rules that would synthesize an unobserved GraphKey.
+        let mut stage_planned_by_id: HashMap<PackageInstanceId, [u8; 32]> = HashMap::new();
+        let mut stage_names_present: HashMap<String, HashSet<ExistingNameEntry>> = HashMap::new();
+        let mut all_rules_ok = true;
+        for &rule in &missing_rules {
+            let closure_pkgs: Vec<InstallPackage> =
+                rule.closure.iter().map(|(n, _)| n.clone()).collect();
+            let mut closure_by_id: HashMap<PackageInstanceId, usize> =
+                HashMap::with_capacity(closure_pkgs.len());
+            for (c_idx, node) in closure_pkgs.iter().enumerate() {
+                if let Some(id) = node.instance_id {
+                    closure_by_id.insert(id, c_idx);
+                }
+            }
+            let mut closure_aliases = collect_package_aliases(&closure_pkgs, &closure_by_id);
+            if let Some(&root_c_idx) = closure_by_id.get(&rule.provider_instance_id)
+                && rule.local_name != closure_pkgs[root_c_idx].name
+            {
+                closure_aliases[root_c_idx].push(rule.local_name.clone());
+            }
+
+            let closure_ok =
+                rule.closure
+                    .iter()
+                    .enumerate()
+                    .all(|(c_idx, (node, node_closure_hash))| {
+                        if !package_is_unification_eligible(node, unshared, &closure_aliases[c_idx])
+                        {
+                            return false;
+                        }
+                        if !node
+                            .platform
+                            .as_ref()
+                            .is_none_or(lpm_resolver::is_platform_compatible)
+                        {
+                            return false;
+                        }
+                        let Some(node_id) = node.instance_id else {
+                            return false;
+                        };
+                        let Some(node_sri) = node.integrity.as_deref() else {
+                            return false;
+                        };
+                        if let Some(&existing_idx) = by_id.get(&node_id) {
+                            if closure_hashes[existing_idx] != Some(*node_closure_hash) {
+                                return false;
+                            }
+                        } else if let Some(&planned_hash) = stage_planned_by_id
+                            .get(&node_id)
+                            .or_else(|| planned_by_id.get(&node_id))
+                            && planned_hash != *node_closure_hash
+                        {
+                            return false;
+                        }
+                        let expected = ExistingNameEntry::Registry {
+                            version: node.version.clone(),
+                            sri: node_sri.to_owned(),
+                            closure_hash: Some(*node_closure_hash),
+                        };
+                        if let Some(existing_set) = names_present.get(&node.name)
+                            && !existing_set.iter().all(|entry| entry == &expected)
+                        {
+                            return false;
+                        }
+                        if let Some(staged_set) = stage_names_present.get(&node.name)
+                            && !staged_set.iter().all(|entry| entry == &expected)
+                        {
+                            return false;
+                        }
+                        true
+                    });
+            if !closure_ok {
+                all_rules_ok = false;
+                break;
+            }
+            for (node, node_closure_hash) in &rule.closure {
+                if let (Some(node_id), Some(node_sri)) =
+                    (node.instance_id, node.integrity.as_deref())
+                {
+                    stage_planned_by_id.insert(node_id, *node_closure_hash);
+                    stage_names_present
+                        .entry(node.name.clone())
+                        .or_default()
+                        .insert(ExistingNameEntry::Registry {
+                            version: node.version.clone(),
+                            sri: node_sri.to_owned(),
+                            closure_hash: Some(*node_closure_hash),
+                        });
+                }
+            }
+        }
+        if !all_rules_ok {
+            continue;
+        }
+        for (node_id, hash) in stage_planned_by_id {
+            planned_by_id.insert(node_id, hash);
+        }
+        for (name, entries) in stage_names_present {
+            names_present.entry(name).or_default().extend(entries);
+        }
+        for rule in missing_rules {
+            planned.push(PlannedBinding {
+                consumer_idx: idx,
+                consumer_id,
+                rule,
+            });
+        }
+    }
+
+    // Reject any consumer whose transitive dependency/peer closure reaches
+    // another mutated consumer within this pass: mutating a child `D` changes
+    // `D`'s real GraphKey digest, so parent `P` is evaluated in the next pass
+    // once `D`'s new digest is settled. Computed in O(V + E) via Tarjan SCC
+    // condensation and memoized reachability DP over the DAG of SCCs.
+    let mut is_planned_consumer = vec![false; packages.len()];
+    let mut planned_consumer_count = 0usize;
+    for binding in &planned {
+        if !is_planned_consumer[binding.consumer_idx] {
+            is_planned_consumer[binding.consumer_idx] = true;
+            planned_consumer_count += 1;
+        }
+    }
+    if planned_consumer_count > 1 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PlannedReach {
+            None,
+            Only(usize),
+            Multiple,
+        }
+        impl PlannedReach {
+            fn merge(self, other: Self) -> Self {
+                match (self, other) {
+                    (Self::None, x) | (x, Self::None) => x,
+                    (Self::Only(a), Self::Only(b)) if a == b => Self::Only(a),
+                    _ => Self::Multiple,
+                }
             }
         }
 
-        packages.extend(to_append);
-        applied
+        let n = packages.len();
+        let mut next_index = 0u32;
+        let mut indices = vec![u32::MAX; n];
+        let mut lowlink = vec![0u32; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut scc_of = vec![usize::MAX; n];
+        let mut scc_reach: Vec<PlannedReach> = Vec::new();
+
+        // Iterative Tarjan SCC + reverse-topological PlannedReach DP.
+        let mut call_stack: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        let neighbors_of = |u: usize| -> Vec<usize> {
+            let pkg = &packages[u];
+            pkg.dependency_targets
+                .values()
+                .chain(pkg.peer_targets.values())
+                .filter_map(|id| by_id.get(id).copied())
+                .collect()
+        };
+        for start in 0..n {
+            if indices[start] != u32::MAX {
+                continue;
+            }
+            indices[start] = next_index;
+            lowlink[start] = next_index;
+            next_index += 1;
+            on_stack[start] = true;
+            tarjan_stack.push(start);
+            call_stack.push((start, 0, neighbors_of(start)));
+
+            while let Some((u, next_v)) = call_stack.last_mut().map(|(u, edge_pos, nbrs)| {
+                let next_v = nbrs.get(*edge_pos).copied();
+                if next_v.is_some() {
+                    *edge_pos += 1;
+                }
+                (*u, next_v)
+            }) {
+                if let Some(v) = next_v {
+                    if indices[v] == u32::MAX {
+                        indices[v] = next_index;
+                        lowlink[v] = next_index;
+                        next_index += 1;
+                        on_stack[v] = true;
+                        tarjan_stack.push(v);
+                        call_stack.push((v, 0, neighbors_of(v)));
+                    } else if on_stack[v] {
+                        lowlink[u] = lowlink[u].min(indices[v]);
+                    }
+                } else {
+                    call_stack.pop();
+                    if lowlink[u] == indices[u] {
+                        let scc_id = scc_reach.len();
+                        let mut members = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc_of[w] = scc_id;
+                            members.push(w);
+                            if w == u {
+                                break;
+                            }
+                        }
+                        let mut reach = PlannedReach::None;
+                        for &m in &members {
+                            if is_planned_consumer[m] {
+                                reach = reach.merge(PlannedReach::Only(m));
+                            }
+                            let pkg = &packages[m];
+                            for next_id in pkg
+                                .dependency_targets
+                                .values()
+                                .chain(pkg.peer_targets.values())
+                            {
+                                if let Some(&v) = by_id.get(next_id) {
+                                    let sv = scc_of[v];
+                                    if sv != scc_id {
+                                        reach = reach.merge(scc_reach[sv]);
+                                    }
+                                }
+                            }
+                        }
+                        scc_reach.push(reach);
+                    }
+                    if let Some(&(parent, _, _)) = call_stack.last() {
+                        lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                    }
+                }
+            }
+        }
+
+        let mut bindings_by_consumer: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (b_idx, binding) in planned.iter().enumerate() {
+            bindings_by_consumer
+                .entry(binding.consumer_idx)
+                .or_default()
+                .push(b_idx);
+        }
+
+        let mut blocked_consumers = vec![false; n];
+        let mut any_blocked = false;
+        for (consumer_idx, binding_indices) in bindings_by_consumer {
+            let mut reach = PlannedReach::None;
+            let pkg = &packages[consumer_idx];
+            for next_id in pkg
+                .dependency_targets
+                .values()
+                .chain(pkg.peer_targets.values())
+            {
+                if let Some(&v) = by_id.get(next_id) {
+                    reach = reach.merge(scc_reach[scc_of[v]]);
+                }
+            }
+            for b_idx in binding_indices {
+                for (node, _) in &planned[b_idx].rule.closure {
+                    if let Some(node_id) = node.instance_id
+                        && let Some(&v) = by_id.get(&node_id)
+                    {
+                        reach = reach.merge(scc_reach[scc_of[v]]);
+                    }
+                    for next_id in node
+                        .dependency_targets
+                        .values()
+                        .chain(node.peer_targets.values())
+                    {
+                        if let Some(&v) = by_id.get(next_id) {
+                            reach = reach.merge(scc_reach[scc_of[v]]);
+                        }
+                    }
+                }
+            }
+            let blocked = match reach {
+                PlannedReach::None => false,
+                PlannedReach::Only(target) => target != consumer_idx,
+                PlannedReach::Multiple => true,
+            };
+            if blocked {
+                blocked_consumers[consumer_idx] = true;
+                any_blocked = true;
+            }
+        }
+        if any_blocked {
+            planned.retain(|b| !blocked_consumers[b.consumer_idx]);
+        }
     }
+
+    if planned.is_empty() {
+        return AppliedOptionalPeerUnification::default();
+    }
+
+    if let Some(lockfile_slot) = packages_for_lockfile
+        && lockfile_slot.is_none()
+    {
+        *lockfile_slot = Some(packages.clone());
+    }
+
+    let mut applied = AppliedOptionalPeerUnification::default();
+    let mut to_append: Vec<InstallPackage> = Vec::new();
+    let mut known_ids: HashSet<PackageInstanceId> = by_id.keys().copied().collect();
+
+    for binding in planned {
+        let rule = binding.rule;
+        for (node, _) in &rule.closure {
+            let Some(node_id) = node.instance_id else {
+                continue;
+            };
+            if known_ids.insert(node_id) {
+                applied.injected_provider_ids.insert(node_id);
+                to_append.push(node.clone());
+            }
+        }
+        let consumer = &mut packages[binding.consumer_idx];
+        if !consumer
+            .peers
+            .iter()
+            .any(|peer| peer.local_name == rule.local_name)
+        {
+            consumer.peers.push(
+                lpm_common::PeerEdge::registry(
+                    &rule.local_name,
+                    &rule.provider_key.name,
+                    &rule.provider_key.version,
+                )
+                .optional(true),
+            );
+            consumer
+                .peers
+                .sort_by(|left, right| left.local_name.cmp(&right.local_name));
+            consumer
+                .peer_targets
+                .insert(rule.local_name.clone(), rule.provider_instance_id);
+            applied
+                .injected_consumer_edges
+                .push((binding.consumer_id, rule.local_name.clone()));
+        }
+    }
+
+    packages.extend(to_append);
+    applied
 }
 
 fn is_type_only_optional_peer_provider(name: &str) -> bool {
@@ -1761,6 +1981,31 @@ mod tests {
         let mut rn_b = reg_pkg("react-native", "0.81.6", "rn-b");
         rn_b.integrity = rn_a.integrity.clone();
 
+        // When only importer A (already bound) and conflicting importer B exist,
+        // no importer can apply Pass 0 so the index is skipped entirely.
+        assert!(
+            WorkspaceOptionalPeerIndex::from_importer_graphs(
+                lpm_common::platform::TargetPlatform::effective(),
+                HashSet::from([normalize_importer_dir(temp.path())]),
+                vec![
+                    (
+                        vec![rn_a.clone(), types_react.clone(), csstype_3.clone()],
+                        Arc::new(UnsharedPackages::for_project(temp.path())),
+                    ),
+                    (
+                        vec![rn_b.clone(), csstype_2.clone()],
+                        Arc::new(UnsharedPackages::for_project(temp.path())),
+                    ),
+                ],
+            )
+            .is_none(),
+            "dead Pass 0 with no applicable importer must not be retained"
+        );
+
+        // With a third conflict-free importer C, the index builds for C while
+        // still skipping conflicting importer B.
+        let mut rn_c = reg_pkg("react-native", "0.81.6", "rn-c");
+        rn_c.integrity = rn_a.integrity.clone();
         let index = WorkspaceOptionalPeerIndex::from_importer_graphs(
             lpm_common::platform::TargetPlatform::effective(),
             HashSet::from([normalize_importer_dir(temp.path())]),
@@ -1773,9 +2018,13 @@ mod tests {
                     vec![rn_b.clone(), csstype_2.clone()],
                     Arc::new(UnsharedPackages::for_project(temp.path())),
                 ),
+                (
+                    vec![rn_c],
+                    Arc::new(UnsharedPackages::for_project(temp.path())),
+                ),
             ],
         )
-        .expect("index builds from unique binding");
+        .expect("index builds when at least one importer applies the binding");
 
         let mut importer_b = vec![rn_b, csstype_2];
         let mut lockfile_pkgs = None;
@@ -1835,6 +2084,9 @@ mod tests {
         let mut consumer_b = reg_pkg("consumer", "1.0.0", "cb");
         consumer_b.integrity = consumer_a.integrity.clone();
 
+        let mut consumer_c = reg_pkg("consumer", "1.0.0", "cc");
+        consumer_c.integrity = consumer_a.integrity.clone();
+
         let index = WorkspaceOptionalPeerIndex::from_importer_graphs(
             lpm_common::platform::TargetPlatform::effective(),
             HashSet::from([normalize_importer_dir(temp.path())]),
@@ -1847,9 +2099,13 @@ mod tests {
                     vec![consumer_b.clone(), mid_b.clone(), dep_b.clone()],
                     Arc::new(UnsharedPackages::for_project(temp.path())),
                 ),
+                (
+                    vec![consumer_c],
+                    Arc::new(UnsharedPackages::for_project(temp.path())),
+                ),
             ],
         )
-        .expect("index builds");
+        .expect("index builds when a clean importer can apply the rule");
 
         let mut importer_b = vec![consumer_b, mid_b, dep_b];
         let mut lockfile_pkgs = None;
@@ -1922,6 +2178,9 @@ mod tests {
         let mut consumer_b = reg_pkg("ui-kit", "1.0.0", "uk-b");
         consumer_b.integrity = consumer_a.integrity.clone();
 
+        let mut consumer_c = reg_pkg("ui-kit", "1.0.0", "uk-c");
+        consumer_c.integrity = consumer_a.integrity.clone();
+
         let index = WorkspaceOptionalPeerIndex::from_importer_graphs(
             lpm_common::platform::TargetPlatform::effective(),
             HashSet::from([normalize_importer_dir(temp.path())]),
@@ -1932,6 +2191,10 @@ mod tests {
                 ),
                 (
                     vec![consumer_b.clone(), types_b_v1.clone()],
+                    Arc::new(UnsharedPackages::for_project(temp.path())),
+                ),
+                (
+                    vec![consumer_c],
                     Arc::new(UnsharedPackages::for_project(temp.path())),
                 ),
             ],
@@ -2114,5 +2377,142 @@ mod tests {
         );
         assert_eq!(importer3[1].peers.len(), 1, "child D unifies cleanly");
         assert_eq!(importer3[1].peers[0].local_name, "@types/b");
+    }
+
+    #[test]
+    fn unifies_multi_level_type_optional_peer_chain_bottom_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let types_react = reg_pkg("@types/react", "19.2.7", "tr19");
+
+        // Importer A: expo(@types/react) -> react-native(@types/react) -> mid -> leaf(@types/react)
+        let mut leaf_a = reg_pkg("virtualized-lists", "1.0.0", "leaf-a");
+        leaf_a.peers.push(
+            lpm_common::PeerEdge::registry("@types/react", "@types/react", "19.2.7").optional(true),
+        );
+        leaf_a
+            .peer_targets
+            .insert("@types/react".to_string(), types_react.instance_id.unwrap());
+
+        let mut mid_a = reg_pkg("rn-mid", "1.0.0", "mid-a");
+        mid_a
+            .dependencies
+            .push(("virtualized-lists".to_string(), "1.0.0".to_string()));
+        mid_a
+            .dependency_targets
+            .insert("virtualized-lists".to_string(), leaf_a.instance_id.unwrap());
+
+        let mut rn_a = reg_pkg("react-native", "0.81.6", "rn-a");
+        rn_a.dependencies
+            .push(("rn-mid".to_string(), "1.0.0".to_string()));
+        rn_a.dependency_targets
+            .insert("rn-mid".to_string(), mid_a.instance_id.unwrap());
+        rn_a.peers.push(
+            lpm_common::PeerEdge::registry("@types/react", "@types/react", "19.2.7").optional(true),
+        );
+        rn_a.peer_targets
+            .insert("@types/react".to_string(), types_react.instance_id.unwrap());
+
+        let mut expo_a = reg_pkg("expo", "54.0.0", "expo-a");
+        expo_a
+            .dependencies
+            .push(("react-native".to_string(), "0.81.6".to_string()));
+        expo_a
+            .dependency_targets
+            .insert("react-native".to_string(), rn_a.instance_id.unwrap());
+        expo_a.peers.push(
+            lpm_common::PeerEdge::registry("@types/react", "@types/react", "19.2.7").optional(true),
+        );
+        expo_a
+            .peer_targets
+            .insert("@types/react".to_string(), types_react.instance_id.unwrap());
+
+        // Importer B: expo() -> react-native() -> mid -> leaf() (no @types/react anywhere)
+        let mut leaf_b = reg_pkg("virtualized-lists", "1.0.0", "leaf-b");
+        leaf_b.integrity = leaf_a.integrity.clone();
+
+        let mut mid_b = reg_pkg("rn-mid", "1.0.0", "mid-b");
+        mid_b.integrity = mid_a.integrity.clone();
+        mid_b
+            .dependencies
+            .push(("virtualized-lists".to_string(), "1.0.0".to_string()));
+        mid_b
+            .dependency_targets
+            .insert("virtualized-lists".to_string(), leaf_b.instance_id.unwrap());
+
+        let mut rn_b = reg_pkg("react-native", "0.81.6", "rn-b");
+        rn_b.integrity = rn_a.integrity.clone();
+        rn_b.dependencies
+            .push(("rn-mid".to_string(), "1.0.0".to_string()));
+        rn_b.dependency_targets
+            .insert("rn-mid".to_string(), mid_b.instance_id.unwrap());
+
+        let mut expo_b = reg_pkg("expo", "54.0.0", "expo-b");
+        expo_b.integrity = expo_a.integrity.clone();
+        expo_b
+            .dependencies
+            .push(("react-native".to_string(), "0.81.6".to_string()));
+        expo_b
+            .dependency_targets
+            .insert("react-native".to_string(), rn_b.instance_id.unwrap());
+
+        let index = WorkspaceOptionalPeerIndex::from_importer_graphs(
+            lpm_common::platform::TargetPlatform::effective(),
+            HashSet::from([normalize_importer_dir(temp.path())]),
+            vec![
+                (
+                    vec![expo_a, rn_a, mid_a, leaf_a, types_react.clone()],
+                    Arc::new(UnsharedPackages::for_project(temp.path())),
+                ),
+                (
+                    vec![expo_b.clone(), rn_b.clone(), mid_b.clone(), leaf_b.clone()],
+                    Arc::new(UnsharedPackages::for_project(temp.path())),
+                ),
+            ],
+        )
+        .expect("bottom-up fixed-point passes must unify leaf, react-native, and expo");
+
+        let mut importer_b = vec![expo_b, rn_b, mid_b, leaf_b];
+        let mut lockfile_pkgs = None;
+        let applied = index.apply_to_importer(
+            temp.path(),
+            &mut importer_b,
+            &mut lockfile_pkgs,
+            &HashSet::new(),
+        );
+
+        assert_eq!(applied.injected_provider_ids.len(), 1);
+        assert!(
+            applied
+                .injected_provider_ids
+                .contains(&types_react.instance_id.unwrap())
+        );
+        assert_eq!(
+            applied.injected_consumer_edges.len(),
+            3,
+            "leaf, react-native, and expo must all receive @types/react across bottom-up passes"
+        );
+        assert_eq!(importer_b[0].peers.len(), 1, "expo unified");
+        assert_eq!(importer_b[1].peers.len(), 1, "react-native unified");
+        assert!(importer_b[2].peers.is_empty(), "mid unchanged");
+        assert_eq!(importer_b[3].peers.len(), 1, "leaf unified");
+        let preserved = lockfile_pkgs.expect("original un-unified packages preserved for lockfile");
+        assert_eq!(preserved.len(), 4);
+        assert!(preserved.iter().all(|p| p.peers.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn effective_member_linker_mode_respects_scoped_cli_linker_override() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"app","dependencies":{"expo":"54.0.0"},"devDependencies":{"jest":"29.7.0"}}"#,
+        )
+        .unwrap();
+        let mode = crate::linker_config::scope_linker_override(
+            Some(lpm_linker::LinkerMode::Linked),
+            async { effective_member_linker_mode(temp.path()) },
+        )
+        .await;
+        assert_eq!(mode, Some(lpm_linker::LinkerMode::Linked));
     }
 }

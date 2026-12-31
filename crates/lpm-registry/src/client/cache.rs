@@ -1423,6 +1423,27 @@ pub struct CachedVersionManifestSummary {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
+struct PartialDepsVersion {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "bundleDependencies")]
+    bundle_dependencies: Vec<String>,
+    #[serde(default, rename = "bundledDependencies")]
+    bundled_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialDepsPackument {
+    name: String,
+    #[serde(default)]
+    versions: HashMap<String, PartialDepsVersion>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
 struct PartialManifestVersion {
     #[serde(default)]
     name: String,
@@ -1828,6 +1849,71 @@ impl RegistryClient {
                 optional_dependencies: version_meta.optional_dependencies,
                 bundle_dependencies: version_meta.bundle_dependencies,
             })
+        })
+    }
+
+    /// Read only the `dependencies` and `optionalDependencies` ranges (excluding
+    /// bundled dependencies) for one cached package version without hitting the
+    /// network.
+    pub fn cached_version_dependencies<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<HashMap<String, String>>> {
+        Box::pin(async move {
+            if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
+                let version_meta = metadata.version(version)?;
+                let bundled: std::collections::HashSet<&str> = version_meta
+                    .bundle_dependencies
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut out = HashMap::with_capacity(
+                    version_meta.dependencies.len() + version_meta.optional_dependencies.len(),
+                );
+                for (dep, range) in &version_meta.optional_dependencies {
+                    if !bundled.contains(dep.as_str()) {
+                        out.insert(dep.clone(), range.clone());
+                    }
+                }
+                for (dep, range) in &version_meta.dependencies {
+                    if !bundled.contains(dep.as_str()) {
+                        out.insert(dep.clone(), range.clone());
+                    }
+                }
+                return Some(out);
+            }
+            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let (mut metadata, _) = self
+                .read_metadata_cache_as_async::<PartialDepsPackument>(&key)
+                .await?;
+            if metadata.name != name {
+                return None;
+            }
+            let version_meta = metadata.versions.remove(version)?;
+            if version_meta.name != name {
+                return None;
+            }
+            let bundled: std::collections::HashSet<String> = version_meta
+                .bundle_dependencies
+                .into_iter()
+                .chain(version_meta.bundled_dependencies)
+                .collect();
+            let mut out = HashMap::with_capacity(
+                version_meta.dependencies.len() + version_meta.optional_dependencies.len(),
+            );
+            for (dep, range) in version_meta.optional_dependencies {
+                if !bundled.contains(&dep) {
+                    out.insert(dep, range);
+                }
+            }
+            for (dep, range) in version_meta.dependencies {
+                if !bundled.contains(&dep) {
+                    out.insert(dep, range);
+                }
+            }
+            Some(out)
         })
     }
 

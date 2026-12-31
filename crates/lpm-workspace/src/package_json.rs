@@ -124,6 +124,9 @@ pub struct PackageJson {
     /// Scripts defined in package.json (e.g., "build": "tsup", "dev": "vite dev").
     pub scripts: HashMap<String, String>,
 
+    /// Whether package.json declares a top-level `"jest"` configuration entry.
+    pub has_jest_config: bool,
+
     /// Arbitrary key-value config declared in package.json `"config"` (exported as `npm_package_config_*`).
     pub config: HashMap<String, serde_json::Value>,
 
@@ -856,6 +859,98 @@ impl<'de> Deserialize<'de> for PackageJson {
                         "cpu" => pkg.cpu = map.next_value::<LossyStringVec>()?.0,
                         "libc" => pkg.libc = map.next_value::<LossyStringVec>()?.0,
                         "scripts" => pkg.scripts = map.next_value::<LossyStringMap>()?.0,
+                        "jest" => {
+                            struct HasJestConfig(bool);
+                            impl<'de> Deserialize<'de> for HasJestConfig {
+                                fn deserialize<D: serde::Deserializer<'de>>(
+                                    d: D,
+                                ) -> Result<Self, D::Error> {
+                                    struct V;
+                                    impl<'de> serde::de::Visitor<'de> for V {
+                                        type Value = HasJestConfig;
+                                        fn expecting(
+                                            &self,
+                                            f: &mut std::fmt::Formatter<'_>,
+                                        ) -> std::fmt::Result
+                                        {
+                                            f.write_str("any JSON value")
+                                        }
+                                        fn visit_bool<E: serde::de::Error>(
+                                            self,
+                                            _: bool,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_i64<E: serde::de::Error>(
+                                            self,
+                                            _: i64,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_u64<E: serde::de::Error>(
+                                            self,
+                                            _: u64,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_f64<E: serde::de::Error>(
+                                            self,
+                                            _: f64,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_str<E: serde::de::Error>(
+                                            self,
+                                            v: &str,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(!v.trim().is_empty()))
+                                        }
+                                        fn visit_unit<E: serde::de::Error>(
+                                            self,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_none<E: serde::de::Error>(
+                                            self,
+                                        ) -> Result<Self::Value, E>
+                                        {
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                                            self,
+                                            mut seq: A,
+                                        ) -> Result<Self::Value, A::Error>
+                                        {
+                                            while seq
+                                                .next_element::<ValidatedIgnoredJson>()?
+                                                .is_some()
+                                            {
+                                            }
+                                            Ok(HasJestConfig(false))
+                                        }
+                                        fn visit_map<A: serde::de::MapAccess<'de>>(
+                                            self,
+                                            mut map: A,
+                                        ) -> Result<Self::Value, A::Error>
+                                        {
+                                            while map
+                                                .next_entry::<ValidatedIgnoredStr, ValidatedIgnoredJson>()?
+                                                .is_some()
+                                            {}
+                                            Ok(HasJestConfig(true))
+                                        }
+                                    }
+                                    d.deserialize_any(V)
+                                }
+                            }
+                            pkg.has_jest_config = map.next_value::<HasJestConfig>()?.0;
+                        }
                         "config" => {
                             let val = map.next_value::<serde_json::Value>()?;
                             if let Some(obj) = val.as_object() {
