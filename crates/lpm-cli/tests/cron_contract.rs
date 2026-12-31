@@ -4306,3 +4306,67 @@ fn cron_env_get_blocks_conflicting_member_alias() {
         "expected cron.env_not_approved for conflicting member alias: {content}"
     );
 }
+
+#[test]
+fn cron_script_with_log_policy_full_preserves_unmasked_output() {
+    let lpm_home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let raw_secret = "cron-full-policy-raw-secret-98765";
+    std::fs::write(
+        project.path().join("package.json"),
+        serde_json::json!({
+            "name": "cron-script-full-log",
+            "version": "1.0.0",
+            "scripts": {
+                "emit": "node -e \"console.log('LEAK=' + process.env.API_SECRET)\""
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("lpm.json"),
+        r#"{"envSchema":{"vars":{"API_SECRET":{"secret":true}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join(".env"),
+        format!("API_SECRET={raw_secret}\n"),
+    )
+    .unwrap();
+
+    let (ok, _) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &[
+            "cron",
+            "add",
+            "full-script-job",
+            "@daily",
+            "--log-policy",
+            "full",
+            "--script",
+            "emit",
+        ],
+    );
+    assert!(ok, "cron add with --log-policy full failed");
+
+    let (ok, _) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "run", "full-script-job"],
+    );
+    assert!(ok, "cron run failed");
+
+    let (ok, logs) = run_json(
+        lpm_home.path(),
+        project.path(),
+        &["cron", "logs", "full-script-job"],
+    );
+    assert!(ok, "cron logs failed");
+    let content = logs["content"].as_str().unwrap_or("");
+    assert!(
+        content.contains(raw_secret),
+        "--log-policy full on --script must preserve raw output instead of masking it:\n{content}"
+    );
+}

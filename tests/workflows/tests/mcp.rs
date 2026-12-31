@@ -1523,3 +1523,120 @@ async fn mcp_serve_lpm_audit_schema_and_summary_match_snapshots() {
         "full detail must preserve per-package capability evidence: {full_json:#}"
     );
 }
+
+#[test]
+fn mcp_setup_writes_an_explicit_registry_into_the_editor_entry() {
+    let project = TempProject::empty(r#"{"name":"mcp-registry","version":"1.0.0"}"#);
+    let claude_path = project.home().join(".claude.json");
+    std::fs::write(&claude_path, "{}").unwrap();
+
+    // Explicit `--registry` writes `--registry <url>` into editor args and reports it.
+    let explicit = lpm(&project)
+        .args([
+            "--json",
+            "--registry",
+            "https://registry.example.com",
+            "mcp",
+            "setup",
+        ])
+        .output()
+        .expect("failed to run lpm mcp setup --registry");
+    assert!(
+        explicit.status.success(),
+        "mcp setup with explicit HTTPS registry must succeed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&explicit.stdout),
+        String::from_utf8_lossy(&explicit.stderr),
+    );
+    let explicit_json: Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(
+        explicit_json["args"],
+        json!(["mcp", "serve", "--registry", "https://registry.example.com"])
+    );
+    assert_eq!(
+        explicit_json["registry_server"],
+        json!("https://registry.example.com/mcp")
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(&claude_path).unwrap()).unwrap();
+    assert_eq!(
+        written["mcpServers"]["lpm-registry"]["args"],
+        json!(["mcp", "serve", "--registry", "https://registry.example.com"])
+    );
+
+    // Embedded credentials, query/fragment, and non-loopback plain HTTP (even with --insecure)
+    // must be refused with exit 2 without suggesting --insecure.
+    for bad in [
+        "https://user:secret@registry.example.com",
+        "http://registry.example.com",
+        "https://registry.example.com?token=secret",
+        "https://registry.example.com#fragment",
+    ] {
+        let refused = lpm(&project)
+            .args(["--json", "--insecure", "--registry", bad, "mcp", "setup"])
+            .output()
+            .expect("failed to run lpm mcp setup with rejected registry");
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "bad registry {bad} must fail with exit 2\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr),
+        );
+        let refused_json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refused_json["error_code"], "usage", "{refused_json:#}");
+        assert!(
+            !refused_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--insecure"),
+            "mcp setup must not advise --insecure for {bad}: {refused_json:#}"
+        );
+    }
+
+    // `LPM_REGISTRY_URL` in env must NOT be copied into editor config, must warn,
+    // and must report the default registry that was actually written.
+    let from_env = lpm(&project)
+        .env("LPM_REGISTRY_URL", "https://env-only.example.com")
+        .args(["--json", "mcp", "setup"])
+        .output()
+        .expect("failed to run lpm mcp setup with LPM_REGISTRY_URL");
+    assert!(from_env.status.success());
+    let env_json: Value = serde_json::from_slice(&from_env.stdout).unwrap();
+    assert_eq!(env_json["args"], json!(["mcp", "serve"]));
+    assert_eq!(env_json["registry_server"], json!("https://lpm.dev/mcp"));
+    assert!(
+        env_json["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|item| item
+                .as_str()
+                .is_some_and(|s| s.contains("LPM_REGISTRY_URL")))),
+        "mcp setup must warn that LPM_REGISTRY_URL is not copied: {env_json:#}"
+    );
+}
+
+#[test]
+fn mcp_setup_rejects_a_blank_server_name() {
+    let project = TempProject::empty(r#"{"name":"mcp-blank-name","version":"1.0.0"}"#);
+    let claude_path = project.home().join(".claude.json");
+    std::fs::write(&claude_path, "{}").unwrap();
+
+    for bad_name in ["", "   ", "bad\nname", "bad\x07name"] {
+        let output = lpm(&project)
+            .args(["--json", "mcp", "setup", bad_name])
+            .output()
+            .expect("failed to run lpm mcp setup with invalid name");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "server name {bad_name:?} must fail with exit 2\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&claude_path).unwrap(),
+        "{}",
+        "rejected setup must leave editor config untouched"
+    );
+}

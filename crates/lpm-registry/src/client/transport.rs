@@ -527,6 +527,22 @@ impl RegistryClient {
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
 
+    pub(super) async fn get_json_anon_same_origin<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        posture: AuthPosture,
+    ) -> Result<T, LpmError> {
+        debug_assert!(
+            !posture.attaches_bearer(),
+            "get_json_anon_same_origin must only be called with anonymous postures; \
+             use get_json_same_origin + execute_with_recovery for AuthRequired/SessionRequired"
+        );
+        let response = self
+            .send_with_retry_same_origin(self.build_get_with_posture(url, posture).await?)
+            .await?;
+        parse_capped_api_json(response, &format!("response from {url}")).await
+    }
+
     /// Whether a request with `posture` would refresh the session before it
     /// is sent, because the stored token is missing or known to be expired.
     pub(super) fn session_refreshes_before_use(
@@ -943,6 +959,16 @@ impl RegistryClient {
         parse_capped_api_json(response, &format!("response from {url}")).await
     }
 
+    pub(super) async fn get_json_same_origin<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<T, LpmError> {
+        let response = self
+            .send_with_retry_same_origin(self.build_get(url).await?)
+            .await?;
+        parse_capped_api_json(response, &format!("response from {url}")).await
+    }
+
     /// Send a publish request with safe retry logic (S4).
     ///
     /// Unlike `send_with_retry`, this reconciles every ambiguous response
@@ -1253,6 +1279,25 @@ impl RegistryClient {
             .await
     }
 
+    pub(super) async fn send_with_retry_same_origin(
+        &self,
+        request_builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, LpmError> {
+        let request = request_builder
+            .build()
+            .map_err(|e| LpmError::Network(format!("failed to build request: {e}")))?;
+        self.send_request_with_retry_and_client_provider_with_redirect_policy(
+            request,
+            None,
+            None,
+            self.http.as_ref(),
+            FailedAnswer::Error,
+            lpm_http::RedirectOriginPolicy::SameOriginOnly,
+        )
+        .await
+        .and_then(Answered::into_response)
+    }
+
     pub(super) async fn send_with_retry_with_npmrc_auth(
         &self,
         request_builder: reqwest::RequestBuilder,
@@ -1305,12 +1350,6 @@ impl RegistryClient {
         .await
     }
 
-    #[tracing::instrument(
-        target = "lpm_install_timeline",
-        level = "debug",
-        name = "http_request",
-        skip_all
-    )]
     pub(super) async fn send_request_with_retry_and_client_provider<P>(
         &self,
         request: reqwest::Request,
@@ -1318,6 +1357,35 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         provider: &P,
         failed: FailedAnswer,
+    ) -> Result<Answered, LpmError>
+    where
+        P: super::http::RetriedClientProvider,
+    {
+        self.send_request_with_retry_and_client_provider_with_redirect_policy(
+            request,
+            client_override,
+            auth,
+            provider,
+            failed,
+            lpm_http::RedirectOriginPolicy::AllowCrossOrigin,
+        )
+        .await
+    }
+
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "http_request",
+        skip_all
+    )]
+    async fn send_request_with_retry_and_client_provider_with_redirect_policy<P>(
+        &self,
+        request: reqwest::Request,
+        client_override: Option<reqwest::Client>,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        provider: &P,
+        failed: FailedAnswer,
+        redirect_policy: lpm_http::RedirectOriginPolicy,
     ) -> Result<Answered, LpmError>
     where
         P: super::http::RetriedClientProvider,
@@ -1359,11 +1427,12 @@ impl RegistryClient {
                 let authorization_scope = (auth.is_some() || first_party_request).then_some(
                     &authorization_allowed as &(dyn Fn(&reqwest::Url) -> bool + Send + Sync),
                 );
-                match lpm_http::send_with_replayable_redirects_and_authorization_scope(
+                match lpm_http::send_with_replayable_redirects_with_policy(
                     provider,
                     req,
                     None,
                     authorization_scope,
+                    redirect_policy,
                 )
                 .await
                 {

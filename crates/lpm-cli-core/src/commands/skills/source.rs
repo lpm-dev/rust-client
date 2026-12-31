@@ -281,7 +281,19 @@ fn load_local(input: &str, base: &Path) -> Result<SourceTree, LpmError> {
     } else {
         base.join(supplied)
     };
-    let metadata = std::fs::symlink_metadata(&resolved)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            LpmError::Skills(format!(
+                "local skill source path does not exist: {}",
+                resolved.display()
+            ))
+        } else {
+            LpmError::Skills(format!(
+                "could not inspect local skill source {}: {error}",
+                resolved.display()
+            ))
+        }
+    })?;
     if metadata.file_type().is_symlink() {
         return Err(LpmError::Skills(format!(
             "refusing symlinked standalone source: {}",
@@ -304,7 +316,12 @@ fn load_local(input: &str, base: &Path) -> Result<SourceTree, LpmError> {
             "local standalone source must be a directory".into(),
         ));
     };
-    let root = root.canonicalize()?;
+    let root = root.canonicalize().map_err(|error| {
+        LpmError::Skills(format!(
+            "could not resolve local skill source {}: {error}",
+            root.display()
+        ))
+    })?;
     let mut files = BTreeMap::new();
     let mut progress = LocalReadProgress::default();
     collect_local_files(
@@ -353,7 +370,12 @@ pub(super) fn visit_bounded_skill_directory(
             root.display()
         )));
     }
-    let root = root.canonicalize()?;
+    let root = root.canonicalize().map_err(|error| {
+        LpmError::Skills(format!(
+            "could not resolve local skill source {}: {error}",
+            root.display()
+        ))
+    })?;
     visit_local_files(
         &root,
         &root,

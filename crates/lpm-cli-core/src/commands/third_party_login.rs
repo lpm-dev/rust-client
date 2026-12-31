@@ -547,6 +547,20 @@ fn log_in_to_custom_registry(
     )
 }
 
+fn validate_token_value(raw: &str) -> Result<&str, LpmError> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(empty_token_error());
+    }
+    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::InvalidValue,
+            message: "token must contain only printable ASCII characters with no whitespace".into(),
+        });
+    }
+    Ok(token)
+}
+
 fn store_builtin_token(
     registry_display: &str,
     token: &str,
@@ -555,11 +569,27 @@ fn store_builtin_token(
     supports_otp_metadata: bool,
     store: impl FnOnce(&str) -> Result<auth::AuthStorageBackend, String>,
 ) -> Result<(), LpmError> {
-    if token.is_empty() {
-        return Err(empty_token_error());
-    }
+    store_builtin_token_with_metadata(
+        registry_display,
+        token,
+        source,
+        json_output,
+        || token_metadata(registry_display, json_output, supports_otp_metadata),
+        store,
+    )
+}
 
-    let metadata = token_metadata(registry_display, json_output, supports_otp_metadata);
+fn store_builtin_token_with_metadata(
+    registry_display: &str,
+    token: &str,
+    source: &str,
+    json_output: bool,
+    collect_metadata: impl FnOnce() -> Result<TokenMetadata, LpmError>,
+    store: impl FnOnce(&str) -> Result<auth::AuthStorageBackend, String>,
+) -> Result<(), LpmError> {
+    let token = validate_token_value(token)?;
+
+    let metadata = collect_metadata()?;
     auth::clear_token_expiry(registry_display);
     let storage_backend = store(token)
         .map_err(|e| LpmError::CredentialStorage(format!("failed to store token: {e}")))?;
@@ -679,34 +709,56 @@ struct TokenMetadata {
     otp_required: bool,
 }
 
+const MAX_EXPIRY_REMINDER_DAYS: u32 = 3_650;
+
+fn parse_expiry_reminder_days(input: &str) -> Result<Option<u32>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("skip") {
+        return Ok(None);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(days) if (1..=MAX_EXPIRY_REMINDER_DAYS).contains(&days) => Ok(Some(days)),
+        _ => Err(format!(
+            "enter a whole number of days between 1 and {MAX_EXPIRY_REMINDER_DAYS}, or leave blank / type \"skip\""
+        )),
+    }
+}
+
 fn token_metadata(
     registry_display: &str,
     json_output: bool,
     supports_otp_metadata: bool,
-) -> TokenMetadata {
+) -> Result<TokenMetadata, LpmError> {
     if json_output || !std::io::stdin().is_terminal() {
-        return TokenMetadata::default();
+        return Ok(TokenMetadata::default());
     }
 
-    let days: String = cliclack::input("Token expiry reminder (days, or skip)")
-        .placeholder("30")
-        .default_input("30")
+    let days: String = cliclack::input("Token expiry reminder (days, or leave blank to skip)")
+        .placeholder("no reminder")
+        .required(false)
+        .validate(|value: &String| parse_expiry_reminder_days(value).map(|_| ()))
         .interact()
-        .unwrap_or_default();
-    let expiry_days = days.parse().ok();
+        .map_prompt_err(LpmError::Io)?;
+    let expiry_days = parse_expiry_reminder_days(&days).map_err(|message| LpmError::Usage {
+        kind: lpm_common::UsageKind::InvalidValue,
+        message,
+    })?;
 
-    let otp_required = supports_otp_metadata
-        && cliclack::confirm(crate::prompt::untrusted(format!(
+    let otp_required = if supports_otp_metadata {
+        cliclack::confirm(crate::prompt::untrusted(format!(
             "Does this {registry_display} account use 2FA / OTP for publishing?"
         )))
         .initial_value(false)
         .interact()
-        .unwrap_or(false);
+        .map_prompt_err(LpmError::Io)?
+    } else {
+        false
+    };
 
-    TokenMetadata {
+    Ok(TokenMetadata {
         expiry_days,
         otp_required,
-    }
+    })
 }
 
 fn env_npm_token() -> Option<String> {
@@ -873,5 +925,51 @@ mod tests {
             lpm_auth::validate_custom_registry_url_for_storage("https://registry.example/npm")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn cancelling_the_last_login_question_stores_nothing() {
+        let mut stored = false;
+        let err = super::store_builtin_token_with_metadata(
+            "npmjs.org",
+            "valid-token-value",
+            "explicit-token",
+            false,
+            || Err(lpm_common::LpmError::ExitCode(130)),
+            |_token| {
+                stored = true;
+                Err("store closure must not be called on cancellation".into())
+            },
+        )
+        .expect_err("cancelled metadata prompt must abort login");
+
+        assert!(
+            matches!(err, lpm_common::LpmError::ExitCode(130)),
+            "expected exit 130 on cancellation, got {err:?}"
+        );
+        assert!(
+            !stored,
+            "cancelling the last login question must never store the token"
+        );
+    }
+
+    #[test]
+    fn expiry_reminder_days_parser_rejects_invalid_values_and_accepts_skip() {
+        assert_eq!(super::parse_expiry_reminder_days("").unwrap(), None);
+        assert_eq!(super::parse_expiry_reminder_days("   ").unwrap(), None);
+        assert_eq!(super::parse_expiry_reminder_days("skip").unwrap(), None);
+        assert_eq!(super::parse_expiry_reminder_days("SKIP").unwrap(), None);
+        assert_eq!(super::parse_expiry_reminder_days("30").unwrap(), Some(30));
+        assert_eq!(
+            super::parse_expiry_reminder_days(" 365 ").unwrap(),
+            Some(365)
+        );
+
+        for invalid in ["abc", "30 days", "-5", "0", "9999999999"] {
+            assert!(
+                super::parse_expiry_reminder_days(invalid).is_err(),
+                "expected invalid days value to be rejected: {invalid}"
+            );
+        }
     }
 }

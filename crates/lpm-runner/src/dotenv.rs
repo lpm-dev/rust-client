@@ -709,17 +709,46 @@ fn build_cron_dotenv_pattern_set(
 ) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
     use lpm_common::secret_mask::{PatternSet, SecretInput};
 
+    // Precompute O(1) case-folded lookup only on Windows, where env var names
+    // are case-insensitive; `secret: true` always beats `secret: false`.
+    let win_folded: Option<HashMap<String, bool>> = if cfg!(windows) {
+        schema.map(|s| {
+            let mut map: HashMap<String, bool> = HashMap::with_capacity(s.vars.len());
+            for (declared, rule) in &s.vars {
+                let folded = declared.to_ascii_lowercase();
+                if rule.secret {
+                    map.insert(folded, true);
+                } else if rule.is_explicitly_non_secret() {
+                    map.entry(folded).or_insert(false);
+                }
+            }
+            map
+        })
+    } else {
+        None
+    };
+
     let mut inputs = Vec::new();
     for (key, value) in vars {
         if value.is_empty() {
             continue;
         }
-        let is_schema_secret = schema
-            .and_then(|s| s.vars.get(key))
-            .is_some_and(|rule| rule.secret);
+        let is_schema_secret = schema.is_some_and(|s| s.is_secret(key))
+            || win_folded
+                .as_ref()
+                .is_some_and(|m| m.get(&key.to_ascii_lowercase()) == Some(&true));
         if is_schema_secret {
             inputs.push(SecretInput::forced_value(key, value.as_str()));
-        } else if lpm_common::secret_mask::is_secret_env_name(key)
+            continue;
+        }
+        let is_explicit_non_secret = schema.is_some_and(|s| s.is_explicitly_non_secret(key))
+            || win_folded
+                .as_ref()
+                .is_some_and(|m| m.get(&key.to_ascii_lowercase()) == Some(&false));
+        if is_explicit_non_secret {
+            continue;
+        }
+        if lpm_common::secret_mask::is_secret_env_name(key)
             || lpm_common::secret_mask::known_key_prefix(value).is_some()
         {
             inputs.push(SecretInput::value(key, value.as_str()));
@@ -7836,6 +7865,68 @@ mod tests {
                 })
             ),
             "cloud delete must fail closed under cron even outside a linked Vault directory"
+        );
+    }
+
+    #[test]
+    fn cron_dotenv_pattern_set_honors_explicit_secret_false_and_keeps_omitted_secret_masked() {
+        let schema: lpm_env::EnvSchema = serde_json::from_str(
+            r#"{"vars":{"DATABASE_URL":{"required":true},"PUBLIC_API_TOKEN":{"secret":false},"EXPLICIT_PIN":{"secret":true}}}"#,
+        )
+        .unwrap();
+        let vars = HashMap::from([
+            (
+                "DATABASE_URL".to_string(),
+                "postgres://user:cron-db-pass-98765@db.internal/app".to_string(),
+            ),
+            (
+                "PUBLIC_API_TOKEN".to_string(),
+                "explicit-non-secret-cron-token-54321".to_string(),
+            ),
+            (
+                "public_api_token".to_string(),
+                "lowercase-non-secret-cron-token-67890".to_string(),
+            ),
+            ("EXPLICIT_PIN".to_string(), "424242".to_string()),
+        ]);
+
+        let patterns =
+            build_cron_dotenv_pattern_set(&vars, Some(&schema)).expect("expected cron pattern set");
+        let masked_db = lpm_common::secret_mask::mask_str(
+            &patterns,
+            "postgres://user:cron-db-pass-98765@db.internal/app",
+        );
+        assert!(
+            !masked_db.contains("cron-db-pass-98765"),
+            "omitted-secret DATABASE_URL must remain masked: {masked_db}"
+        );
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "explicit-non-secret-cron-token-54321"),
+            "explicit-non-secret-cron-token-54321",
+            "explicit secret:false key must be exempted from cron dotenv masking"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                lpm_common::secret_mask::mask_str(
+                    &patterns,
+                    "lowercase-non-secret-cron-token-67890"
+                ),
+                "lowercase-non-secret-cron-token-67890",
+                "explicit secret:false key must match case-insensitively on Windows"
+            );
+        } else {
+            assert_ne!(
+                lpm_common::secret_mask::mask_str(
+                    &patterns,
+                    "lowercase-non-secret-cron-token-67890"
+                ),
+                "lowercase-non-secret-cron-token-67890",
+                "distinct-case secret-like key must remain masked on Unix"
+            );
+        }
+        assert_eq!(
+            lpm_common::secret_mask::mask_str(&patterns, "424242"),
+            "[hidden:EXPLICIT_PIN]"
         );
     }
 }

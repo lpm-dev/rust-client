@@ -182,12 +182,33 @@ pub(super) async fn vars_oidc(
     }
 
     match args[0] {
-        "--help" | "-h" => {
-            print_oidc_help();
+        "--help" | "-h" | "help" => {
+            match args.get(1).copied() {
+                Some("allow") => print_oidc_allow_help(),
+                Some("list") => println!(
+                    "Usage:\n  lpm env oidc list [--org=<slug>]\n\nList configured OIDC CI pull policies for this project."
+                ),
+                Some("disable") => println!(
+                    "Usage:\n  lpm env oidc disable [--org=<slug>]\n\nDisable OIDC server decryption and revoke CI pull credentials."
+                ),
+                _ => print_oidc_help(),
+            }
             Ok(())
         }
         "allow" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
             print_oidc_allow_help();
+            Ok(())
+        }
+        "list" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
+            println!(
+                "Usage:\n  lpm env oidc list [--org=<slug>]\n\nList configured OIDC CI pull policies for this project."
+            );
+            Ok(())
+        }
+        "disable" if args[1..].iter().any(|arg| matches!(*arg, "--help" | "-h")) => {
+            println!(
+                "Usage:\n  lpm env oidc disable [--org=<slug>]\n\nDisable OIDC server decryption and revoke CI pull credentials."
+            );
             Ok(())
         }
         "allow" => vars_oidc_allow(client, &args[1..], project_dir, json_output, host).await,
@@ -199,14 +220,15 @@ pub(super) async fn vars_oidc(
     }
 }
 
+pub(super) const OIDC_HELP_TEXT: &str = "Usage:\n  lpm env oidc allow [OPTIONS]\n  lpm env oidc list [--org=<slug>]\n  lpm env oidc disable [--org=<slug>]\n\n\
+     CI pulls use `lpm env pull --oidc`.\n\
+     Run `lpm env oidc allow --help` before updating an existing policy.\n";
+
 fn print_oidc_help() {
-    println!(
-        "Usage:\n  lpm env oidc allow [OPTIONS]\n  lpm env oidc list [--org=<slug>]\n  lpm env oidc disable [--org=<slug>]\n\n\
-         Run `lpm env oidc allow --help` before updating an existing policy."
-    );
+    print!("{OIDC_HELP_TEXT}");
 }
 
-fn print_oidc_allow_help() {
+pub(super) fn print_oidc_allow_help() {
     use vercel::PREVIEW_BUILDS_WARNING;
     println!(
         r#"Usage:

@@ -1888,3 +1888,79 @@ fn sessions_autostart_and_start_report_unsupported_outside_macos() {
     assert_eq!(start_json["success"], true);
     assert_eq!(start_json["status"], "unsupported");
 }
+
+#[test]
+fn sessions_wait_ignores_another_projects_server() {
+    let project_a = TempProject::empty(r#"{"name":"sessions-proj-a","version":"1.0.0"}"#);
+    write_dev_project(project_a.path(), "sessions-proj-a", "{}");
+
+    let project_b_dir = project_a.home().join("project-b");
+    write_dev_project(&project_b_dir, "sessions-proj-b", "{}");
+
+    let port_a = free_port();
+    let _server_a = start_dev(&project_a, project_a.path(), port_a);
+    let listed = wait_for_ready_sessions(&project_a, 1);
+    let session_a_id = listed["sessions"][0]["id"]
+        .as_str()
+        .expect("ready session id")
+        .to_string();
+
+    // Default `lpm sessions wait` from project B must ignore project A's server.
+    let scoped = lpm(&project_a)
+        .current_dir(&project_b_dir)
+        .args(["sessions", "wait", "--timeout", "0", "--json"])
+        .output()
+        .expect("failed to run default lpm sessions wait from project B");
+    assert!(
+        !scoped.status.success(),
+        "default sessions wait in project B must time out instead of matching project A\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&scoped.stdout),
+        String::from_utf8_lossy(&scoped.stderr),
+    );
+    let scoped_json: serde_json::Value =
+        serde_json::from_slice(&scoped.stdout).expect("valid timeout JSON");
+    assert_eq!(
+        scoped_json["error_code"], "sessions_wait_timeout",
+        "{scoped_json:#}"
+    );
+
+    // `--all` matches sessions across all projects.
+    let all = lpm(&project_a)
+        .current_dir(&project_b_dir)
+        .args(["sessions", "wait", "--all", "--timeout", "5", "--json"])
+        .output()
+        .expect("failed to run lpm sessions wait --all from project B");
+    assert!(
+        all.status.success(),
+        "sessions wait --all must match project A's ready server\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&all.stdout),
+        String::from_utf8_lossy(&all.stderr),
+    );
+    let all_json: serde_json::Value =
+        serde_json::from_slice(&all.stdout).expect("valid ready JSON");
+    assert_eq!(all_json["session"]["id"], session_a_id, "{all_json:#}");
+
+    // Explicit `--session <id>` stays unscoped and matches project A's server from project B.
+    let by_id = lpm(&project_a)
+        .current_dir(&project_b_dir)
+        .args([
+            "sessions",
+            "wait",
+            "--session",
+            &session_a_id,
+            "--timeout",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm sessions wait --session from project B");
+    assert!(
+        by_id.status.success(),
+        "sessions wait --session <id> must stay unscoped\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&by_id.stdout),
+        String::from_utf8_lossy(&by_id.stderr),
+    );
+    let by_id_json: serde_json::Value =
+        serde_json::from_slice(&by_id.stdout).expect("valid ready JSON");
+    assert_eq!(by_id_json["session"]["id"], session_a_id, "{by_id_json:#}");
+}

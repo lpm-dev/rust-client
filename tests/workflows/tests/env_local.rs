@@ -6014,3 +6014,307 @@ fn env_diff_ignores_shell_exports_and_redacts_invalid_variable_names() {
         );
     }
 }
+
+#[test]
+fn env_init_and_copy_refuse_schema_invalid_values_without_writing() {
+    // Part 1: `env init --force` refuses schema-invalid port value and preserves existing valid store.
+    let init_project = TempProject::empty(r#"{"name":"env-init-validate","version":"1.0.0"}"#);
+    init_project.write_file(
+        "lpm.json",
+        r#"{
+  "envSchema": {
+    "vars": {
+      "APP_PORT": { "format": "port" }
+    }
+  }
+}"#,
+    );
+    let set_ok = lpm(&init_project)
+        .args(["env", "set", "APP_PORT=5000", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        set_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    init_project.write_file(".env", "APP_PORT=wrong\n");
+
+    let init_fail = lpm(&init_project)
+        .args(["env", "init", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !init_fail.status.success(),
+        "env init --force must reject schema-invalid port\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_fail.stdout),
+        String::from_utf8_lossy(&init_fail.stderr),
+    );
+    let init_json = parse_json_stdout(&init_fail, "env init --force --json");
+    assert_eq!(
+        init_json["error_code"], "env.write_validation_failed",
+        "{init_json:#}"
+    );
+    let get_after = lpm(&init_project)
+        .args(["env", "get", "APP_PORT", "--reveal", "--json"])
+        .output()
+        .unwrap();
+    assert!(get_after.status.success());
+    let get_json = parse_json_stdout(&get_after, "env get APP_PORT");
+    assert_eq!(get_json["value"], "5000", "{get_json:#}");
+
+    // Part 2: `env copy` refuses merges that violate an `exactlyOne` group without mutating target.
+    let copy_project = TempProject::empty(r#"{"name":"env-copy-validate","version":"1.0.0"}"#);
+    copy_project.write_file(
+        "lpm.json",
+        r#"{
+  "environments": {
+    "red": {},
+    "green": {}
+  },
+  "envSchema": {
+    "vars": {
+      "RED": {},
+      "GREEN": {}
+    },
+    "groups": {
+      "color": { "mode": "exactlyOne", "vars": ["RED", "GREEN"] }
+    }
+  }
+}"#,
+    );
+    assert!(
+        lpm(&copy_project)
+            .args(["env", "set", "RED=on", "--env", "red"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        lpm(&copy_project)
+            .args(["env", "set", "GREEN=on", "--env", "green"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let copy_fail = lpm(&copy_project)
+        .args(["env", "copy", "red", "green", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !copy_fail.status.success(),
+        "env copy must reject schema-invalid merge\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&copy_fail.stdout),
+        String::from_utf8_lossy(&copy_fail.stderr),
+    );
+    let copy_json = parse_json_stdout(&copy_fail, "env copy red green --json");
+    assert_eq!(
+        copy_json["error_code"], "env.write_validation_failed",
+        "{copy_json:#}"
+    );
+
+    let check_green = lpm(&copy_project)
+        .args(["env", "check", "--env", "green", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        check_green.status.success(),
+        "destination environment must remain valid after refused copy\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_green.stdout),
+        String::from_utf8_lossy(&check_green.stderr),
+    );
+}
+
+#[test]
+fn every_env_subcommand_prints_help_outside_a_project() {
+    let project = TempProject::empty(r#"{"name":"env-help-holder","version":"1.0.0"}"#);
+    let outside = tempfile::tempdir().unwrap();
+
+    // Top-level `lpm env --help` must advertise `oidc disable` / `pull --oidc`, not `oidc pull`.
+    let top_help = lpm(&project)
+        .current_dir(outside.path())
+        .args(["env", "--help"])
+        .output()
+        .unwrap();
+    assert!(top_help.status.success());
+    let top_stdout = String::from_utf8_lossy(&top_help.stdout);
+    assert!(
+        !top_stdout.contains("oidc pull"),
+        "lpm env --help must not advertise nonexistent `oidc pull`:\n{top_stdout}"
+    );
+    assert!(
+        top_stdout.contains("oidc disable"),
+        "lpm env --help must advertise `oidc disable`:\n{top_stdout}"
+    );
+
+    let subcommands: &[&[&str]] = &[
+        &["push"],
+        &["pull"],
+        &["share"],
+        &["pair"],
+        &["list-remote"],
+        &["rotate-key"],
+        &["rotate-sharing-key"],
+        &["connect"],
+        &["status"],
+        &["oidc"],
+        &["oidc", "allow"],
+        &["oidc", "list"],
+        &["oidc", "disable"],
+        &["set"],
+        &["export"],
+        &["diff"],
+        &["log"],
+    ];
+
+    for sub in subcommands {
+        for flag in ["--help", "-h"] {
+            let out = lpm(&project)
+                .current_dir(outside.path())
+                .arg("env")
+                .args(*sub)
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "`lpm env {} {flag}` failed outside a project\nstdout: {}\nstderr: {}",
+                sub.join(" "),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("Usage:") || stdout.contains("usage:"),
+                "`lpm env {} {flag}` must print usage:\n{stdout}",
+                sub.join(" ")
+            );
+        }
+
+        let help_cmd = lpm(&project)
+            .current_dir(outside.path())
+            .args(["env", "help"])
+            .args(*sub)
+            .output()
+            .unwrap();
+        assert!(
+            help_cmd.status.success(),
+            "`lpm env help {}` failed outside a project\nstdout: {}\nstderr: {}",
+            sub.join(" "),
+            String::from_utf8_lossy(&help_cmd.stdout),
+            String::from_utf8_lossy(&help_cmd.stderr),
+        );
+    }
+}
+
+#[test]
+fn empty_export_says_no_file_was_written() {
+    let project = TempProject::empty(r#"{"name":"env-empty-export","version":"1.0.0"}"#);
+
+    let human = lpm(&project)
+        .args(["env", "export", "out.env"])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert!(
+        !project.path().join("out.env").exists(),
+        "empty export must not create out.env"
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("was not written"),
+        "human empty export must state no file was written, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("exported 0"),
+        "human empty export must not claim it exported to the file, got:\n{stderr}"
+    );
+
+    let json_out = lpm(&project)
+        .args(["env", "export", "out.env", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let envelope = parse_json_stdout(&json_out, "env export out.env --json");
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["exported"], 0);
+    assert_eq!(envelope["written"], false);
+    assert!(!project.path().join("out.env").exists());
+}
+
+#[test]
+fn env_help_unknown_subcommand_reports_unknown_name_outside_project() {
+    let project = TempProject::empty(r#"{"name":"env-help-unknown","version":"1.0.0"}"#);
+    let outside = tempfile::tempdir().unwrap();
+
+    let out = lpm(&project)
+        .current_dir(outside.path())
+        .args(["env", "help", "nonexistent", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unknown env help subcommand must fail with exit 2\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope = parse_json_stdout(&out, "env help nonexistent --json");
+    assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+    let error = envelope["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("nonexistent"),
+        "error must name the unknown subcommand, got: {error}"
+    );
+    assert!(
+        !error.contains("'help'"),
+        "error must not claim 'help' itself is unknown, got: {error}"
+    );
+}
+
+#[test]
+fn env_init_validates_against_inherited_workspace_dependency_schema() {
+    let workspace =
+        TempProject::empty(r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#);
+    let dep_dir = workspace.path().join("packages/shared");
+    let app_dir = workspace.path().join("packages/app");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        dep_dir.join("package.json"),
+        r#"{"name":"@ws/shared","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("lpm.json"),
+        r#"{"envSchema":{"vars":{"PORT":{"format":"port"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("package.json"),
+        r#"{"name":"@ws/app","version":"1.0.0","dependencies":{"@ws/shared":"workspace:*"}}"#,
+    )
+    .unwrap();
+    // Deliberately no local `lpm.json` / `envSchema` in `packages/app`.
+    std::fs::write(app_dir.join(".env"), "PORT=not-a-port\n").unwrap();
+
+    let init = lpm(&workspace)
+        .current_dir(&app_dir)
+        .args(["env", "init", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !init.status.success(),
+        "env init in workspace consumer must enforce inherited dependency envSchema\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr),
+    );
+    let envelope = parse_json_stdout(&init, "env init --json");
+    assert_eq!(
+        envelope["error_code"], "env.write_validation_failed",
+        "{envelope:#}"
+    );
+}

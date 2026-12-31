@@ -23,8 +23,17 @@ pub async fn run(client: &RegistryClient, json_output: bool) -> Result<(), LpmEr
     let display_name = user
         .profile_username
         .as_deref()
-        .or(user.username.as_deref())
-        .unwrap_or("unknown");
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            user.username
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            LpmError::Registry(
+                "registry whoami response did not include an account identity".to_string(),
+            )
+        })?;
     let email = user
         .email
         .as_deref()

@@ -2,6 +2,7 @@ use crate::{auth, install_ui};
 use lpm_auth::AuthRequirement;
 use lpm_common::LpmError;
 use lpm_registry::RegistryClient;
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 const MAX_CLI_EXCHANGE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -110,8 +111,18 @@ async fn log_in(
                 let name = info
                     .profile_username
                     .as_deref()
-                    .or(info.username.as_deref())
-                    .unwrap_or("unknown");
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        info.username
+                            .as_deref()
+                            .filter(|name| !name.trim().is_empty())
+                    })
+                    .ok_or_else(|| {
+                        LpmError::Registry(
+                            "registry whoami response did not include an account identity"
+                                .to_string(),
+                        )
+                    })?;
                 if json_output {
                     print_login_json(
                         name,
@@ -171,15 +182,25 @@ async fn log_in(
         &code_challenge,
         &device_name,
     );
-    if lpm_common::browser::open(&login_url).is_err() && !json_output {
+    let browser_opened = lpm_common::browser::open(&login_url).is_ok();
+    if !browser_opened {
+        if json_output || !std::io::stdin().is_terminal() {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: "could not open a browser for interactive login; run `lpm login` in a terminal with a browser or set LPM_TOKEN in CI".to_string(),
+            });
+        }
         install_ui::warn("Could not open browser automatically");
         install_ui::detail_line(login_detail_row("url:", &install_ui::url(&login_url)));
+    } else if json_output {
+        eprintln!("Open this URL to continue sign-in: {login_url}");
+    } else {
+        install_ui::detail_line(login_detail_row("browser:", &install_ui::url(&login_url)));
     }
 
     const LOGIN_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
     if !json_output {
-        install_ui::detail_line(login_detail_row("browser:", &install_ui::url(&login_url)));
         install_ui::detail("Waiting up to 10 minutes for browser sign-in (Ctrl-C to cancel)");
     }
 
@@ -229,8 +250,17 @@ async fn log_in(
     let username = info
         .profile_username
         .as_deref()
-        .or(info.username.as_deref())
-        .unwrap_or("unknown")
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            info.username
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            LpmError::Registry(
+                "registry whoami response did not include an account identity".to_string(),
+            )
+        })?
         .to_string();
 
     let storage_status =

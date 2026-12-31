@@ -7233,3 +7233,483 @@ fn affected_with_a_missing_base_ref_suggests_base_and_fetch() {
     let filter_env = parse_json_output(&filter_out.stdout);
     assert_eq!(filter_env["error_code"], "affected_base_not_found");
 }
+
+#[test]
+fn verify_hides_stored_secrets_in_its_log_and_json() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "verify-stored-secret",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node -e \"console.error('LEAK=' + process.env.MY_VAULT_SECRET); process.exit(1)\""
+  }
+}"#,
+    );
+    let secret = "vault-secret-value-987654321";
+    let set_out = lpm(&project)
+        .args(["env", "set", &format!("MY_VAULT_SECRET={secret}")])
+        .output()
+        .unwrap();
+    assert!(
+        set_out.status.success(),
+        "env set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    let out = lpm(&project).args(["verify", "--json"]).output().unwrap();
+    assert!(!out.status.success());
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout_text.contains(secret),
+        "raw vault secret leaked into verify --json stdout:\n{stdout_text}"
+    );
+
+    let envelope = parse_json_output(&out.stdout);
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error_code"], "verify_failed", "{envelope:#}");
+
+    let log_rel = envelope["log_path"]
+        .as_str()
+        .expect("verify failure must write a log file");
+    let log_content = project.read_file(log_rel);
+    assert!(
+        !log_content.contains(secret),
+        "raw vault secret leaked into verify log file ({log_rel}):\n{log_content}"
+    );
+
+    let tail = envelope["failures"][0]["failure_tail"]
+        .as_str()
+        .expect("failure_tail");
+    assert!(
+        !tail.contains(secret),
+        "raw vault secret leaked into failure_tail: {tail}"
+    );
+
+    insta::assert_json_snapshot!(
+        "verify_failure_masked_tail_envelope",
+        envelope,
+        {
+            ".duration_ms" => "[duration_ms]",
+            ".steps[].duration_ms" => "[duration_ms]",
+            ".log_path" => "[log_path]",
+        }
+    );
+}
+
+#[test]
+fn verify_hides_declared_secrets_from_env_files_and_the_shell() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "verify-declared-secrets",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node -e \"console.error('FILE=' + process.env.DOTENV_PIN + ' SHELL=' + process.env.SHELL_PIN); process.exit(1)\""
+  }
+}"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "envSchema": {
+    "vars": {
+      "DOTENV_PIN": { "secret": true },
+      "SHELL_PIN": { "secret": true }
+    }
+  }
+}"#,
+    );
+    project.write_file(".env", "DOTENV_PIN=987654\n");
+
+    let out = lpm(&project)
+        .env("SHELL_PIN", "123456")
+        .args(["verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout_text.contains("987654") && !stdout_text.contains("123456"),
+        "declared secret values (including short/numeric forced values) leaked into verify --json:\n{stdout_text}"
+    );
+
+    let envelope = parse_json_output(&out.stdout);
+    let log_rel = envelope["log_path"].as_str().expect("log file");
+    let log_content = project.read_file(log_rel);
+    assert!(
+        !log_content.contains("987654") && !log_content.contains("123456"),
+        "declared secret values leaked into verify log file:\n{log_content}"
+    );
+}
+
+#[test]
+fn verify_keeps_omitted_secret_vault_key_masked_and_exempts_explicit_secret_false() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "verify-omitted-vs-explicit-secret",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node -e \"console.error('DB=' + process.env.DATABASE_URL + ' TAG=' + process.env.APP_TAG); process.exit(1)\""
+  }
+}"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+  "envSchema": {
+    "vars": {
+      "DATABASE_URL": { "required": true },
+      "APP_TAG": { "secret": false }
+    }
+  }
+}"#,
+    );
+    let db_secret = "postgres://admin:omitted-secret-vault-998877@db.internal/app";
+    let public_val = "explicit-non-secret-vault-tag-554433";
+    let set = lpm(&project)
+        .args([
+            "env",
+            "set",
+            &format!("DATABASE_URL={db_secret}"),
+            &format!("APP_TAG={public_val}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "env set failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&set.stdout),
+        String::from_utf8_lossy(&set.stderr),
+    );
+
+    let out = lpm(&project).args(["verify", "--json"]).output().unwrap();
+    assert!(!out.status.success());
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout_text.contains("omitted-secret-vault-998877"),
+        "vault key with omitted secret field leaked into verify --json:\n{stdout_text}"
+    );
+    assert!(
+        stdout_text.contains(public_val),
+        "vault key with explicit secret:false should remain visible in verify --json:\n{stdout_text}"
+    );
+
+    let envelope = parse_json_output(&out.stdout);
+    let log_rel = envelope["log_path"].as_str().expect("log file");
+    let log_content = project.read_file(log_rel);
+    assert!(
+        !log_content.contains("omitted-secret-vault-998877"),
+        "vault key with omitted secret field leaked into verify log file:\n{log_content}"
+    );
+    assert!(
+        log_content.contains(public_val),
+        "vault key with explicit secret:false should remain visible in verify log file:\n{log_content}"
+    );
+}
+
+#[test]
+fn nested_env_values_are_hidden_in_the_cron_log() {
+    let project = TempProject::empty(
+        r#"{
+  "name": "cron-nested-secret-mask",
+  "version": "1.0.0",
+  "scripts": {
+    "inner": "node -e \"console.log('NESTED=' + process.env.NESTED_API_TOKEN)\""
+  }
+}"#,
+    );
+    project.write_file(".env.prod", "NESTED_API_TOKEN=nested-cron-secret-778899\n");
+
+    let add = lpm(&project)
+        .env("LPM_CRON_SKIP_OS_SYNC", "1")
+        .args([
+            "cron",
+            "add",
+            "nested-mask-job",
+            "*/5 * * * *",
+            "--lpm",
+            "run --env prod inner",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "cron add failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr),
+    );
+
+    let run = lpm(&project)
+        .env("LPM_CRON_SKIP_OS_SYNC", "1")
+        .args(["cron", "run", "nested-mask-job", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "cron run failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+
+    let logs = lpm(&project)
+        .env("LPM_CRON_SKIP_OS_SYNC", "1")
+        .args(["cron", "logs", "nested-mask-job", "--json"])
+        .output()
+        .unwrap();
+    assert!(logs.status.success());
+    let logs_text = String::from_utf8_lossy(&logs.stdout);
+    assert!(
+        !logs_text.contains("nested-cron-secret-778899"),
+        "nested env secret leaked into cron log:\n{logs_text}"
+    );
+    assert!(
+        logs_text.contains("NESTED="),
+        "expected nested script output in cron log:\n{logs_text}"
+    );
+}
+
+#[tokio::test]
+async fn json_login_fails_at_once_when_no_browser_opens() {
+    let project = TempProject::empty(r#"{"name":"login-no-browser","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    let started = std::time::Instant::now();
+    let out = lpm_with_registry(&project, &mock.url())
+        .env("BROWSER", "false")
+        .args(["login", "--json"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "login --json without browser must exit 2 immediately\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "login --json must fail fast instead of hanging, took {elapsed:?}"
+    );
+    let envelope = parse_json_output(&out.stdout);
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error_code"], "usage", "{envelope:#}");
+
+    insta::assert_json_snapshot!("login_without_browser_json_envelope", envelope);
+}
+
+#[tokio::test]
+async fn tunnel_domains_works_signed_out() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"tunnel-domains-anon","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/tunnel/domains/available"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "domains": ["lpm.fyi", "lpm.llc"]
+        })))
+        .expect(1)
+        .mount(mock.server())
+        .await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["tunnel", "domains", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "signed-out tunnel domains must succeed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let envelope = parse_json_output(&out.stdout);
+    assert_eq!(
+        envelope["domains"],
+        serde_json::json!(["lpm.fyi", "lpm.llc"]),
+        "{envelope:#}"
+    );
+    insta::assert_json_snapshot!("tunnel_domains_signed_out_json_envelope", envelope);
+
+    // Invalid ports and unknown actions must fail before requiring authentication.
+    for (arg, expected_substr) in [
+        ("0", "1 and 65535"),
+        ("70000", "1 and 65535"),
+        ("bogus", "unknown"),
+    ] {
+        let bad = lpm_with_registry(&project, &mock.url())
+            .args(["tunnel", arg, "--json"])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        let bad_json = parse_json_output(&bad.stdout);
+        assert_ne!(
+            bad_json["error_code"], "auth_required",
+            "tunnel {arg} must not demand login before validation: {bad_json:#}"
+        );
+        assert!(
+            bad_json["error"]
+                .as_str()
+                .is_some_and(|e| e.to_ascii_lowercase().contains(expected_substr)),
+            "tunnel {arg} error must mention {expected_substr}: {bad_json:#}"
+        );
+    }
+}
+
+#[test]
+fn empty_env_export_json_envelope_reports_not_written() {
+    let project = TempProject::empty(r#"{"name":"env-export-snap","version":"1.0.0"}"#);
+    let out = lpm(&project)
+        .args(["env", "export", "out.env", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let envelope = parse_json_output(&out.stdout);
+    assert_eq!(envelope["exported"], 0);
+    assert_eq!(envelope["written"], false);
+    insta::assert_json_snapshot!("empty_env_export_json_envelope", envelope);
+}
+
+#[test]
+fn sessions_wait_default_scope_timeout_json_envelope() {
+    let project = TempProject::empty(r#"{"name":"sessions-wait-scope-snap","version":"1.0.0"}"#);
+    let out = lpm(&project)
+        .args(["sessions", "wait", "--timeout", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mut envelope = parse_json_output(&out.stdout);
+    assert_eq!(
+        envelope["error_code"], "sessions_wait_timeout",
+        "{envelope:#}"
+    );
+    if let Some(error) = envelope["error"].as_str() {
+        let normalized = error.replace(
+            &project
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| project.path().to_path_buf())
+                .display()
+                .to_string(),
+            "[PATH]",
+        );
+        envelope["error"] = serde_json::json!(normalized);
+    }
+    insta::assert_json_snapshot!("sessions_wait_default_scope_timeout_envelope", envelope);
+}
+
+#[test]
+fn mcp_setup_explicit_registry_json_envelope() {
+    let project = TempProject::empty(r#"{"name":"mcp-setup-reg-snap","version":"1.0.0"}"#);
+    std::fs::write(project.home().join(".claude.json"), "{}").unwrap();
+    let out = lpm(&project)
+        .args([
+            "--json",
+            "--registry",
+            "https://registry.example.com",
+            "mcp",
+            "setup",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let envelope = parse_json_output(&out.stdout);
+    assert_eq!(envelope["success"], true);
+    insta::assert_json_snapshot!(
+        "mcp_setup_explicit_registry_envelope",
+        envelope,
+        { ".command" => "[LPM_PATH]" }
+    );
+}
+
+#[tokio::test]
+async fn skills_sync_reports_a_restored_link() {
+    let registry = MockRegistry::start().await;
+    let skill_md =
+        "---\nname: dep-helper\ndescription: Helper skill from dependency.\n---\nUse dep-helper.\n";
+    let tarball = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "dep-helper",
+            "version": "1.0.0",
+        }),
+        &[("skills/dep-helper/SKILL.md", skill_md.as_bytes())],
+    );
+    registry.with_package("dep-helper", "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"skills-sync-repair","version":"1.0.0","dependencies":{"dep-helper":"1.0.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--no-security-summary",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "install failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr),
+    );
+
+    let link = lpm_with_registry(&project, &registry.url())
+        .args(["skills", "link", "#dep-helper:skill(dep-helper)", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "skills link failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&link.stdout),
+        String::from_utf8_lossy(&link.stderr),
+    );
+
+    let link_path = project.path().join(".agents/skills/dep-helper");
+    std::fs::remove_file(&link_path)
+        .or_else(|_| std::fs::remove_dir_all(&link_path))
+        .unwrap();
+
+    let sync_json_out = lpm_with_registry(&project, &registry.url())
+        .args(["skills", "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sync_json_out.status.success(),
+        "skills sync --json failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync_json_out.stdout),
+        String::from_utf8_lossy(&sync_json_out.stderr),
+    );
+    let sync_json = parse_json_output(&sync_json_out.stdout);
+    assert_eq!(sync_json["success"], true);
+    assert_eq!(
+        sync_json["dependency_skills"]["unchanged"], 0,
+        "{sync_json:#}"
+    );
+    assert_eq!(
+        sync_json["dependency_skills"]["linked"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "restored dependency skill link must be reported in `linked`: {sync_json:#}"
+    );
+    insta::assert_json_snapshot!("skills_sync_restored_link_envelope", sync_json);
+
+    // Also verify human output does not claim links already matched after restoring.
+    std::fs::remove_file(&link_path)
+        .or_else(|_| std::fs::remove_dir_all(&link_path))
+        .unwrap();
+    let sync_human = lpm_with_registry(&project, &registry.url())
+        .args(["skills", "sync"])
+        .output()
+        .unwrap();
+    assert!(sync_human.status.success());
+    let stderr = String::from_utf8_lossy(&sync_human.stderr);
+    assert!(
+        !stderr.contains("already match"),
+        "human skills sync after restoring a link must not say links already matched:\n{stderr}"
+    );
+}

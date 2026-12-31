@@ -289,14 +289,41 @@ pub fn execute_exec_plan_with_config_and_signals(
         None,
         inherited_outer.then_some(true),
     )?;
-    let classification = layers.classify_hidden_values(
+    let mut classification = layers.classify_hidden_values(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
         config.and_then(|config| config.env_schema.as_ref()),
     );
+    if !layers.protection().is_protected() && crate::script::environment::cron_log_policy_is_full()
+    {
+        classification.pattern_set = None;
+    }
     let _mask_guard = classification
         .pattern_set
         .map(lpm_common::secret_mask::activate_for_session);
+    let extra_mask_context = crate::script::environment::known_secret_masking_active().then(|| {
+        (
+            layers.protection().is_protected(),
+            layers.vault_values().clone(),
+            layers.overrides().set.clone(),
+            crate::script::environment::schema_secret_partition(
+                config.and_then(|c| c.env_schema.as_ref()),
+            ),
+        )
+    });
     let mut env_vars = layers.take_child_env()?;
+    let _extra_mask_guard = extra_mask_context.and_then(
+        |(is_protected, vault_values, overrides, (declared_secrets, declared_non_secrets))| {
+            crate::script::environment::activate_known_secret_masking_if_needed(
+                &vault_values,
+                &overrides,
+                &env_vars,
+                is_protected,
+                &classification.hidden_keys,
+                &declared_secrets,
+                &declared_non_secrets,
+            )
+        },
+    );
     if let Some(marker) = crate::script::verified_deps_marker() {
         env_vars.insert_runtime(crate::script::LPM_DEPS_VERIFIED_ENV.to_string(), marker);
     }

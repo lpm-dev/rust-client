@@ -702,3 +702,64 @@ async fn targeted_logout_reports_corrupt_expiry_metadata_as_a_local_clear_failur
     assert_eq!(json["local_cleared"], false);
     assert_eq!(std::fs::read(metadata_path).unwrap(), b"not-json");
 }
+
+#[tokio::test]
+async fn revoke_never_contacts_a_cross_origin_redirect_target() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = TempProject::empty(r#"{"name":"logout-redirect","version":"1.0.0"}"#);
+    let origin = MockRegistry::start().await;
+    let foreign = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/cli/revoke"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/foreign-revoke", foreign.uri())),
+        )
+        .expect(1)
+        .mount(origin.server())
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/foreign-revoke"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(0)
+        .mount(&foreign)
+        .await;
+
+    seed_sessions(
+        project.home(),
+        &[SessionSeed {
+            registry_url: &origin.url(),
+            access_token: Some("access-primary"),
+            refresh_token: Some("refresh-primary"),
+            session_access_expires_at: Some("2032-01-03T04:05:06Z"),
+        }],
+    );
+
+    let output = lpm_with_registry(&project, &origin.url())
+        .args(["--json", "logout", "--revoke"])
+        .output()
+        .expect("failed to run lpm logout --revoke");
+
+    assert!(
+        !output.status.success(),
+        "logout --revoke must fail when revoke redirects cross-origin\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("logout must emit JSON");
+    assert_eq!(json["server_revoked"], false, "{json:#}");
+    let foreign_requests = foreign
+        .received_requests()
+        .await
+        .expect("wiremock requests");
+    assert!(
+        foreign_requests.is_empty(),
+        "cross-origin redirect target must never be contacted, got {} request(s)",
+        foreign_requests.len()
+    );
+}

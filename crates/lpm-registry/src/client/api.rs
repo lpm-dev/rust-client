@@ -486,8 +486,23 @@ impl RegistryClient {
 
             let url = format!("{}/api/registry/-/whoami", self.base_url);
             let mut response: WhoamiResponse = self
-                .execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
+                .execute_with_recovery(AuthPosture::AuthRequired, || {
+                    self.get_json_same_origin(&url)
+                })
                 .await?;
+            let has_identity = response
+                .profile_username
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+                || response
+                    .username
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty());
+            if !has_identity {
+                return Err(LpmError::Registry(
+                    "registry whoami response did not include an account identity".to_string(),
+                ));
+            }
             let mut next_cursor = response.organizations_next_cursor.take();
             let mut seen_cursors = std::collections::HashSet::new();
             let mut seen_scopes: std::collections::HashSet<String> =
@@ -510,7 +525,7 @@ impl RegistryClient {
                 );
                 let page: WhoamiOrganizationsPage = self
                     .execute_with_recovery(AuthPosture::AuthRequired, || {
-                        self.get_json(&continuation_url)
+                        self.get_json_same_origin(&continuation_url)
                     })
                     .await?;
 
@@ -540,8 +555,10 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<TokenCheckResponse, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/registry/cli/check", self.base_url);
-            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::AuthRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -888,7 +905,7 @@ impl RegistryClient {
                     .await?
                     .post(&url)
                     .bearer_auth(&bearer);
-                let response = self.send_with_retry(req).await?;
+                let response = self.send_with_retry_same_origin(req).await?;
                 if response.status().is_success() {
                     Ok(())
                 } else {
@@ -1174,8 +1191,10 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<PoolStatsResponse, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/registry/pool/stats", self.base_url);
-            self.execute_with_recovery(AuthPosture::AuthRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::AuthRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -1239,8 +1258,10 @@ impl RegistryClient {
             } else {
                 format!("{}/api/tunnel/domains", self.base_url)
             };
-            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::SessionRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 
@@ -1267,7 +1288,7 @@ impl RegistryClient {
             let (response, credentials) = self
                 .execute_with_recovery(AuthPosture::SessionRequired, || async {
                     let mut request = self.http.for_url_inner(&url).await?.post(&url).json(&body);
-                    if let Some(bearer) = self.current_bearer(AuthPosture::AuthRequired)? {
+                    if let Some(bearer) = self.current_bearer(AuthPosture::SessionRequired)? {
                         request = request.bearer_auth(bearer);
                     }
                     let (response, credentials) = self
@@ -1341,7 +1362,7 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<serde_json::Value, LpmError>> {
         Box::pin(async move {
             let url = format!("{}/api/tunnel/domains/available", self.base_url);
-            self.get_json_anon(&url, AuthPosture::AnonymousPreferred)
+            self.get_json_anon_same_origin(&url, AuthPosture::AnonymousPreferred)
                 .await
         })
     }
@@ -1363,8 +1384,10 @@ impl RegistryClient {
                 self.base_url,
                 urlencoding::encode(domain)
             );
-            self.execute_with_recovery(AuthPosture::SessionRequired, || self.get_json(&url))
-                .await
+            self.execute_with_recovery(AuthPosture::SessionRequired, || {
+                self.get_json_same_origin(&url)
+            })
+            .await
         })
     }
 

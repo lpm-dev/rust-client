@@ -857,9 +857,7 @@ fn emit_focus_exclusion_verify(
     };
 
     if json_output {
-        let mut value = serde_json::to_value(&report)?;
-        lpm_common::secret_mask::mask_json_values_only(&mut value);
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         install_ui::failed_untrusted(&exclusion.message);
     }
@@ -2929,9 +2927,9 @@ fn finish_verify(
     };
 
     if json_output {
-        let mut value = serde_json::to_value(&report)?;
-        lpm_common::secret_mask::mask_json_values_only(&mut value);
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        let mut report = report;
+        mask_verify_report_text(&mut report);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_human_verify(&report);
     }
@@ -3004,5 +3002,193 @@ fn print_human_verify(report: &VerifyReport) {
                 sanitize_terminal_inline(log_path)
             );
         }
+    }
+}
+
+const STRUCTURAL_WARNING_KEYS: &[&str] = &[
+    "code",
+    "task",
+    "package",
+    "cache_miss_reason",
+    "pattern",
+    "patterns",
+    "filters",
+];
+
+fn mask_verify_warning_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) = lpm_common::secret_mask::mask_active_str(text)
+            {
+                *text = masked;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                mask_verify_warning_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if STRUCTURAL_WARNING_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                mask_verify_warning_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask active secrets only in user/child text fields of `VerifyReport`
+/// (`steps[].reason`, `failures[].failure_tail`, and non-structural warning
+/// text) while keeping structural fields (`steps[].name`, `failures[].step`,
+/// `script`, `package`, `rerun_command`, `rerun_argv`, `remediation.command`,
+/// `log_path`, and warning metadata keys) intact.
+fn mask_verify_report_text(report: &mut VerifyReport) {
+    for step in &mut report.steps {
+        if let Some(reason) = step.reason.as_mut() {
+            *reason = lpm_common::secret_mask::mask_active_str(reason).into_owned();
+        }
+    }
+    for failure in &mut report.failures {
+        failure.failure_tail =
+            lpm_common::secret_mask::mask_active_str(&failure.failure_tail).into_owned();
+    }
+    for warning in &mut report.warnings {
+        mask_verify_warning_value(warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_json_masking_preserves_structural_fields_when_secret_matches_step_name() {
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::forced_value("DB_PASSWORD", "test"),
+        ]);
+        let _guard = lpm_common::secret_mask::activate_for_session(patterns);
+
+        let mut report = VerifyReport {
+            success: false,
+            error: Some("verification failed in test".into()),
+            error_code: Some("verify_failed"),
+            focus: None,
+            scope: VerifyScope {
+                mode: "project",
+                base_ref: None,
+                targets: vec!["test-app".into()],
+            },
+            steps: vec![VerifyStepReport {
+                name: "test",
+                status: "failed",
+                targets_run: Some(1),
+                cached: Some(0),
+                reason: Some("secret leaked: test".into()),
+                duration_ms: 12,
+            }],
+            failures: vec![VerifyFailure {
+                step: "test",
+                package: Some("test".into()),
+                script: Some("test".into()),
+                exit_code: Some(1),
+                failure_tail: "password is test".into(),
+                rerun_command: "lpm run test".into(),
+                rerun_argv: vec!["lpm".into(), "run".into(), "test".into()],
+            }],
+            warnings: vec![serde_json::json!({ "message": "warning with test inside" })],
+            log_path: Some(".lpm/logs/verify-test.log".into()),
+            remediation: Some(VerifyRemediation {
+                actor: "agent",
+                summary: "Fix the failing `test` verification step and re-run `lpm verify`.".into(),
+                command: "lpm run test".into(),
+            }),
+            duration_ms: 12,
+        };
+
+        mask_verify_report_text(&mut report);
+        let json = serde_json::to_value(&report).expect("serialize verify report");
+
+        // Structural fields must remain untouched.
+        assert_eq!(json["steps"][0]["name"], "test");
+        assert_eq!(json["failures"][0]["step"], "test");
+        assert_eq!(json["failures"][0]["package"], "test");
+        assert_eq!(json["failures"][0]["script"], "test");
+        assert_eq!(json["failures"][0]["rerun_command"], "lpm run test");
+        assert_eq!(
+            json["failures"][0]["rerun_argv"],
+            serde_json::json!(["lpm", "run", "test"])
+        );
+        assert_eq!(json["remediation"]["command"], "lpm run test");
+        assert_eq!(json["log_path"], ".lpm/logs/verify-test.log");
+
+        // Child/user text fields must be masked.
+        assert_eq!(
+            json["failures"][0]["failure_tail"],
+            "password is [hidden:DB_PASSWORD]"
+        );
+        assert_eq!(
+            json["steps"][0]["reason"],
+            "secret leaked: [hidden:DB_PASSWORD]"
+        );
+        assert_eq!(
+            json["warnings"][0]["message"],
+            "warning with [hidden:DB_PASSWORD] inside"
+        );
+    }
+
+    #[test]
+    fn verify_json_masking_preserves_structural_keys_inside_warnings() {
+        let _session = lpm_common::secret_mask::ActiveMaskSession::enter();
+        let patterns = lpm_common::secret_mask::PatternSet::build(&[
+            lpm_common::secret_mask::SecretInput::forced_value("DB_PASSWORD", "test"),
+        ]);
+        let _guard = lpm_common::secret_mask::activate_for_session(patterns);
+
+        let mut report = VerifyReport {
+            success: true,
+            error: None,
+            error_code: None,
+            focus: None,
+            scope: VerifyScope {
+                mode: "project",
+                base_ref: None,
+                targets: vec!["test".into()],
+            },
+            steps: Vec::new(),
+            failures: Vec::new(),
+            warnings: vec![serde_json::json!({
+                "code": "test",
+                "task": "test",
+                "package": "test",
+                "cache_miss_reason": "test",
+                "pattern": "test/**",
+                "patterns": ["test/*.ts"],
+                "filters": ["test"],
+                "paths": ["secret/test/file.ts"],
+                "message": "failed with test",
+            })],
+            log_path: None,
+            remediation: None,
+            duration_ms: 1,
+        };
+
+        mask_verify_report_text(&mut report);
+        let warning = &report.warnings[0];
+        assert_eq!(warning["code"], "test");
+        assert_eq!(warning["task"], "test");
+        assert_eq!(warning["package"], "test");
+        assert_eq!(warning["cache_miss_reason"], "test");
+        assert_eq!(warning["pattern"], "test/**");
+        assert_eq!(warning["patterns"], serde_json::json!(["test/*.ts"]));
+        assert_eq!(warning["filters"], serde_json::json!(["test"]));
+        assert_eq!(
+            warning["paths"],
+            serde_json::json!(["secret/[hidden:DB_PASSWORD]/file.ts"])
+        );
+        assert_eq!(warning["message"], "failed with [hidden:DB_PASSWORD]");
     }
 }

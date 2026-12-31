@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use lpm_common::LpmError;
 
 #[derive(Args)]
@@ -536,7 +536,191 @@ pub(super) fn is_local_sync_subcommand(args: &[&str]) -> bool {
         || LOCAL_SYNC_SUBCOMMANDS.contains(&first)
 }
 
-pub(super) fn try_display_help(args: &[&str]) -> bool {
+const REMOTE_VALUE_FLAGS: &[&str] = &[
+    "--org",
+    "--to",
+    "--from",
+    "--env",
+    "--accept-recipient-keys",
+    "--token",
+    "--label",
+    "--linked-env",
+    "--project",
+    "--project-id",
+    "--team",
+    "--team-id",
+    "--target",
+    "--url",
+    "--application",
+    "--app",
+    "--repository",
+    "--repository-id",
+    "--repo",
+    "--workflow",
+    "--branch",
+    "--events",
+    "--provider",
+    "--vercel-env",
+    "--environment",
+    "--service",
+    "--vault-id",
+];
+
+fn has_standalone_help_flag(args: &[&str]) -> bool {
+    let mut skip_next = false;
+    for &arg in args {
+        if arg == "--" {
+            break;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if REMOTE_VALUE_FLAGS.contains(&arg) {
+            skip_next = true;
+        }
+    }
+    false
+}
+
+fn print_remote_subcommand_help(subcommand: &str, rest: &[&str]) -> bool {
+    if subcommand == "oidc" && rest.first().copied() == Some("allow") {
+        crate::oidc::print_oidc_allow_help();
+        return true;
+    }
+    if let Some(help) = remote_subcommand_help(subcommand, rest) {
+        print!("{help}");
+        return true;
+    }
+    false
+}
+
+fn remote_subcommand_help(subcommand: &str, rest: &[&str]) -> Option<&'static str> {
+    match subcommand {
+        "push" => Some(
+            "Push local vault environments to LPM Cloud or a connected platform.\n\n\
+             Usage:\n  \
+               lpm env push [--force] [--yes]\n  \
+               lpm env push --to <platform> [--org <org-slug>] [--env <environment>] [--clean] [--yes]\n\n\
+             Options:\n  \
+               --force              Overwrite remote cloud state or recreate a missing bound vault\n  \
+               --to <platform>      Push to a connected platform (vercel, coolify, fly, github-actions, railway)\n  \
+               --org <org-slug>     Target organization scope for platform push\n  \
+               --env <environment>  Environment to push to the platform\n  \
+               --clean              Remove platform variables not present in LPM\n  \
+               -y, --yes            Skip overwrite confirmation prompts\n  \
+               -h, --help           Print help\n",
+        ),
+        "pull" => Some(
+            "Pull vault environments from LPM Cloud, an organization, a platform, or CI OIDC.\n\n\
+             Usage:\n  \
+               lpm env pull [--yes]\n  \
+               lpm env pull --org <org-slug> [--yes]\n  \
+               lpm env pull --from <platform> [--org <org-slug>] [--env <environment>] [--yes]\n  \
+               lpm env pull --oidc [OPTIONS]\n\n\
+             Options:\n  \
+               --org <org-slug>     Pull from an organization vault\n  \
+               --from <platform>    Pull from a connected platform (vercel, coolify, fly, github-actions, railway)\n  \
+               --env <environment>  Environment to pull\n  \
+               --oidc               Authenticate via CI OIDC token exchange\n  \
+               -y, --yes            Skip overwrite confirmation prompts\n  \
+               -h, --help           Print help\n",
+        ),
+        "share" => Some(
+            "Share this project's vault with an organization.\n\n\
+             Usage:\n  \
+               lpm env share --org <org-slug> [--accept-recipient-keys <fingerprint>] [--force]\n\n\
+             Options:\n  \
+               --org <org-slug>                      Organization to share the vault with\n  \
+               --accept-recipient-keys <fingerprint> Approve an updated recipient key set\n  \
+               --force                               Recreate a missing previously bound organization vault\n  \
+               -h, --help                            Print help\n",
+        ),
+        "pair" => Some(
+            "Pair a browser session with this CLI for encrypted vault access.\n\n\
+             Usage:\n  \
+               lpm env pair <CODE> [--yes]\n\n\
+             Arguments:\n  \
+               <CODE>      6-character pairing code shown in the dashboard\n\n\
+             Options:\n  \
+               -y, --yes   Skip interactive confirmation prompt\n  \
+               -h, --help  Print help\n",
+        ),
+        "list-remote" | "ls-remote" => Some(
+            "List remote cloud vaults accessible to your account or an organization.\n\n\
+             Usage:\n  \
+               lpm env list-remote [--org <org-slug>]\n\n\
+             Options:\n  \
+               --org <org-slug>  List vaults shared with the specified organization\n  \
+               -h, --help        Print help\n",
+        ),
+        "rotate-key" => Some(
+            "Rotate the project's encryption key for personal or organization cloud sync.\n\n\
+             Usage:\n  \
+               lpm env rotate-key [--org <org-slug> [--accept-recipient-keys <fingerprint>]]\n\n\
+             Options:\n  \
+               --org <org-slug>                      Rotate the shared organization project key\n  \
+               --accept-recipient-keys <fingerprint> Approve an updated recipient key set (requires --org)\n  \
+               -h, --help                            Print help\n",
+        ),
+        "rotate-sharing-key" => Some(
+            "Rotate your account's X25519 sharing keypair (interactive terminal required).\n\n\
+             Usage:\n  \
+               lpm env rotate-sharing-key\n\n\
+             Options:\n  \
+               -h, --help  Print help\n",
+        ),
+        "connect" => Some(
+            "Connect this project's vault to an external deployment platform.\n\n\
+             Usage:\n  \
+               lpm env connect <platform> [OPTIONS]\n\n\
+             Platforms:\n  \
+               vercel, coolify, fly, github-actions, railway\n\n\
+             Common Options:\n  \
+               --org <org-slug>     Connect under an organization scope\n  \
+               --token <token>      Platform API token\n  \
+               --label <label>      Display label for this connection\n  \
+               --linked-env <env>   LPM environment linked to this platform target\n  \
+               -h, --help           Print help\n",
+        ),
+        "status" => Some(
+            "Show connected platform sync status for this project.\n\n\
+             Usage:\n  \
+               lpm env status [--org <org-slug>]\n\n\
+             Options:\n  \
+               --org <org-slug>  Inspect organization platform connections\n  \
+               -h, --help        Print help\n",
+        ),
+        "oidc" => match rest.first().copied() {
+            Some("list") => Some(
+                "List configured OIDC CI pull policies for this project.\n\n\
+                 Usage:\n  \
+                   lpm env oidc list [--org=<org-slug>]\n\n\
+                 Options:\n  \
+                   --org=<org-slug>  List policies for an organization project\n  \
+                   -h, --help        Print help\n",
+            ),
+            Some("disable") => Some(
+                "Disable OIDC server decryption and revoke CI pull credentials.\n\n\
+                 Usage:\n  \
+                   lpm env oidc disable [--org=<org-slug>]\n\n\
+                 Options:\n  \
+                   --org=<org-slug>  Disable OIDC policy for an organization project\n  \
+                   -h, --help        Print help\n",
+            ),
+            _ => Some(crate::oidc::OIDC_HELP_TEXT),
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn is_help_request(args: &[&str]) -> bool {
+    if args.first().copied() == Some("help") {
+        return true;
+    }
     if !args
         .iter()
         .take_while(|&&arg| arg != "--")
@@ -544,12 +728,117 @@ pub(super) fn try_display_help(args: &[&str]) -> bool {
     {
         return false;
     }
+    if let Some((&first, rest)) = args.split_first()
+        && has_standalone_help_flag(rest)
+        && ((first == "oidc" && rest.first().copied() == Some("allow"))
+            || remote_subcommand_help(first, rest).is_some())
+    {
+        return true;
+    }
+    matches!(
+        LocalCommand::try_parse_from(std::iter::once("lpm env").chain(args.iter().copied())),
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp
+    )
+}
+
+pub(super) fn try_display_help(args: &[&str]) -> Result<bool, LpmError> {
+    if let Some((&"help", rest)) = args.split_first() {
+        if rest.is_empty() || rest == ["help"] {
+            let mut command = LocalCommand::command();
+            let _ = command.print_help();
+            println!(
+                "\nCloud, platform, and OIDC subcommands:\n  \
+                   push, pull, share, pair, list-remote, rotate-key, rotate-sharing-key,\n  \
+                   connect, status, oidc (allow, list, disable)\n\n\
+                 Run `lpm env <subcommand> --help` or `lpm env help <subcommand>` for details."
+            );
+            return Ok(true);
+        }
+        if rest[0] == "help" {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::TooManyValues,
+                message: format!(
+                    "unexpected argument `{}` for `lpm env help`; run `lpm env --help` to see available subcommands",
+                    rest[1]
+                ),
+            });
+        }
+        if print_remote_subcommand_help(rest[0], &rest[1..]) {
+            return Ok(true);
+        }
+        let mut synthetic = Vec::with_capacity(rest.len() + 2);
+        synthetic.push("lpm env");
+        synthetic.extend_from_slice(rest);
+        synthetic.push("--help");
+        match LocalCommand::try_parse_from(synthetic) {
+            Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+                let _ = error.print();
+                return Ok(true);
+            }
+            Err(error) if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
+                let unknown = error
+                    .get(clap::error::ContextKind::InvalidSubcommand)
+                    .map_or_else(|| rest[0].to_string(), ToString::to_string);
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidSubcommand,
+                    message: format!(
+                        "unknown `lpm env` subcommand `{unknown}`; run `lpm env --help` to see available subcommands"
+                    ),
+                });
+            }
+            Err(error) => {
+                let kind = match error.kind() {
+                    clap::error::ErrorKind::InvalidSubcommand => {
+                        lpm_common::UsageKind::InvalidSubcommand
+                    }
+                    clap::error::ErrorKind::UnknownArgument => {
+                        lpm_common::UsageKind::UnknownArgument
+                    }
+                    clap::error::ErrorKind::TooManyValues => lpm_common::UsageKind::TooManyValues,
+                    clap::error::ErrorKind::ArgumentConflict => {
+                        lpm_common::UsageKind::ArgumentConflict
+                    }
+                    _ => lpm_common::UsageKind::InvalidValue,
+                };
+                let rendered = error.to_string();
+                let message = rendered
+                    .lines()
+                    .next()
+                    .unwrap_or("invalid `lpm env help` arguments")
+                    .trim_start_matches("error: ")
+                    .to_owned();
+                return Err(LpmError::Usage { kind, message });
+            }
+            Ok(_) => {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::UnknownArgument,
+                    message: "invalid `lpm env help` arguments; run `lpm env --help` to see available subcommands".to_owned(),
+                });
+            }
+        }
+    }
+
+    if !args
+        .iter()
+        .take_while(|&&arg| arg != "--")
+        .any(|&arg| matches!(arg, "-h" | "--help"))
+    {
+        return Ok(false);
+    }
+
+    if let Some((&first, rest)) = args.split_first()
+        && has_standalone_help_flag(rest)
+        && print_remote_subcommand_help(first, rest)
+    {
+        return Ok(true);
+    }
+
     match LocalCommand::try_parse_from(std::iter::once("lpm env").chain(args.iter().copied())) {
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
             let _ = error.print();
-            true
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -614,7 +903,7 @@ fn print_format(value: &str) -> Result<lpm_env::PrintFormat, String> {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use super::CommandFactory;
 
     #[test]
     fn override_set_help_names_lpm_vault_on_a_mac_alone() {
@@ -739,6 +1028,54 @@ mod tests {
             ])
             .is_err(),
             "cloud delete must reject --env"
+        );
+    }
+
+    #[test]
+    fn oidc_help_matches_org_flag_syntax_and_unknown_help_reports_name() {
+        for sub in ["list", "disable"] {
+            let help = super::remote_subcommand_help("oidc", &[sub])
+                .expect("oidc subcommand help must exist");
+            assert!(
+                help.contains("--org=<org-slug>"),
+                "oidc {sub} help must document --org=<org-slug>:\n{help}"
+            );
+        }
+        let err = super::try_display_help(&["help", "nonexistent", "--extra", "arg"])
+            .expect_err("unknown env help subcommand must fail");
+        assert_eq!(err.error_code(), "usage");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`nonexistent`"),
+            "error must name only the unknown subcommand token: {msg}"
+        );
+        assert!(
+            !msg.contains("--extra"),
+            "error must not include trailing arguments in the subcommand name: {msg}"
+        );
+
+        assert!(
+            super::try_display_help(&["help", "help"]).expect("`lpm env help help` must succeed")
+        );
+
+        let bad_flag_err = super::try_display_help(&["help", "set", "--bogus"])
+            .expect_err("valid subcommand with bogus flag must fail");
+        assert_eq!(bad_flag_err.error_code(), "usage");
+        assert!(
+            !bad_flag_err
+                .to_string()
+                .contains("unknown `lpm env` subcommand"),
+            "known subcommand with bogus flag must not claim subcommand is unknown: {bad_flag_err}"
+        );
+
+        let help_extra_err = super::try_display_help(&["help", "help", "foo"])
+            .expect_err("extra arg after `help help` must fail");
+        assert_eq!(help_extra_err.error_code(), "usage");
+        assert!(
+            !help_extra_err
+                .to_string()
+                .contains("unknown `lpm env` subcommand"),
+            "`help help foo` must not claim `help` is unknown: {help_extra_err}"
         );
     }
 }

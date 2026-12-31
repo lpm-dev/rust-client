@@ -2463,6 +2463,17 @@ fn write_all_environments_following_with_storage(
     written
 }
 
+pub(crate) fn read_brokered_for_write_unlocked(
+    vault_id: &str,
+) -> Result<crate::EffectiveBrokered, String> {
+    let gate = companion_gate::authorize(&mut KeychainProjectStorage, vault_id, Operation::Write)?;
+    companion_gate::read_keychain_brokered_for_write_with_gate(
+        &mut KeychainProjectStorage,
+        vault_id,
+        &gate,
+    )
+}
+
 pub(crate) fn check_keys_writable_unlocked(
     vault_id: &str,
     env: &str,

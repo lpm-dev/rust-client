@@ -284,9 +284,12 @@ pub(crate) enum SessionsAction {
     },
     /// Wait until a matching `lpm dev` session is ready and listening.
     Wait {
-        /// Only match sessions belonging to the current checkout or git worktree.
-        #[arg(long)]
+        /// Only match sessions belonging to the current checkout or git worktree (default when `--all` and `--session` are not set).
+        #[arg(long, conflicts_with = "all")]
         worktree: bool,
+        /// Match sessions across all projects and checkouts instead of only the current checkout.
+        #[arg(long, conflicts_with = "worktree")]
+        all: bool,
         /// Wait until a specific service name is ready.
         #[arg(long)]
         service: Option<String>,

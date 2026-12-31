@@ -779,7 +779,7 @@ async fn a_redirect_off_lpm_is_answered_by_the_host_it_ended_at() {
     let lpm = MockServer::start().await;
     let storage = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/registry/-/whoami"))
+        .and(path("/api/registry/storage-redirect"))
         .respond_with(
             ResponseTemplate::new(302)
                 .insert_header("location", format!("{}/bucket/object", storage.uri())),
@@ -808,7 +808,15 @@ async fn a_redirect_off_lpm_is_answered_by_the_host_it_ended_at() {
         .await;
     let client = RegistryClient::new().with_base_url(lpm.uri());
 
-    let error = client.whoami().await.unwrap_err();
+    let error = client
+        .send_with_retry(
+            client
+                .build_get(&format!("{}/api/registry/storage-redirect", lpm.uri()))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
     let LpmError::RegistryHttp(answer) = &error else {
         panic!("{error:?}");
     };

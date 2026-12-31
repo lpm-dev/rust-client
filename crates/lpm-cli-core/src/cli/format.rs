@@ -1013,10 +1013,16 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
                     "Inspect running sessions and available service names before retrying.",
                     Some("lpm sessions list"),
                 ))
+            } else if message.contains("worktree `") {
+                Some(entry(
+                    "agent",
+                    "Start a dev server in this directory, pass --all to match sessions from other projects, or increase --timeout before retrying.",
+                    Some("lpm dev"),
+                ))
             } else {
                 Some(entry(
                     "agent",
-                    "Start a dev server in this directory or increase --timeout before retrying.",
+                    "Start a dev server or increase --timeout before retrying.",
                     Some("lpm dev"),
                 ))
             }
@@ -4306,5 +4312,33 @@ mod tests {
             "LPM_REGISTRY_URL env var must not be treated as an explicit CLI --registry flag"
         );
         assert_eq!(from_env.registry.as_deref(), Some("https://lpm.dev"));
+    }
+
+    #[test]
+    fn sessions_wait_timeout_remediation_only_suggests_all_for_worktree_scope() {
+        let scoped = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 0s waiting for worktree `/tmp/project`: no matching session was found"
+                .into(),
+        );
+        let scoped_rem = remediation_for_error(&scoped).expect("scoped remediation");
+        assert!(
+            scoped_rem["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("--all")),
+            "checkout-scoped timeout should suggest --all: {scoped_rem:#}"
+        );
+
+        for unscoped_msg in [
+            "timed out after 0s waiting for session `abc123`: no matching session was found",
+            "timed out after 0s waiting for any running dev session: no matching session was found",
+            "timed out after 0s waiting for service `web`: no matching session was found",
+        ] {
+            let err = lpm_common::LpmError::SessionsWaitTimeout(unscoped_msg.into());
+            let rem = remediation_for_error(&err).expect("unscoped remediation");
+            assert!(
+                !rem["summary"].as_str().is_some_and(|s| s.contains("--all")),
+                "unscoped timeout `{unscoped_msg}` must not suggest --all: {rem:#}"
+            );
+        }
     }
 }

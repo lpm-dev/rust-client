@@ -273,17 +273,30 @@ pub(crate) fn resolve_unattended_env(
         if is_hidden {
             hidden_keys_set.insert(key.clone());
         }
-        let is_schema_secret = schema
-            .and_then(|s| s.vars.get(key))
-            .is_some_and(|rule| rule.secret);
+        if value.is_empty() {
+            continue;
+        }
+        let is_schema_secret = schema.is_some_and(|s| s.is_secret(key));
+        let is_explicit_non_secret = schema.is_some_and(|s| s.is_explicitly_non_secret(key));
+        if is_schema_secret {
+            secret_inputs.push(SecretInput::forced_value(key, value.as_str()));
+            continue;
+        }
         let is_secret_name = lpm_common::secret_mask::is_secret_env_name(key);
         let has_known_prefix = lpm_common::secret_mask::known_key_prefix(value).is_some();
-        if !value.is_empty() {
-            if is_schema_secret {
-                secret_inputs.push(SecretInput::forced_value(key, value.as_str()));
-            } else if is_vault || is_hidden || is_secret_name || has_known_prefix {
+        if is_protected {
+            if is_hidden
+                || (!is_vault && !is_explicit_non_secret && (is_secret_name || has_known_prefix))
+            {
                 secret_inputs.push(SecretInput::value(key, value.as_str()));
             }
+            continue;
+        }
+        if is_explicit_non_secret {
+            continue;
+        }
+        if is_vault || is_hidden || is_secret_name || has_known_prefix {
+            secret_inputs.push(SecretInput::value(key, value.as_str()));
         }
     }
     let vars = child.into_vars();
@@ -1341,6 +1354,11 @@ fn build_unattended_environment(
         RunTrigger::CatchUp => "catch_up",
         RunTrigger::Manual => "manual",
     };
+    let log_policy_str = match job.log_policy {
+        LogPolicy::Redacted => "redacted",
+        LogPolicy::Full => "full",
+        LogPolicy::MetadataOnly => "metadata_only",
+    };
     env.insert("LPM_CRON".to_string(), "1".to_string());
     env.insert("LPM_CRON_NAME".to_string(), job.name.clone());
     env.insert("LPM_CRON_ID".to_string(), job.id.clone());
@@ -1348,6 +1366,10 @@ fn build_unattended_environment(
     env.insert("LPM_CRON_SCHEDULED_TIME".to_string(), slot_utc.to_string());
     env.insert("LPM_CRON_RUN_ID".to_string(), run_id.to_string());
     env.insert("LPM_CRON_TRIGGER".to_string(), trigger_str.to_string());
+    env.insert(
+        "LPM_CRON_LOG_POLICY".to_string(),
+        log_policy_str.to_string(),
+    );
 
     (env, warnings)
 }

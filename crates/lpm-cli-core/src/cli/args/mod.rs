@@ -412,7 +412,7 @@ pub(crate) enum Commands {
     /// (`pull`, `push`, `share`, `pair`, `diff`, `validate`), platform
     /// integrations (`push --to <platform>`, `pull --from <platform>`,
     /// `connect`, `status`), and OIDC policies (`oidc allow`, `oidc list`,
-    /// `oidc pull`).
+    /// `oidc disable`; CI pulls use `pull --oidc`).
     Env(network::EnvArgs),
 
     /// Run script(s) from package.json.
@@ -685,7 +685,7 @@ pub(crate) enum Commands {
 
     /// Hidden detached worker spawned by `internal-cron-tick` for each due job.
     #[command(name = "internal-cron-run", hide = true)]
-    InternalCronRun(cron::InternalCronRunArgs),
+    InternalCronRun(Box<cron::InternalCronRunArgs>),
 
     /// Hidden release-workflow gate: verifies a signed `SHA256SUMS.txt`
     /// from local files with the exact policy `lpm self-update` enforces.

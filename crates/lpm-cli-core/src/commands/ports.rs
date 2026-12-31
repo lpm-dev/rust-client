@@ -254,8 +254,8 @@ fn run_declared_service_list(
             let status = match port_status {
                 ports::PortStatus::Free => crate::install_ui::terminal_line!(
                     "{} {}",
-                    install_ui::bullet(true),
-                    install_ui::status_ok("ready")
+                    install_ui::bullet(false),
+                    install_ui::dim("free")
                 ),
                 ports::PortStatus::InUse { pid, process_name } => {
                     let owner = match (&pid, &process_name) {

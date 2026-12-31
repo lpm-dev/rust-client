@@ -459,17 +459,17 @@ use super::format::{
     parse_cli_or_exit,
 };
 use super::helpers::{
-    adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
+    TunnelAuthMode, adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
     argv_fast_internal_sessions_menu, argv_fast_internal_ts_transform,
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    cli_script_policy_override, command_allows_background_update,
+    classify_tunnel_action, cli_script_policy_override, command_allows_background_update,
     command_enforces_package_manager_check, command_may_exchange_for_reads,
     command_needs_global_state, command_will_write_lockfile,
     ensure_install_project_state_not_in_lpm_home, install_omit_policy_from_cli,
     maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
     project_relative_path, project_root_for, project_root_for_state, remove_created_manifest,
     resolve_install_project_dir, resolve_tunnel_bearer, should_suppress_update_banner,
-    spawn_background_update_check, tunnel_action_requires_session,
+    spawn_background_update_check, tunnel_action_auth_mode,
 };
 
 struct CliEnvHost;
@@ -1266,7 +1266,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     }
 
     if let Commands::InternalCronRun(args) = command {
-        if let Err(error) = commands::cron::run_internal_run(args.clone()) {
+        if let Err(error) = commands::cron::run_internal_run(args.as_ref().clone()) {
             exit_with_lpm_error(&error, cli.json);
         }
         return SyncDispatch::Handled(Ok(()));
@@ -1323,7 +1323,10 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         | Commands::Cron(_)
         | Commands::Why(_) => true,
         Commands::Graph(args) => args.query.is_none(),
-        Commands::Env(args) => !commands::env::is_account_action(&args.extra),
+        Commands::Env(args) => {
+            commands::env::is_help_request(&args.extra)
+                || !commands::env::is_account_action(&args.extra)
+        }
         Commands::RunFile(args) => !args.watch,
         Commands::Run(args) => {
             !args.watch
@@ -1421,11 +1424,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
                 Some(network_args::SessionsAction::Wait {
                     worktree,
+                    all,
                     service,
                     session,
                     timeout,
                 }) => commands::sessions::Request::Wait(commands::sessions::WaitOptions {
                     worktree: *worktree,
+                    all: *all,
                     service: service.as_deref(),
                     session: session.as_deref(),
                     timeout_secs: *timeout,
@@ -4150,7 +4155,14 @@ async fn async_main(
             commands::swift_registry::run(&session, registry_url, cli.json, force).await
         },
         Commands::Mcp(args) => {
-            commands::mcp::run(&client, args.action, cli.json, cli.token.as_deref()).await
+            commands::mcp::run(
+                &client,
+                args.action,
+                cli.json,
+                cli.token.as_deref(),
+                cli.registry_from_cli,
+            )
+            .await
         },
         Commands::Use(args) => {
             let lifecycle_args::UseArgs {
@@ -5414,7 +5426,12 @@ async fn async_main(
                 None
             };
             let resolved_token = if let Some(relay_url) = tunnel_relay_url.as_deref() {
-                resolve_tunnel_bearer(client.session().map(|s| s.as_ref()), relay_url).await?
+                resolve_tunnel_bearer(
+                    client.session().map(|s| s.as_ref()),
+                    TunnelAuthMode::Relay,
+                    Some(relay_url),
+                )
+                .await?
             } else {
                 None
             };
@@ -5649,12 +5666,9 @@ async fn async_main(
             if let Some(replay_port) = replay_port {
                 args.push(format!("--port={replay_port}"));
             }
-            // Determine if action is a port number or a named action
-            let (effective_action, effective_port) = if let Ok(p) = action.parse::<u16>() {
-                ("start", Some(p))
-            } else {
-                (action.as_str(), None)
-            };
+            // Determine if action is a port number or a named action, rejecting
+            // out-of-range numeric ports before any authentication check.
+            let (effective_action, effective_port) = classify_tunnel_action(&action)?;
             let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let cwd = if matches!(
                 effective_action,
@@ -5664,19 +5678,15 @@ async fn async_main(
             } else {
                 project_root_for_state(&invocation_dir, cli.json)?
             };
-            // Only relay-facing tunnel actions need auth. Local log inspection
-            // and replay stay useful on a fresh machine and should not depend
-            // on keychain-backed auth state.
-            let tunnel_relay_url = if tunnel_action_requires_session(effective_action) {
-                Some(lpm_tunnel::resolve_relay_url())
-            } else {
-                None
-            };
-            let resolved_token = if let Some(relay_url) = tunnel_relay_url.as_deref() {
-                resolve_tunnel_bearer(client.session().map(|s| s.as_ref()), relay_url).await?
-            } else {
-                None
-            };
+            let auth_mode = tunnel_action_auth_mode(effective_action);
+            let tunnel_relay_url =
+                (auth_mode == TunnelAuthMode::Relay).then(lpm_tunnel::resolve_relay_url);
+            let resolved_token = resolve_tunnel_bearer(
+                client.session().map(|s| s.as_ref()),
+                auth_mode,
+                tunnel_relay_url.as_deref(),
+            )
+            .await?;
             commands::tunnel::run(
                 &client,
                 effective_action,

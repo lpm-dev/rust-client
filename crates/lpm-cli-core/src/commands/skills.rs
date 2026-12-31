@@ -1279,9 +1279,11 @@ fn validate_skills(project_dir: &Path, json_output: bool) -> Result<(), LpmError
                 "security_findings": findings(&report.security_issues),
                 "security_warnings": findings(&report.security_warnings),
                 "total_size_bytes": report.total_size_bytes,
-                "quality_impact": if report.valid_files.len() >= 3 { 10 } else if !report.valid_files.is_empty() { 7 } else { 0 },
+                "quality_impact": if !report.valid_files.is_empty() { 5 } else { 0 },
             }))
-            .map_err(|error| LpmError::Json(serde::ser::Error::custom(format!("failed to serialize validation result: {error}"))))?
+            .map_err(|error| LpmError::Json(serde::ser::Error::custom(format!(
+                "failed to serialize validation result: {error}"
+            ))))?
         );
     } else {
         if !report.skill_directories.is_empty() || !report.skill_directory_problems.is_empty() {

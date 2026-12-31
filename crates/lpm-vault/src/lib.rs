@@ -2782,11 +2782,14 @@ fn write_env(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 /// The number of values copied and skipped by [`copy_environment`].
 pub struct EnvironmentCopyResult {
     pub copied: usize,
     pub skipped: usize,
+    /// Keys from `default` that stopped being inherited on this first write to
+    /// an empty named environment.
+    pub fallback_dropped_keys: Vec<String>,
 }
 
 /// One dotenv source considered during batched vault initialization.
@@ -2824,6 +2827,9 @@ pub struct EnvironmentFileInitializationResult {
     pub created_empty: bool,
     /// Each imported value that holds characters that are hard to see, by key.
     pub characters: Vec<(String, lpm_env::ValueCharacters)>,
+    /// Keys from `default` that stopped being inherited on this first write to
+    /// an empty named environment.
+    pub fallback_dropped_keys: Vec<String>,
 }
 
 /// A non-empty, non-comment `.env` line that could not be parsed into `KEY=value`.
@@ -2885,6 +2891,7 @@ struct EnvironmentInitializationVault {
     project_name: String,
     project_path: String,
     environments: EnvironmentMap,
+    payload_digest: Option<[u8; 32]>,
     changed: bool,
     _lock_pin: Option<storage_transaction::VaultLockPinGuard>,
 }
@@ -2988,19 +2995,20 @@ fn load_environment_initialization_vault<'a>(
             .unwrap_or_else(|_| project_dir.to_path_buf())
             .display()
             .to_string();
-        let (environments, lock_pin) = match vault_id.as_deref() {
+        let (environments, payload_digest, lock_pin) = match vault_id.as_deref() {
             Some(vault_id) => {
-                let ((envs, _), pin) =
+                let ((envs, digest), pin) =
                     read_all_environments_for_write_unlocked(directory, vault_id)?;
-                (envs.unwrap_or_default(), Some(pin))
+                (envs.unwrap_or_default(), digest, Some(pin))
             }
-            None => (HashMap::new(), None),
+            None => (HashMap::new(), None, None),
         };
         *state = Some(EnvironmentInitializationVault {
             vault_id,
             project_name,
             project_path,
             environments,
+            payload_digest,
             changed: false,
             _lock_pin: lock_pin,
         });
@@ -3024,8 +3032,27 @@ pub(crate) fn initialize_environments_from_files(
         initializations,
         overwrite,
         None,
+        None,
         &history::Source::new(history::Action::InitFromFiles),
     )
+    .map_err(|err| match err.error {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {}: {:?}",
+                err.environment, preview.blocking
+            )
+        }
+    })
+}
+
+/// Schema validation or storage failure during multi-environment initialization.
+#[derive(Debug)]
+pub struct EnvironmentInitWriteError {
+    pub environment: String,
+    pub error: ValidatedWriteError,
 }
 
 /// Initialize dotenv sources while reusing an earlier decoded inventory snapshot when unchanged.
@@ -3041,6 +3068,39 @@ pub fn initialize_environments_from_files_with_snapshot(
         initializations,
         overwrite,
         Some(snapshot),
+        None,
+        source,
+    )
+    .map_err(|err| match err.error {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {}: {:?}",
+                err.environment, preview.blocking
+            )
+        }
+    })
+}
+
+/// Initialize dotenv sources atomically, validating every changed environment's
+/// final values against `check` inside the vault write lock so either all
+/// environments are written or none.
+pub fn initialize_environments_from_files_with_snapshot_and_schema(
+    project_dir: &Path,
+    initializations: &[EnvironmentFileInitialization],
+    overwrite: bool,
+    snapshot: EnvironmentInitializationSnapshot,
+    check: &SchemaWriteCheck<'_>,
+    source: &history::Source,
+) -> Result<Vec<EnvironmentFileInitializationResult>, EnvironmentInitWriteError> {
+    initialize_environments_from_files_inner(
+        project_dir,
+        initializations,
+        overwrite,
+        Some(snapshot),
+        Some(check),
         source,
     )
 }
@@ -3050,8 +3110,13 @@ fn initialize_environments_from_files_inner(
     initializations: &[EnvironmentFileInitialization],
     overwrite: bool,
     snapshot: Option<EnvironmentInitializationSnapshot>,
+    check: Option<&SchemaWriteCheck<'_>>,
     source: &history::Source,
-) -> Result<Vec<EnvironmentFileInitializationResult>, String> {
+) -> Result<Vec<EnvironmentFileInitializationResult>, EnvironmentInitWriteError> {
+    let storage_err = |message: String| EnvironmentInitWriteError {
+        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+        error: ValidatedWriteError::Storage(message),
+    };
     if initializations.is_empty() {
         return Ok(Vec::new());
     }
@@ -3060,145 +3125,396 @@ fn initialize_environments_from_files_inner(
         .iter()
         .find(|value| !selected_environment::is_valid_environment_name(&value.environment))
     {
-        return Err(format!(
+        return Err(storage_err(format!(
             "environment name {:?} is invalid",
             initialization.environment
-        ));
+        )));
     }
 
-    let prepared = prepare_environment_file_initializations(
-        initializations,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )?;
-    let needs_vault_access = prepared.iter().any(|source| {
-        source.secrets.is_some()
-            || (!source.file_present && source.initialization.create_if_missing)
-    });
-    if !needs_vault_access {
-        return Ok(prepared
-            .into_iter()
-            .map(|source| EnvironmentFileInitializationResult {
-                file_present: source.file_present,
-                file_variable_count: source.file_variable_count,
-                imported_count: (source.file_present && source.initialization.import_if_present)
-                    .then_some(0),
-                created_empty: false,
-                characters: Vec::new(),
-            })
-            .collect());
-    }
-
-    let project_name = vault_id::read_project_name(project_dir);
-    let project_path = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf())
-        .display()
-        .to_string();
-
-    with_project_vault_transaction(|directory| {
-        let current_vault_id = vault_id::read_vault_id(project_dir);
-        if let Some(vault_id) = current_vault_id.as_deref() {
-            links::require(directory, project_dir, vault_id)?;
-        }
-        let mut state = match snapshot {
-            Some(snapshot) if snapshot.vault_id == current_vault_id => {
-                let gen_before = storage_transaction::vault_lock_release_generation();
-                let mut current_digest = match current_vault_id.as_deref() {
-                    Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
-                    None => None,
-                };
-                let pin = storage_transaction::enter_vault_lock_pin();
-                if let Some(vault_id) = current_vault_id.as_deref()
-                    && storage_transaction::vault_lock_release_generation() != gen_before
-                {
-                    #[cfg(target_os = "macos")]
-                    if !force_file_vault_backend() {
-                        keychain::recover_project_transaction_unlocked()?;
+    let mut pending_snapshot = snapshot;
+    for attempt in 0..2 {
+        let prepared = prepare_environment_file_initializations(
+            initializations,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(storage_err)?;
+        let needs_vault_access = prepared.iter().any(|source| {
+            source.secrets.is_some()
+                || (!source.file_present && source.initialization.create_if_missing)
+        });
+        if !needs_vault_access {
+            if let Some(check) = check
+                && let Some(expected) = check.expected_payload_digest
+            {
+                let current_digest = with_project_vault_transaction(|directory| {
+                    match vault_id::read_vault_id(project_dir).as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id),
+                        None => Ok(None),
                     }
-                    current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
+                })
+                .map_err(storage_err)?;
+                if expected != current_digest {
+                    return Err(EnvironmentInitWriteError {
+                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                        error: ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ),
+                    });
                 }
-                (current_digest == snapshot.payload_digest).then_some(
-                    EnvironmentInitializationVault {
-                        vault_id: current_vault_id,
-                        project_name: project_name.clone(),
-                        project_path: project_path.clone(),
-                        environments: snapshot.environments,
-                        changed: false,
-                        _lock_pin: Some(pin),
-                    },
-                )
             }
-            _ => None,
-        };
-        let mut results = Vec::with_capacity(initializations.len());
-        for source in prepared {
-            let initialization = source.initialization;
-            if !source.file_present {
-                if initialization.create_if_missing {
-                    let vault =
-                        load_environment_initialization_vault(&mut state, project_dir, directory)?;
-                    if !vault.environments.contains_key(&initialization.environment) {
-                        vault
-                            .environments
-                            .insert(initialization.environment.clone(), HashMap::new());
-                        vault.changed = true;
-                    }
-                }
-                results.push(EnvironmentFileInitializationResult {
-                    file_present: false,
-                    file_variable_count: 0,
-                    imported_count: None,
-                    created_empty: initialization.create_if_missing,
+            return Ok(prepared
+                .into_iter()
+                .map(|source| EnvironmentFileInitializationResult {
+                    file_present: source.file_present,
+                    file_variable_count: source.file_variable_count,
+                    imported_count: (source.file_present
+                        && source.initialization.import_if_present)
+                        .then_some(0),
+                    created_empty: false,
                     characters: Vec::new(),
+                    fallback_dropped_keys: Vec::new(),
+                })
+                .collect());
+        }
+
+        let project_name = vault_id::read_project_name(project_dir);
+        let project_path = project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_dir.to_path_buf())
+            .display()
+            .to_string();
+
+        let snapshot_for_attempt = pending_snapshot.take();
+        let mut validation_error: Option<EnvironmentInitWriteError> = None;
+        let outcome = with_project_vault_transaction(|directory| {
+            let current_vault_id = vault_id::read_vault_id(project_dir);
+            if let Some(vault_id) = current_vault_id.as_deref() {
+                links::require(directory, project_dir, vault_id)?;
+            }
+            let mut state = match snapshot_for_attempt {
+                Some(snapshot) if snapshot.vault_id == current_vault_id => {
+                    let gen_before = storage_transaction::vault_lock_release_generation();
+                    let mut current_digest = match current_vault_id.as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
+                        None => None,
+                    };
+                    let pin = storage_transaction::enter_vault_lock_pin();
+                    if let Some(vault_id) = current_vault_id.as_deref()
+                        && storage_transaction::vault_lock_release_generation() != gen_before
+                    {
+                        #[cfg(target_os = "macos")]
+                        if !force_file_vault_backend() {
+                            keychain::recover_project_transaction_unlocked()?;
+                        }
+                        current_digest = vault_payload_digest_unlocked(directory, vault_id)?;
+                    }
+                    (current_digest == snapshot.payload_digest).then_some(
+                        EnvironmentInitializationVault {
+                            vault_id: current_vault_id,
+                            project_name: project_name.clone(),
+                            project_path: project_path.clone(),
+                            environments: snapshot.environments,
+                            payload_digest: current_digest,
+                            changed: false,
+                            _lock_pin: Some(pin),
+                        },
+                    )
+                }
+                _ => None,
+            };
+            let mut before_environments: Option<EnvironmentMap> =
+                check.and_then(|_| state.as_ref().map(|vault| vault.environments.clone()));
+            let mut written_edits: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, String>,
+            > = std::collections::BTreeMap::new();
+            let mut results = Vec::with_capacity(initializations.len());
+            let mut result_environments: Vec<String> = Vec::with_capacity(initializations.len());
+            for source in prepared {
+                let initialization = source.initialization;
+                result_environments.push(initialization.environment.clone());
+                if !source.file_present {
+                    if initialization.create_if_missing {
+                        let vault = load_environment_initialization_vault(
+                            &mut state,
+                            project_dir,
+                            directory,
+                        )?;
+                        if check.is_some() && before_environments.is_none() {
+                            before_environments = Some(vault.environments.clone());
+                        }
+                        if !vault.environments.contains_key(&initialization.environment) {
+                            vault
+                                .environments
+                                .insert(initialization.environment.clone(), HashMap::new());
+                            vault.changed = true;
+                        }
+                    }
+                    results.push(EnvironmentFileInitializationResult {
+                        file_present: false,
+                        file_variable_count: 0,
+                        imported_count: None,
+                        created_empty: initialization.create_if_missing,
+                        characters: Vec::new(),
+                        fallback_dropped_keys: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let (imported_count, characters) = match source.secrets {
+                    Some(secrets) => {
+                        let vault = load_environment_initialization_vault(
+                            &mut state,
+                            project_dir,
+                            directory,
+                        )?;
+                        if check.is_some() && before_environments.is_none() {
+                            before_environments = Some(vault.environments.clone());
+                        }
+                        let target = vault
+                            .environments
+                            .entry(initialization.environment.clone())
+                            .or_default();
+                        if check.is_some() {
+                            let env_edits = written_edits
+                                .entry(initialization.environment.clone())
+                                .or_default();
+                            for (key, value) in secrets.iter() {
+                                if overwrite || !target.contains_key(key) {
+                                    env_edits.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                        let imported = merge_imported_secrets(target, secrets, overwrite);
+                        if imported.count > 0 {
+                            vault.changed = true;
+                        }
+                        (Some(imported.count), imported.characters)
+                    }
+                    None if initialization.import_if_present => (Some(0), Vec::new()),
+                    None => (None, Vec::new()),
+                };
+                results.push(EnvironmentFileInitializationResult {
+                    file_present: true,
+                    file_variable_count: source.file_variable_count,
+                    imported_count,
+                    created_empty: false,
+                    characters,
+                    fallback_dropped_keys: Vec::new(),
                 });
-                continue;
             }
 
-            let (imported_count, characters) = match source.secrets {
-                Some(secrets) => {
-                    let vault =
-                        load_environment_initialization_vault(&mut state, project_dir, directory)?;
-                    let target = vault
-                        .environments
-                        .entry(initialization.environment.clone())
-                        .or_default();
-                    let imported = merge_imported_secrets(target, secrets, overwrite);
-                    if imported.count > 0 {
-                        vault.changed = true;
-                    }
-                    (Some(imported.count), imported.characters)
+            if let Some(check) = check
+                && let Some(expected) = check.expected_payload_digest
+            {
+                let current_digest = match state.as_ref() {
+                    Some(vault) => vault.payload_digest,
+                    None => match vault_id::read_vault_id(project_dir).as_deref() {
+                        Some(vault_id) => vault_payload_digest_unlocked(directory, vault_id)?,
+                        None => None,
+                    },
+                };
+                if expected != current_digest {
+                    validation_error = Some(EnvironmentInitWriteError {
+                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                        error: ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ),
+                    });
+                    return Ok(NewVaultAttempt::ValidationFailed);
                 }
-                None if initialization.import_if_present => (Some(0), Vec::new()),
-                None => (None, Vec::new()),
-            };
-            results.push(EnvironmentFileInitializationResult {
-                file_present: true,
-                file_variable_count: source.file_variable_count,
-                imported_count,
-                created_empty: false,
-                characters,
-            });
-        }
+            }
 
-        if let Some(vault) = state.filter(|vault| vault.changed) {
-            let vault_id = match vault.vault_id {
-                Some(vault_id) => vault_id,
-                None => vault_id::get_or_create_vault_id(project_dir)?,
-            };
-            links::require_for_write(directory, project_dir, &vault_id)?;
-            let recording = history::scope::begin(&vault_id, source);
-            write_all_environments_unlocked(
-                directory,
-                &vault_id,
-                &vault.project_name,
-                &vault.project_path,
-                &vault.environments,
-                &recording,
-            )?;
-        }
+            if let Some(vault) = state.filter(|vault| vault.changed) {
+                let mut dropped_by_env: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                if let Some(check) = check {
+                    if let Some(verify) = check.verify_snapshot
+                        && let Err(detail) = verify()
+                    {
+                        validation_error = Some(EnvironmentInitWriteError {
+                            environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                            error: ValidatedWriteError::SourceChanged(detail),
+                        });
+                        return Ok(NewVaultAttempt::ValidationFailed);
+                    }
+                    if !written_edits.is_empty() {
+                        let brokered = match vault.vault_id.as_deref() {
+                            Some(id) => {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if force_file_vault_backend() {
+                                        fallback::companion::read_brokered_for_write_unlocked(
+                                            directory, id,
+                                        )?
+                                    } else {
+                                        broker::with_operation_scope(
+                                            id,
+                                            broker::EnvironmentScope::AllProjectEnvironments,
+                                            || keychain::read_brokered_for_write_unlocked(id),
+                                        )?
+                                    }
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    fallback::companion::read_brokered_for_write_unlocked(
+                                        directory, id,
+                                    )?
+                                }
+                            }
+                            None => EffectiveBrokered::None,
+                        };
+                        let empty_envs = EnvironmentMap::new();
+                        let before = before_environments.as_ref().unwrap_or(&empty_envs);
+                        let per_env_check = SchemaWriteCheck {
+                            schema: check.schema,
+                            verify_snapshot: None,
+                            expected_payload_digest: check.expected_payload_digest,
+                        };
+                        if let Some(default_pairs) = written_edits.get(lpm_env::DEFAULT_ENVIRONMENT)
+                            && !default_pairs.is_empty()
+                        {
+                            let edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = default_pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                                .collect();
+                            match validate_edits_against_state(
+                                &per_env_check,
+                                lpm_env::DEFAULT_ENVIRONMENT,
+                                before,
+                                vault.payload_digest,
+                                &brokered,
+                                &edits,
+                            ) {
+                                Ok(outcome) => {
+                                    if !outcome.fallback_dropped_keys.is_empty() {
+                                        dropped_by_env.insert(
+                                            lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                            outcome.fallback_dropped_keys,
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    validation_error = Some(EnvironmentInitWriteError {
+                                        environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                        error,
+                                    });
+                                    return Ok(NewVaultAttempt::ValidationFailed);
+                                }
+                            }
+                        }
+                        let mut before_with_final_default = before.clone();
+                        if let Some(final_default) =
+                            vault.environments.get(lpm_env::DEFAULT_ENVIRONMENT)
+                        {
+                            before_with_final_default.insert(
+                                lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                final_default.clone(),
+                            );
+                        }
+                        let pre_existing_default = before.get(lpm_env::DEFAULT_ENVIRONMENT);
+                        let pre_existing_default_brokered =
+                            brokered_keys_for_env(&brokered, lpm_env::DEFAULT_ENVIRONMENT)
+                                .unwrap_or_default();
+                        for (env_name, pairs) in &written_edits {
+                            if env_name == lpm_env::DEFAULT_ENVIRONMENT || pairs.is_empty() {
+                                continue;
+                            }
+                            let edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = pairs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                                .collect();
+                            match validate_edits_against_state(
+                                &per_env_check,
+                                env_name,
+                                &before_with_final_default,
+                                vault.payload_digest,
+                                &brokered,
+                                &edits,
+                            ) {
+                                Ok(outcome) => {
+                                    let real_dropped: Vec<String> = outcome
+                                        .fallback_dropped_keys
+                                        .into_iter()
+                                        .filter(|key| {
+                                            pre_existing_default
+                                                .is_some_and(|map| map.contains_key(key))
+                                                || pre_existing_default_brokered.contains(key)
+                                        })
+                                        .collect();
+                                    if !real_dropped.is_empty() {
+                                        dropped_by_env.insert(env_name.clone(), real_dropped);
+                                    }
+                                }
+                                Err(error) => {
+                                    validation_error = Some(EnvironmentInitWriteError {
+                                        environment: env_name.clone(),
+                                        error,
+                                    });
+                                    return Ok(NewVaultAttempt::ValidationFailed);
+                                }
+                            }
+                        }
+                    }
+                }
+                let vault_id = match vault.vault_id {
+                    Some(vault_id) => vault_id,
+                    None => match vault_id::create_vault_id_if(
+                        project_dir,
+                        check.and_then(|c| c.verify_snapshot),
+                    ) {
+                        Ok(Some(vault_id)) => vault_id,
+                        Ok(None) => return Ok(NewVaultAttempt::RaceCreated),
+                        Err(error) => {
+                            validation_error = Some(EnvironmentInitWriteError {
+                                environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                                error,
+                            });
+                            return Ok(NewVaultAttempt::ValidationFailed);
+                        }
+                    },
+                };
+                links::require_for_write(directory, project_dir, &vault_id)?;
+                let recording = history::scope::begin(&vault_id, source);
+                write_all_environments_unlocked(
+                    directory,
+                    &vault_id,
+                    &vault.project_name,
+                    &vault.project_path,
+                    &vault.environments,
+                    &recording,
+                )?;
+                for (result, env_name) in results.iter_mut().zip(result_environments.iter()) {
+                    if result.imported_count.is_some_and(|count| count > 0)
+                        && let Some(dropped) = dropped_by_env.remove(env_name)
+                    {
+                        result.fallback_dropped_keys = dropped;
+                    }
+                }
+            }
 
-        Ok(results)
-    })
+            Ok(NewVaultAttempt::Committed(results))
+        })
+        .map_err(storage_err)?;
+
+        match outcome {
+            NewVaultAttempt::Committed(results) => return Ok(results),
+            NewVaultAttempt::ValidationFailed => {
+                return Err(validation_error.expect("init aborted with validation error"));
+            }
+            NewVaultAttempt::RaceCreated if attempt == 0 => continue,
+            NewVaultAttempt::RaceCreated => {
+                return Err(storage_err(
+                    "vault configuration changed concurrently during initialization; retry the command"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    unreachable!("init retry loop returns within two attempts")
 }
 
 /// Copy values between two environments in one vault transaction.
@@ -3235,13 +3551,69 @@ pub fn copy_environment_with_schema_secrets(
     schema_secret_keys: &std::collections::HashSet<String>,
     history_source: &history::Source,
 ) -> Result<Option<EnvironmentCopyResult>, String> {
+    copy_environment_inner(
+        project_dir,
+        source,
+        target,
+        overwrite,
+        schema_secret_keys,
+        None,
+        history_source,
+    )
+    .map_err(|err| match err {
+        ValidatedWriteError::Storage(message)
+        | ValidatedWriteError::SourceChanged(message)
+        | ValidatedWriteError::PayloadChanged(message) => message,
+        ValidatedWriteError::Validation(preview) => {
+            format!(
+                "write validation failed for {target}: {:?}",
+                preview.blocking
+            )
+        }
+    })
+}
+
+/// Like [`copy_environment_with_schema_secrets`], also validating the final
+/// destination environment values against `check` inside the vault write lock
+/// so an invalid merge writes nothing.
+pub fn copy_environment_with_schema(
+    project_dir: &Path,
+    source: &str,
+    target: &str,
+    overwrite: bool,
+    schema_secret_keys: &std::collections::HashSet<String>,
+    check: &SchemaWriteCheck<'_>,
+    history_source: &history::Source,
+) -> Result<Option<EnvironmentCopyResult>, ValidatedWriteError> {
+    copy_environment_inner(
+        project_dir,
+        source,
+        target,
+        overwrite,
+        schema_secret_keys,
+        Some(check),
+        history_source,
+    )
+}
+
+fn copy_environment_inner(
+    project_dir: &Path,
+    source: &str,
+    target: &str,
+    overwrite: bool,
+    schema_secret_keys: &std::collections::HashSet<String>,
+    check: Option<&SchemaWriteCheck<'_>>,
+    history_source: &history::Source,
+) -> Result<Option<EnvironmentCopyResult>, ValidatedWriteError> {
     if source == target {
-        return Err("source and target environments are the same".to_owned());
+        return Err(ValidatedWriteError::Storage(
+            "source and target environments are the same".to_owned(),
+        ));
     }
-    let Some(vault_id) = linked_vault_id(project_dir)? else {
+    let Some(vault_id) = linked_vault_id(project_dir).map_err(ValidatedWriteError::Storage)? else {
         return Ok(None);
     };
-    validate_explicit_vault_id(&vault_id)?;
+    validate_explicit_vault_id(&vault_id).map_err(ValidatedWriteError::Storage)?;
     let project_name = vault_id::read_project_name(project_dir);
     let project_path = project_dir
         .canonicalize()
@@ -3249,7 +3621,8 @@ pub fn copy_environment_with_schema_secrets(
         .display()
         .to_string();
 
-    with_project_vault_transaction(|directory| {
+    let mut validation_error: Option<ValidatedWriteError> = None;
+    let outcome = with_project_vault_transaction(|directory| {
         broker::with_operation_scope(
             &vault_id,
             broker::EnvironmentScope::AllProjectEnvironments,
@@ -3274,12 +3647,18 @@ pub fn copy_environment_with_schema_secrets(
                         "refusing to copy environments from a projected partial environment view; approve all environment classes in LPM Vault",
                     )));
                 }
+                let payload_digest = if check.is_some_and(|c| c.expected_payload_digest.is_some()) {
+                    vault_payload_digest_unlocked(directory, &vault_id)?
+                } else {
+                    None
+                };
                 let protection = read.protection;
+                let brokered = read.brokered;
                 let used_file_fallback = read.used_file_fallback;
                 let cross_class_tainted_keys = read.cross_class_tainted_keys;
                 let mut environments = read.values.unwrap_or_default();
                 if environments.get(source).is_none_or(HashMap::is_empty) {
-                    return Ok(None);
+                    return Ok(Some(None));
                 }
 
                 if protection.is_protected() {
@@ -3432,7 +3811,31 @@ pub fn copy_environment_with_schema_secrets(
                     .collect();
                 let skipped = environments[source].len() - source_pairs.len();
                 let copied = source_pairs.len();
+                let mut fallback_dropped_keys = Vec::new();
                 if copied > 0 {
+                    if let Some(check) = check {
+                        let mut edits: Vec<(&str, lpm_env::WriteEdit<'_>)> = source_pairs
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), lpm_env::WriteEdit::Set(v.as_str())))
+                            .collect();
+                        edits.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                        match validate_edits_against_state(
+                            check,
+                            target,
+                            &environments,
+                            payload_digest,
+                            &brokered,
+                            &edits,
+                        ) {
+                            Ok(outcome) => {
+                                fallback_dropped_keys = outcome.fallback_dropped_keys;
+                            }
+                            Err(error) => {
+                                validation_error = Some(error);
+                                return Ok(None);
+                            }
+                        }
+                    }
                     let target_secrets = environments.entry(target.to_owned()).or_default();
                     for (key, value) in source_pairs {
                         target_secrets.insert(key, value);
@@ -3445,11 +3848,37 @@ pub fn copy_environment_with_schema_secrets(
                         &environments,
                         &recording,
                     )?;
+                } else if let Some(check) = check {
+                    if let Some(expected) = check.expected_payload_digest
+                        && expected != payload_digest
+                    {
+                        validation_error = Some(ValidatedWriteError::PayloadChanged(
+                            "stored vault values changed before saving; retry the command"
+                                .to_owned(),
+                        ));
+                        return Ok(None);
+                    }
+                    if let Some(verify) = check.verify_snapshot
+                        && let Err(detail) = verify()
+                    {
+                        validation_error = Some(ValidatedWriteError::SourceChanged(detail));
+                        return Ok(None);
+                    }
                 }
-                Ok(Some(EnvironmentCopyResult { copied, skipped }))
+                Ok(Some(Some(EnvironmentCopyResult {
+                    copied,
+                    skipped,
+                    fallback_dropped_keys,
+                })))
             },
         )
     })
+    .map_err(ValidatedWriteError::Storage)?;
+
+    match outcome {
+        Some(result) => Ok(result),
+        None => Err(validation_error.expect("copy aborted with validation error")),
+    }
 }
 
 pub fn replace_all_environments(
@@ -8569,6 +8998,197 @@ KEY3=no-quotes"#;
                 matches!(&err, ValidatedWriteError::Storage(msg) if links::is_refusal(msg)),
                 "expected link refusal, got {err:?}"
             );
+        });
+    }
+
+    #[test]
+    fn initialize_environments_honors_digest_last_write_wins_and_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let schema: lpm_env::EnvSchema =
+                serde_json::from_str(r#"{"vars":{"PORT":{"format":"port"}}}"#).unwrap();
+
+            // Seed `default` with a key that a named env will stop inheriting.
+            set_env(dir.path(), "default", &[("SHARED_DEFAULT", "1")]).expect("seed default");
+
+            let env_first = dir.path().join(".env.staging.first");
+            let env_second = dir.path().join(".env.staging.second");
+            std::fs::write(&env_first, "PORT=not-a-port\n").unwrap();
+            std::fs::write(&env_second, "PORT=8080\n").unwrap();
+
+            let initializations = vec![
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_first,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_second,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+            ];
+
+            // Stale expected_payload_digest must fail with PayloadChanged.
+            let stale_check = SchemaWriteCheck {
+                schema: Some(&schema),
+                verify_snapshot: None,
+                expected_payload_digest: Some(Some([0xAA; 32])),
+            };
+            let stale_err = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                true,
+                None,
+                Some(&stale_check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect_err("stale payload digest must be rejected");
+            assert!(
+                matches!(stale_err.error, ValidatedWriteError::PayloadChanged(_)),
+                "expected PayloadChanged, got {stale_err:?}"
+            );
+
+            // Overlapping sources targeting `staging` with overwrite=true must
+            // validate last-write-wins (`8080`) and report `SHARED_DEFAULT` in
+            // `fallback_dropped_keys`.
+            let valid_check = SchemaWriteCheck {
+                schema: Some(&schema),
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let results = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                true,
+                None,
+                Some(&valid_check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect("last-write-wins overlapping init should succeed");
+            assert_eq!(
+                results
+                    .iter()
+                    .flat_map(|r| r.fallback_dropped_keys.iter().cloned())
+                    .collect::<Vec<_>>(),
+                vec!["SHARED_DEFAULT".to_owned()]
+            );
+            let all_envs = try_get_all_environments(dir.path()).expect("read all environments");
+            assert_eq!(
+                all_envs
+                    .get("staging")
+                    .and_then(|env| env.get("PORT"))
+                    .map(String::as_str),
+                Some("8080")
+            );
+            cleanup_vault(dir.path());
+        });
+    }
+
+    #[test]
+    fn copy_environment_honors_expected_payload_digest_and_reports_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            set_env(
+                dir.path(),
+                "default",
+                &[("SHARED_DEFAULT", "1"), ("OTHER_DEFAULT", "2")],
+            )
+            .expect("seed default");
+            set_env(dir.path(), "source", &[("COPIED_KEY", "ok")]).expect("seed source");
+
+            let stale_check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: Some(Some([0x55; 32])),
+            };
+            let err = copy_environment_with_schema(
+                dir.path(),
+                "source",
+                "target",
+                false,
+                &std::collections::HashSet::new(),
+                &stale_check,
+                &history::Source::new(history::Action::CopyEnvironment),
+            )
+            .expect_err("stale payload digest must reject copy");
+            assert!(
+                matches!(err, ValidatedWriteError::PayloadChanged(_)),
+                "expected PayloadChanged, got {err:?}"
+            );
+
+            let ok_check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let copy = copy_environment_with_schema(
+                dir.path(),
+                "source",
+                "target",
+                false,
+                &std::collections::HashSet::new(),
+                &ok_check,
+                &history::Source::new(history::Action::CopyEnvironment),
+            )
+            .expect("copy should succeed")
+            .expect("source env is non-empty");
+            assert_eq!(copy.copied, 1);
+            assert_eq!(
+                copy.fallback_dropped_keys,
+                vec!["OTHER_DEFAULT".to_owned(), "SHARED_DEFAULT".to_owned()]
+            );
+        });
+    }
+
+    #[test]
+    fn first_time_init_does_not_report_new_default_keys_as_fallback_dropped() {
+        with_forced_file_vault_backend(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let env_default = dir.path().join(".env");
+            let env_staging = dir.path().join(".env.staging");
+            std::fs::write(&env_default, "APP_KEY=from-default\n").unwrap();
+            std::fs::write(&env_staging, "STAGING_KEY=from-staging\n").unwrap();
+
+            let initializations = vec![
+                EnvironmentFileInitialization {
+                    environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+                    source_path: env_default,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+                EnvironmentFileInitialization {
+                    environment: "staging".to_owned(),
+                    source_path: env_staging,
+                    import_if_present: true,
+                    create_if_missing: false,
+                },
+            ];
+            let check = SchemaWriteCheck {
+                schema: None,
+                verify_snapshot: None,
+                expected_payload_digest: None,
+            };
+            let results = initialize_environments_from_files_inner(
+                dir.path(),
+                &initializations,
+                false,
+                None,
+                Some(&check),
+                &history::Source::new(history::Action::InitFromFiles),
+            )
+            .expect("first-time init should succeed");
+            let dropped: Vec<String> = results
+                .iter()
+                .flat_map(|r| r.fallback_dropped_keys.iter().cloned())
+                .collect();
+            assert!(
+                dropped.is_empty(),
+                "first-time init must not report newly imported default keys as fallback-dropped: {dropped:?}"
+            );
+            cleanup_vault(dir.path());
         });
     }
 }

@@ -9,7 +9,7 @@ expression: err_json
   "error_code": "sessions_wait_timeout",
   "remediation": {
     "actor": "agent",
-    "summary": "Start a dev server in this directory or increase --timeout before retrying.",
+    "summary": "Start a dev server in this directory, pass --all to match sessions from other projects, or increase --timeout before retrying.",
     "command": "lpm dev"
   }
 }

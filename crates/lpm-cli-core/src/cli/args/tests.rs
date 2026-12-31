@@ -288,6 +288,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         action:
             Some(network::SessionsAction::Wait {
                 worktree,
+                all,
                 service,
                 session,
                 timeout,
@@ -297,6 +298,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
         panic!("`lpm sessions wait` should select the wait action");
     };
     assert!(worktree);
+    assert!(!all);
     assert_eq!(service.as_deref(), Some("api"));
     assert_eq!(session.as_deref(), Some("a1b2c3d4"));
     assert_eq!(timeout, 12);

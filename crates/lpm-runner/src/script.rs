@@ -54,6 +54,14 @@ pub fn set_verify_active_root(root: Option<String>) {
     }
 }
 
+pub(crate) fn is_verify_active() -> bool {
+    VERIFY_ACTIVE_ROOT
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+        || std::env::var_os(LPM_VERIFY_ACTIVE_ENV).is_some_and(|value| !value.is_empty())
+}
+
 pub fn verify_active_matches_root(root_dir: &Path) -> bool {
     let Some(raw) = std::env::var_os(LPM_VERIFY_ACTIVE_ENV) else {
         return false;
@@ -1175,14 +1183,14 @@ pub fn run_script_with_envs_config_and_package(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
     print_env_context(&loaded);
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
@@ -1417,12 +1425,13 @@ pub fn run_dev_script_with_envs_and_config(
         .filter(|_| validate_schema)
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::Development,
         service: None,
     };
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     if let Some(on_environment_loaded) = endpoint_options.on_environment_loaded {
         on_environment_loaded(DevEnvironmentSummary {
             environment: loaded.env_name.clone(),
@@ -1939,13 +1948,13 @@ fn run_script_with_output_at_path_and_config_bounded(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(script_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut environment = loaded.layers.take_child_env()?;
+    let mut environment = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(
         &environment,
         loaded.env_name.as_deref().unwrap_or("default"),
@@ -2186,13 +2195,13 @@ fn run_command_buffered_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
@@ -2401,13 +2410,13 @@ fn run_command_prefixed_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context_with_path(
@@ -2602,13 +2611,13 @@ fn run_command_named_with_envs_and_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
@@ -2688,6 +2697,7 @@ fn run_command_named_with_envs_and_config(
 pub struct BuiltLocalBinCommand {
     pub command: Command,
     _mask_guard: lpm_common::secret_mask::ActiveMaskGuard,
+    _extra_mask_guard: Option<lpm_common::secret_mask::ActiveMaskGuard>,
     _broker_guard: crate::broker_session::BrokerRuntimeGuard,
 }
 
@@ -2953,17 +2963,43 @@ fn build_configured_local_bin_command(
         vault_env,
         inherited_outer.then_some(true),
     )?;
-    let classification = layers.classify_hidden_values(
+    let mut classification = layers.classify_hidden_values(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
         config
             .as_ref()
             .and_then(|config| config.env_schema.as_ref()),
     );
+    if !layers.protection().is_protected() && environment::cron_log_policy_is_full() {
+        classification.pattern_set = None;
+    }
     let mask_guard = classification.pattern_set.map_or_else(
         lpm_common::secret_mask::ActiveMaskGuard::inactive,
         lpm_common::secret_mask::activate_for_session,
     );
+    let extra_mask_context = environment::known_secret_masking_active().then(|| {
+        (
+            layers.protection().is_protected(),
+            layers.vault_values().clone(),
+            layers.overrides().set.clone(),
+            environment::schema_secret_partition(
+                config.as_ref().and_then(|c| c.env_schema.as_ref()),
+            ),
+        )
+    });
     let mut env_vars = layers.take_child_env()?;
+    let extra_mask_guard = extra_mask_context.and_then(
+        |(is_protected, vault_values, overrides, (declared_secrets, declared_non_secrets))| {
+            environment::activate_known_secret_masking_if_needed(
+                &vault_values,
+                &overrides,
+                &env_vars,
+                is_protected,
+                &classification.hidden_keys,
+                &declared_secrets,
+                &declared_non_secrets,
+            )
+        },
+    );
     mark_verified_deps_env(&mut env_vars);
     let validator = config
         .as_ref()
@@ -3060,6 +3096,7 @@ fn build_configured_local_bin_command(
     Ok(BuiltLocalBinCommand {
         command,
         _mask_guard: mask_guard,
+        _extra_mask_guard: extra_mask_guard,
         _broker_guard: broker_guard,
     })
 }
@@ -3327,13 +3364,13 @@ fn run_command_captured_named_with_config(
         dotenv::OverridePolicy::Apply,
     )?;
     let _mask_guard = loaded.activate_masking();
+    let loaded_env_name = loaded.env_name.clone();
     let eval_context = lpm_env::EvalContext {
-        environment: loaded.env_name.as_deref().unwrap_or("default"),
+        environment: loaded_env_name.as_deref().unwrap_or("default"),
         stage: lpm_env::EnvStage::for_script(task_name),
         service: None,
     };
-    let loaded_env_name = loaded.env_name.clone();
-    let mut env_vars = loaded.layers.take_child_env()?;
+    let mut env_vars = loaded.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
         env_vars.apply_npm_context_with_path(

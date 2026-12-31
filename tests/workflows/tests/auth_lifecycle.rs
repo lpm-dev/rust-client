@@ -2617,3 +2617,58 @@ async fn ctrl_c_during_a_silent_refresh_ends_the_command_once_the_session_is_sto
     );
     assert_eq!(credentials[mock.url()], "access-from-refresh");
 }
+
+#[tokio::test]
+async fn loopback_relay_does_not_relax_domain_management_login() {
+    let project = TempProject::empty(r#"{"name":"tunnel-domain-auth","version":"1.0.0"}"#);
+    let mock = MockRegistry::start().await;
+
+    for subcommand in [
+        vec![
+            "tunnel",
+            "claim",
+            "test.lpm.llc",
+            "--token",
+            "explicit_tok",
+            "--json",
+        ],
+        vec![
+            "tunnel",
+            "unclaim",
+            "test.lpm.llc",
+            "--token",
+            "explicit_tok",
+            "--json",
+        ],
+        vec!["tunnel", "list", "--token", "explicit_tok", "--json"],
+    ] {
+        let output = lpm_with_registry(&project, &mock.url())
+            .env("LPM_TUNNEL_RELAY", "ws://127.0.0.1:1/connect")
+            .args(&subcommand)
+            .output()
+            .expect("failed to run tunnel domain management command");
+
+        assert!(
+            !output.status.success(),
+            "subcommand {subcommand:?} must reject token-only auth even with loopback relay\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let envelope = parse_json_output(&output.stdout);
+        assert_eq!(
+            envelope["error_code"], "auth_required",
+            "subcommand {subcommand:?}: {envelope:#}"
+        );
+    }
+
+    let requests = mock
+        .server()
+        .received_requests()
+        .await
+        .expect("wiremock requests");
+    assert!(
+        requests.is_empty(),
+        "rejected domain management commands must not contact the registry, got {} request(s)",
+        requests.len()
+    );
+}

@@ -327,10 +327,13 @@ fn merge_var_entries(
 ) -> Result<EnvVarRule, EnvContractConflict> {
     if entries.len() == 1 {
         let mut rule = entries[0].2.clone();
-        // Never inherit readable CI variable storage from a dependency without
-        // explicit consumer authorization.
-        if !entries[0].1 && rule.ci == Some(CiStorage::Variable) {
-            rule.ci = None;
+        // Never inherit readable CI variable storage or explicit `secret: false`
+        // masking opt-out from a dependency without explicit consumer authorization.
+        if !entries[0].1 {
+            if rule.ci == Some(CiStorage::Variable) {
+                rule.ci = None;
+            }
+            rule.secret_explicitly_false = false;
         }
         return Ok(rule);
     }
@@ -708,6 +711,9 @@ fn merge_var_entries(
                 .find_map(|(_, _, r)| r.description.clone())
         });
 
+    let secret_explicitly_false =
+        !secret && consumer_rule.is_some_and(EnvVarRule::is_explicitly_non_secret);
+
     Ok(EnvVarRule {
         required: entries.iter().any(|(_, _, r)| r.required),
         format,
@@ -715,6 +721,7 @@ fn merge_var_entries(
         enum_values,
         default,
         secret,
+        secret_explicitly_false,
         client,
         ci,
         min,
@@ -742,6 +749,80 @@ mod tests {
             vars,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dependency_explicit_secret_false_is_never_inherited_by_consumer() {
+        let dep_non_secret: EnvSchema =
+            serde_json::from_str(r#"{"vars":{"DATABASE_URL":{"secret":false}}}"#).unwrap();
+        assert!(dep_non_secret.is_explicitly_non_secret("DATABASE_URL"));
+
+        // 1. Dependency-only rule (consumer omits DATABASE_URL): must NOT inherit explicit secret:false.
+        let composed_dep_only = compose_env_contracts(&[EnvContractContributor {
+            package_name: "@ws/dep",
+            member_path: "packages/dep",
+            is_consumer: false,
+            schema: &dep_non_secret,
+        }])
+        .expect("compose dep-only");
+        assert!(
+            !composed_dep_only
+                .schema
+                .is_explicitly_non_secret("DATABASE_URL"),
+            "dependency-only secret:false must not be inherited"
+        );
+
+        // 2. Dependency declares secret:false while consumer declares {required:true} (omits secret).
+        let consumer_omitted: EnvSchema =
+            serde_json::from_str(r#"{"vars":{"DATABASE_URL":{"required":true}}}"#).unwrap();
+        let composed_merged = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@ws/dep",
+                member_path: "packages/dep",
+                is_consumer: false,
+                schema: &dep_non_secret,
+            },
+            EnvContractContributor {
+                package_name: "app",
+                member_path: "apps/app",
+                is_consumer: true,
+                schema: &consumer_omitted,
+            },
+        ])
+        .expect("compose merged");
+        assert!(
+            !composed_merged
+                .schema
+                .is_explicitly_non_secret("DATABASE_URL"),
+            "dependency secret:false must not weaken consumer rule that omitted secret"
+        );
+
+        // 3. Consumer itself explicitly declares secret:false -> preserved when no dep marks secret:true.
+        let dep_required: EnvSchema =
+            serde_json::from_str(r#"{"vars":{"DATABASE_URL":{"required":true}}}"#).unwrap();
+        let consumer_explicit_false: EnvSchema =
+            serde_json::from_str(r#"{"vars":{"DATABASE_URL":{"secret":false}}}"#).unwrap();
+        let composed_consumer_opt_out = compose_env_contracts(&[
+            EnvContractContributor {
+                package_name: "@ws/dep",
+                member_path: "packages/dep",
+                is_consumer: false,
+                schema: &dep_required,
+            },
+            EnvContractContributor {
+                package_name: "app",
+                member_path: "apps/app",
+                is_consumer: true,
+                schema: &consumer_explicit_false,
+            },
+        ])
+        .expect("compose consumer opt-out");
+        assert!(
+            composed_consumer_opt_out
+                .schema
+                .is_explicitly_non_secret("DATABASE_URL"),
+            "consumer's own explicit secret:false should be preserved"
+        );
     }
 
     #[test]

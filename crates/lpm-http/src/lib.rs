@@ -387,7 +387,21 @@ pub enum ReplayableRequestError<E> {
     UnsupportedRedirectScheme,
     CrossOriginBodyReplay,
     OutOfScopeBodyReplay,
+    /// A redirect targeted a different origin when the caller requested
+    /// same-origin-only redirects.
+    CrossOriginRedirect,
     UrlCredentials,
+}
+
+/// Whether replayable redirects may cross origins.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub enum RedirectOriginPolicy {
+    /// Follow cross-origin redirects for body-less requests (stripping
+    /// credentials) while still blocking cross-origin body replays.
+    #[default]
+    AllowCrossOrigin,
+    /// Refuse every cross-origin redirect before contacting the redirect target.
+    SameOriginOnly,
 }
 
 impl<E> ReplayableRequestError<E> {
@@ -435,6 +449,7 @@ impl<E: fmt::Display> fmt::Display for ReplayableRequestError<E> {
             }
             Self::CrossOriginBodyReplay => formatter
                 .write_str("refused cross-origin redirect that would replay a request body"),
+            Self::CrossOriginRedirect => formatter.write_str("refused cross-origin HTTP redirect"),
             Self::OutOfScopeBodyReplay => formatter.write_str(
                 "refused redirect outside the registry path that would replay a request body",
             ),
@@ -459,6 +474,7 @@ where
             | Self::CleartextNonLoopback
             | Self::UnsupportedRedirectScheme
             | Self::CrossOriginBodyReplay
+            | Self::CrossOriginRedirect
             | Self::OutOfScopeBodyReplay
             | Self::UrlCredentials => None,
         }
@@ -484,6 +500,27 @@ pub async fn send_with_replayable_redirects_and_authorization_scope<P>(
     request: reqwest::Request,
     replayable_body: Option<&ReplayableRequestBody>,
     authorization_allowed: Option<&(dyn Fn(&reqwest::Url) -> bool + Send + Sync)>,
+) -> Result<reqwest::Response, ReplayableRequestError<P::Error>>
+where
+    P: ReplayableHttpClientProvider + ?Sized,
+{
+    send_with_replayable_redirects_with_policy(
+        provider,
+        request,
+        replayable_body,
+        authorization_allowed,
+        RedirectOriginPolicy::AllowCrossOrigin,
+    )
+    .await
+}
+
+/// Re-check credential scope, body scope, and origin policy at every redirect hop.
+pub async fn send_with_replayable_redirects_with_policy<P>(
+    provider: &P,
+    request: reqwest::Request,
+    replayable_body: Option<&ReplayableRequestBody>,
+    authorization_allowed: Option<&(dyn Fn(&reqwest::Url) -> bool + Send + Sync)>,
+    origin_policy: RedirectOriginPolicy,
 ) -> Result<reqwest::Response, ReplayableRequestError<P::Error>>
 where
     P: ReplayableHttpClientProvider + ?Sized,
@@ -604,6 +641,9 @@ where
             });
         }
         let next_is_same_origin = same_origin(&url, &next_url);
+        if origin_policy == RedirectOriginPolicy::SameOriginOnly && !next_is_same_origin {
+            return Err(ReplayableRequestError::CrossOriginRedirect);
+        }
         if next_has_body && !next_is_same_origin {
             return Err(ReplayableRequestError::CrossOriginBodyReplay);
         }
@@ -5392,5 +5432,88 @@ mod permanent_tls_failure_tests {
         .await;
         assert_eq!(slow_res, Ok("ok"));
         assert_eq!(slow_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn same_origin_only_policy_refuses_cross_origin_redirect_without_contacting_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct LocalProvider(reqwest::Client);
+        impl ReplayableHttpClientProvider for LocalProvider {
+            type Error = std::convert::Infallible;
+            async fn client_for_url(
+                &self,
+                _url: &reqwest::Url,
+            ) -> Result<reqwest::Client, Self::Error> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let target_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits_bg = std::sync::Arc::clone(&target_hits);
+        let target_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let location = format!("http://127.0.0.1:{}/foreign", target_addr.port());
+        let origin_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let provider = LocalProvider(client.clone());
+        let request = client
+            .get(format!(
+                "http://127.0.0.1:{}/api/cli/revoke",
+                origin_addr.port()
+            ))
+            .build()
+            .unwrap();
+
+        let err = send_with_replayable_redirects_with_policy(
+            &provider,
+            request,
+            None,
+            None,
+            RedirectOriginPolicy::SameOriginOnly,
+        )
+        .await
+        .expect_err("cross-origin redirect must be refused");
+
+        assert!(
+            matches!(err, ReplayableRequestError::CrossOriginRedirect),
+            "expected CrossOriginRedirect, got {err:?}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "cross-origin redirect target must never be contacted"
+        );
+
+        let _ = origin_server.await;
+        target_server.abort();
     }
 }

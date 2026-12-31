@@ -1529,19 +1529,57 @@ pub(super) fn spawn_background_update_check() {
     let _ = cmd.spawn(); // fire-and-forget
 }
 
-pub(super) fn tunnel_action_requires_session(action: &str) -> bool {
-    !matches!(action, "inspect" | "replay" | "log" | "logs")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TunnelAuthMode {
+    /// Local-only, public (`domains`), or unknown actions require no auth check before dispatch.
+    None,
+    /// Registry domain management (`claim`, `unclaim`, `release`, `list`, `ls`) always requires a stored login session.
+    StoredSession,
+    /// Relay connection (`start`) requires a stored session unless a loopback relay override is active.
+    Relay,
+}
+
+pub(super) fn classify_tunnel_action(
+    action: &str,
+) -> Result<(&str, Option<u16>), lpm_common::LpmError> {
+    let digits = action.strip_prefix('+').unwrap_or(action);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let port = action
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                lpm_common::LpmError::Tunnel("port must be between 1 and 65535".to_string())
+            })?;
+        Ok(("start", Some(port)))
+    } else {
+        Ok((action, None))
+    }
+}
+
+pub(super) fn tunnel_action_auth_mode(action: &str) -> TunnelAuthMode {
+    match action {
+        "start" | "" => TunnelAuthMode::Relay,
+        "claim" | "unclaim" | "release" | "list" | "ls" => TunnelAuthMode::StoredSession,
+        _ => TunnelAuthMode::None,
+    }
 }
 
 pub(super) async fn resolve_tunnel_bearer(
     session: Option<&lpm_auth::SessionManager>,
-    relay_url: &str,
+    auth_mode: TunnelAuthMode,
+    relay_url: Option<&str>,
 ) -> Result<Option<String>, lpm_common::LpmError> {
+    if auth_mode == TunnelAuthMode::None {
+        return Ok(None);
+    }
     let Some(session) = session else {
         return Ok(None);
     };
 
-    let auth_requirement = if lpm_tunnel::client::relay_url_is_loopback(relay_url) {
+    let auth_requirement = if auth_mode == TunnelAuthMode::Relay
+        && relay_url.is_some_and(lpm_tunnel::client::relay_url_is_loopback)
+    {
         lpm_auth::AuthRequirement::TokenRequired
     } else {
         lpm_auth::AuthRequirement::SessionRequired
@@ -2536,17 +2574,40 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_local_actions_do_not_require_session() {
-        for action in ["inspect", "replay", "log", "logs"] {
-            assert!(
-                !tunnel_action_requires_session(action),
-                "expected {action} to stay local-only"
+    fn tunnel_actions_classify_auth_modes() {
+        for action in ["inspect", "replay", "log", "logs", "domains", "bogus"] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::None,
+                "expected {action} to require no pre-dispatch session"
             );
         }
-        for action in ["start", "claim", "unclaim", "list", "domains"] {
+        for action in ["claim", "unclaim", "release", "list", "ls"] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::StoredSession,
+                "expected {action} to require a stored login session"
+            );
+        }
+        for action in ["start", ""] {
+            assert_eq!(
+                tunnel_action_auth_mode(action),
+                TunnelAuthMode::Relay,
+                "expected {action:?} to use relay auth mode"
+            );
+        }
+
+        assert_eq!(classify_tunnel_action("80").unwrap(), ("start", Some(80)));
+        assert_eq!(classify_tunnel_action("+80").unwrap(), ("start", Some(80)));
+        assert_eq!(
+            classify_tunnel_action("domains").unwrap(),
+            ("domains", None)
+        );
+        assert_eq!(classify_tunnel_action("+").unwrap(), ("+", None));
+        for bad in ["0", "+0", "70000", "+70000"] {
             assert!(
-                tunnel_action_requires_session(action),
-                "expected {action} to require a relay-backed session"
+                classify_tunnel_action(bad).is_err(),
+                "out-of-range port {bad} must fail before auth"
             );
         }
     }
@@ -2562,12 +2623,42 @@ mod tests {
         ]);
         let session = lpm_auth::SessionManager::new("http://127.0.0.1:4873", None);
 
-        let bearer =
-            resolve_tunnel_bearer(Some(&session), "ws://127.0.0.1:54321/connect?port=3000")
-                .await
-                .expect("loopback relay should accept an env token");
+        let bearer = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("ws://127.0.0.1:54321/connect?port=3000"),
+        )
+        .await
+        .expect("loopback relay should accept an env token");
 
         assert_eq!(bearer.as_deref(), Some("loopback-smoke-token"));
+    }
+
+    #[tokio::test]
+    async fn loopback_relay_does_not_relax_domain_management_login() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+            ("LPM_TOKEN", "loopback-smoke-token".into()),
+            ("LPM_FORCE_FILE_AUTH", "1".into()),
+        ]);
+        let session = lpm_auth::SessionManager::new("http://127.0.0.1:4873", None);
+
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::StoredSession,
+            Some("ws://127.0.0.1:54321/connect?port=3000"),
+        )
+        .await
+        .expect_err("domain management must still require a stored login session");
+
+        assert_eq!(err.error_code(), "auth_required");
+        assert!(
+            err.to_string()
+                .contains("requires a refresh-backed `lpm login` session"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
@@ -2581,9 +2672,13 @@ mod tests {
         ]);
         let session = lpm_auth::SessionManager::new("https://registry.lpm.dev", None);
 
-        let err = resolve_tunnel_bearer(Some(&session), "wss://relay.lpm.fyi/connect")
-            .await
-            .expect_err("production relay should still require a stored session");
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("wss://relay.lpm.fyi/connect"),
+        )
+        .await
+        .expect_err("production relay should still require a stored session");
 
         assert!(
             err.to_string()
@@ -2604,9 +2699,13 @@ mod tests {
         ]);
         let session = lpm_auth::SessionManager::new("https://registry.lpm.dev", None);
 
-        let err = resolve_tunnel_bearer(Some(&session), "wss://relay.lpm.fyi/connect")
-            .await
-            .expect_err("signed-out tunnel must fail");
+        let err = resolve_tunnel_bearer(
+            Some(&session),
+            TunnelAuthMode::Relay,
+            Some("wss://relay.lpm.fyi/connect"),
+        )
+        .await
+        .expect_err("signed-out tunnel must fail");
 
         assert_eq!(
             err.error_code(),

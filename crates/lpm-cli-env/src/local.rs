@@ -532,7 +532,8 @@ pub(super) fn env_export(
             &secret_keys,
         )?;
         super::protection::note_omitted_hidden_keys(&out.omitted_keys);
-        let warnings = if out.emitted_count > 0 || !out.omitted_keys.is_empty() {
+        let written = out.emitted_count > 0 || !out.omitted_keys.is_empty();
+        let warnings = if written {
             let mut content = out.rendered;
             if !content.is_empty() && !content.ends_with('\n') {
                 content.push('\n');
@@ -558,12 +559,28 @@ pub(super) fn env_export(
                 serde_json::json!({
                     "success": true,
                     "exported": out.emitted_count,
+                    "written": written,
                     "omitted_hidden": out.omitted_keys.len(),
                     "to": file,
                     "env": env_label,
                     "warnings": warnings,
                 })
             );
+        } else if !written {
+            output::info_line(install_ui::terminal_line!(
+                "no secrets stored in {}; {} was not written",
+                env_label,
+                install_ui::cyan(file),
+            ));
+        } else if out.emitted_count == 0 {
+            print_secret_file_warnings(&warnings);
+            output::success_line(install_ui::terminal_line!(
+                "wrote {} with {} hidden secret{} omitted ({})",
+                install_ui::cyan(file),
+                install_ui::bold(&out.omitted_keys.len().to_string()),
+                if out.omitted_keys.len() == 1 { "" } else { "s" },
+                env_label,
+            ));
         } else {
             print_secret_file_warnings(&warnings);
             output::success_line(install_ui::terminal_line!(
@@ -605,17 +622,25 @@ pub(super) fn env_export(
         }
     };
 
+    let written = count > 0;
     if json_output {
         println!(
             "{}",
             serde_json::json!({
                 "success": true,
                 "exported": count,
+                "written": written,
                 "to": file,
                 "env": env_label,
                 "warnings": warnings,
             })
         );
+    } else if !written {
+        output::info_line(install_ui::terminal_line!(
+            "no secrets stored in {}; {} was not written",
+            env_label,
+            install_ui::cyan(file),
+        ));
     } else {
         print_secret_file_warnings(&warnings);
         output::success_line(install_ui::terminal_line!(

@@ -1,0 +1,12 @@
+---
+source: tests/workflows/tests/harnesses/../json_output.rs
+expression: envelope
+---
+{
+  "success": true,
+  "exported": 0,
+  "written": false,
+  "to": "out.env",
+  "env": "default",
+  "warnings": []
+}

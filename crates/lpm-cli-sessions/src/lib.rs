@@ -20,6 +20,7 @@ const MAX_WAIT_TIMEOUT_SECS: u64 = 86_400;
 #[derive(Debug, Clone, Copy)]
 pub struct WaitOptions<'a> {
     pub worktree: bool,
+    pub all: bool,
     pub service: Option<&'a str>,
     pub session: Option<&'a str>,
     pub timeout_secs: u64,
@@ -554,8 +555,8 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
         None => None,
     };
     let session_prefix = options.session.map(validate_session_selector).transpose()?;
-    let worktree_root: Option<PathBuf> = options
-        .worktree
+    let scope_to_worktree = options.worktree || (!options.all && session_prefix.is_none());
+    let worktree_root: Option<PathBuf> = scope_to_worktree
         .then(|| std::env::current_dir().map(|cwd| worktree_scope_root(&cwd)))
         .transpose()
         .map_err(LpmError::Io)?;
