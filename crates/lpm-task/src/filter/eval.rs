@@ -343,7 +343,12 @@ impl<'a> FilterEngine<'a> {
                 test_patterns: self.options.test_patterns,
             },
         )
-        .map_err(FilterError::GitError)?;
+        .map_err(|err| match err {
+            affected::AffectedError::BaseRefNotFound { base_ref, detail } => {
+                FilterError::BaseRefNotFound { base_ref, detail }
+            }
+            affected::AffectedError::Other(msg) => FilterError::GitError(msg),
+        })?;
         self.affected_cache
             .borrow_mut()
             .insert(base_ref.to_string(), sets.clone());

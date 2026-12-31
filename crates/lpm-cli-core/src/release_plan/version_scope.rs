@@ -64,7 +64,7 @@ impl VersionTransactionScope {
         let Some(state) = self.state(false)? else {
             return Ok(false);
         };
-        abort_pending_release_transaction_in(&state)
+        abort_pending_release_transaction_in(&self.root_path, &self.root, &state)
     }
 
     pub(crate) fn recover(

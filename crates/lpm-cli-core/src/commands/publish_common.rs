@@ -264,6 +264,7 @@ pub(crate) struct TarballOptions<'a> {
     pub(crate) scan_secrets: bool,
     pub(crate) extra_scan_files: &'a [PublishScanInput<'a>],
     pub(crate) content_overrides: &'a [PublishContentOverride<'a>],
+    pub(crate) fallback_files: &'a [PublishContentOverride<'a>],
     pub(crate) excluded_paths: &'a [&'a str],
     pub(crate) validated_authored_skills: &'a [PublishContentOverride<'a>],
     pub(crate) collect_quality: bool,
@@ -671,6 +672,35 @@ fn prepare_tarball_with_source_root_and_open_hook(
         canonical_root,
         &mut candidates,
     )?;
+    // Inject fallback files (e.g. projected member or workspace-root LICENSE)
+    // in a single O(N) pass, skipping any file that matches or case-fold/prefix
+    // collides with an existing package entry or an already-accepted fallback.
+    let mut applied_fallbacks: Vec<PublishContentOverride<'_>> = Vec::new();
+    if !options.fallback_files.is_empty() {
+        let mut occupancy = CaseFoldOccupancy::from_candidates(&candidates);
+        for &fallback in options.fallback_files {
+            validate_content_override_path(fallback.path)?;
+            if !occupancy.try_insert(Path::new(fallback.path)) {
+                tracing::debug!(
+                    path = fallback.path,
+                    "skipping fallback file because it collides with an existing archive entry"
+                );
+                continue;
+            }
+            applied_fallbacks.push(fallback);
+            push_tarball_candidate(
+                &mut candidates,
+                TarballCandidate {
+                    source_path: None,
+                    source_root: Arc::clone(&project_source_root),
+                    archive_path: fallback.path.to_string(),
+                    expected_content_sha256: None,
+                    secret_scan: CandidateScan::Pending,
+                    projects_lpm_json: false,
+                },
+            )?;
+        }
+    }
     candidates.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
     candidates.dedup_by(|left, right| left.archive_path == right.archive_path);
     if candidates.is_empty() {
@@ -678,6 +708,11 @@ fn prepare_tarball_with_source_root_and_open_hook(
             "no files to pack (check package.json 'files' field)".to_string(),
         ));
     }
+    reject_case_fold_archive_collisions(
+        candidates
+            .iter()
+            .map(|candidate| Path::new(&candidate.archive_path)),
+    )?;
 
     let mut accumulated: u64 = 0;
     let mut files = Vec::with_capacity(candidates.len());
@@ -728,6 +763,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
                 || options
                     .content_overrides
                     .iter()
+                    .chain(applied_fallbacks.iter())
                     .chain(validated_authored_skills)
                     .any(|content| content.path == candidate.archive_path)
             {
@@ -808,6 +844,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
             let supplied_override = options
                 .content_overrides
                 .iter()
+                .chain(applied_fallbacks.iter())
                 .chain(validated_authored_skills)
                 .find(|content| content.path == candidate.archive_path)
                 .map(|content| content.content);
@@ -1846,6 +1883,7 @@ fn collect_package_files_with_roots(
 
     result.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     result.dedup_by(|left, right| left.path == right.path);
+    reject_case_fold_archive_collisions(result.iter().map(|file| Path::new(&file.path)))?;
 
     Ok((result, migration_tracker.into_warnings()))
 }
@@ -2244,6 +2282,237 @@ fn handle_identity(handle: std::os::windows::io::RawHandle) -> std::io::Result<H
         information.dwVolumeSerialNumber,
         (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
     ))
+}
+
+pub(crate) fn reject_case_fold_archive_collisions<'a, I>(paths: I) -> Result<(), LpmError>
+where
+    I: IntoIterator<Item = &'a Path>,
+{
+    if let Some((first, conflicting)) = lpm_extractor::find_case_fold_path_collision(paths) {
+        return Err(LpmError::Publish(format!(
+            "case-fold path collision in package files: {} conflicts with {}; rename one of the files so archive paths remain distinct on case-insensitive filesystems",
+            conflicting.display(),
+            first.display(),
+        )));
+    }
+    Ok(())
+}
+
+/// Explicit allowlist of final extensions accepted for workspace-root fallback
+/// license documents (no extension is also allowed). Prevents code, config,
+/// test, or secret/key files such as `license.config.js`, `license.private.json`,
+/// `license.key`, `license.lic`, `license.dat`, or `license.xml` from ever being
+/// inherited from the workspace root.
+const ALLOWED_ROOT_LICENSE_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "txt",
+    "md",
+    "markdown",
+    "rst",
+    "adoc",
+    "asciidoc",
+    "html",
+    "htm",
+    "rtf",
+    "org",
+    "pdf",
+    "mit",
+    "apache",
+    "bsd",
+    "isc",
+    "mpl",
+    "gpl",
+    "lgpl",
+    "agpl",
+    "cc0",
+    "unlicense",
+];
+
+/// Dot-separated intermediate or final stem words that disqualify a file from
+/// being treated as a license document (e.g. `license.config.js`,
+/// `license.private.txt`, `license.key.txt`, `license.test.ts`).
+const BLOCKED_LICENSE_STEM_WORDS: &[&str] = &["config", "test", "spec", "private", "key", "secret"];
+
+/// Known SPDX / open-source license suffix prefixes accepted on member license
+/// documents (e.g. `LICENSE.Apache-2.0`, `LICENSE.GPL-3.0`,
+/// `LICENSE.BSD-3-Clause`, `LICENSE.MIT-0`, `LICENSE.OFL`, `COPYING.LESSER`).
+const ALLOWED_MEMBER_LICENSE_SPDX_PREFIXES: &[&str] = &[
+    "apache",
+    "gpl",
+    "lgpl",
+    "agpl",
+    "bsd",
+    "0bsd",
+    "mit",
+    "mpl",
+    "isc",
+    "ofl",
+    "cc0",
+    "cc-by",
+    "unlicense",
+    "zlib",
+    "artistic",
+    "epl",
+    "cddl",
+    "lesser",
+    "spdx",
+    "eupl",
+    "bsl",
+    "wtfpl",
+    "ms-pl",
+    "ms-rl",
+    "ncsa",
+    "postgresql",
+    "unicode",
+    "w3c",
+];
+
+fn is_allowed_spdx_license_suffix(rest: &str) -> bool {
+    let lower = rest.to_ascii_lowercase();
+    ALLOWED_MEMBER_LICENSE_SPDX_PREFIXES.iter().any(|prefix| {
+        lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(['-', '.', '_', '0', '1', '2', '3']))
+    })
+}
+
+/// Whether a top-level filename at the workspace root is a safe license
+/// document candidate for member fallback (`license` or `licence`, with no
+/// extension or a final extension in
+/// [`ALLOWED_ROOT_LICENSE_DOCUMENT_EXTENSIONS`] and no blocked stem words).
+pub(crate) fn is_root_license_file_name(name: &str) -> bool {
+    let Some(rest) = split_license_base(name, &["license", "licence"]) else {
+        return false;
+    };
+    match rest {
+        None => true,
+        Some(rest) => {
+            if has_blocked_license_stem(rest) {
+                return false;
+            }
+            let final_ext = rest.rsplit_once('.').map_or(rest, |(_, ext)| ext);
+            !final_ext.is_empty()
+                && ALLOWED_ROOT_LICENSE_DOCUMENT_EXTENSIONS
+                    .iter()
+                    .any(|allowed| final_ext.eq_ignore_ascii_case(allowed))
+        }
+    }
+}
+
+/// Whether a top-level filename in a member directory is a license document
+/// (`license`, `licence`, or `copying`, with an allowed document extension or a
+/// recognized SPDX license suffix such as `LICENSE.Apache-2.0`,
+/// `LICENSE.GPL-3.0`, `LICENSE.BSD-3-Clause`, `LICENSE.MIT-0`, `LICENSE.OFL`,
+/// `COPYING.LESSER`, and `LICENSE.MIT.txt`).
+pub(crate) fn is_member_license_file_name(name: &str) -> bool {
+    let Some(rest) = split_license_base(name, &["license", "licence", "copying"]) else {
+        return false;
+    };
+    match rest {
+        None => true,
+        Some(rest) => {
+            if has_blocked_license_stem(rest) {
+                return false;
+            }
+            let final_ext = rest.rsplit_once('.').map_or(rest, |(_, ext)| ext);
+            if final_ext.is_empty() {
+                return false;
+            }
+            ALLOWED_ROOT_LICENSE_DOCUMENT_EXTENSIONS
+                .iter()
+                .any(|allowed| final_ext.eq_ignore_ascii_case(allowed))
+                || is_allowed_spdx_license_suffix(rest)
+        }
+    }
+}
+
+fn split_license_base<'a>(name: &'a str, allowed_bases: &[&str]) -> Option<Option<&'a str>> {
+    if name.is_empty() || name.ends_with(['~', '$']) || name.contains("..") {
+        return None;
+    }
+    let (base, rest) = name
+        .split_once('.')
+        .map_or((name, None), |(base, rest)| (base, Some(rest)));
+    if !allowed_bases
+        .iter()
+        .any(|candidate| base.eq_ignore_ascii_case(candidate))
+    {
+        return None;
+    }
+    match rest {
+        None => Some(None),
+        Some("") => None,
+        Some(rest) if rest.ends_with('.') => None,
+        Some(rest) => Some(Some(rest)),
+    }
+}
+
+fn has_blocked_license_stem(rest: &str) -> bool {
+    rest.split('.').any(|segment| {
+        segment.is_empty()
+            || BLOCKED_LICENSE_STEM_WORDS
+                .iter()
+                .any(|blocked| segment.eq_ignore_ascii_case(blocked))
+    })
+}
+
+/// O(N) case-folded path and directory-prefix occupancy index for filtering
+/// fallback archive entries without overwriting or colliding with existing
+/// entries or previously accepted fallbacks.
+struct CaseFoldOccupancy {
+    files: std::collections::HashSet<String>,
+    dirs: std::collections::HashSet<String>,
+}
+
+impl CaseFoldOccupancy {
+    fn from_candidates(candidates: &[TarballCandidate]) -> Self {
+        let mut this = Self {
+            files: std::collections::HashSet::with_capacity(candidates.len()),
+            dirs: std::collections::HashSet::with_capacity(candidates.len()),
+        };
+        for candidate in candidates {
+            this.record_unconditional(Path::new(&candidate.archive_path));
+        }
+        this
+    }
+
+    fn record_unconditional(&mut self, path: &Path) {
+        let key = lpm_extractor::case_fold_archive_path_key(path);
+        let mut slash_pos = 0usize;
+        while let Some(rel_slash) = key[slash_pos..].find('/') {
+            let prefix_end = slash_pos + rel_slash;
+            self.dirs.insert(key[..prefix_end].to_string());
+            slash_pos = prefix_end + 1;
+        }
+        self.files.insert(key);
+    }
+
+    /// Insert `path` into the occupancy index if it does not match or
+    /// case-fold/prefix collide with any already-occupied file or directory.
+    /// Returns `true` if accepted and recorded, `false` if skipped.
+    fn try_insert(&mut self, path: &Path) -> bool {
+        let key = lpm_extractor::case_fold_archive_path_key(path);
+        if self.files.contains(&key) || self.dirs.contains(&key) {
+            return false;
+        }
+        let mut slash_pos = 0usize;
+        while let Some(rel_slash) = key[slash_pos..].find('/') {
+            let prefix_end = slash_pos + rel_slash;
+            if self.files.contains(&key[..prefix_end]) {
+                return false;
+            }
+            slash_pos = prefix_end + 1;
+        }
+        // Accepted: record all ancestor directory prefixes and the file itself.
+        let mut slash_pos = 0usize;
+        while let Some(rel_slash) = key[slash_pos..].find('/') {
+            let prefix_end = slash_pos + rel_slash;
+            self.dirs.insert(key[..prefix_end].to_string());
+            slash_pos = prefix_end + 1;
+        }
+        self.files.insert(key);
+        true
+    }
 }
 
 fn is_npm_always_included_root_file(name: &str) -> bool {
@@ -2693,7 +2962,9 @@ fn is_npm_strict_exclusion(path: &str) -> bool {
     if listed_in(file_name, &[".npmrc", ".npmignore", ".gitignore"]) {
         return true;
     }
-    if lpm_common::atomic_write::is_atomic_temp_name(file_name) {
+    if lpm_common::atomic_write::is_atomic_temp_name(file_name)
+        || crate::release_plan::is_release_temp_name(file_name)
+    {
         return true;
     }
     segment_count == 1
@@ -4538,10 +4809,23 @@ pub(crate) fn rewrite_workspace_deps_in_package_json(
     package_json_content: &[u8],
     workspace: &lpm_workspace::Workspace,
 ) -> Result<Option<Vec<u8>>, LpmError> {
+    rewrite_workspace_deps_in_package_json_from_dir(
+        package_json_content,
+        workspace,
+        &workspace.root,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn rewrite_workspace_deps_in_package_json_from_dir(
+    package_json_content: &[u8],
+    workspace: &lpm_workspace::Workspace,
+    package_dir: &Path,
+) -> Result<Option<Vec<u8>>, LpmError> {
     let Ok(mut pkg) = serde_json::from_slice::<serde_json::Value>(package_json_content) else {
         return Ok(None);
     };
-    if !rewrite_workspace_deps_in_package_json_value(&mut pkg, workspace)? {
+    if !rewrite_workspace_deps_in_package_json_value(&mut pkg, workspace, package_dir)? {
         return Ok(None);
     }
 
@@ -4555,6 +4839,7 @@ pub(crate) fn rewrite_workspace_deps_in_package_json(
 pub(crate) fn rewrite_workspace_deps_in_package_json_value(
     pkg: &mut serde_json::Value,
     workspace: &lpm_workspace::Workspace,
+    package_dir: &Path,
 ) -> Result<bool, LpmError> {
     if !package_json_value_requires_workspace_projection(pkg) {
         return Ok(false);
@@ -4566,6 +4851,8 @@ pub(crate) fn rewrite_workspace_deps_in_package_json_value(
         "peerDependencies",
         "optionalDependencies",
     ];
+
+    let mut target_index: Option<lpm_workspace::WorkspaceTargetIndex<'_>> = None;
 
     for field in &dep_fields {
         let Some(deps_obj) = pkg.get(field).and_then(serde_json::Value::as_object) else {
@@ -4582,18 +4869,80 @@ pub(crate) fn rewrite_workspace_deps_in_package_json_value(
             deps_map.insert(name.clone(), range.to_string());
         }
 
-        lpm_workspace::resolve_workspace_protocol(&mut deps_map, workspace).map_err(|error| {
-            LpmError::Workspace(format!(
-                "failed to resolve workspace: protocol in {field}: {error}"
-            ))
-        })?;
-
+        // Resolve catalog entries first so a catalog entry containing a
+        // workspace specifier is also rewritten below.
         lpm_workspace::resolve_catalog_protocol(&mut deps_map, &workspace.root_package.catalogs)
             .map_err(|error| {
                 LpmError::Workspace(format!(
                     "failed to resolve catalog: protocol in {field}: {error}"
                 ))
             })?;
+
+        // Rewrite relative `workspace:<path>` specifiers to the target member's
+        // exact version (or `npm:<name>@<version>` when aliased).
+        for (dep_key, range) in &mut deps_map {
+            let trimmed = range.trim();
+            if lpm_workspace::workspace_relative_path(trimmed).is_none() {
+                continue;
+            }
+            let index = target_index
+                .get_or_insert_with(|| lpm_workspace::WorkspaceTargetIndex::new(workspace));
+            match index.resolve_for_publish(package_dir, dep_key, trimmed) {
+                lpm_workspace::WorkspaceDependencyTarget::Member(idx) => {
+                    let member = &workspace.members[idx];
+                    let target_name = member.package.name.as_deref().ok_or_else(|| {
+                        LpmError::Workspace(format!(
+                            "failed to resolve workspace: protocol in {field}: {trimmed} points to workspace member at {} which has no \"name\"",
+                            member.path.display()
+                        ))
+                    })?;
+                    let version = member.package.workspace_version();
+                    *range = if target_name != dep_key {
+                        format!("npm:{target_name}@{version}")
+                    } else {
+                        version.to_string()
+                    };
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Root => {
+                    let target_name = workspace.root_package.name.as_deref().ok_or_else(|| {
+                        LpmError::Workspace(format!(
+                            "failed to resolve workspace: protocol in {field}: {trimmed} points to workspace root at {} which has no \"name\"",
+                            workspace.root.display()
+                        ))
+                    })?;
+                    let version = workspace.root_package.workspace_version();
+                    *range = if target_name != dep_key {
+                        format!("npm:{target_name}@{version}")
+                    } else {
+                        version.to_string()
+                    };
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Missing => {
+                    return Err(LpmError::Workspace(format!(
+                        "failed to resolve workspace: protocol in {field}: {trimmed} for '{dep_key}' does not point to any workspace member"
+                    )));
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Ambiguous { name, paths } => {
+                    let formatted: Vec<String> =
+                        paths.iter().map(|p| p.display().to_string()).collect();
+                    return Err(LpmError::Workspace(format!(
+                        "failed to resolve workspace: protocol in {field}: {trimmed} references ambiguous package '{name}' declared by multiple workspace members: {}",
+                        formatted.join(", ")
+                    )));
+                }
+                lpm_workspace::WorkspaceDependencyTarget::NotLocal => {
+                    return Err(LpmError::Workspace(format!(
+                        "failed to resolve workspace: protocol in {field}: {trimmed} for '{dep_key}' could not be resolved"
+                    )));
+                }
+            }
+        }
+
+        lpm_workspace::resolve_workspace_protocol(&mut deps_map, workspace).map_err(|error| {
+            LpmError::Workspace(format!(
+                "failed to resolve workspace: protocol in {field}: {error}"
+            ))
+        })?;
 
         let mut resolved_deps = serde_json::Map::with_capacity(deps_obj.len());
         for name in deps_obj.keys() {
@@ -4604,7 +4953,44 @@ pub(crate) fn rewrite_workspace_deps_in_package_json_value(
         pkg[field] = serde_json::Value::Object(resolved_deps);
     }
 
+    ensure_no_unpublished_workspace_or_catalog_specs(pkg)?;
     Ok(true)
+}
+
+/// Hard-error if any `workspace:` or `catalog:` specifier remains in any
+/// dependency section of a publish-ready `package.json`.
+pub(crate) fn ensure_no_unpublished_workspace_or_catalog_specs(
+    pkg: &serde_json::Value,
+) -> Result<(), LpmError> {
+    for field in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        let Some(deps_obj) = pkg.get(field).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (name, value) in deps_obj {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            let trimmed = spec.trim();
+            if trimmed.starts_with("workspace:") || trimmed.starts_with("catalog:") {
+                let protocol = if trimmed.starts_with("workspace:") {
+                    "workspace:"
+                } else {
+                    "catalog:"
+                };
+                return Err(LpmError::Publish(format!(
+                    "cannot publish package.json with unresolved {protocol} specifier in {field} for \"{}\": {:?}",
+                    lpm_common::sanitize_terminal_inline(name),
+                    lpm_common::sanitize_terminal_inline(trimmed),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4632,7 +5018,10 @@ pub(crate) fn package_json_value_requires_workspace_projection(
     })
     .flat_map(|dependencies| dependencies.values())
     .filter_map(serde_json::Value::as_str)
-    .any(|value| value.starts_with("workspace:") || value.starts_with("catalog:"))
+    .any(|value| {
+        let trimmed = value.trim();
+        trimmed.starts_with("workspace:") || trimmed.starts_with("catalog:")
+    })
 }
 
 /// Rewrite `workspace:` and `catalog:` protocol references in the tarball's `package.json`.
@@ -11996,5 +12385,328 @@ mod tests {
         let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"dist/browser.js"), "{paths:?}");
         assert!(paths.contains(&"dist/chunk.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn publish_rewrites_a_relative_workspace_path_to_the_members_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+
+        let ws = lpm_workspace::Workspace {
+            root,
+            root_package: lpm_workspace::PackageJson {
+                name: Some("root".to_string()),
+                ..Default::default()
+            },
+            members: vec![
+                lpm_workspace::WorkspaceMember {
+                    path: pkg_a,
+                    package: lpm_workspace::PackageJson {
+                        name: Some("pkg-a".to_string()),
+                        version: Some("1.4.2".to_string()),
+                        ..Default::default()
+                    },
+                },
+                lpm_workspace::WorkspaceMember {
+                    path: pkg_b.clone(),
+                    package: lpm_workspace::PackageJson {
+                        name: Some("pkg-b".to_string()),
+                        version: Some("1.0.0".to_string()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            skipped_member_symlinks: Vec::new(),
+        };
+
+        let mut pkg = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "workspace:../a",
+                "aliased-a": "workspace:../a"
+            }
+        });
+        assert!(rewrite_workspace_deps_in_package_json_value(&mut pkg, &ws, &pkg_b).unwrap());
+        assert_eq!(pkg["dependencies"]["pkg-a"], "1.4.2");
+        assert_eq!(pkg["dependencies"]["aliased-a"], "npm:pkg-a@1.4.2");
+
+        // Subdirectory output paths such as `workspace:../a/dist` must also rewrite.
+        std::fs::create_dir_all(ws.root.join("packages/a/dist")).unwrap();
+        let mut dist_pkg = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "workspace:../a/dist",
+                "aliased-dist": "workspace:../a/dist"
+            }
+        });
+        assert!(rewrite_workspace_deps_in_package_json_value(&mut dist_pkg, &ws, &pkg_b).unwrap());
+        assert_eq!(dist_pkg["dependencies"]["pkg-a"], "1.4.2");
+        assert_eq!(dist_pkg["dependencies"]["aliased-dist"], "npm:pkg-a@1.4.2");
+
+        // Nested non-member package.json and missing typo paths must be refused.
+        let nested_plugin = ws.root.join("packages/a/plugin");
+        std::fs::create_dir_all(&nested_plugin).unwrap();
+        std::fs::write(
+            nested_plugin.join("package.json"),
+            r#"{"name":"nested-plugin","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        let mut bad_nested = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "dependencies": {
+                "nested-plugin": "workspace:../a/plugin"
+            }
+        });
+        let err = rewrite_workspace_deps_in_package_json_value(&mut bad_nested, &ws, &pkg_b)
+            .expect_err("nested non-member package must not rewrite to parent member")
+            .to_string();
+        assert!(
+            err.contains("does not point to any workspace member"),
+            "{err}"
+        );
+
+        let mut bad_self_typo = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "dependencies": {
+                "missing": "workspace:./does-not-exist"
+            }
+        });
+        let typo_err =
+            rewrite_workspace_deps_in_package_json_value(&mut bad_self_typo, &ws, &pkg_b)
+                .expect_err("missing self-subdirectory must not rewrite to self-dependency")
+                .to_string();
+        assert!(
+            typo_err.contains("does not point to any workspace member"),
+            "{typo_err}"
+        );
+    }
+
+    #[test]
+    fn strict_license_filename_matching_rejects_arbitrary_prefixed_and_config_files() {
+        for valid in [
+            "LICENSE",
+            "LICENCE",
+            "LICENSE.md",
+            "license.txt",
+            "LICENCE.rst",
+            "LICENSE.MIT.txt",
+            "LICENSE.apache",
+        ] {
+            assert!(is_root_license_file_name(valid), "should accept {valid}");
+            assert!(is_member_license_file_name(valid), "should accept {valid}");
+        }
+        assert!(is_member_license_file_name("COPYING"));
+        assert!(is_member_license_file_name("COPYING.txt"));
+        assert!(is_member_license_file_name("COPYING.LESSER"));
+        assert!(is_member_license_file_name("LICENSE.Apache-2.0"));
+        assert!(is_member_license_file_name("LICENSE.GPL-3.0"));
+        assert!(is_member_license_file_name("LICENSE.BSD-3-Clause"));
+        assert!(is_member_license_file_name("LICENSE.MIT-0"));
+        assert!(is_member_license_file_name("LICENSE.OFL"));
+        assert!(!is_root_license_file_name("COPYING"));
+
+        for invalid in [
+            "LICENSE~",
+            "LICENSE$",
+            "LICENSE.md~",
+            "LICENSE.md$",
+            "LICENSE.",
+            "LICENSE..txt",
+            "license.js",
+            "license.json",
+            "license.config.js",
+            "license.private.json",
+            "license.private.txt",
+            "license.key.txt",
+            "license.secret.md",
+            "license.test.ts",
+            "license.spec.md",
+            "license.key",
+            "license.lic",
+            "license.dat",
+            "license.xml",
+            "license_key.txt",
+            "license-checker.json",
+            "license-check.sh",
+            "LICENSE-MIT",
+            "README.md",
+        ] {
+            assert!(!is_root_license_file_name(invalid), "must reject {invalid}");
+            assert!(
+                !is_member_license_file_name(invalid),
+                "must reject {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_files_skip_exact_matches_and_case_colliding_fallbacks_without_overwriting_member() {
+        use std::io::Read as _;
+
+        // Case 1: exact match with a member's own file must be skipped and
+        // must never overwrite the member's own bytes.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"fb-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("LICENSE"), "MEMBER LICENSE\n").unwrap();
+        let pkg = serde_json::json!({"name": "fb-pkg", "version": "1.0.0"});
+        let fallbacks = [PublishContentOverride {
+            path: "LICENSE",
+            content: b"ROOT OVERWRITE\n",
+            include_if_missing: true,
+        }];
+        let tarball = prepare_tarball(
+            dir.path(),
+            &pkg,
+            TarballOptions {
+                fallback_files: &fallbacks,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut license_content = None;
+        lpm_extractor::visit_tar_archive(
+            flate2::read::GzDecoder::new(tarball.data.as_slice()),
+            lpm_extractor::TarArchiveLimits::new(32),
+            |mut entry| {
+                if entry.path() == Path::new("package/LICENSE") {
+                    let mut buf = String::new();
+                    entry.read_to_string(&mut buf).map_err(LpmError::Io)?;
+                    license_content = Some(buf);
+                }
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            license_content.as_deref(),
+            Some("MEMBER LICENSE\n"),
+            "skipped fallback must never overwrite member's own LICENSE"
+        );
+
+        // Case 2: two case-colliding fallback files (`LICENSE` and `license`)
+        // keep the first and skip the second cleanly instead of failing.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("package.json"),
+            r#"{"name":"fb-pkg-2","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let pkg2 = serde_json::json!({"name": "fb-pkg-2", "version": "1.0.0"});
+        let colliding_fallbacks = [
+            PublishContentOverride {
+                path: "LICENSE",
+                content: b"FIRST FALLBACK\n",
+                include_if_missing: true,
+            },
+            PublishContentOverride {
+                path: "license",
+                content: b"SECOND FALLBACK\n",
+                include_if_missing: true,
+            },
+        ];
+        let tarball2 = prepare_tarball(
+            dir2.path(),
+            &pkg2,
+            TarballOptions {
+                fallback_files: &colliding_fallbacks,
+                ..Default::default()
+            },
+        )
+        .expect("case-colliding root fallbacks must skip the second cleanly");
+        let paths: Vec<&str> = tarball2.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"LICENSE"), "{paths:?}");
+        assert!(!paths.contains(&"license"), "{paths:?}");
+    }
+
+    #[test]
+    fn publish_refuses_a_manifest_that_still_holds_a_workspace_specifier() {
+        let leftover = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "workspace:../a"
+            }
+        });
+        let err = ensure_no_unpublished_workspace_or_catalog_specs(&leftover)
+            .expect_err("unresolved workspace: spec must be refused")
+            .to_string();
+        assert!(err.contains("workspace:"), "{err}");
+        assert!(err.contains("pkg-a"), "{err}");
+
+        let leftover_catalog = serde_json::json!({
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "react": "catalog:"
+            }
+        });
+        let cat_err = ensure_no_unpublished_workspace_or_catalog_specs(&leftover_catalog)
+            .expect_err("unresolved catalog: spec must be refused")
+            .to_string();
+        assert!(cat_err.contains("catalog:"), "{cat_err}");
+    }
+
+    #[test]
+    fn publish_refuses_two_files_that_differ_only_by_case() {
+        let err = reject_case_fold_archive_collisions([
+            Path::new("package.json"),
+            Path::new("Foo.js"),
+            Path::new("foo.js"),
+        ])
+        .expect_err("case-only colliding paths must be refused")
+        .to_string();
+        assert!(err.contains("Foo.js") && err.contains("foo.js"), "{err}");
+
+        // Also verify through `prepare_tarball_from_source_root` via content_overrides
+        // (works on both case-sensitive and case-insensitive host filesystems).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"case-dup","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Foo.js"), "module.exports = 1;\n").unwrap();
+        let pkg = serde_json::json!({"name": "case-dup", "version": "1.0.0"});
+        let overrides = [PublishContentOverride {
+            path: "foo.js",
+            content: b"module.exports = 2;\n",
+            include_if_missing: true,
+        }];
+        let err = prepare_tarball(
+            dir.path(),
+            &pkg,
+            TarballOptions {
+                content_overrides: &overrides,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("tarball preparation must refuse case-only duplicate paths")
+        .to_string();
+        assert!(err.contains("Foo.js") && err.contains("foo.js"), "{err}");
+
+        // File-vs-directory prefix collisions must also be refused naming both paths.
+        let prefix_err = reject_case_fold_archive_collisions([
+            Path::new("LICENSE"),
+            Path::new("license/info.txt"),
+        ])
+        .expect_err("file-vs-directory prefix collision must be refused")
+        .to_string();
+        assert!(
+            prefix_err.contains("LICENSE") && prefix_err.contains("license/info.txt"),
+            "{prefix_err}"
+        );
     }
 }

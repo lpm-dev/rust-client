@@ -25,12 +25,32 @@ pub fn resolve_test_patterns(
     Ok(patterns)
 }
 
-/// Format the substring → glob migration hint when a filter set returns
-/// no matches and at least one filter looks like a bare name.
+/// Format the no-match hint when a filter set returns no matches.
 pub fn format_no_match_hint(raw_filters: &[String]) -> Option<String> {
+    format_no_match_hint_with_root(raw_filters, None)
+}
+
+/// Format the no-match hint when a filter set returns no matches, also
+/// detecting when a positive exact filter equals the workspace root's package
+/// name so callers receive a direct explanation instead of partial-match advice.
+pub fn format_no_match_hint_with_root(
+    raw_filters: &[String],
+    workspace_root_name: Option<&str>,
+) -> Option<String> {
+    let root_name = workspace_root_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let matched_root = root_name.filter(|root| {
+        raw_filters
+            .iter()
+            .any(|raw| looks_like_bare_name(raw) && raw.trim() == *root)
+    });
+
     let suggestions: Vec<String> = raw_filters
         .iter()
-        .filter(|raw| looks_like_bare_name(raw))
+        .filter(|raw| {
+            looks_like_bare_name(raw) && matched_root.is_none_or(|root| raw.trim() != root)
+        })
         .map(|raw| {
             format!(
                 "    {raw:?}  →  use {0:?} (any name containing '{raw}')  or  {1:?} (suffix-after-scope)",
@@ -40,27 +60,47 @@ pub fn format_no_match_hint(raw_filters: &[String]) -> Option<String> {
         })
         .collect();
 
-    if suggestions.is_empty() {
-        return None;
+    let mut sections = Vec::new();
+    if let Some(root) = matched_root {
+        let safe_root = lpm_common::sanitize_terminal_inline(root);
+        sections.push(format!(
+            "The workspace root package \"{safe_root}\" is not selectable via `--filter`.\n\
+             Run the command at the workspace root without `--filter` instead."
+        ));
+    }
+    if !suggestions.is_empty() {
+        sections.push(format!(
+            "Filter patterns match package names exactly. For partial matches, use globs:\n\n\
+             {}\n\n\
+             See `lpm filter --help` for the full filter grammar.",
+            suggestions.join("\n")
+        ));
     }
 
-    Some(format!(
-        "Filter patterns match package names exactly. For partial matches, use globs:\n\n\
-         {}\n\n\
-         See `lpm filter --help` for the full filter grammar.",
-        suggestions.join("\n")
-    ))
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
 }
 
 pub fn format_no_match_hint_for_sets(filters: &[String], filter_prod: &[String]) -> Option<String> {
+    format_no_match_hint_for_sets_with_root(filters, filter_prod, None)
+}
+
+pub fn format_no_match_hint_for_sets_with_root(
+    filters: &[String],
+    filter_prod: &[String],
+    workspace_root_name: Option<&str>,
+) -> Option<String> {
     if filter_prod.is_empty() {
-        return format_no_match_hint(filters);
+        return format_no_match_hint_with_root(filters, workspace_root_name);
     }
 
     let mut combined = Vec::with_capacity(filters.len() + filter_prod.len());
     combined.extend_from_slice(filters);
     combined.extend_from_slice(filter_prod);
-    format_no_match_hint(&combined)
+    format_no_match_hint_with_root(&combined, workspace_root_name)
 }
 
 fn looks_like_bare_name(raw: &str) -> bool {
@@ -68,7 +108,12 @@ fn looks_like_bare_name(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    !trimmed.contains('*')
+    let is_bare_relative_path = !trimmed.starts_with('@')
+        && trimmed
+            .split_once('/')
+            .is_some_and(|(first, _)| !first.is_empty());
+    !is_bare_relative_path
+        && !trimmed.contains('*')
         && !trimmed.contains('?')
         && !trimmed.starts_with("./")
         && !trimmed.starts_with("../")
@@ -272,5 +317,38 @@ mod tests {
 
         assert!(!looks_like_bare_name(""));
         assert!(!looks_like_bare_name("   "));
+        assert!(!looks_like_bare_name("apps/web"));
+    }
+
+    #[test]
+    fn filter_naming_the_workspace_root_says_the_root_is_not_selectable() {
+        let hint = format_no_match_hint_with_root(&["root".to_string()], Some("root"))
+            .expect("root filter must emit a hint");
+        assert!(
+            hint.contains("workspace root") && hint.contains("not selectable"),
+            "hint must explain root is not selectable via --filter: {hint}"
+        );
+        assert!(
+            hint.contains("without `--filter`"),
+            "hint must tell user to run at the workspace root: {hint}"
+        );
+        assert!(
+            !hint.contains("partial matches"),
+            "exact root-name match should not give partial-match glob advice: {hint}"
+        );
+
+        let excluded = format_no_match_hint_with_root(&["!root".to_string()], Some("root"));
+        assert!(
+            excluded.is_none(),
+            "negated root filter is not a positive exact filter"
+        );
+
+        let malicious = "root\x1b[31m-evil";
+        let sanitized = format_no_match_hint_with_root(&[malicious.to_string()], Some(malicious))
+            .expect("malicious root filter must still emit sanitized hint");
+        assert!(
+            !sanitized.contains('\x1b'),
+            "terminal control characters must be sanitized from root hint: {sanitized:?}"
+        );
     }
 }

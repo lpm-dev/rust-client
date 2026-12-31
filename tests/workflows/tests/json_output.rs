@@ -7140,3 +7140,96 @@ fn verify_filter_no_match_warns_in_json_and_fails_with_fail_if_no_match() {
     assert_eq!(fail_json["success"], false);
     assert_eq!(fail_json["error_code"], "no_packages_matched");
 }
+
+#[test]
+fn affected_with_a_missing_base_ref_suggests_base_and_fetch() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root",
+            "private": true,
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"pkg-a","version":"1.0.0","scripts":{"t":"true"}}"#,
+    );
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(project.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "master"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Human output must name --base and git fetch, not blame workspace config.
+    let human_out = lpm(&project)
+        .args([
+            "run",
+            "t",
+            "--affected",
+            "--no-verify-deps",
+            "--color=never",
+        ])
+        .output()
+        .expect("run affected without main branch");
+    assert!(!human_out.status.success());
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(
+        human_stderr.contains("--base"),
+        "missing base ref hint must name --base:\n{human_stderr}"
+    );
+    assert!(
+        human_stderr.contains("git fetch"),
+        "missing base ref hint must name git fetch:\n{human_stderr}"
+    );
+    assert!(
+        !human_stderr.contains("Check your workspace configuration"),
+        "missing base ref must not blame workspace configuration:\n{human_stderr}"
+    );
+
+    // JSON output must return stable `affected_base_not_found` error_code and match snapshot.
+    let json_out = lpm(&project)
+        .args(["run", "t", "--affected", "--no-verify-deps", "--json"])
+        .output()
+        .expect("run affected --json without main branch");
+    assert!(!json_out.status.success());
+    let envelope = parse_json_output(&json_out.stdout);
+    assert_eq!(envelope["error_code"], "affected_base_not_found");
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "git base ref 'main' not found: fatal: bad revision 'main'",
+      "error_code": "affected_base_not_found",
+      "base_ref": "main"
+    }
+    "###);
+
+    // `[main]` filter atom must also classify missing base ref as affected_base_not_found,
+    // even under a non-English locale.
+    let filter_out = lpm(&project)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANG", "de_DE.UTF-8")
+        .args(["filter", "[main]", "--json"])
+        .output()
+        .expect("run filter [main] --json without main branch");
+    assert!(!filter_out.status.success());
+    let filter_env = parse_json_output(&filter_out.stdout);
+    assert_eq!(filter_env["error_code"], "affected_base_not_found");
+}

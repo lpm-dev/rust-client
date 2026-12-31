@@ -873,6 +873,13 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             "path": info.path,
             "pattern": info.pattern,
         }),
+        lpm_common::LpmError::AffectedBaseNotFound { base_ref, .. } => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": format!("{error}"),
+            "error_code": error.error_code(),
+            "base_ref": base_ref,
+        }),
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1924,6 +1931,10 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         }
         lpm_common::LpmError::FocusExcludesTarget(reason) => {
             diagnostic_lines("Worktree focus excludes target", Some(reason), error)
+        }
+        lpm_common::LpmError::AffectedBaseNotFound { base_ref, detail } => {
+            let reason = format!("git base ref '{base_ref}' not found: {detail}");
+            diagnostic_lines("Affected base ref not found", Some(&reason), error)
         }
         lpm_common::LpmError::Cron { message, .. } => {
             let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(

@@ -2108,7 +2108,19 @@ pub async fn run(
     // substring-matched pre-Same behavior as `lpm install --filter`
     // and `lpm run --filter`.
     if targets.member_manifests.is_empty() {
-        let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+        let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+            filters,
+            filter_prod,
+            targets
+                .workspace_root
+                .as_deref()
+                .and_then(|r| {
+                    lpm_workspace::read_package_json(&r.join("package.json"))
+                        .ok()?
+                        .name
+                })
+                .as_deref(),
+        );
 
         if fail_if_no_match {
             let base = "no workspace packages matched the filter (--fail-if-no-match)";

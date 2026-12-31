@@ -2318,8 +2318,11 @@ async fn member_tool_workspace(
                     affected_base.unwrap_or("main"),
                 )
             } else {
-                let hint =
-                    crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+                let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                    filters,
+                    filter_prod,
+                    workspace.root_package.name.as_deref(),
+                );
                 let base = "no workspace packages matched the filter (--fail-if-no-match)";
                 match hint {
                     Some(h) => format!("{base}\n\n{h}"),
@@ -2342,7 +2345,11 @@ async fn member_tool_workspace(
         } else if affected_only {
             tools_ui::done_no_packages_affected(tool.label(), affected_base.unwrap_or("main"));
         } else {
-            let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+            let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                filters,
+                filter_prod,
+                workspace.root_package.name.as_deref(),
+            );
             tools_ui::warn_no_packages_matched();
             if let Some(h) = hint {
                 eprintln!();

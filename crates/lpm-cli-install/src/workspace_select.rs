@@ -76,7 +76,12 @@ pub fn select_workspace_target_set(
                 test_patterns: &test_patterns,
             },
         )
-        .map_err(LpmError::Workspace)?
+        .map_err(|err| match err {
+            lpm_task::affected::AffectedError::BaseRefNotFound { base_ref, detail } => {
+                LpmError::AffectedBaseNotFound { base_ref, detail }
+            }
+            lpm_task::affected::AffectedError::Other(msg) => LpmError::Workspace(msg),
+        })?
     } else {
         HashSet::new()
     };
@@ -157,7 +162,12 @@ fn evaluate_filter_set(
     );
     Ok(engine
         .evaluate(filters)
-        .map_err(|e| LpmError::Workspace(format!("filter error: {e}")))?
+        .map_err(|e| match e {
+            lpm_task::filter::FilterError::BaseRefNotFound { base_ref, detail } => {
+                LpmError::AffectedBaseNotFound { base_ref, detail }
+            }
+            other => LpmError::Workspace(format!("filter error: {other}")),
+        })?
         .into_iter()
         .collect())
 }

@@ -1015,7 +1015,11 @@ pub async fn run_workspace(
     if target_set.is_empty() {
         // Surface the bare-filter migration hint when a name-like filter
         // would have matched under the old substring behavior.
-        let hint = crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod);
+        let hint = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+            filters,
+            filter_prod,
+            workspace.root_package.name.as_deref(),
+        );
 
         if fail_if_no_match {
             let base_msg = "no workspace packages matched the filter (--fail-if-no-match)";

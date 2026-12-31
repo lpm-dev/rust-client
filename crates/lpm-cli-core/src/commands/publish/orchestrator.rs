@@ -864,8 +864,15 @@ fn projected_manifest_fingerprint(
 ) -> Result<([u8; 32], serde_json::Value), LpmError> {
     let source = manifest.package_json_content.as_bytes();
     let mut projected = manifest.pkg_json.clone();
-    let ws_rewritten =
-        publish_common::rewrite_workspace_deps_in_package_json_value(&mut projected, workspace)?;
+    let package_dir = manifest
+        .package_json_path
+        .parent()
+        .unwrap_or(&workspace.root);
+    let ws_rewritten = publish_common::rewrite_workspace_deps_in_package_json_value(
+        &mut projected,
+        workspace,
+        package_dir,
+    )?;
     let cfg_projected = crate::commands::manifest_projection::apply_publish_config_projection(
         &mut projected,
         "publish",
@@ -1032,27 +1039,66 @@ pub async fn run(
         )
         .await
     };
-    let lock_directory = open_publish_lock_directory(&transaction_root)?;
-    let publication_lock_directory = lock_directory.try_clone()?;
-    with_publish_install_lock(lock_directory, check_only, async {
-        let prepared = prepare.await?;
-        if check_only {
-            execute_prepared(client, prepared).await
-        } else {
+    if check_only || (dry_run && ignore_scripts) {
+        let lock_directory = open_publish_lock_directory_readonly_fallback(&transaction_root)?;
+        lpm_common::paths::with_project_shared_lock_async_readonly_fallback(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            async {
+                let prepared = prepare.await?;
+                execute_prepared(client, prepared).await
+            },
+        )
+        .await
+    } else if dry_run {
+        let lock_directory =
+            open_publish_lock_directory_exclusive_readonly_fallback(&transaction_root)?;
+        lpm_common::paths::with_project_exclusive_lock_async_readonly_fallback(
+            lock_directory,
+            lpm_common::ProjectLockKind::Install,
+            async {
+                let prepared = prepare.await?;
+                execute_prepared(client, prepared).await
+            },
+        )
+        .await
+    } else {
+        let lock_directory = open_publish_lock_directory(&transaction_root)?;
+        let publication_lock_directory = lock_directory.try_clone()?;
+        with_publish_install_lock(lock_directory, false, async {
+            let prepared = prepare.await?;
             with_publish_publication_lock(
                 publication_lock_directory,
                 execute_prepared(client, prepared),
             )
             .await
-        }
-    })
-    .await
+        })
+        .await
+    }
 }
 
 fn open_publish_lock_directory(
     transaction_root: &PublishTransactionRoot,
 ) -> Result<lpm_common::ProjectLockDirectory, LpmError> {
     lpm_common::ProjectLockDirectory::open_or_create(
+        &transaction_root.directory,
+        transaction_root.path(),
+    )
+}
+
+fn open_publish_lock_directory_readonly_fallback(
+    transaction_root: &PublishTransactionRoot,
+) -> Result<Option<lpm_common::ProjectLockDirectory>, LpmError> {
+    lpm_common::ProjectLockDirectory::open_or_create_readonly_fallback(
+        &transaction_root.directory,
+        transaction_root.path(),
+    )
+}
+
+fn open_publish_lock_directory_exclusive_readonly_fallback(
+    transaction_root: &PublishTransactionRoot,
+) -> Result<Option<lpm_common::ProjectLockDirectory>, LpmError> {
+    lpm_common::ProjectLockDirectory::open_or_create_exclusive_readonly_fallback(
         &transaction_root.directory,
         transaction_root.path(),
     )

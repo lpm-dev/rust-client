@@ -76,9 +76,10 @@ pub use package_json::{
     parse_unshadowed_peer_dependencies, read_package_json, read_peer_dependencies,
 };
 pub use protocols::{
-    CatalogProtocolError, CatalogProtocolResolution, parse_workspace_protocol,
-    resolve_catalog_protocol, resolve_catalog_reference, resolve_workspace_protocol,
-    validate_workspace_protocol_version, version_satisfies_range, workspace_relative_path,
+    CatalogProtocolError, CatalogProtocolResolution, WorkspaceDependencyTarget,
+    WorkspaceTargetIndex, parse_workspace_protocol, resolve_catalog_protocol,
+    resolve_catalog_reference, resolve_workspace_protocol, validate_workspace_protocol_version,
+    version_satisfies_range, workspace_dependency_target, workspace_relative_path,
 };
 pub use trust::{
     ApprovalMetadata, ProvenanceSnapshot, ProvenanceStatus, TrustMatch, TrustedDependencies,

@@ -632,6 +632,7 @@ impl LockFileSource for AmbientLockFileSource<'_> {
 pub struct ProjectLockDirectory {
     directory: cap_std::fs::Dir,
     display: PathBuf,
+    project_root: Option<cap_std::fs::Dir>,
 }
 
 impl ProjectLockDirectory {
@@ -648,17 +649,94 @@ impl ProjectLockDirectory {
     ) -> Result<Self, LpmError> {
         let directory = crate::ensure_project_state_dir_in(project_root, project_display)
             .map_err(LpmError::Io)?;
+        let retained_root = project_root.try_clone().map_err(LpmError::Io)?;
         Ok(Self {
             directory,
             display: crate::project_state_dir(project_display),
+            project_root: Some(retained_root),
         })
+    }
+
+    /// Read-only fallback variant of [`Self::open_or_create`] for read-only
+    /// project inspection commands (`publish --check`, `publish --dry-run --ignore-scripts`).
+    ///
+    /// On writable projects, behaves identically to [`Self::open_or_create`].
+    /// When the project resides on a read-only filesystem or genuinely
+    /// read-only directory, opens an existing `.lpm` directory read-only if
+    /// present, or returns `Ok(None)` when `.lpm` does not exist so the caller
+    /// can proceed without creating files.
+    pub fn open_or_create_readonly_fallback(
+        project_root: &cap_std::fs::Dir,
+        project_display: &Path,
+    ) -> Result<Option<Self>, LpmError> {
+        Self::open_or_create_readonly_fallback_inner(project_root, project_display, false)
+    }
+
+    /// Stricter read-only fallback variant for dry-run commands that may run
+    /// lifecycle scripts (`publish --dry-run` without `--ignore-scripts`).
+    ///
+    /// Only allows the read-only fallback when the project directory itself is
+    /// genuinely read-only (never when the checkout is writable and only `.lpm`
+    /// is read-only).
+    pub fn open_or_create_exclusive_readonly_fallback(
+        project_root: &cap_std::fs::Dir,
+        project_display: &Path,
+    ) -> Result<Option<Self>, LpmError> {
+        Self::open_or_create_readonly_fallback_inner(project_root, project_display, true)
+    }
+
+    fn open_or_create_readonly_fallback_inner(
+        project_root: &cap_std::fs::Dir,
+        project_display: &Path,
+        require_readonly_project_root: bool,
+    ) -> Result<Option<Self>, LpmError> {
+        use cap_fs_ext::DirExt as _;
+
+        match Self::open_or_create(project_root, project_display) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(err)
+                if if require_readonly_project_root {
+                    is_readonly_project_root_fallback_safe(project_root, &err)
+                } else {
+                    is_readonly_project_dir_fallback_safe(project_root, &err)
+                } =>
+            {
+                match project_root.open_dir_nofollow(crate::PROJECT_STATE_DIR) {
+                    Ok(directory) => {
+                        let meta = directory.dir_metadata().map_err(LpmError::Io)?;
+                        if !meta.is_dir() || capability_metadata_is_link_or_reparse(&meta) {
+                            return Err(LpmError::Io(std::io::Error::other(format!(
+                                "refusing project state path that is not a directory: {}",
+                                crate::project_state_dir(project_display).display()
+                            ))));
+                        }
+                        let retained_root = project_root.try_clone().map_err(LpmError::Io)?;
+                        Ok(Some(Self {
+                            directory,
+                            display: crate::project_state_dir(project_display),
+                            project_root: Some(retained_root),
+                        }))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(LpmError::Io(e)),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Clone the retained directory capability for an independent lock acquisition.
     pub fn try_clone(&self) -> Result<Self, LpmError> {
+        let project_root = self
+            .project_root
+            .as_ref()
+            .map(cap_std::fs::Dir::try_clone)
+            .transpose()
+            .map_err(LpmError::Io)?;
         Ok(Self {
             directory: self.directory.try_clone().map_err(LpmError::Io)?,
             display: self.display.clone(),
+            project_root,
         })
     }
 }
@@ -681,6 +759,7 @@ impl ProjectLockKind {
 
 struct CapabilityLockFileSource {
     directory: cap_std::fs::Dir,
+    project_root: Option<cap_std::fs::Dir>,
     data_name: OsString,
     display_path: PathBuf,
 }
@@ -691,6 +770,7 @@ impl CapabilityLockFileSource {
         let display_path = directory.display.join(&data_name);
         Self {
             directory: directory.directory,
+            project_root: directory.project_root,
             data_name,
             display_path,
         }
@@ -703,6 +783,7 @@ impl CapabilityLockFileSource {
     ) -> Result<Self, LpmError> {
         Ok(Self {
             directory: directory.try_clone().map_err(LpmError::Io)?,
+            project_root: None,
             data_name: data_name.to_os_string(),
             display_path: display_directory.join(data_name),
         })
@@ -1590,6 +1671,360 @@ fn acquire_readonly_shared_lock_unix(
     Ok(data_handle)
 }
 
+#[cfg(unix)]
+fn is_cap_dir_on_readonly_mount(dir: &cap_std::fs::Dir) -> bool {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` holds a valid open directory fd for the duration of this
+    // call and `stat` is a properly aligned writable `libc::statvfs`.
+    let rc = unsafe { libc::fstatvfs(dir.as_fd().as_raw_fd(), &mut stat) };
+    rc == 0 && (stat.f_flag & libc::ST_RDONLY) != 0
+}
+
+fn is_readonly_project_root_fallback_safe(project_root: &cap_std::fs::Dir, err: &LpmError) -> bool {
+    let LpmError::Io(io_err) = err else {
+        return false;
+    };
+    let kind = io_err.kind();
+    if !matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    let Ok(meta) = project_root.dir_metadata() else {
+        return false;
+    };
+    if !meta.is_dir() || capability_metadata_is_link_or_reparse(&meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // Verify the project root ITSELF is genuinely read-only (either by its
+        // own permission/ownership bits or because its own mount has ST_RDONLY),
+        // never trusting an EROFS returned from a separate `.lpm` mount under a
+        // writable checkout.
+        is_cap_directory_genuinely_readonly(&meta, std::io::ErrorKind::PermissionDenied)
+            || (kind == std::io::ErrorKind::ReadOnlyFilesystem
+                && is_cap_dir_on_readonly_mount(project_root))
+    }
+    #[cfg(not(unix))]
+    {
+        kind == std::io::ErrorKind::ReadOnlyFilesystem
+    }
+}
+
+fn is_readonly_project_dir_fallback_safe(project_root: &cap_std::fs::Dir, err: &LpmError) -> bool {
+    let LpmError::Io(io_err) = err else {
+        return false;
+    };
+    let kind = io_err.kind();
+    if !matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    // Check `.lpm` through the retained capability handle if it already exists,
+    // otherwise check the project root handle itself — never ambient paths.
+    match project_root.symlink_metadata(crate::PROJECT_STATE_DIR) {
+        Ok(meta) => is_cap_directory_genuinely_readonly(&meta, kind),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => project_root
+            .dir_metadata()
+            .is_ok_and(|meta| is_cap_directory_genuinely_readonly(&meta, kind)),
+        Err(_) => false,
+    }
+}
+
+fn is_cap_directory_genuinely_readonly(
+    meta: &cap_std::fs::Metadata,
+    err_kind: std::io::ErrorKind,
+) -> bool {
+    if !meta.is_dir() || capability_metadata_is_link_or_reparse(meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = meta.permissions().mode();
+        if (mode & 0o002) != 0 {
+            return false;
+        }
+        let uid = meta.uid();
+        let euid = crate::current_uid();
+        if err_kind == std::io::ErrorKind::ReadOnlyFilesystem {
+            true
+        } else if (mode & 0o020) != 0 {
+            false
+        } else {
+            ((mode & 0o222) == 0 && (uid == euid || uid == 0)) || (uid == 0 && euid != 0)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        err_kind == std::io::ErrorKind::ReadOnlyFilesystem
+    }
+}
+
+fn is_readonly_capability_shared_lock_fallback_safe(
+    source: &CapabilityLockFileSource,
+    err: &LpmError,
+) -> bool {
+    let LpmError::Io(io_err) = err else {
+        return false;
+    };
+    let kind = io_err.kind();
+    if !matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    let Ok(dir_meta) = source.directory.dir_metadata() else {
+        return false;
+    };
+    if !is_cap_directory_genuinely_readonly(&dir_meta, kind) {
+        return false;
+    }
+    for component in [
+        LockFileComponent::Data,
+        LockFileComponent::WriterIntent,
+        LockFileComponent::WriterQueue,
+    ] {
+        let name = source.component_name(component);
+        match source.directory.symlink_metadata(&name) {
+            Ok(meta) if meta.is_file() && !capability_metadata_is_link_or_reparse(&meta) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn is_cross_user_unreadable_regular_lock(
+    meta_uid: u32,
+    current_uid: u32,
+    mode: u32,
+    is_regular_non_link: bool,
+) -> bool {
+    // Only allow the cross-user fallback for the exact `0o600` mode (with no
+    // setuid/setgid/sticky bits) that LPM creates project lock files with; fail
+    // closed on unusual modes (0000/0200/4600/2600).
+    is_regular_non_link && meta_uid != current_uid && (mode & 0o7777) == 0o600
+}
+
+#[cfg(unix)]
+fn open_capability_lock_file_readonly(
+    directory: &cap_std::fs::Dir,
+    name: &OsStr,
+    display_path: &Path,
+) -> Result<Option<std::fs::File>, LpmError> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = match directory.open_with(name, &options) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let component_path = display_path.with_file_name(name);
+            if let Ok(meta) = directory.symlink_metadata(name) {
+                use cap_std::fs::{MetadataExt as _, PermissionsExt as _};
+                let is_regular_non_link =
+                    meta.is_file() && !capability_metadata_is_link_or_reparse(&meta);
+                if is_cross_user_unreadable_regular_lock(
+                    meta.uid(),
+                    crate::current_uid(),
+                    meta.permissions().mode(),
+                    is_regular_non_link,
+                ) {
+                    return Ok(None);
+                }
+            }
+            return Err(LpmError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("cannot read lock file {}: {e}", component_path.display()),
+            )));
+        }
+        Err(e) => return Err(LpmError::Io(e)),
+    };
+    let meta = file.metadata().map_err(LpmError::Io)?;
+    if !meta.is_file() || capability_metadata_is_link_or_reparse(&meta) {
+        return Err(LpmError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-regular lock file component: {}",
+                display_path.with_file_name(name).display()
+            ),
+        )));
+    }
+    Ok(Some(file.into_std()))
+}
+
+#[cfg(unix)]
+fn try_acquire_readonly_capability_shared_lock_unix(
+    source: &CapabilityLockFileSource,
+) -> Result<Option<SharedLockHandle>, LpmError> {
+    let intent_name = source.component_name(LockFileComponent::WriterIntent);
+    let intent_guard = match open_capability_lock_file_readonly(
+        &source.directory,
+        &intent_name,
+        &source.display_path,
+    )? {
+        Some(file) => {
+            let mut intent_rw = fd_lock::RwLock::new(file);
+            if !try_acquire(&mut intent_rw, LockMode::Shared)? {
+                return Ok(None);
+            }
+            Some(HeldLock::new(intent_rw))
+        }
+        None => None,
+    };
+
+    let data_name = source.component_name(LockFileComponent::Data);
+    let data_handle = match open_capability_lock_file_readonly(
+        &source.directory,
+        &data_name,
+        &source.display_path,
+    )? {
+        Some(file) => {
+            let mut data_rw = fd_lock::RwLock::new(file);
+            if !try_acquire(&mut data_rw, LockMode::Shared)? {
+                return Ok(None);
+            }
+            SharedLockHandle {
+                _data: Some(HeldLock::new(data_rw)),
+            }
+        }
+        None => SharedLockHandle { _data: None },
+    };
+    drop(intent_guard);
+    Ok(Some(data_handle))
+}
+
+#[cfg(unix)]
+fn acquire_readonly_capability_shared_lock_unix(
+    source: &CapabilityLockFileSource,
+    on_first_wait: impl FnOnce() + Send + 'static,
+) -> Result<SharedLockHandle, LpmError> {
+    if inherits_install_lock(source.display_path()) {
+        return try_acquire_readonly_capability_shared_lock_unix(source)?
+            .ok_or_else(lifecycle_lock_conflict);
+    }
+    let mut on_first_contention = test_lock_contention_callback(source.display_path());
+    let intent_name = source.component_name(LockFileComponent::WriterIntent);
+    let intent_guard = match open_capability_lock_file_readonly(
+        &source.directory,
+        &intent_name,
+        &source.display_path,
+    )? {
+        Some(file) => {
+            let mut intent_rw = fd_lock::RwLock::new(file);
+            poll_until_acquired(
+                &mut intent_rw,
+                LockMode::Shared,
+                Some(Box::new(on_first_wait)),
+                Some(&mut on_first_contention),
+            )?;
+            Some(HeldLock::new(intent_rw))
+        }
+        None => None,
+    };
+
+    let data_name = source.component_name(LockFileComponent::Data);
+    let data_handle = match open_capability_lock_file_readonly(
+        &source.directory,
+        &data_name,
+        &source.display_path,
+    )? {
+        Some(file) => {
+            let mut data_rw = fd_lock::RwLock::new(file);
+            poll_until_acquired(
+                &mut data_rw,
+                LockMode::Shared,
+                None,
+                Some(&mut on_first_contention),
+            )?;
+            SharedLockHandle {
+                _data: Some(HeldLock::new(data_rw)),
+            }
+        }
+        None => SharedLockHandle { _data: None },
+    };
+    drop(intent_guard);
+    Ok(data_handle)
+}
+
+fn acquire_project_shared_from_source_readonly_fallback(
+    source: &CapabilityLockFileSource,
+    on_first_wait: impl FnOnce() + Send + 'static,
+) -> Result<SharedLockHandle, LpmError> {
+    match acquire_shared_from_source(source, on_first_wait) {
+        Ok(handle) => Ok(handle),
+        Err(err) if is_readonly_capability_shared_lock_fallback_safe(source, &err) => {
+            #[cfg(unix)]
+            {
+                acquire_readonly_capability_shared_lock_unix(source, default_wait_hint)
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(SharedLockHandle { _data: None })
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[expect(
+    dead_code,
+    reason = "holds the underlying lock guard alive until dropped"
+)]
+enum ExclusiveOrReadonlySharedLockHandle {
+    Exclusive(ExclusiveLockHandle),
+    ReadonlyShared(SharedLockHandle),
+}
+
+fn is_readonly_capability_exclusive_lock_fallback_safe(
+    source: &CapabilityLockFileSource,
+    err: &LpmError,
+) -> bool {
+    if !is_readonly_capability_shared_lock_fallback_safe(source, err) {
+        return false;
+    }
+    let Some(project_root) = source.project_root.as_ref() else {
+        return false;
+    };
+    is_readonly_project_root_fallback_safe(project_root, err)
+}
+
+fn acquire_project_exclusive_from_source_readonly_fallback(
+    source: &CapabilityLockFileSource,
+    on_first_wait: impl FnOnce() + Send + 'static,
+) -> Result<ExclusiveOrReadonlySharedLockHandle, LpmError> {
+    match acquire_exclusive_from_source(source, on_first_wait) {
+        Ok(handle) => Ok(ExclusiveOrReadonlySharedLockHandle::Exclusive(handle)),
+        Err(err) if is_readonly_capability_exclusive_lock_fallback_safe(source, &err) => {
+            #[cfg(unix)]
+            {
+                acquire_readonly_capability_shared_lock_unix(source, default_wait_hint)
+                    .map(ExclusiveOrReadonlySharedLockHandle::ReadonlyShared)
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(ExclusiveOrReadonlySharedLockHandle::ReadonlyShared(
+                    SharedLockHandle { _data: None },
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn acquire_shared_with_hint(
     data_path: &Path,
     on_first_wait: impl FnOnce() + Send + 'static,
@@ -1729,6 +2164,20 @@ pub fn with_project_shared_lock<R>(
     body()
 }
 
+/// Read-only fallback variant of [`with_project_shared_lock`].
+pub fn with_project_shared_lock_readonly_fallback<R>(
+    lock_directory: Option<ProjectLockDirectory>,
+    kind: ProjectLockKind,
+    body: impl FnOnce() -> Result<R, LpmError>,
+) -> Result<R, LpmError> {
+    let Some(lock_directory) = lock_directory else {
+        return body();
+    };
+    let source = CapabilityLockFileSource::new(lock_directory, kind);
+    let _handle = acquire_project_shared_from_source_readonly_fallback(&source, default_wait_hint)?;
+    body()
+}
+
 /// Run a synchronous body under an exclusive lock in a retained project directory.
 pub fn with_project_exclusive_lock<R>(
     lock_directory: ProjectLockDirectory,
@@ -1813,6 +2262,24 @@ pub async fn with_project_shared_lock_async<R>(
     let source = CapabilityLockFileSource::new(lock_directory, kind);
     let _handle = acquire_on_own_thread("project lock task join", move || {
         acquire_shared_from_source(&source, default_wait_hint)
+    })
+    .await?;
+    body.await
+}
+
+/// Read-only fallback variant of [`with_project_shared_lock_async`] for
+/// read-only project inspection commands (`publish --check`, `publish --dry-run`).
+pub async fn with_project_shared_lock_async_readonly_fallback<R>(
+    lock_directory: Option<ProjectLockDirectory>,
+    kind: ProjectLockKind,
+    body: impl std::future::Future<Output = Result<R, LpmError>>,
+) -> Result<R, LpmError> {
+    let Some(lock_directory) = lock_directory else {
+        return body.await;
+    };
+    let source = CapabilityLockFileSource::new(lock_directory, kind);
+    let _handle = acquire_on_own_thread("project lock task join", move || {
+        acquire_project_shared_from_source_readonly_fallback(&source, default_wait_hint)
     })
     .await?;
     body.await
@@ -2336,6 +2803,26 @@ pub async fn with_project_exclusive_lock_async<R>(
     let source = CapabilityLockFileSource::new(lock_directory, kind);
     let _handle = acquire_on_own_thread("project lock task join", move || {
         acquire_exclusive_from_source(&source, default_wait_hint)
+    })
+    .await?;
+    body.await
+}
+
+/// Read-only fallback variant of [`with_project_exclusive_lock_async`] for
+/// dry-run commands that may execute lifecycle scripts on writable checkouts
+/// (keeping the exclusive lock there) while still succeeding on genuinely
+/// read-only checkouts.
+pub async fn with_project_exclusive_lock_async_readonly_fallback<R>(
+    lock_directory: Option<ProjectLockDirectory>,
+    kind: ProjectLockKind,
+    body: impl std::future::Future<Output = Result<R, LpmError>>,
+) -> Result<R, LpmError> {
+    let Some(lock_directory) = lock_directory else {
+        return body.await;
+    };
+    let source = CapabilityLockFileSource::new(lock_directory, kind);
+    let _handle = acquire_on_own_thread("project lock task join", move || {
+        acquire_project_exclusive_from_source_readonly_fallback(&source, default_wait_hint)
     })
     .await?;
     body.await
@@ -4653,6 +5140,269 @@ mod tests {
                 .is_err(),
             "shared lock must refuse symlinked lock component even in a read-only directory"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_project_shared_lock_fallback_succeeds_without_creating_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::current_uid() == 0 {
+            return;
+        }
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // Case 1: read-only project with no `.lpm/` directory at all.
+        let dir = tempfile::tempdir().unwrap();
+        let proj_no_lpm = dir.path().join("proj-no-lpm");
+        std::fs::create_dir(&proj_no_lpm).unwrap();
+        std::fs::set_permissions(&proj_no_lpm, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore1 = RestorePerms(proj_no_lpm.clone());
+
+        let cap_root =
+            cap_std::fs::Dir::open_ambient_dir(&proj_no_lpm, cap_std::ambient_authority()).unwrap();
+        let lock_dir =
+            ProjectLockDirectory::open_or_create_readonly_fallback(&cap_root, &proj_no_lpm)
+                .unwrap();
+        assert!(lock_dir.is_none());
+        let ran =
+            with_project_shared_lock_readonly_fallback(lock_dir, ProjectLockKind::Install, || {
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!(ran, 42);
+        assert!(!proj_no_lpm.join(".lpm").exists());
+
+        // Case 2: read-only project with an existing read-only `.lpm/` and existing lock files.
+        let proj_with_lpm = dir.path().join("proj-with-lpm");
+        let lpm_dir = proj_with_lpm.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        std::fs::write(lpm_dir.join(".install.lock"), b"").unwrap();
+        std::fs::write(lpm_dir.join(".install.lock.writer-intent"), b"").unwrap();
+        std::fs::set_permissions(&lpm_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore2 = RestorePerms(lpm_dir.clone());
+        std::fs::set_permissions(&proj_with_lpm, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore3 = RestorePerms(proj_with_lpm.clone());
+
+        let cap_root2 =
+            cap_std::fs::Dir::open_ambient_dir(&proj_with_lpm, cap_std::ambient_authority())
+                .unwrap();
+        let lock_dir2 =
+            ProjectLockDirectory::open_or_create_readonly_fallback(&cap_root2, &proj_with_lpm)
+                .unwrap();
+        assert!(lock_dir2.is_some());
+        let ran2 =
+            with_project_shared_lock_readonly_fallback(lock_dir2, ProjectLockKind::Install, || {
+                Ok(99)
+            })
+            .unwrap();
+        assert_eq!(ran2, 99);
+        assert!(
+            !lpm_dir.join(".install.lock.writer-queue").exists(),
+            "read-only fallback must not create writer-queue"
+        );
+
+        // Case 3: an existing unreadable (`0000`) lock file inside a read-only
+        // `.lpm/` must fail closed instead of pretending the lock is absent.
+        let proj_unreadable = dir.path().join("proj-unreadable-lock");
+        let unreadable_lpm = proj_unreadable.join(".lpm");
+        std::fs::create_dir_all(&unreadable_lpm).unwrap();
+        let unreadable_lock = unreadable_lpm.join(".install.lock");
+        std::fs::write(&unreadable_lock, b"").unwrap();
+        std::fs::set_permissions(&unreadable_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore_lock = RestorePerms(unreadable_lock);
+        std::fs::set_permissions(&unreadable_lpm, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore4 = RestorePerms(unreadable_lpm);
+        std::fs::set_permissions(&proj_unreadable, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore5 = RestorePerms(proj_unreadable.clone());
+
+        let cap_root3 =
+            cap_std::fs::Dir::open_ambient_dir(&proj_unreadable, cap_std::ambient_authority())
+                .unwrap();
+        let lock_dir3 =
+            ProjectLockDirectory::open_or_create_readonly_fallback(&cap_root3, &proj_unreadable)
+                .unwrap();
+        assert!(lock_dir3.is_some());
+        let err =
+            with_project_shared_lock_readonly_fallback(lock_dir3, ProjectLockKind::Install, || {
+                Ok::<_, LpmError>(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, LpmError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "existing unreadable lock file must fail closed with PermissionDenied, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(".install.lock"),
+            "PermissionDenied error must name the lock file path: {err}"
+        );
+
+        // Cross-user regular `0o600` lock files on a genuinely read-only checkout
+        // are treated as unlocked read-only fallback, while same-user, unusual
+        // modes (`0o000`, `0o200`, `0o644`), or non-regular lock files fail closed.
+        let uid = crate::current_uid();
+        assert!(is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o600,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid, uid, 0o600, true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o000,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o200,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o644,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o4600,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o2600,
+            true
+        ));
+        assert!(!is_cross_user_unreadable_regular_lock(
+            uid.wrapping_add(1),
+            uid,
+            0o600,
+            false
+        ));
+
+        // Even when an EROFS error originates from a separate read-only `.lpm`
+        // mount, a writable project root itself must NOT qualify for the
+        // exclusive dry-run read-only fallback.
+        let writable_root = dir.path().join("writable-root-erofs-check");
+        std::fs::create_dir(&writable_root).unwrap();
+        let cap_writable_root =
+            cap_std::fs::Dir::open_ambient_dir(&writable_root, cap_std::ambient_authority())
+                .unwrap();
+        let erofs = LpmError::Io(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem));
+        assert!(
+            !is_readonly_project_root_fallback_safe(&cap_writable_root, &erofs),
+            "writable project root must not accept EROFS fallback from a separate .lpm mount"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn readonly_project_exclusive_lock_fallback_stays_exclusive_on_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::current_uid() == 0 {
+            return;
+        }
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // Writable project: must hold an exclusive lock (concurrent try-exclusive fails).
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let cap_writable =
+            cap_std::fs::Dir::open_ambient_dir(&writable, cap_std::ambient_authority()).unwrap();
+        let lock_dir = ProjectLockDirectory::open_or_create_exclusive_readonly_fallback(
+            &cap_writable,
+            &writable,
+        )
+        .unwrap();
+        let contender_dir = lock_dir.as_ref().unwrap().try_clone().unwrap();
+        let contended = with_project_exclusive_lock_async_readonly_fallback(
+            lock_dir,
+            ProjectLockKind::Install,
+            async move {
+                let second = try_with_project_exclusive_lock(
+                    contender_dir,
+                    ProjectLockKind::Install,
+                    || Ok(true),
+                )?;
+                Ok(second.is_none())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            contended,
+            "writable project must acquire an exclusive lock, blocking a concurrent writer"
+        );
+
+        // Writable project with a read-only `.lpm/` subdir: exclusive dry-run
+        // must fail closed rather than downgrading the exclusive lock.
+        let writable_ro_lpm = dir.path().join("writable-ro-lpm");
+        let ro_sub_lpm = writable_ro_lpm.join(".lpm");
+        std::fs::create_dir_all(&ro_sub_lpm).unwrap();
+        std::fs::write(ro_sub_lpm.join(".install.lock"), b"").unwrap();
+        std::fs::set_permissions(&ro_sub_lpm, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore_sub = RestorePerms(ro_sub_lpm);
+
+        let cap_wro =
+            cap_std::fs::Dir::open_ambient_dir(&writable_ro_lpm, cap_std::ambient_authority())
+                .unwrap();
+        let wro_lock_dir = ProjectLockDirectory::open_or_create_exclusive_readonly_fallback(
+            &cap_wro,
+            &writable_ro_lpm,
+        )
+        .unwrap();
+        let downgrade_err = with_project_exclusive_lock_async_readonly_fallback(
+            wro_lock_dir,
+            ProjectLockKind::Install,
+            async { Ok::<_, LpmError>(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(downgrade_err, LpmError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "writable checkout with read-only .lpm must refuse to downgrade exclusive dry-run lock: {downgrade_err:?}"
+        );
+
+        // Read-only project with existing lock file: falls back cleanly without creating files.
+        let ro = dir.path().join("readonly");
+        let ro_lpm = ro.join(".lpm");
+        std::fs::create_dir_all(&ro_lpm).unwrap();
+        std::fs::write(ro_lpm.join(".install.lock"), b"").unwrap();
+        std::fs::set_permissions(&ro_lpm, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore1 = RestorePerms(ro_lpm);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore2 = RestorePerms(ro.clone());
+
+        let cap_ro = cap_std::fs::Dir::open_ambient_dir(&ro, cap_std::ambient_authority()).unwrap();
+        let ro_lock_dir =
+            ProjectLockDirectory::open_or_create_exclusive_readonly_fallback(&cap_ro, &ro).unwrap();
+        let value = with_project_exclusive_lock_async_readonly_fallback(
+            ro_lock_dir,
+            ProjectLockKind::Install,
+            async { Ok(7) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, 7);
     }
 }
 

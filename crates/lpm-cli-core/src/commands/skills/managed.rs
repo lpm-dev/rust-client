@@ -3480,6 +3480,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::StandaloneSelfUpdate { .. }
         | LpmError::SecurityApprovalRequired(_)
         | LpmError::FocusExcludesTarget(_)
+        | LpmError::AffectedBaseNotFound { .. }
         | LpmError::EnvNotFound(_)
         | LpmError::FmtPrettierConfigConflict(_)
         | LpmError::Cron { .. }

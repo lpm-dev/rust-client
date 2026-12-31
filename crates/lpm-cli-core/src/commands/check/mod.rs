@@ -591,7 +591,11 @@ pub async fn workspace(
             )?;
         } else {
             install_ui::warn("No packages matched");
-            if let Some(hint) = super::filter::format_no_match_hint_for_sets(filters, filter_prod) {
+            if let Some(hint) = super::filter::format_no_match_hint_for_sets_with_root(
+                filters,
+                filter_prod,
+                workspace.root_package.name.as_deref(),
+            ) {
                 eprintln!("\n{hint}\n");
             }
         }

@@ -1194,6 +1194,16 @@ pub enum LpmError {
     )]
     Workspace(String),
 
+    /// `--affected` or `[ref]` could not find the requested git base ref.
+    #[error("git base ref '{base_ref}' not found: {detail}")]
+    #[diagnostic(
+        code(lpm::affected_base_not_found),
+        help(
+            "Pass an existing branch, tag, or commit with `--base <ref>` (for example `--base master` or `--base origin/main`), or run `git fetch` to fetch the base ref in a shallow clone."
+        )
+    )]
+    AffectedBaseNotFound { base_ref: String, detail: String },
+
     /// Active worktree focus excludes one or more requested or affected targets.
     #[error("{0}")]
     #[diagnostic(code(lpm::focus_excludes_target))]
@@ -2163,6 +2173,7 @@ impl LpmError {
             LpmError::Plugin(_) => "plugin",
             LpmError::Engine(_) => "engine",
             LpmError::Workspace(_) => "workspace",
+            LpmError::AffectedBaseNotFound { .. } => "affected_base_not_found",
             LpmError::FocusExcludesTarget(_) => "focus_excludes_target",
             LpmError::InjectedCopyRefresh(_) => "injected_copy_refresh",
             LpmError::Global(_) => "global",
@@ -2634,6 +2645,10 @@ mod tests {
             LpmError::Plugin("x".into()),
             LpmError::Engine("x".into()),
             LpmError::Workspace("x".into()),
+            LpmError::AffectedBaseNotFound {
+                base_ref: "main".into(),
+                detail: "fatal: bad revision 'main'".into(),
+            },
             LpmError::FocusExcludesTarget("x".into()),
             LpmError::InjectedCopyRefresh("x".into()),
             LpmError::CatalogEntryInvalidRecursiveDefinition {
@@ -3120,6 +3135,14 @@ mod tests {
         assert_eq!(LpmError::Plugin("x".into()).error_code(), "plugin");
         assert_eq!(LpmError::Engine("x".into()).error_code(), "engine");
         assert_eq!(LpmError::Workspace("x".into()).error_code(), "workspace");
+        assert_eq!(
+            LpmError::AffectedBaseNotFound {
+                base_ref: "main".into(),
+                detail: "fatal: bad revision 'main'".into(),
+            }
+            .error_code(),
+            "affected_base_not_found"
+        );
         assert_eq!(
             LpmError::FocusExcludesTarget("x".into()).error_code(),
             "focus_excludes_target"

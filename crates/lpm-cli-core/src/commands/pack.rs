@@ -424,8 +424,12 @@ async fn pack_workspace(
                 )
             } else {
                 let base = "no workspace packages matched the filter (--fail-if-no-match)";
-                crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod)
-                    .map_or_else(|| base.into(), |hint| format!("{base}\n\n{hint}"))
+                crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                    filters,
+                    filter_prod,
+                    workspace.root_package.name.as_deref(),
+                )
+                .map_or_else(|| base.into(), |hint| format!("{base}\n\n{hint}"))
             };
             return Err(LpmError::Workspace(message));
         }
@@ -445,9 +449,11 @@ async fn pack_workspace(
             ));
         } else {
             install_ui::warn("No packages matched");
-            if let Some(hint) =
-                crate::commands::filter::format_no_match_hint_for_sets(filters, filter_prod)
-            {
+            if let Some(hint) = crate::commands::filter::format_no_match_hint_for_sets_with_root(
+                filters,
+                filter_prod,
+                workspace.root_package.name.as_deref(),
+            ) {
                 eprintln!("\n{hint}\n");
             }
         }

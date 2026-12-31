@@ -3181,7 +3181,8 @@ async fn async_main(
         }
         Commands::Release(args) => {
             let release_args::ReleaseArgs { command } = *args;
-            let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let cwd = package_root_for(&invocation_dir, cli.json);
             match command {
                 ReleaseCommands::Plan { selection, bump } => {
                     let selection = release_selection(selection);
@@ -3225,6 +3226,8 @@ async fn async_main(
                             output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                         }
                     }
+                    let provenance_file = provenance_file
+                        .map(|path| project_relative_path(&invocation_dir, &cwd, &path));
                     let selection = release_selection(selection);
                     let options = commands::release::ReleasePublishOptions {
                         dry_run,

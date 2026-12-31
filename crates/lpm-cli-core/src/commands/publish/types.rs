@@ -474,6 +474,7 @@ pub(crate) struct PublishProject {
 }
 
 pub(crate) struct PublishControl {
+    pub(crate) source_path: std::path::PathBuf,
     pub(crate) source_dir: std::sync::Arc<cap_std::fs::Dir>,
     pub(crate) pkg_json: serde_json::Value,
 }

@@ -274,7 +274,14 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
 
     let mut initial_warnings: Vec<serde_json::Value> = Vec::new();
     if !options.filters.is_empty() && plan.selected_indices.is_empty() {
-        let hint = super::filter::format_no_match_hint_for_sets(&options.filters, &[]);
+        let root_name = workspace
+            .as_ref()
+            .and_then(|ws| ws.root_package.name.as_deref());
+        let hint = super::filter::format_no_match_hint_for_sets_with_root(
+            &options.filters,
+            &[],
+            root_name,
+        );
         let mut warning = serde_json::json!({
             "code": "no_packages_matched",
             "message": "No packages matched",
@@ -1009,6 +1016,8 @@ fn resolve_verify_plan(
             "HEAD",
         )?;
         ("filter", None, filter_set, None, false)
+    } else if focus.active {
+        ("focus", None, focus.member_indices.clone(), None, true)
     } else {
         ("all", None, (0..graph.members.len()).collect(), None, true)
     };
@@ -1186,7 +1195,12 @@ fn select_affected_with_untracked(
             test_patterns: &test_patterns,
         },
     )
-    .map_err(LpmError::Workspace)
+    .map_err(|err| match err {
+        lpm_task::affected::AffectedError::BaseRefNotFound { base_ref, detail } => {
+            LpmError::AffectedBaseNotFound { base_ref, detail }
+        }
+        lpm_task::affected::AffectedError::Other(msg) => LpmError::Workspace(msg),
+    })
 }
 
 fn check_install_freshness(

@@ -1,4 +1,4 @@
-mod fs;
+pub(super) mod fs;
 
 use super::*;
 type ManifestDirectoryIdentities =
@@ -635,6 +635,8 @@ fn pending_release_transaction_error(
 }
 
 pub(crate) fn abort_pending_release_transaction_in(
+    canonical_root: &Path,
+    root: &cap_std::fs::Dir,
     state: &ReleaseStateDirectory,
 ) -> Result<bool, LpmError> {
     let journal_bytes = read_existing_release_journal_bytes_in(state)?;
@@ -643,6 +645,8 @@ pub(crate) fn abort_pending_release_transaction_in(
     if journal_bytes.is_none() && commit_bytes.is_none() {
         return Ok(false);
     }
+    let mut encoded_entry_paths: Vec<String> = Vec::new();
+    let mut has_change_files = false;
     if let Some(ref bytes) = journal_bytes {
         let journal_path = state.display.join(RELEASE_JOURNAL_FILE);
         match parse_recovery_release_journal(state, bytes) {
@@ -664,6 +668,9 @@ pub(crate) fn abort_pending_release_transaction_in(
                         journal_path.display()
                     )));
                 }
+                encoded_entry_paths
+                    .extend(journal.entries.iter().map(|entry| entry.path.to_string()));
+                has_change_files = !journal.change_files.is_empty();
             }
             Err(_) => {
                 // Leniently inspect JSON structure before deleting so a newer
@@ -756,13 +763,38 @@ pub(crate) fn abort_pending_release_transaction_in(
             }
         }
     }
+    if !encoded_entry_paths.is_empty() {
+        sweep_abort_journal_manifest_dirs(canonical_root, root, &encoded_entry_paths);
+    }
+    sweep_changes_dir_temporaries_if_present(root, has_change_files);
     if journal_bytes.is_some() {
         remove_release_journal_in(state)?;
     }
     if let Some(bytes) = commit_bytes {
         remove_release_commit_receipt_in(state, &bytes)?;
     }
+    let _ = sweep_atomic_temporaries_in_dir(&state.dir);
     Ok(true)
+}
+
+fn sweep_abort_journal_manifest_dirs(
+    canonical_root: &Path,
+    root: &cap_std::fs::Dir,
+    encoded_paths: &[String],
+) {
+    let mut swept_dirs: HashSet<PathBuf> = HashSet::with_capacity(encoded_paths.len());
+    for encoded in encoded_paths {
+        let Ok(relative) = decode_relative_path(encoded) else {
+            continue;
+        };
+        let parent_key = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        if !swept_dirs.insert(parent_key) {
+            continue;
+        }
+        if let Ok(target) = open_manifest_target(root, canonical_root, &relative) {
+            let _ = sweep_atomic_temporaries_in_dir(&target.parent);
+        }
+    }
 }
 
 pub(crate) fn ensure_no_pending_release_transaction_from_open_root(
@@ -934,6 +966,14 @@ fn recover_pending_release_transaction_with_parent(
     if journal.state == ReleaseApplyJournalState::Complete
         || release_commit_is_durable_in(state, &journal_bytes)?
     {
+        sweep_journal_entry_temporaries_from_open_root(
+            canonical_root,
+            root,
+            &journal.entries,
+            allowed_manifests,
+        );
+        sweep_changes_dir_temporaries_if_present(root, !journal.change_files.is_empty());
+        let _ = sweep_atomic_temporaries_in_dir(&state.dir);
         let outcome = RecoveryOutcome::Completed {
             operation: journal.operation,
             tag: journal.version_git.map(|git| git.tag),
@@ -965,6 +1005,9 @@ fn recover_pending_release_transaction_with_parent(
                 "the Git version transaction completed but its durable release marker failed: {failure}; the journal was preserved for recovery"
             )));
         }
+        sweep_validated_entry_temporaries(&entries);
+        sweep_changes_dir_temporaries_if_present(root, !change_files.is_empty());
+        let _ = sweep_atomic_temporaries_in_dir(&state.dir);
         remove_committed_release_journal_in(state, &journal_bytes, &commit)?;
         return Ok(RecoveryOutcome::Completed {
             operation,
@@ -981,12 +1024,69 @@ fn recover_pending_release_transaction_with_parent(
         })?;
     }
     restore_change_files(root, &change_files)?;
+    sweep_validated_entry_temporaries(&entries);
+    sweep_changes_dir_temporaries_if_present(root, !change_files.is_empty());
+    let _ = sweep_atomic_temporaries_in_dir(&state.dir);
 
     if let Err(error) = remove_release_journal_in(state) {
         let _ = persist_release_journal_in(state, &journal_bytes);
         return Err(error);
     }
     Ok(RecoveryOutcome::RolledBack)
+}
+
+fn sweep_validated_entry_temporaries(entries: &[RecoveryEntry]) {
+    let mut swept_dirs: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        let parent_key = entry
+            .target
+            .display
+            .parent()
+            .unwrap_or(&entry.target.display)
+            .to_path_buf();
+        if swept_dirs.insert(parent_key) {
+            let _ = sweep_atomic_temporaries_in_dir(&entry.target.parent);
+        }
+    }
+}
+
+fn sweep_journal_entry_temporaries_from_open_root(
+    canonical_root: &Path,
+    root: &cap_std::fs::Dir,
+    entries: &[RecoveryApplyJournalEntry<'_>],
+    allowed_manifests: &[PathBuf],
+) {
+    let allowed: HashSet<PathBuf> = allowed_manifests
+        .iter()
+        .filter_map(|path| planned_manifest_relative_path(canonical_root, path).ok())
+        .collect();
+    let mut swept_dirs: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        let Ok(relative) = decode_relative_path(entry.path) else {
+            continue;
+        };
+        if !allowed.contains(&relative) {
+            continue;
+        }
+        let parent_key = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        if !swept_dirs.insert(parent_key) {
+            continue;
+        }
+        if let Ok(target) = open_manifest_target(root, canonical_root, &relative) {
+            let _ = sweep_atomic_temporaries_in_dir(&target.parent);
+        }
+    }
+}
+
+fn sweep_changes_dir_temporaries_if_present(root: &cap_std::fs::Dir, has_change_files: bool) {
+    use cap_fs_ext::DirExt as _;
+
+    if !has_change_files {
+        return;
+    }
+    if let Ok(changes_dir) = root.open_dir_nofollow(super::planning::CHANGES_DIR) {
+        let _ = sweep_atomic_temporaries_in_dir(&changes_dir);
+    }
 }
 
 pub(super) fn recover_commit_marker_without_journal_in(
@@ -1001,6 +1101,7 @@ pub(super) fn recover_commit_marker_without_journal_in(
             state.display.join(RELEASE_COMMIT_FILE).display()
         ))
     })?;
+    let _ = sweep_atomic_temporaries_in_dir(&state.dir);
     remove_release_commit_receipt_in(state, &commit_bytes)?;
     Ok(RecoveryOutcome::Completed {
         operation,

@@ -8909,3 +8909,98 @@ fn publish_downgrades_generic_password_in_docs_and_tests_and_honors_secret_scan_
         );
     }
 }
+
+#[test]
+fn publish_check_rewrites_relative_workspace_path_and_dry_run_lists_root_license() {
+    let project =
+        TempProject::empty(r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file("LICENSE", "MIT License\n");
+    project.write_file(
+        "packages/a/package.json",
+        r#"{"name":"pkg-a","version":"1.4.2","license":"MIT","main":"index.js","files":["index.js"]}"#,
+    );
+    project.write_file("packages/a/index.js", "module.exports = 1;\n");
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+            "name": "pkg-b",
+            "version": "1.0.0",
+            "license": "MIT",
+            "main": "index.js",
+            "files": ["index.js"],
+            "dependencies": {
+                "pkg-a": "workspace:../a"
+            }
+        }"#,
+    );
+    project.write_file("packages/b/index.js", "module.exports = 2;\n");
+
+    let check_out = lpm(&project)
+        .current_dir(project.path().join("packages/b"))
+        .args(["publish", "--check", "--npm", "--json"])
+        .output()
+        .expect("run publish --check on member with workspace path dep and root LICENSE");
+    assert!(
+        check_out.status.success(),
+        "publish --check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_out.stdout),
+        String::from_utf8_lossy(&check_out.stderr),
+    );
+    let check_env = parse_json_output(&check_out.stdout);
+    let files: Vec<&str> = check_env["tarball_files"]
+        .as_array()
+        .expect("tarball_files array")
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        files.contains(&"LICENSE"),
+        "publish --check must list root LICENSE fallback in tarball_files: {files:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_check_succeeds_on_a_read_only_project() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if lpm_common::current_uid() == 0 {
+        return;
+    }
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "@lpm.dev/ro.check",
+            "version": "1.0.0",
+            "main": "index.js",
+            "license": "MIT",
+            "description": "Read-only publish check test package"
+        }"#,
+    );
+    project.write_file("index.js", "module.exports = 1;\n");
+    project.write_file("README.md", "# ro-check\n");
+
+    std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore = RestorePerms(project.path().to_path_buf());
+
+    let out = lpm(&project)
+        .args(["publish", "--check", "--json"])
+        .output()
+        .expect("run publish --check on read-only project");
+    assert!(
+        out.status.success(),
+        "publish --check must succeed on a read-only project:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let env = parse_json_output(&out.stdout);
+    assert_eq!(env["success"], true);
+    assert!(!project.path().join(".lpm").exists());
+}

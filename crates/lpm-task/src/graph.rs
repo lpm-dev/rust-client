@@ -87,28 +87,33 @@ impl WorkspaceGraph {
             });
         }
 
-        // Build edges: member i depends on member j if j's name appears in i's deps
+        // Build edges: member i depends on member j if j's path or name is
+        // referenced by i's dependency declarations.
         let mut edge_builder =
-            WorkspaceEdgeBuilder::new(members.len(), &name_to_idx, &duplicate_names);
+            WorkspaceEdgeBuilder::new(workspace, members.len(), &name_to_idx, &duplicate_names);
 
         for (idx, member) in workspace.members.iter().enumerate() {
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.dependencies.iter(),
                 DependencyKind::Dependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.dev_dependencies.iter(),
                 DependencyKind::DevDependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.optional_dependencies.iter(),
                 DependencyKind::OptionalDependency,
             );
             edge_builder.push_edges(
                 idx,
+                &member.path,
                 member.package.peer_dependencies.iter(),
                 DependencyKind::PeerDependency,
             );
@@ -498,6 +503,7 @@ impl WorkspaceGraph {
 }
 
 struct WorkspaceEdgeBuilder<'a> {
+    target_index: lpm_workspace::WorkspaceTargetIndex<'a>,
     name_to_idx: &'a HashMap<String, usize>,
     duplicate_names: &'a HashSet<String>,
     edges: Vec<Vec<usize>>,
@@ -508,11 +514,13 @@ struct WorkspaceEdgeBuilder<'a> {
 
 impl<'a> WorkspaceEdgeBuilder<'a> {
     fn new(
+        workspace: &'a Workspace,
         member_count: usize,
         name_to_idx: &'a HashMap<String, usize>,
         duplicate_names: &'a HashSet<String>,
     ) -> Self {
         WorkspaceEdgeBuilder {
+            target_index: lpm_workspace::WorkspaceTargetIndex::new(workspace),
             name_to_idx,
             duplicate_names,
             edges: vec![vec![]; member_count],
@@ -525,28 +533,47 @@ impl<'a> WorkspaceEdgeBuilder<'a> {
     fn push_edges<'dep>(
         &mut self,
         from_idx: usize,
+        from_dir: &std::path::Path,
         deps: impl Iterator<Item = (&'dep String, &'dep String)>,
         kind: DependencyKind,
     ) {
         for (dep_name, dep_spec) in deps {
-            let target_name = lpm_workspace::parse_workspace_protocol(dep_name, dep_spec)
-                .map_or(dep_name.as_str(), |(target, _)| target);
-            if self.duplicate_names.contains(target_name) {
-                continue;
-            }
-            if let Some(&dep_idx) = self.name_to_idx.get(target_name)
+            let target_idx = match self.target_index.resolve(from_dir, dep_name, dep_spec) {
+                lpm_workspace::WorkspaceDependencyTarget::Member(dep_idx) => Some(dep_idx),
+                lpm_workspace::WorkspaceDependencyTarget::NotLocal => {
+                    let trimmed = dep_spec.trim();
+                    if trimmed.starts_with("file:")
+                        || trimmed.starts_with("link:")
+                        || self.duplicate_names.contains(dep_name.as_str())
+                    {
+                        None
+                    } else {
+                        self.name_to_idx.get(dep_name.as_str()).copied()
+                    }
+                }
+                lpm_workspace::WorkspaceDependencyTarget::Root
+                | lpm_workspace::WorkspaceDependencyTarget::Missing
+                | lpm_workspace::WorkspaceDependencyTarget::Ambiguous { .. } => None,
+            };
+
+            if let Some(dep_idx) = target_idx
                 && dep_idx != from_idx
             {
-                self.edges[from_idx].push(dep_idx);
-                self.reverse_edges[dep_idx].push(from_idx);
-                self.dependency_edges[from_idx].push(DependencyEdge {
+                if !self.edges[from_idx].contains(&dep_idx) {
+                    self.edges[from_idx].push(dep_idx);
+                    self.reverse_edges[dep_idx].push(from_idx);
+                }
+                let forward_edge = DependencyEdge {
                     target: dep_idx,
                     kind,
-                });
-                self.reverse_dependency_edges[dep_idx].push(DependencyEdge {
-                    target: from_idx,
-                    kind,
-                });
+                };
+                if !self.dependency_edges[from_idx].contains(&forward_edge) {
+                    self.dependency_edges[from_idx].push(forward_edge);
+                    self.reverse_dependency_edges[dep_idx].push(DependencyEdge {
+                        target: from_idx,
+                        kind,
+                    });
+                }
             }
         }
     }
@@ -967,5 +994,58 @@ mod tests {
             .topological_levels_for_subset(&closure)
             .expect("dangling cycle outside bridge paths must not fail sort");
         assert_eq!(levels, vec![vec![zcore], vec![ui], vec![app]]);
+    }
+
+    #[test]
+    fn dependency_filter_follows_a_relative_workspace_path_to_its_member() {
+        let mut web = make_member("web", &[]);
+        web.package
+            .dependencies
+            .insert("lib".to_string(), "workspace:../core".to_string());
+        let ws = make_workspace(vec![
+            web,
+            make_member("core", &["other"]),
+            make_member("lib", &["other"]),
+            make_member("other", &[]),
+        ]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        let web_idx = graph.index_of("web").unwrap();
+        let core_idx = graph.index_of("core").unwrap();
+        let lib_idx = graph.index_of("lib").unwrap();
+        let other_idx = graph.index_of("other").unwrap();
+
+        let deps = graph.transitive_dependencies(web_idx);
+        assert!(deps.contains(&core_idx), "web must follow path to core");
+        assert!(
+            deps.contains(&other_idx),
+            "web must transitively include core's dependency other"
+        );
+        assert!(
+            !deps.contains(&lib_idx),
+            "web must not fall back to unrelated member named after the alias key"
+        );
+    }
+
+    #[test]
+    fn graph_follows_member_output_subdirectory_dependencies() {
+        let mut web = make_member("web", &[]);
+        web.package.dependencies.insert(
+            "core-dist".to_string(),
+            "workspace:../core/dist".to_string(),
+        );
+        let mut app = make_member("app", &[]);
+        app.package
+            .dependencies
+            .insert("core-link".to_string(), "link:../core/dist".to_string());
+        let ws = make_workspace(vec![web, app, make_member("core", &[])]);
+        let graph = WorkspaceGraph::from_workspace(&ws);
+
+        let web_idx = graph.index_of("web").unwrap();
+        let app_idx = graph.index_of("app").unwrap();
+        let core_idx = graph.index_of("core").unwrap();
+
+        assert!(graph.transitive_dependencies(web_idx).contains(&core_idx));
+        assert!(graph.transitive_dependencies(app_idx).contains(&core_idx));
     }
 }

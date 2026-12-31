@@ -4460,6 +4460,66 @@ fn classify_with_hash_and_pending<E: ExtractionRecord>(
     Ok(ArchivePathMatch::New { folded_hash })
 }
 
+/// Compute the extractor's canonical case-folded archive path key.
+///
+/// Mirrors the exact normalization used during tarball extraction so publishers
+/// and extractors agree on which paths collide under cross-platform case folding.
+pub fn case_fold_archive_path_key(path: &Path) -> String {
+    let mut key = String::with_capacity(path.as_os_str().len());
+    case_fold_path_key_into(path, &mut key);
+    key
+}
+
+/// Detect the first pair of distinct archive paths that collide under the
+/// extractor's case-fold comparison, including file-vs-directory prefix
+/// collisions (for example regular file `LICENSE` colliding with
+/// `LICENSE/info.txt` or `license/info.txt`).
+///
+/// Exact duplicates (`a == b`) are ignored; returns `Some((first, conflicting))`
+/// for the first collision where two distinct paths share the same case-fold key
+/// or one entry's case-folded path is a directory prefix of another entry.
+pub fn find_case_fold_path_collision<I, P>(paths: I) -> Option<(PathBuf, PathBuf)>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut seen_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut key = String::with_capacity(128);
+    for path in paths {
+        let path = path.as_ref();
+        case_fold_path_key_into(path, &mut key);
+        if let Some(existing) = seen_files.get(&key) {
+            if existing != path {
+                return Some((existing.clone(), path.to_path_buf()));
+            }
+            continue;
+        }
+        if let Some(existing_child) = seen_dirs.get(&key) {
+            return Some((existing_child.clone(), path.to_path_buf()));
+        }
+
+        // Check every ancestor directory prefix against existing files, and
+        // record those directory prefixes so a later file cannot collide with
+        // an existing directory.
+        let mut slash_pos = 0usize;
+        while let Some(rel_slash) = key[slash_pos..].find('/') {
+            let prefix_end = slash_pos + rel_slash;
+            let prefix = &key[..prefix_end];
+            if let Some(existing_file) = seen_files.get(prefix) {
+                return Some((existing_file.clone(), path.to_path_buf()));
+            }
+            if !seen_dirs.contains_key(prefix) {
+                seen_dirs.insert(prefix.to_string(), path.to_path_buf());
+            }
+            slash_pos = prefix_end + 1;
+        }
+
+        seen_files.insert(key.clone(), path.to_path_buf());
+    }
+    None
+}
+
 fn case_fold_path_key_into(path: &Path, key: &mut String) {
     key.clear();
     for component in path.components() {
@@ -7732,5 +7792,38 @@ mod tests {
         let dir_meta = std::fs::symlink_metadata(dest.path().join("pkg/dir")).unwrap();
         assert!(dir_meta.is_dir());
         assert_eq!(dir_meta.permissions().mode() & 0o022, 0);
+    }
+
+    #[test]
+    fn find_case_fold_path_collision_detects_case_only_duplicates_and_ignores_exact_duplicates() {
+        assert_eq!(
+            find_case_fold_path_collision(["index.js", "Foo.js", "foo.js"]),
+            Some((PathBuf::from("Foo.js"), PathBuf::from("foo.js")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["src/Index.js", "SRC/index.js"]),
+            Some((PathBuf::from("src/Index.js"), PathBuf::from("SRC/index.js")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["index.js", "index.js", "other.js"]),
+            None
+        );
+        assert_eq!(
+            case_fold_archive_path_key(Path::new("Src/Foo.js")),
+            "src/foo.js"
+        );
+        // File-vs-directory prefix collisions (in either order and with differing case).
+        assert_eq!(
+            find_case_fold_path_collision(["LICENSE", "LICENSE/info.txt"]),
+            Some((PathBuf::from("LICENSE"), PathBuf::from("LICENSE/info.txt")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["license/info.txt", "LICENSE"]),
+            Some((PathBuf::from("license/info.txt"), PathBuf::from("LICENSE")))
+        );
+        assert_eq!(
+            find_case_fold_path_collision(["src/lib", "SRC/LIB/index.js"]),
+            Some((PathBuf::from("src/lib"), PathBuf::from("SRC/LIB/index.js")))
+        );
     }
 }

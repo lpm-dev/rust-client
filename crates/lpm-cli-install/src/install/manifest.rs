@@ -3703,10 +3703,17 @@ pub fn run_install_filtered_add<'fut>(
         // `lpm filter`. Otherwise those users get a generic "no packages matched"
         // with no recovery path.
         if targets.member_manifests.is_empty() {
-            let hint = lpm_cli_config::workspace_filter_config::format_no_match_hint_for_sets(
-                filters,
-                filter_prod,
-            );
+            let hint =
+                lpm_cli_config::workspace_filter_config::format_no_match_hint_for_sets_with_root(
+                    filters,
+                    filter_prod,
+                    lpm_workspace::read_package_json(
+                        &workspace_root_for_config.join("package.json"),
+                    )
+                    .ok()
+                    .and_then(|pkg| pkg.name)
+                    .as_deref(),
+                );
 
             if fail_if_no_match {
                 let base = "no workspace packages matched the filter (--fail-if-no-match)";

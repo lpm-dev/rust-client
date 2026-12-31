@@ -68,6 +68,9 @@ pub enum FilterError {
     #[error("path filter {0:?} escapes workspace root")]
     PathEscape(String),
 
+    #[error("git base ref '{base_ref}' not found: {detail}")]
+    BaseRefNotFound { base_ref: String, detail: String },
+
     #[error("git error: {0}")]
     GitError(String),
 
