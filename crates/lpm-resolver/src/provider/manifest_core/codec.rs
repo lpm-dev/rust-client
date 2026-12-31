@@ -497,6 +497,113 @@ impl<'a> CoreStringReader<'a> {
         )?;
         String::from_utf8(text_bytes).ok()
     }
+
+    /// Read a batch of string IDs using coalesced span-table and string-data
+    /// reads so sparse queries on `>64 KiB` projections issue only a handful of
+    /// `pread` calls instead of two syscalls per string.
+    fn read_strings_batch(
+        &self,
+        ids: &[StringId],
+        max_total_bytes: u64,
+    ) -> Option<HashMap<StringId, String>> {
+        if ids.is_empty() {
+            return Some(HashMap::new());
+        }
+        let mut unique: Vec<StringId> = ids.to_vec();
+        unique.sort_unstable_by_key(|id| id.0.get());
+        unique.dedup();
+
+        // Coalesce adjacent/nearby 8-byte span entries into bounded chunks.
+        const SPAN_COALESCE_GAP_ENTRIES: usize = 512;
+        const SPAN_MAX_CHUNK_ENTRIES: usize = 8192;
+        let mut resolved: Vec<(StringId, u32, u32)> = Vec::with_capacity(unique.len());
+        let mut total_string_bytes: u64 = 0;
+
+        let mut i = 0;
+        while i < unique.len() {
+            let start_idx = (unique[i].0.get() as usize).checked_sub(1)?;
+            if start_idx >= self.string_count {
+                return None;
+            }
+            let mut end_idx = start_idx;
+            let mut j = i + 1;
+            while j < unique.len() {
+                let next_idx = (unique[j].0.get() as usize).checked_sub(1)?;
+                if next_idx >= self.string_count {
+                    return None;
+                }
+                if next_idx.saturating_sub(end_idx) <= SPAN_COALESCE_GAP_ENTRIES
+                    && next_idx.saturating_sub(start_idx) < SPAN_MAX_CHUNK_ENTRIES
+                {
+                    end_idx = next_idx;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let entry_count = end_idx - start_idx + 1;
+            let span_off = self
+                .spans_offset
+                .checked_add(u64::try_from(start_idx).ok()?.checked_mul(8)?)?;
+            let mut span_buf = vec![0u8; entry_count.checked_mul(8)?];
+            self.source.read_exact_at(span_off, &mut span_buf)?;
+            for &id in &unique[i..j] {
+                let rel = (id.0.get() as usize - 1) - start_idx;
+                let off = rel * 8;
+                let start = u32::from_le_bytes(span_buf[off..off + 4].try_into().ok()?);
+                let len = u32::from_le_bytes(span_buf[off + 4..off + 8].try_into().ok()?);
+                let end = u64::from(start).checked_add(u64::from(len))?;
+                if end > self.data_len {
+                    return None;
+                }
+                total_string_bytes = total_string_bytes.checked_add(u64::from(len))?;
+                if total_string_bytes > max_total_bytes {
+                    return None;
+                }
+                resolved.push((id, start, len));
+            }
+            i = j;
+        }
+
+        // Coalesce nearby string payloads in data-offset order.
+        resolved.sort_unstable_by_key(|&(_, start, len)| (start, len));
+        const DATA_COALESCE_GAP_BYTES: u64 = 4 * 1024;
+        const DATA_MAX_CHUNK_BYTES: u64 = 64 * 1024;
+        let mut out = HashMap::with_capacity(resolved.len());
+
+        let mut k = 0;
+        while k < resolved.len() {
+            let group_start = u64::from(resolved[k].1);
+            let mut group_end = group_start.checked_add(u64::from(resolved[k].2))?;
+            let mut m = k + 1;
+            while m < resolved.len() {
+                let next_start = u64::from(resolved[m].1);
+                let next_end = next_start.checked_add(u64::from(resolved[m].2))?;
+                let candidate_end = group_end.max(next_end);
+                if next_start <= group_end.saturating_add(DATA_COALESCE_GAP_BYTES)
+                    && candidate_end.saturating_sub(group_start) <= DATA_MAX_CHUNK_BYTES
+                {
+                    group_end = candidate_end;
+                    m += 1;
+                } else {
+                    break;
+                }
+            }
+            let chunk_len = usize::try_from(group_end.checked_sub(group_start)?).ok()?;
+            let mut data_buf = vec![0u8; chunk_len];
+            self.source
+                .read_exact_at(self.data_offset.checked_add(group_start)?, &mut data_buf)?;
+            for &(id, start, len) in &resolved[k..m] {
+                let rel_start = usize::try_from(u64::from(start).checked_sub(group_start)?).ok()?;
+                let rel_end = rel_start.checked_add(len as usize)?;
+                let slice = data_buf.get(rel_start..rel_end)?;
+                let text = std::str::from_utf8(slice).ok()?.to_owned();
+                out.insert(id, text);
+            }
+            k = m;
+        }
+        Some(out)
+    }
 }
 
 fn read_version_text_at(
@@ -777,42 +884,21 @@ fn materialize_sparse_v8(
     covered_range: Option<String>,
     include_latest_hint: bool,
 ) -> Option<ManifestProjection> {
-    let mut pool_builder = StringPoolBuilder::default();
-    let mut id_remap: HashMap<StringId, StringId> = HashMap::new();
-    let mut copied_string_bytes: u64 = 0;
-    let max_string_bytes = core_strings.data_len;
-    let mut intern_old = |old_id: StringId| -> Option<StringId> {
-        if let Some(&mapped) = id_remap.get(&old_id) {
-            return Some(mapped);
-        }
-        let text = core_strings.read_string(old_id)?;
-        copied_string_bytes = copied_string_bytes.checked_add(text.len() as u64)?;
-        if copied_string_bytes > max_string_bytes {
-            return None;
-        }
-        let new_id = pool_builder.intern(&text);
-        id_remap.insert(old_id, new_id);
-        Some(new_id)
-    };
-    let intern_opt = |opt: Option<StringId>,
-                      intern: &mut dyn FnMut(StringId) -> Option<StringId>|
-     -> Option<Option<StringId>> {
-        match opt {
-            Some(id) => Some(Some(intern(id)?)),
-            None => Some(None),
-        }
-    };
-
     let dep_total = dir.dep_count();
     let peer_total = dir.peer_count();
     let sig_total = dir.sig_count();
     let version_count = dir.version_count();
 
-    let mut versions = Vec::with_capacity(chosen_ids.len());
-    let mut version_records = Vec::with_capacity(chosen_ids.len());
-    let mut dependencies = Vec::new();
-    let mut peers = Vec::new();
-    let mut signatures = Vec::new();
+    struct SelectedVersionRaw {
+        entry: VersionIndexEntry,
+        old_rec: VersionRecord,
+        deps: Vec<DependencyRecord>,
+        peers: Vec<PeerRecord>,
+        sigs: Vec<SignatureRecord>,
+    }
+
+    let mut selected_raw = Vec::with_capacity(chosen_ids.len());
+    let mut referenced_strings: Vec<StringId> = Vec::new();
     let mut deprecated_versions = Vec::new();
     let mut any_platform = false;
     let mut any_release = false;
@@ -842,9 +928,120 @@ fn materialize_sparse_v8(
             sig_total,
         )?;
 
-        let text_str = core_strings.read_string(old_rec.text)?;
+        referenced_strings.push(old_rec.text);
+        if let Some(id) = old_rec.node_engine {
+            referenced_strings.push(id);
+        }
+        if let Some(id) = old_rec.tarball_url {
+            referenced_strings.push(id);
+        }
+        if let Some(id) = old_rec.integrity {
+            referenced_strings.push(id);
+        }
+
+        let dep_len = old_rec.dependencies.len as usize;
+        let mut raw_deps = Vec::with_capacity(dep_len);
+        if dep_len > 0 {
+            let off = u64::from(dir.sections[SEC_DEPENDENCIES].offset).checked_add(
+                u64::from(old_rec.dependencies.start).checked_mul(DEPENDENCY_STRIDE as u64)?,
+            )?;
+            let mut dep_buf = vec![0u8; dep_len.checked_mul(DEPENDENCY_STRIDE)?];
+            source.read_exact_at(off, &mut dep_buf)?;
+            for chunk in dep_buf.as_chunks::<DEPENDENCY_STRIDE>().0 {
+                let dep = parse_dependency_record(chunk, core_strings.string_count)?;
+                referenced_strings.push(dep.name);
+                referenced_strings.push(dep.range);
+                if let Some(id) = dep.alias {
+                    referenced_strings.push(id);
+                }
+                raw_deps.push(dep);
+            }
+        }
+
+        let peer_len = old_rec.peers.len as usize;
+        let mut raw_peers = Vec::with_capacity(peer_len);
+        if peer_len > 0 {
+            let off = u64::from(dir.sections[SEC_PEERS].offset)
+                .checked_add(u64::from(old_rec.peers.start).checked_mul(PEER_STRIDE as u64)?)?;
+            let mut peer_buf = vec![0u8; peer_len.checked_mul(PEER_STRIDE)?];
+            source.read_exact_at(off, &mut peer_buf)?;
+            for chunk in peer_buf.as_chunks::<PEER_STRIDE>().0 {
+                let peer = parse_peer_record(chunk, core_strings.string_count)?;
+                referenced_strings.push(peer.name);
+                referenced_strings.push(peer.range);
+                if let Some(id) = peer.alias {
+                    referenced_strings.push(id);
+                }
+                raw_peers.push(peer);
+            }
+        }
+
+        let sig_len = old_rec.signatures.len as usize;
+        let mut raw_sigs = Vec::with_capacity(sig_len);
+        if sig_len > 0 {
+            let off = u64::from(dir.sections[SEC_SIGNATURES].offset).checked_add(
+                u64::from(old_rec.signatures.start).checked_mul(SIGNATURE_STRIDE as u64)?,
+            )?;
+            let mut sig_buf = vec![0u8; sig_len.checked_mul(SIGNATURE_STRIDE)?];
+            source.read_exact_at(off, &mut sig_buf)?;
+            for chunk in sig_buf.as_chunks::<SIGNATURE_STRIDE>().0 {
+                let sig = parse_signature_record(chunk, core_strings.string_count)?;
+                if let Some(id) = sig.keyid {
+                    referenced_strings.push(id);
+                }
+                if let Some(id) = sig.sig {
+                    referenced_strings.push(id);
+                }
+                raw_sigs.push(sig);
+            }
+        }
+
+        selected_raw.push(SelectedVersionRaw {
+            entry,
+            old_rec,
+            deps: raw_deps,
+            peers: raw_peers,
+            sigs: raw_sigs,
+        });
+    }
+
+    let prefetched_strings =
+        core_strings.read_strings_batch(&referenced_strings, core_strings.data_len)?;
+
+    let mut pool_builder = StringPoolBuilder::default();
+    let mut id_remap: HashMap<StringId, StringId> =
+        HashMap::with_capacity(prefetched_strings.len());
+    let mut intern_old = |old_id: StringId| -> Option<StringId> {
+        if let Some(&mapped) = id_remap.get(&old_id) {
+            return Some(mapped);
+        }
+        let text = prefetched_strings.get(&old_id)?;
+        let new_id = pool_builder.intern(text);
+        id_remap.insert(old_id, new_id);
+        Some(new_id)
+    };
+    let intern_opt = |opt: Option<StringId>,
+                      intern: &mut dyn FnMut(StringId) -> Option<StringId>|
+     -> Option<Option<StringId>> {
+        match opt {
+            Some(id) => Some(Some(intern(id)?)),
+            None => Some(None),
+        }
+    };
+
+    let mut versions = Vec::with_capacity(selected_raw.len());
+    let mut version_records = Vec::with_capacity(selected_raw.len());
+    let mut dependencies = Vec::new();
+    let mut peers = Vec::new();
+    let mut signatures = Vec::new();
+
+    for selected in selected_raw {
+        let entry = selected.entry;
+        let old_rec = selected.old_rec;
+
+        let text_str = prefetched_strings.get(&old_rec.text)?;
         let parsed_version = if entry.flags & VFLAG_NEEDS_PARSE == 0 {
-            if !version_text_matches_release(&text_str, entry.major, entry.minor, entry.patch) {
+            if !version_text_matches_release(text_str, entry.major, entry.minor, entry.patch) {
                 return None;
             }
             NpmVersion::new(
@@ -853,7 +1050,7 @@ fn materialize_sparse_v8(
                 u64::from(entry.patch),
             )
         } else {
-            NpmVersion::parse(&text_str).ok()?
+            NpmVersion::parse(text_str).ok()?
         };
         if versions
             .last()
@@ -863,70 +1060,41 @@ fn materialize_sparse_v8(
         }
         let new_text = intern_old(old_rec.text)?;
 
-        // Read only this version's dependencies.
         let dep_start_new = u32::try_from(dependencies.len()).ok()?;
-        let dep_len = old_rec.dependencies.len as usize;
-        if dep_len > 0 {
-            let off = u64::from(dir.sections[SEC_DEPENDENCIES].offset).checked_add(
-                u64::from(old_rec.dependencies.start).checked_mul(DEPENDENCY_STRIDE as u64)?,
-            )?;
-            let mut dep_buf = vec![0u8; dep_len.checked_mul(DEPENDENCY_STRIDE)?];
-            source.read_exact_at(off, &mut dep_buf)?;
-            for chunk in dep_buf.as_chunks::<DEPENDENCY_STRIDE>().0 {
-                let dep = parse_dependency_record(chunk, core_strings.string_count)?;
-                dependencies.push(DependencyRecord {
-                    name: intern_old(dep.name)?,
-                    range: intern_old(dep.range)?,
-                    alias: intern_opt(dep.alias, &mut intern_old)?,
-                    optional: dep.optional,
-                    bundled: dep.bundled,
-                });
-            }
+        for dep in selected.deps {
+            dependencies.push(DependencyRecord {
+                name: intern_old(dep.name)?,
+                range: intern_old(dep.range)?,
+                alias: intern_opt(dep.alias, &mut intern_old)?,
+                optional: dep.optional,
+                bundled: dep.bundled,
+            });
         }
         let new_deps_span = RecordSpan {
             start: dep_start_new,
             len: old_rec.dependencies.len,
         };
 
-        // Read only this version's peers.
         let peer_start_new = u32::try_from(peers.len()).ok()?;
-        let peer_len = old_rec.peers.len as usize;
-        if peer_len > 0 {
-            let off = u64::from(dir.sections[SEC_PEERS].offset)
-                .checked_add(u64::from(old_rec.peers.start).checked_mul(PEER_STRIDE as u64)?)?;
-            let mut peer_buf = vec![0u8; peer_len.checked_mul(PEER_STRIDE)?];
-            source.read_exact_at(off, &mut peer_buf)?;
-            for chunk in peer_buf.as_chunks::<PEER_STRIDE>().0 {
-                let peer = parse_peer_record(chunk, core_strings.string_count)?;
-                peers.push(PeerRecord {
-                    name: intern_old(peer.name)?,
-                    range: intern_old(peer.range)?,
-                    alias: intern_opt(peer.alias, &mut intern_old)?,
-                    optional: peer.optional,
-                });
-            }
+        for peer in selected.peers {
+            peers.push(PeerRecord {
+                name: intern_old(peer.name)?,
+                range: intern_old(peer.range)?,
+                alias: intern_opt(peer.alias, &mut intern_old)?,
+                optional: peer.optional,
+            });
         }
         let new_peers_span = RecordSpan {
             start: peer_start_new,
             len: old_rec.peers.len,
         };
 
-        // Read only this version's signatures.
         let sig_start_new = u32::try_from(signatures.len()).ok()?;
-        let sig_len = old_rec.signatures.len as usize;
-        if sig_len > 0 {
-            let off = u64::from(dir.sections[SEC_SIGNATURES].offset).checked_add(
-                u64::from(old_rec.signatures.start).checked_mul(SIGNATURE_STRIDE as u64)?,
-            )?;
-            let mut sig_buf = vec![0u8; sig_len.checked_mul(SIGNATURE_STRIDE)?];
-            source.read_exact_at(off, &mut sig_buf)?;
-            for chunk in sig_buf.as_chunks::<SIGNATURE_STRIDE>().0 {
-                let sig = parse_signature_record(chunk, core_strings.string_count)?;
-                signatures.push(SignatureRecord {
-                    keyid: intern_opt(sig.keyid, &mut intern_old)?,
-                    sig: intern_opt(sig.sig, &mut intern_old)?,
-                });
-            }
+        for sig in selected.sigs {
+            signatures.push(SignatureRecord {
+                keyid: intern_opt(sig.keyid, &mut intern_old)?,
+                sig: intern_opt(sig.sig, &mut intern_old)?,
+            });
         }
         let new_sigs_span = RecordSpan {
             start: sig_start_new,
@@ -2416,5 +2584,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batched_sparse_string_reader_matches_full_decode_across_large_projection() {
+        let mut versions_map = serde_json::Map::new();
+        for minor in 0..140u64 {
+            let ver = format!("1.{minor}.0");
+            let mut deps = serde_json::Map::new();
+            for dep_idx in 0..12 {
+                deps.insert(
+                    format!("dep-{dep_idx}-pkg-{minor}"),
+                    serde_json::Value::String(format!("^{}.0.0", (dep_idx % 5) + 1)),
+                );
+            }
+            let mut peers = serde_json::Map::new();
+            peers.insert(
+                "react".to_string(),
+                serde_json::Value::String(">=18".to_string()),
+            );
+            versions_map.insert(
+                ver.clone(),
+                serde_json::json!({
+                    "name": "large-sparse-pkg",
+                    "version": ver,
+                    "dependencies": deps,
+                    "peerDependencies": peers,
+                    "engines": { "node": ">=18.0.0" },
+                    "dist": {
+                        "tarball": format!("https://registry.invalid/large-sparse-pkg/-/large-sparse-pkg-1.{minor}.0.tgz"),
+                        "integrity": format!("sha512-integrity-{minor}-padding-to-exceed-64kib-threshold"),
+                        "unpackedSize": 1024 * (minor + 1)
+                    }
+                }),
+            );
+        }
+        versions_map.insert(
+            "2.0.0".to_string(),
+            serde_json::json!({
+                "name": "large-sparse-pkg",
+                "version": "2.0.0",
+                "dependencies": { "dep-0-pkg-0": "^1.0.0" },
+                "peerDependencies": { "react": ">=18" },
+                "engines": { "node": ">=18.0.0" },
+                "dist": {
+                    "tarball": "https://registry.invalid/large-sparse-pkg/-/large-sparse-pkg-2.0.0.tgz",
+                    "integrity": "sha512-integrity-200-padding-to-exceed-64kib-threshold",
+                    "unpackedSize": 2048
+                }
+            }),
+        );
+        let meta: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "large-sparse-pkg",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": versions_map
+        }))
+        .unwrap();
+        let full_info = crate::provider::parse_owned_full_metadata_to_cache_info(meta);
+        let bytes = ManifestProjection::encode(
+            &full_info,
+            &HashMap::from([("latest".to_owned(), "2.0.0".to_owned())]),
+            141,
+        );
+        assert!(
+            bytes.len() as u64 > SINGLE_READ_THRESHOLD_BYTES,
+            "fixture projection should exceed 64 KiB sparse threshold, got {} bytes",
+            bytes.len()
+        );
+
+        let source = BodySource::Buffered(&bytes);
+        let (range_proj, is_partial) = decode_v8_with_query(
+            &source,
+            &ProjectionQuery::Range {
+                range: NpmRange::parse("^1.50.0").unwrap(),
+                prefer_lowest: false,
+            },
+        )
+        .expect("sparse range decode should succeed");
+        assert!(is_partial);
+        assert!(!range_proj.info.versions_complete);
+        assert!(range_proj.info.versions.len() <= 2);
+
+        let expected = full_info.manifest_version_owned_for(&NpmVersion::parse("1.139.0").unwrap());
+        let actual = range_proj
+            .info
+            .manifest_version_owned_for(&NpmVersion::parse("1.139.0").unwrap());
+        assert_eq!(actual, expected);
+
+        let (exact_proj, exact_partial) = decode_v8_with_query(
+            &source,
+            &ProjectionQuery::Exact {
+                version: NpmVersion::parse("1.42.0").unwrap(),
+            },
+        )
+        .expect("sparse exact decode should succeed");
+        assert!(exact_partial);
+        assert_eq!(exact_proj.info.versions.len(), 1);
+        assert_eq!(
+            exact_proj
+                .info
+                .manifest_version_owned_for(&NpmVersion::parse("1.42.0").unwrap()),
+            full_info.manifest_version_owned_for(&NpmVersion::parse("1.42.0").unwrap())
+        );
     }
 }

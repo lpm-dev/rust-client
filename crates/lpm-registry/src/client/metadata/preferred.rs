@@ -2,6 +2,8 @@ mod latest;
 pub(super) mod resolver_cache;
 mod stale_view;
 
+pub use latest::LocalProjectionProbeRequest;
+
 #[cfg(test)]
 mod latest_tests;
 

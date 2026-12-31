@@ -10269,6 +10269,21 @@ fn resolved_optional_dependencies(resolved: &lpm_resolver::ResolvedPackage) -> V
     optional
 }
 
+fn resolved_optional_dependencies_owned(
+    optional_dependencies: &mut HashSet<String>,
+    dependency_targets: &HashMap<String, lpm_common::ResolutionNodeId>,
+) -> Vec<String> {
+    if optional_dependencies.is_empty() {
+        return Vec::new();
+    }
+    let mut optional: Vec<String> = std::mem::take(optional_dependencies)
+        .into_iter()
+        .filter(|local_name| dependency_targets.contains_key(local_name))
+        .collect();
+    optional.sort_unstable();
+    optional
+}
+
 /// Convert resolver output to InstallPackage list.
 ///
 /// — the `root_aliases` map (from the resolver's
@@ -10596,6 +10611,213 @@ fn assign_resolved_instance_ids(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolved_to_unfinalized_install_packages_owned(
+    resolved: &mut [ResolvedPackage],
+    deps: &HashMap<String, String>,
+    _root_aliases: &HashMap<String, String>,
+    root_resolutions: &HashMap<String, lpm_resolver::RootResolution>,
+    ambient_peer_installs: &[String],
+    resolver_cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+    registry_source: RegistrySourceContext<'_>,
+) -> Vec<InstallPackage> {
+    let RegistrySourceContext {
+        route_table,
+        registry_client,
+    } = registry_source;
+    let resolved_ids: HashSet<lpm_common::ResolutionNodeId> = resolved
+        .iter()
+        .map(|package| package.resolution_id)
+        .collect();
+    let mut root_link_map: HashMap<lpm_common::ResolutionNodeId, Vec<String>> = HashMap::new();
+    for local in deps.keys() {
+        if let Some(target) = root_resolutions
+            .get(local)
+            .map(|selection| selection.target)
+            .filter(|id| resolved_ids.contains(id))
+        {
+            root_link_map.entry(target).or_default().push(local.clone());
+        }
+    }
+    for ambient in ambient_peer_installs {
+        if deps.contains_key(ambient) {
+            continue;
+        }
+        if let Some(target) = root_resolutions
+            .get(ambient)
+            .map(|root| root.target)
+            .filter(|id| resolved_ids.contains(id))
+        {
+            let entry = root_link_map.entry(target).or_default();
+            if !entry.iter().any(|l| l == ambient) {
+                entry.push(ambient.clone());
+            }
+        }
+    }
+    for locals in root_link_map.values_mut() {
+        locals.sort();
+    }
+
+    resolved
+        .iter_mut()
+        .map(|r| {
+            let is_optional = r.optional;
+            let peers = r.peers.to_vec();
+            let peer_targets_cap = r.peer_targets.len();
+            let (
+                resolution_id,
+                name,
+                version,
+                is_lpm,
+                has_cached_metadata,
+                registry_signatures,
+                registry_published_at,
+                unpacked_size,
+                dependencies,
+                dependency_targets_cap,
+                aliases,
+                optional_dependencies,
+                integrity,
+                registry_publish_time_old_by_modified,
+                packument_modified,
+                platform,
+                node_engine,
+                tarball_url,
+            ) = if let Some(core) = Arc::get_mut(&mut r.shared) {
+                let name = core.package.canonical_name();
+                let version = core.version.to_string();
+                let canonical = CanonicalKey::from(&core.package);
+                let has_cached_metadata = resolver_cache.contains_key(&canonical);
+                let (registry_signatures, registry_published_at, unpacked_size) =
+                    resolver_cache.get(&canonical).map_or_else(
+                        || {
+                            (
+                                std::mem::take(&mut core.registry_signatures),
+                                core.registry_published_at.take(),
+                                None,
+                            )
+                        },
+                        |info| {
+                            (
+                                info.signatures(&version),
+                                info.published_at(&version).map(str::to_owned),
+                                info.unpacked_size(&version),
+                            )
+                        },
+                    );
+                let optional_dependencies = resolved_optional_dependencies_owned(
+                    &mut core.optional_dependencies,
+                    &core.dependency_targets,
+                );
+                let registry_publish_time_old_by_modified = matches!(
+                    core.publish_time_evidence,
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified
+                );
+                (
+                    core.resolution_id,
+                    name,
+                    version,
+                    core.package.is_lpm(),
+                    has_cached_metadata,
+                    registry_signatures,
+                    registry_published_at,
+                    unpacked_size,
+                    std::mem::take(&mut core.dependencies),
+                    core.dependency_targets.len(),
+                    std::mem::take(&mut core.aliases),
+                    optional_dependencies,
+                    core.integrity.take(),
+                    registry_publish_time_old_by_modified,
+                    core.packument_modified.take(),
+                    core.platform.take(),
+                    core.node_engine.take(),
+                    core.tarball_url.take(),
+                )
+            } else {
+                let name = r.package.canonical_name();
+                let version = r.version.to_string();
+                let canonical = CanonicalKey::from(&r.package);
+                let has_cached_metadata = resolver_cache.contains_key(&canonical);
+                let (registry_signatures, registry_published_at, unpacked_size) =
+                    resolver_cache.get(&canonical).map_or_else(
+                        || {
+                            (
+                                r.registry_signatures.clone(),
+                                r.registry_published_at.clone(),
+                                None,
+                            )
+                        },
+                        |info| {
+                            (
+                                info.signatures(&version),
+                                info.published_at(&version).map(str::to_owned),
+                                info.unpacked_size(&version),
+                            )
+                        },
+                    );
+                let optional_dependencies = resolved_optional_dependencies(r);
+                let registry_publish_time_old_by_modified = matches!(
+                    r.publish_time_evidence,
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified
+                );
+                (
+                    r.resolution_id,
+                    name,
+                    version,
+                    r.package.is_lpm(),
+                    has_cached_metadata,
+                    registry_signatures,
+                    registry_published_at,
+                    unpacked_size,
+                    r.dependencies.clone(),
+                    r.dependency_targets.len(),
+                    r.aliases.clone(),
+                    optional_dependencies,
+                    r.integrity.clone(),
+                    registry_publish_time_old_by_modified,
+                    r.packument_modified.clone(),
+                    r.platform.clone(),
+                    r.node_engine.clone(),
+                    r.tarball_url.clone(),
+                )
+            };
+            let registry_url = registry_source_url_for(&name, route_table, registry_client);
+            let source = format!("registry+{registry_url}");
+            let root_link_names = root_link_map.remove(&resolution_id);
+            let is_direct = install_package_is_direct(root_link_names.as_deref(), deps);
+
+            InstallPackage {
+                instance_id: None,
+                name,
+                version,
+                source,
+                dependencies,
+                dependency_targets: HashMap::with_capacity(dependency_targets_cap),
+                aliases,
+                root_link_names,
+                is_direct,
+                is_lpm,
+                optional_dependencies: Some(optional_dependencies),
+                peers,
+                peer_targets: HashMap::with_capacity(peer_targets_cap),
+                integrity,
+                unpacked_size,
+                registry_signatures,
+                registry_published_at,
+                registry_publish_time_old_by_modified,
+                packument_modified,
+                platform,
+                node_engine,
+                optional: is_optional,
+                tarball_url,
+                metadata_checked_for_tarball: has_cached_metadata,
+                manifest_fingerprint: None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolved_to_install_packages_with_workspace_members(
     resolved: &[ResolvedPackage],
     deps: &HashMap<String, String>,
@@ -10628,6 +10850,46 @@ pub(super) fn resolved_to_install_packages_with_workspace_members(
         project_dir,
     )?;
     assign_resolved_instance_ids(resolved, root_resolutions, &mut packages).map_err(|detail| {
+        LpmError::Internal(format!(
+            "failed to assign exact package-instance identities after workspace source resolution: {detail}"
+        ))
+    })?;
+    Ok(packages)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolved_to_install_packages_with_workspace_members_owned(
+    mut resolved: Vec<ResolvedPackage>,
+    deps: &HashMap<String, String>,
+    root_aliases: &HashMap<String, String>,
+    root_resolutions: &HashMap<String, lpm_resolver::RootResolution>,
+    ambient_peer_installs: &[String],
+    resolver_cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
+    registry_source: RegistrySourceContext<'_>,
+    workspace_members: &[WorkspaceMemberLink],
+    local_override_targets: &[LocalOverrideTarget],
+    local_override_nodes: &HashSet<lpm_common::ResolutionNodeId>,
+    project_dir: &Path,
+) -> Result<Vec<InstallPackage>, LpmError> {
+    let mut packages = resolved_to_unfinalized_install_packages_owned(
+        &mut resolved,
+        deps,
+        root_aliases,
+        root_resolutions,
+        ambient_peer_installs,
+        resolver_cache,
+        registry_source,
+    );
+    rewrite_workspace_resolved_sources(
+        &resolved,
+        &mut packages,
+        resolver_cache,
+        workspace_members,
+        local_override_targets,
+        local_override_nodes,
+        project_dir,
+    )?;
+    assign_resolved_instance_ids(&resolved, root_resolutions, &mut packages).map_err(|detail| {
         LpmError::Internal(format!(
             "failed to assign exact package-instance identities after workspace source resolution: {detail}"
         ))
@@ -11524,5 +11786,103 @@ mod rewrite_notice_tests {
                 .map(String::as_str),
             Some(format!("sha256-{sha_22_14}").as_str())
         );
+    }
+
+    #[test]
+    fn resolved_to_install_packages_owned_matches_borrowed_projection() {
+        let project = tempfile::tempdir().unwrap();
+        let node_id = lpm_common::ResolutionNodeId::new(1);
+        let child_id = lpm_common::ResolutionNodeId::new(2);
+        let parent = lpm_resolver::ResolvedPackage::from_parts(
+            node_id,
+            lpm_resolver::ResolverPackage::npm("parent-pkg"),
+            lpm_resolver::NpmVersion::parse("1.2.3").unwrap(),
+            vec![("child-alias".to_string(), "2.0.0".to_string())],
+            HashMap::from([("child-alias".to_string(), child_id)]),
+            HashSet::from(["child-alias".to_string()]),
+            HashMap::from([("child-alias".to_string(), "child-pkg".to_string())]),
+            Vec::new(),
+            HashMap::new(),
+            Some("https://registry.npmjs.org/parent-pkg/-/parent-pkg-1.2.3.tgz".to_string()),
+            Some("sha512-parent123".to_string()),
+            None,
+            Some(">=18".to_string()),
+            false,
+        );
+        let child = lpm_resolver::ResolvedPackage::from_parts(
+            child_id,
+            lpm_resolver::ResolverPackage::npm("child-pkg"),
+            lpm_resolver::NpmVersion::parse("2.0.0").unwrap(),
+            Vec::new(),
+            HashMap::new(),
+            HashSet::new(),
+            HashMap::new(),
+            Vec::new(),
+            HashMap::new(),
+            Some("https://registry.npmjs.org/child-pkg/-/child-pkg-2.0.0.tgz".to_string()),
+            Some("sha512-child200".to_string()),
+            None,
+            None,
+            true,
+        );
+        let resolved = vec![parent, child];
+        let deps = HashMap::from([("parent-pkg".to_string(), "^1.0.0".to_string())]);
+        let root_aliases = HashMap::new();
+        let root_resolutions = HashMap::from([(
+            "parent-pkg".to_string(),
+            lpm_resolver::RootResolution {
+                target: node_id,
+                package: "parent-pkg".to_string(),
+                version: "1.2.3".to_string(),
+            },
+        )]);
+        let resolver_cache = HashMap::new();
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let client = RegistryClient::new().with_cache_dir(None);
+        let source_ctx = RegistrySourceContext::new(&route_table, &client);
+
+        let borrowed = resolved_to_install_packages_with_workspace_members(
+            &resolved,
+            &deps,
+            &root_aliases,
+            &root_resolutions,
+            &[],
+            &resolver_cache,
+            source_ctx,
+            &[],
+            &[],
+            &HashSet::new(),
+            project.path(),
+        )
+        .unwrap();
+        let owned = resolved_to_install_packages_with_workspace_members_owned(
+            resolved,
+            &deps,
+            &root_aliases,
+            &root_resolutions,
+            &[],
+            &resolver_cache,
+            source_ctx,
+            &[],
+            &[],
+            &HashSet::new(),
+            project.path(),
+        )
+        .unwrap();
+
+        assert_eq!(owned.len(), borrowed.len());
+        for (o, b) in owned.iter().zip(borrowed.iter()) {
+            assert_eq!(o.name, b.name);
+            assert_eq!(o.version, b.version);
+            assert_eq!(o.instance_id, b.instance_id);
+            assert_eq!(o.dependencies, b.dependencies);
+            assert_eq!(o.dependency_targets, b.dependency_targets);
+            assert_eq!(o.optional_dependencies, b.optional_dependencies);
+            assert_eq!(o.aliases, b.aliases);
+            assert_eq!(o.integrity, b.integrity);
+            assert_eq!(o.tarball_url, b.tarball_url);
+            assert_eq!(o.node_engine, b.node_engine);
+            assert_eq!(o.optional, b.optional);
+        }
     }
 }

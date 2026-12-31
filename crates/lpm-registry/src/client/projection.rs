@@ -373,6 +373,18 @@ pub(super) fn read_projection_with_query<P: MetadataProjection>(
     content_id: u128,
     query: &P::Query,
 ) -> Option<(P, ProjectionFacts, bool)> {
+    read_projection_with_query_if(entry, content_id, query, |_| true)
+}
+
+/// Read the projection bound to `content_id` in `format` using `query` only
+/// when `accept_facts` approves the parsed header facts, avoiding body reads
+/// and decoding for projections that do not cover the caller's query.
+pub(super) fn read_projection_with_query_if<P: MetadataProjection>(
+    entry: &std::path::Path,
+    content_id: u128,
+    query: &P::Query,
+    accept_facts: impl FnOnce(&ProjectionFacts) -> bool,
+) -> Option<(P, ProjectionFacts, bool)> {
     use std::io::Read as _;
 
     if P::FORMAT.is_empty() {
@@ -406,6 +418,9 @@ pub(super) fn read_projection_with_query<P: MetadataProjection>(
             None => return None,
         }
     };
+    if !accept_facts(&facts) {
+        return None;
+    }
     let body_offset = u64::try_from(header_bytes).ok()?;
     let body_len = file_len.checked_sub(body_offset)?;
     let body_reader = ProjectionBodyReader {

@@ -216,9 +216,6 @@ pub(super) struct FetchExtractCapacity {
     /// releasing `extract_permit` early cannot saturate Tokio's blocking pool
     /// when APFS/Btrfs `VolumePopulatePermit` is contended.
     inline_link_slots: Arc<tokio::sync::Semaphore>,
-    /// Ensures at most one critical-path streaming extraction pins a
-    /// supplemental permit when `permits == 4` and 2 streaming lanes are active.
-    critical_stream_pinned: Arc<std::sync::atomic::AtomicBool>,
     ready_files: Option<Arc<LptExtractAdmission>>,
     contention: Arc<ExtractContention>,
     #[cfg(test)]
@@ -311,13 +308,11 @@ impl FetchExtractCapacity {
         let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(1, 2)));
         #[cfg(not(target_os = "macos"))]
         let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(2, 4)));
-        let critical_stream_pinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             semaphore,
             permits,
             ready_in_memory_extract_slots,
             inline_link_slots,
-            critical_stream_pinned,
             ready_files,
             contention,
             #[cfg(test)]
@@ -358,7 +353,7 @@ impl FetchExtractCapacity {
 }
 
 pub(super) const DEFAULT_V2_STREAMING_CONCURRENCY: usize = 2;
-pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 48 * 1024 * 1024;
+pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) struct V2StreamingSlotGuard {
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -499,8 +494,13 @@ pub(super) const MAX_RETAINED_SPECULATIVE_TASKS: usize = 128;
 fn speculative_file_streaming_min_bytes() -> u64 {
     lpm_extractor::effective_routed_buffered_decode_size() as u64
 }
+fn unpacked_size_fits_buffered_decode(unpacked_size: Option<std::num::NonZeroU64>) -> bool {
+    unpacked_size.is_none_or(|size| {
+        size.get() <= lpm_extractor::effective_routed_buffered_decode_size() as u64
+    })
+}
 pub(super) const V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE: std::time::Duration =
-    std::time::Duration::from_secs(2);
+    std::time::Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ArtifactSelection {
@@ -820,9 +820,7 @@ impl FetchCoordinator {
             .fresh_v2_objects
             .get(&key)
             .map(|entry| entry.value().clone())?;
-        if std::fs::symlink_metadata(&reusable.path)
-            .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
-        {
+        if fresh_v2_object_dir_is_complete(&reusable.path) {
             return Some(reusable);
         }
         // On direct-rename Linux volumes (ext4/xfs/btrfs/zfs/bcachefs/f2fs/
@@ -831,8 +829,7 @@ impl FetchCoordinator {
         // under a brief write lock so subsequent lookups skip repeated ENOENT
         // statx + object.json probes.
         if let Ok(resolved) = store.resolved_object_dir(source_sri)
-            && std::fs::symlink_metadata(&resolved)
-                .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+            && fresh_v2_object_dir_is_complete(&resolved)
         {
             let is_canonical_object_dir = store
                 .paths()
@@ -854,6 +851,13 @@ impl FetchCoordinator {
         }
         None
     }
+}
+
+fn fresh_v2_object_dir_is_complete(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        && std::fs::symlink_metadata(dir.join("package.json"))
+            .is_ok_and(|meta| meta.is_file() && !lpm_common::is_symlink_or_junction(&meta))
 }
 
 /// Default concurrent-tarball-download pool size. Overridable per-invocation
@@ -1298,10 +1302,19 @@ impl<R> StreamBodyPermitReader<R> {
         permit: tokio::sync::OwnedSemaphorePermit,
         elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
+        Self::with_started(inner, permit, None, elapsed_ms)
+    }
+
+    fn with_started(
+        inner: R,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        started: Option<std::time::Instant>,
+        elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
             inner,
             permit: Some(permit),
-            started: None,
+            started,
             elapsed_ms,
         }
     }
@@ -6199,6 +6212,222 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 4);
     }
 
+    #[test]
+    fn unpacked_size_above_buffered_decode_ceiling_bypasses_in_memory_tarball_buffer() {
+        let ceiling = lpm_extractor::effective_routed_buffered_decode_size() as u64;
+        assert!(unpacked_size_fits_buffered_decode(None));
+        assert!(unpacked_size_fits_buffered_decode(
+            std::num::NonZeroU64::new(ceiling)
+        ));
+        assert!(!unpacked_size_fits_buffered_decode(
+            std::num::NonZeroU64::new(ceiling + 1)
+        ));
+        assert!(!unpacked_size_fits_buffered_decode(
+            std::num::NonZeroU64::new(91 * 1024 * 1024)
+        ));
+    }
+
+    #[tokio::test]
+    async fn streaming_extract_delays_permit_acquisition_until_first_body_chunk() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let pkg_json = br#"{"name":"delayed-stream","version":"1.0.0"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(pkg_json.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/package.json", &pkg_json[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        let tgz = gz.finish().unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_body = Arc::new(tokio::sync::Notify::new());
+        let headers_sent = Arc::new(tokio::sync::Notify::new());
+        let release_body_srv = Arc::clone(&release_body);
+        let headers_sent_srv = Arc::clone(&headers_sent);
+        let tgz_srv = tgz.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                tgz_srv.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            headers_sent_srv.notify_one();
+            release_body_srv.notified().await;
+            socket.write_all(&tgz_srv).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let url = format!("http://{addr}/delayed-stream.tgz");
+        let response = reqwest::get(&url).await.unwrap();
+        headers_sent.notified().await;
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_v2 = lpm_store::v2::Store::at(store_dir.path().to_path_buf());
+        let extract_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let limiter = Some(fetch_extract_limiter_with_semaphore(
+            Arc::clone(&extract_sem),
+            2,
+        ));
+        let download_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let download_permit = download_sem.acquire_owned().await.unwrap();
+
+        let extract_task = tokio::spawn({
+            let extract_sem_check = Arc::clone(&extract_sem);
+            let url_owned = url.clone();
+            async move {
+                let _ = extract_sem_check;
+                extract_v2_registry_response(V2StreamInput {
+                    response,
+                    package_label: "delayed-stream@1.0.0".to_string(),
+                    url: &url_owned,
+                    store_v2: &store_v2,
+                    expected_integrity: None,
+                    unpacked_size: std::num::NonZeroU64::new(64 * 1024 * 1024),
+                    permit: download_permit,
+                    fetch_extract_limiter: &limiter,
+                    key_guard: None,
+                    queue_wait_ms: 0,
+                    url_lookup_ms: 0,
+                    download_headers_ms: 0,
+                    inline_project_link: None,
+                })
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            extract_sem.available_permits(),
+            2,
+            "streaming extract must not acquire any extract permit before the first body chunk arrives"
+        );
+
+        release_body.notify_one();
+        let outcome = extract_task
+            .await
+            .unwrap()
+            .map_err(LpmError::from)
+            .expect("streaming extract should succeed once body arrives");
+        assert!(outcome.0.starts_with("sha512-"));
+        assert!(
+            outcome.1.total_ms() >= outcome.1.stream_body_wall_ms,
+            "total_ms ({}) must include first-chunk wait accounted in stream_body_wall_ms ({})",
+            outcome.1.total_ms(),
+            outcome.1.stream_body_wall_ms
+        );
+        assert!(
+            outcome.1.total_ms() >= 30,
+            "total_ms ({}) must reflect the 40 ms first-chunk wait",
+            outcome.1.total_ms()
+        );
+        assert_eq!(extract_sem.available_permits(), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn fresh_v2_object_lookup_falls_back_when_package_json_is_removed_after_speculation() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = lpm_store::v2::Store::at_with_policies(
+            store_dir.path(),
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::SecurityAnalysisPolicy::Disabled,
+        );
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let pkg_json = br#"{"name":"spec-pkg","version":"1.0.0"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(pkg_json.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/package.json", &pkg_json[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        let tgz = gz.finish().unwrap();
+        let expected_sri = lpm_store::compute_sri_hash(&tgz);
+        let (extracted, sri, _, _) = store
+            .extract_object_from_owned_bytes_with_fresh_integrity_timed(tgz, &expected_sri, None)
+            .unwrap();
+        let obj_dir = extracted.path().to_path_buf();
+        let coord = FetchCoordinator::default();
+        coord.record_fresh_v2_object(&store, extracted);
+        assert!(
+            coord.get_fresh_v2_object(&store, &sri).is_some(),
+            "complete freshly extracted object should hit fast path"
+        );
+        std::fs::remove_file(obj_dir.join("package.json")).unwrap();
+        assert!(
+            coord.get_fresh_v2_object(&store, &sri).is_none(),
+            "fresh object fast path must fail closed once package.json is removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_extract_handles_empty_body_without_repoll() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let url = format!("http://{addr}/empty.tgz");
+        let response = reqwest::get(&url).await.unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_v2 = lpm_store::v2::Store::at(store_dir.path().to_path_buf());
+        let extract_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let limiter = Some(fetch_extract_limiter_with_semaphore(
+            Arc::clone(&extract_sem),
+            2,
+        ));
+        let download_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let download_permit = download_sem.acquire_owned().await.unwrap();
+
+        let result = extract_v2_registry_response(V2StreamInput {
+            response,
+            package_label: "empty-pkg@1.0.0".to_string(),
+            url: &url,
+            store_v2: &store_v2,
+            expected_integrity: None,
+            unpacked_size: std::num::NonZeroU64::new(64 * 1024 * 1024),
+            permit: download_permit,
+            fetch_extract_limiter: &limiter,
+            key_guard: None,
+            queue_wait_ms: 0,
+            url_lookup_ms: 0,
+            download_headers_ms: 0,
+            inline_project_link: None,
+        })
+        .await;
+        assert!(result.is_err(), "0-byte body must fail archive extraction");
+        assert_eq!(extract_sem.available_permits(), 2);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn fast_streaming_task_releases_supplemental_permits_immediately() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
@@ -7540,7 +7769,7 @@ pub(super) async fn speculative_download_and_store(
                 .await?;
             if let Some(_streaming_slot) = lane.try_claim() {
                 tracing::debug!(package = name, version, "streaming speculative tarball");
-                let (computed_sri, timings, extracted_obj, _) =
+                let (computed_sri, timings, mut extracted_obj, _, _key_guard) =
                     extract_v2_registry_response(V2StreamInput {
                         response,
                         package_label: format!("{name}@{version}"),
@@ -7573,16 +7802,32 @@ pub(super) async fn speculative_download_and_store(
                     let name_bind = name.to_string();
                     let version_bind = version.to_string();
                     let sri_bind = computed_sri.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        v2_bind.record_verified_for(&sri_bind, &name_bind, &version_bind)
+                    let (persisted, new_identity) = tokio::task::spawn_blocking(move || {
+                        v2_bind.record_verified_for_with_identity(
+                            &sri_bind,
+                            &name_bind,
+                            &version_bind,
+                        )
                     })
-                    .await;
+                    .await
+                    .unwrap_or((false, None));
+                    if persisted {
+                        extracted_obj.refresh_published_record_identity(new_identity);
+                    }
+                    extracted_obj.record_verified_for_in_memory(name, version);
                 }
+                coord.record_fresh_v2_object(v2, extracted_obj);
                 coord.record_prefetched_sri(speculation_key, computed_sri, integrity);
                 return Ok((SpeculativeFetchOutcome::Stored, timings));
             }
-            client.spool_tarball_response_adaptive(response).await?
-        } else {
+            client
+                .spool_tarball_response_adaptive_for_unpacked_size(
+                    response,
+                    unpacked_size.map(std::num::NonZeroU64::get),
+                    lpm_extractor::effective_routed_buffered_decode_size(),
+                )
+                .await?
+        } else if unpacked_size_fits_buffered_decode(unpacked_size) {
             client
                 .download_tarball_routed_managed_adaptive(
                     route_table,
@@ -7591,6 +7836,11 @@ pub(super) async fn speculative_download_and_store(
                     install_accounting,
                 )
                 .await?
+        } else {
+            client
+                .download_tarball_routed_managed(route_table, name, url, install_accounting)
+                .await
+                .map(lpm_registry::AdaptiveDownloadedTarball::File)?
         };
         let download_ms = download_start.elapsed().as_millis();
         let (extract_permit, extract_permit_wait_ms) =
@@ -7605,7 +7855,7 @@ pub(super) async fn speculative_download_and_store(
             v2.supports_streamed_object_ingest() && speculative_file_needs_streaming(unpacked_size);
         let (stage, integrity_ms) = run_blocking_extract(extract_permit, move || {
             let _key_guard = key_guard;
-            let (object, sri, stage, integrity_ms) = match downloaded {
+            let (mut object, sri, stage, integrity_ms) = match downloaded {
                 lpm_registry::AdaptiveDownloadedTarball::InMemory(mut buffered) => {
                     let bytes = std::mem::take(&mut buffered.bytes);
                     v2_clone.extract_object_from_owned_bytes_with_fresh_integrity_timed(
@@ -7638,8 +7888,14 @@ pub(super) async fn speculative_download_and_store(
                 let _ = v2_clone.record_checked_pin(&pkg_name, &pkg_version, pin, &sri);
             }
             if !object.has_verified_for(&pkg_name, &pkg_version) {
-                let _ = v2_clone.record_verified_for(&sri, &pkg_name, &pkg_version);
+                let (persisted, new_identity) =
+                    v2_clone.record_verified_for_with_identity(&sri, &pkg_name, &pkg_version);
+                if persisted {
+                    object.refresh_published_record_identity(new_identity);
+                }
+                object.record_verified_for_in_memory(&pkg_name, &pkg_version);
             }
+            coord_clone.record_fresh_v2_object(&v2_clone, object);
             coord_clone.record_prefetched_sri(speculation_key, sri, expected_integrity.as_deref());
             Ok((stage, integrity_ms))
         })
@@ -8550,7 +8806,7 @@ async fn store_downloaded_registry_tarball(
 ) -> Result<RegistryFetchOutcome, LpmError> {
     // For ordinary in-memory tarballs, bound how many downloaded archives queue
     // ahead of extractors BEFORE dropping `download_permit` so concurrent
-    // downloads never overflow the 24 MiB in-memory tarball budget and spill
+    // downloads never overflow the 16 MiB in-memory tarball budget and spill
     // hundreds of archives to `TMPDIR`. `ReadyClass::Large` bypasses this FIFO
     // queue (it is already bounded by `large_in_memory_tarball_slot` and must
     // preserve largest-first priority overtaking in `LptExtractAdmission`).
@@ -8562,14 +8818,26 @@ async fn store_downloaded_registry_tarball(
             lpm_registry::AdaptiveDownloadedTarball::InMemory(_)
         ) {
         if let Some(limiter) = fetch_extract_limiter.as_ref() {
-            Some(
-                limiter
-                    .ready_in_memory_extract_slots
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| LpmError::Internal("in-memory extract queue closed".into()))?,
-            )
+            match limiter
+                .ready_in_memory_extract_slots
+                .clone()
+                .try_acquire_owned()
+            {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let _waiting = limiter.contention.waiting();
+                    Some(
+                        limiter
+                            .ready_in_memory_extract_slots
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| {
+                                LpmError::Internal("in-memory extract queue closed".into())
+                            })?,
+                    )
+                }
+            }
         } else {
             None
         }
@@ -8858,8 +9126,10 @@ async fn spool_open_registry_response_and_store(
     inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     let download_start = std::time::Instant::now();
+    let allow_in_memory =
+        store_v2.is_some() && unpacked_size_fits_buffered_decode(request.package.unpacked_size);
     let downloaded = request
-        .spool_body(response, body_retry, store_v2.is_some())
+        .spool_body(response, body_retry, allow_in_memory)
         .await?;
     let download_ms = download_start.elapsed().as_millis();
     store_downloaded_registry_tarball(
@@ -8992,7 +9262,8 @@ async fn fetch_and_store_legacy_inner(
     let mut final_url = initial_url.clone();
 
     let download_start = std::time::Instant::now();
-    let initial_download = if store_v2.is_some() {
+    let allow_in_memory = store_v2.is_some() && unpacked_size_fits_buffered_decode(p.unpacked_size);
+    let initial_download = if allow_in_memory {
         client
             .download_tarball_routed_managed_adaptive(
                 route_table,
@@ -9051,7 +9322,7 @@ async fn fetch_and_store_legacy_inner(
                     artifact_selection,
                 ));
             }
-            let retry_download = if store_v2.is_some() {
+            let retry_download = if allow_in_memory {
                 client
                     .download_tarball_routed_managed_adaptive(
                         route_table,
@@ -9396,6 +9667,7 @@ type V2StreamSuccess = (
     TaskTimings,
     lpm_store::v2::ExtractedObject,
     Option<V2LinkTaskResult>,
+    Option<tokio::sync::OwnedMutexGuard<()>>,
 );
 
 #[tracing::instrument(
@@ -9425,6 +9697,29 @@ async fn extract_v2_registry_response(
         inline_project_link,
     } = input;
     let html_content_type = response_is_html(&response);
+    let body_stream_started = std::time::Instant::now();
+    // Fuse the stream so an empty (0-byte) body never re-polls `raw_stream`
+    // after it has already returned `None`.
+    let mut raw_stream = Box::pin(futures::StreamExt::fuse(body_stream_without_url(response)));
+    // Wait for the first non-empty body chunk before acquiring extract permits
+    // so slow TTFB / body-start stalls never pin an extraction slot.
+    let first_chunk = loop {
+        match futures::StreamExt::next(&mut raw_stream).await {
+            Some(Ok(bytes)) if bytes.is_empty() => continue,
+            Some(Ok(bytes)) => break Some(bytes),
+            Some(Err(error)) => {
+                return Err(Box::new(V2StreamFailure {
+                    error: tarball_stream_error(error),
+                    key_guard,
+                    inline_project_link,
+                }));
+            }
+            None => break None,
+        }
+    };
+    let prefixed_stream =
+        futures::StreamExt::chain(futures::stream::iter(first_chunk.map(Ok)), raw_stream);
+
     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     let admission = acquire_v2_streaming_extract_admission(
         fetch_extract_limiter,
@@ -9449,19 +9744,18 @@ async fn extract_v2_registry_response(
     } = admission;
 
     tracing::event!(name: "admission_end", target: "lpm_install_timeline", tracing::Level::DEBUG, weight = acquired_weight as u64);
-    let pipeline_start = std::time::Instant::now();
     let download_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancellation_guard = cancellation.clone().drop_guard();
     let cancel_decoder_input = cancellation.clone();
     let (cancellable_stream, body_interrupted) =
-        cancellable_tarball_stream(body_stream_without_url(response), cancellation);
+        cancellable_tarball_stream(prefixed_stream, cancellation);
     let async_reader = StreamReader::new(Box::pin(cancellable_stream));
     let store_v2 = store_v2.clone();
     let expected_integrity = expected_integrity.map(str::to_owned);
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
     let worker_span = tracing::Span::current();
-    let (extract_done_tx, mut extract_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (extract_done_tx, extract_done_rx) = tokio::sync::oneshot::channel::<()>();
     let inline_link_slots = fetch_extract_limiter
         .as_ref()
         .map(|limiter| Arc::clone(&limiter.inline_link_slots));
@@ -9476,8 +9770,12 @@ async fn extract_v2_registry_response(
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let mut extract_permit = Some(base_permit);
             let sync_reader = SyncIoBridge::new(async_reader);
-            let reader =
-                StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
+            let reader = StreamBodyPermitReader::with_started(
+                sync_reader,
+                permit,
+                Some(body_stream_started),
+                download_elapsed_for_reader,
+            );
             // The streamed package is the install's largest, so it gets the
             // parallel file writers whatever its size.
             let result = store_v2.extract_object_from_pipelined_stream(
@@ -9505,7 +9803,7 @@ async fn extract_v2_registry_response(
                     });
                     (
                         Ok((object, computed_sri, stage, inline_link_result)),
-                        None,
+                        key_guard,
                         None,
                     )
                 }
@@ -9513,99 +9811,16 @@ async fn extract_v2_registry_response(
             }
         },
     );
-    // On <=4-vCPU hosts with 4 extract permits, allow AT MOST ONE `>= 64 MiB`
-    // critical-path stream (e.g. `next`) to pin its supplemental permit so 2
-    // concurrent streaming lanes never exhaust all permits (on 3-permit hosts
-    // with 2 streaming lanes, pinning 2 permits would leave 0 for buffered
-    // extracts). Release `held_supplemental` as soon as extraction finishes
-    // (before inline project linking) or the 2s lease expires.
-    struct CriticalStreamPinGuard(Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for CriticalStreamPinGuard {
-        fn drop(&mut self) {
-            self.0.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
-    let critical_pin_guard = if unpacked_size
-        .is_some_and(|size| size.get() >= LARGE_V2_STREAMING_OBJECT_BYTES)
-        && lpm_common::resources::effective_cpu_count() <= 4
-        && requested_weight <= 2
-        && supplemental_permit.is_some()
-    {
-        fetch_extract_limiter.as_ref().and_then(|limiter| {
-            if limiter.permits == 4
-                && limiter
-                    .critical_stream_pinned
-                    .compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                Some(CriticalStreamPinGuard(Arc::clone(
-                    &limiter.critical_stream_pinned,
-                )))
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-    let (joined, supplemental) = if let Some(pin_guard) = critical_pin_guard {
-        let mut held_supplemental = supplemental_permit.take();
-        let hold_start = held_supplemental
-            .as_ref()
-            .map_or(lease_started_at, |s| s.acquired_at);
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(
-            lease_started_at + V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
-        ));
-        tokio::pin!(joined);
-        tokio::pin!(deadline);
-        let (result, expired, hold_ms) = tokio::select! {
-            biased;
-            result = &mut joined => {
-                drop(held_supplemental.take());
-                drop(pin_guard);
-                (result, false, hold_start.elapsed().as_millis())
-            }
-            _ = &mut extract_done_rx => {
-                drop(held_supplemental.take());
-                drop(pin_guard);
-                let hold_ms = hold_start.elapsed().as_millis();
-                let result = joined.await;
-                (result, false, hold_ms)
-            }
-            () = &mut deadline => {
-                drop(held_supplemental.take());
-                drop(pin_guard);
-                let hold_ms = hold_start.elapsed().as_millis();
-                let result = joined.await;
-                (result, true, hold_ms)
-            }
-        };
-        (
-            result,
-            SupplementalLease {
-                expired,
-                hold_ms,
-                upgraded: 0,
-                yields: 0,
-            },
-        )
-    } else {
-        await_v2_streaming_extract_task_with_done(
-            joined,
-            supplemental_permit.take(),
-            fetch_extract_limiter.clone(),
-            missing_supplemental,
-            lease_started_at,
-            V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
-            Some(extract_done_rx),
-        )
-        .await
-    };
+    let (joined, supplemental) = await_v2_streaming_extract_task_with_done(
+        joined,
+        supplemental_permit.take(),
+        fetch_extract_limiter.clone(),
+        missing_supplemental,
+        lease_started_at,
+        V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
+        Some(extract_done_rx),
+    )
+    .await;
     let final_acquired_weight = acquired_weight.saturating_add(supplemental.upgraded);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::DEBUG, success = joined.is_ok());
     let joined = joined.map_err(|error| {
@@ -9619,23 +9834,32 @@ async fn extract_v2_registry_response(
     });
     let _ = cancellation_guard.disarm();
     let (result, key_guard, returned_inline_link) = joined?;
-    let (object, computed_sri, stage, inline_link_result) = result.map_err(|error| {
-        if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
-            Box::new(V2StreamFailure {
-                error: TarballBodyError::Transport(error),
-                key_guard,
-                inline_project_link: returned_inline_link,
-            })
-        } else {
-            let annotated =
-                annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
-            Box::new(V2StreamFailure {
-                error: TarballBodyError::Fatal(annotated),
-                key_guard,
-                inline_project_link: None,
-            })
+    let (object, computed_sri, stage, inline_link_result) = match result {
+        Ok(ok) => ok,
+        Err(error) => {
+            return Err(
+                if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
+                    Box::new(V2StreamFailure {
+                        error: TarballBodyError::Transport(error),
+                        key_guard,
+                        inline_project_link: returned_inline_link,
+                    })
+                } else {
+                    let annotated = annotate_tarball_extraction_error(
+                        error,
+                        &package_label,
+                        url,
+                        html_content_type,
+                    );
+                    Box::new(V2StreamFailure {
+                        error: TarballBodyError::Fatal(annotated),
+                        key_guard,
+                        inline_project_link: None,
+                    })
+                },
+            );
         }
-    })?;
+    };
     let inline_link = inline_link_result
         .transpose()
         .map_err(|error| {
@@ -9646,7 +9870,10 @@ async fn extract_v2_registry_response(
             })
         })?
         .flatten();
-    let pipeline_wall_ms = pipeline_start.elapsed().as_millis();
+    let pipeline_wall_ms = body_stream_started
+        .elapsed()
+        .as_millis()
+        .saturating_sub(extract_permit_wait_ms);
     let stream_body_wall_ms =
         u128::from(download_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed));
     let timings = TaskTimings::from_stage(
@@ -9666,7 +9893,7 @@ async fn extract_v2_registry_response(
         supplemental.expired,
         supplemental.yields,
     );
-    Ok((computed_sri, timings, object, inline_link))
+    Ok((computed_sri, timings, object, inline_link, key_guard))
 }
 
 /// Fetches a registry package along the path that suits it: streamed when
@@ -10034,7 +10261,7 @@ async fn fetch_and_store_streaming_inner(
         .await;
         drop(streaming_slot);
         let failure = match outcome {
-            Ok((computed_sri, timings, object, inline_link)) => {
+            Ok((computed_sri, timings, object, inline_link, _key_guard)) => {
                 return Ok((
                     computed_sri,
                     timings,

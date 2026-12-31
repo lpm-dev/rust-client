@@ -58,17 +58,32 @@ fn should_skip_allocator_cgroup_probe<'a>(
     }
 }
 
+#[cfg(any(
+    all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")),
+    test
+))]
+const fn glibc_mallopt_thresholds(low_memory: bool) -> (i32, i32, i32) {
+    let mmap_threshold = 256 * 1024;
+    let trim_threshold = 1024 * 1024;
+    let top_pad = if low_memory { 512 * 1024 } else { 1024 * 1024 };
+    (mmap_threshold, trim_threshold, top_pad)
+}
+
 /// Bound glibc's per-thread arena proliferation and disable dynamic
 /// mmap/trim threshold escalation before worker threads start.
 ///
 /// glibc defaults to `8 * nproc` arenas and dynamically raises its mmap
 /// threshold up to 32 MiB after freeing a large packument buffer, trapping
-/// subsequent multi-MiB decodes inside non-shrinking arenas. On `<= 1 GiB`
-/// hosts we keep conservative 256 KiB / 1 MiB thresholds; on `> 1 GiB` hosts
-/// we use 2 MiB / 8 MiB to eliminate tens of thousands of minor page faults
-/// on medium buffers while returning freed pages via `malloc_trim(0)` at
-/// phase boundaries. Explicit `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`,
-/// and `MALLOC_TRIM_THRESHOLD_` environment overrides are always honored.
+/// subsequent multi-MiB decodes inside non-shrinking arenas. Fixing
+/// `M_MMAP_THRESHOLD` at 256 KiB and `M_TRIM_THRESHOLD` at 1 MiB ensures
+/// cross-thread packument and tarball buffers return to the OS immediately on
+/// drop. `M_TOP_PAD` controls both extra top padding on arena growth and the
+/// trailing padding retained when `systrim`/`heap_trim` shrinks an arena, so
+/// keeping `M_TOP_PAD <= M_TRIM_THRESHOLD` (1 MiB normally, 512 KiB on
+/// low-memory hosts) avoids excessive page-by-page `grow_heap` calls while
+/// still allowing freed arena pages to be trimmed back to the OS. Explicit
+/// `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`, and
+/// `MALLOC_TOP_PAD_` environment overrides are always honored.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
@@ -80,16 +95,8 @@ fn configure_process_allocator() {
             lpm_common::resources::effective_memory_limit_bytes()
                 .is_some_and(|bytes| bytes <= ONE_GIB)
         };
-    let fixed_mmap_threshold_bytes: libc::c_int = if low_memory {
-        256 * 1024
-    } else {
-        2 * 1024 * 1024
-    };
-    let fixed_trim_threshold_bytes: libc::c_int = if low_memory {
-        1024 * 1024
-    } else {
-        8 * 1024 * 1024
-    };
+    let (fixed_mmap_threshold_bytes, fixed_trim_threshold_bytes, top_pad_bytes) =
+        glibc_mallopt_thresholds(low_memory);
 
     // SAFETY: `mallopt` is called before any worker threads spawn and ignores
     // unsupported options safely.
@@ -104,10 +111,19 @@ fn configure_process_allocator() {
             libc::mallopt(libc::M_ARENA_MAX, arenas);
         }
         if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-            libc::mallopt(libc::M_MMAP_THRESHOLD, fixed_mmap_threshold_bytes);
+            libc::mallopt(
+                libc::M_MMAP_THRESHOLD,
+                fixed_mmap_threshold_bytes as libc::c_int,
+            );
         }
         if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
-            libc::mallopt(libc::M_TRIM_THRESHOLD, fixed_trim_threshold_bytes);
+            libc::mallopt(
+                libc::M_TRIM_THRESHOLD,
+                fixed_trim_threshold_bytes as libc::c_int,
+            );
+        }
+        if std::env::var_os("MALLOC_TOP_PAD_").is_none() {
+            libc::mallopt(libc::M_TOP_PAD, top_pad_bytes as libc::c_int);
         }
     }
 }
@@ -586,6 +602,21 @@ mod startup_cgroup_probe_tests {
         use std::os::unix::ffi::OsStrExt as _;
         let args = [OsStr::new("lpm"), OsStr::from_bytes(&[0xff, 0xfe])];
         let _ = should_skip_allocator_cgroup_probe(args.into_iter());
+    }
+
+    #[test]
+    fn glibc_mallopt_thresholds_bound_arena_retention_and_top_pad() {
+        let (mmap_hi, trim_hi, top_pad_hi) = super::glibc_mallopt_thresholds(false);
+        assert_eq!(mmap_hi, 256 * 1024);
+        assert_eq!(trim_hi, 1024 * 1024);
+        assert_eq!(top_pad_hi, 1024 * 1024);
+        assert!(top_pad_hi <= trim_hi);
+
+        let (mmap_lo, trim_lo, top_pad_lo) = super::glibc_mallopt_thresholds(true);
+        assert_eq!(mmap_lo, 256 * 1024);
+        assert_eq!(trim_lo, 1024 * 1024);
+        assert_eq!(top_pad_lo, 512 * 1024);
+        assert!(top_pad_lo <= trim_lo);
     }
 }
 

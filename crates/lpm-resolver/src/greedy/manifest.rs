@@ -1157,14 +1157,16 @@ async fn fetch_exact_metadata_with_source(
         return Ok(ExactFetched::ReleaseAgeUnproven);
     }
     // Fast path: when no release-time check is needed, query the fresh
-    // `<abbreviated>.projection` directly via O(log V) `pread` before touching
-    // zstd MessagePack or issuing a version-doc read.
+    // `<exact-version>.projection` first and fall back to
+    // `<abbreviated>.projection` via O(log V) `pread`, skipping any blocking
+    // probe when neither cache entry exists.
     if !release_times_needed
         && !policy.trust_policy_applies_to_package(canonical)
         && let Ok(parsed_version) = NpmVersion::parse(version)
-        && let Some((projection, _is_partial)) = client
-            .read_direct_projected_if_fresh::<ManifestProjection>(
+        && let Some((projection, _is_partial, _from_exact_doc)) = client
+            .read_exact_version_projected_if_fresh::<ManifestProjection>(
                 name,
+                version,
                 access,
                 crate::provider::ProjectionQuery::Exact {
                     version: parsed_version.clone(),
@@ -1196,9 +1198,12 @@ async fn fetch_exact_metadata_with_source(
             client
                 .get_npm_version_from_history_attempt(name, version, access)
                 .await
+                .map(|raw| (raw, None))
         } else {
             client
-                .get_npm_version_metadata_direct_attempt(name, version, access)
+                .get_npm_version_metadata_direct_with_projection_attempt::<ManifestProjection>(
+                    name, version, access,
+                )
                 .await
         };
         (fetched, raw_start.elapsed())
@@ -1237,7 +1242,7 @@ async fn fetch_exact_metadata_with_source(
     } else {
         (version_document.await, None)
     };
-    let raw = raw.map_err(|failure| {
+    let (raw, projection_slot) = raw.map_err(|failure| {
         if trace_metadata_fetches {
             let failed = failure.timings;
             lpm_registry::timing::record_metadata_fetch_detail(
@@ -1277,6 +1282,8 @@ async fn fetch_exact_metadata_with_source(
     timings.body_bytes = raw.timings.body_bytes;
 
     let parse_start = Instant::now();
+    let version_count = raw.metadata.versions.len() as u64;
+    let has_release_times = release_times.is_some();
     let dist_tags = raw.metadata.dist_tags.clone();
     let mut info = parse_owned_partial_metadata_to_cache_info(raw.metadata);
     info.platform_metadata_complete = true;
@@ -1304,7 +1311,19 @@ async fn fetch_exact_metadata_with_source(
         return Ok(ExactFetched::Metadata(fetched, timings));
     }
 
-    let mut fetched = fetched_metadata_from_info(None, dist_tags, info, include_speculation);
+    let info = Arc::new(info);
+    if !has_release_times && let Some(slot) = projection_slot {
+        let proj_info = Arc::clone(&info);
+        let proj_dist_tags = dist_tags.clone();
+        client.store_metadata_projection_deferred(slot, move || {
+            Some(ManifestProjection::encode(
+                &proj_info,
+                &proj_dist_tags,
+                version_count,
+            ))
+        });
+    }
+    let mut fetched = fetched_metadata_from_arc(None, dist_tags, info, include_speculation);
     fetched.shared_fact = Some(Arc::clone(&fetched.info));
     timings.total_ms = total_start.elapsed().as_millis();
     Ok(ExactFetched::Metadata(fetched, timings))
@@ -1654,7 +1673,7 @@ fn fetched_metadata_from_info(
     fetched_metadata_from_arc(latest_version, dist_tags, info, include_speculation)
 }
 
-fn fetched_metadata_from_arc(
+pub(super) fn fetched_metadata_from_arc(
     latest_version: Option<NpmVersion>,
     dist_tags: HashMap<String, String>,
     info: Arc<CachedPackageInfo>,

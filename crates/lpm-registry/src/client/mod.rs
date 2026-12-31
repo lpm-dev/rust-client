@@ -76,7 +76,9 @@ pub use self::install_accounting::{
 };
 pub use self::manifest::ManifestVersionMetadata;
 pub use self::mcp::{HostedMcpAnswer, HostedMcpRequest, MAX_HOSTED_MCP_RESPONSE_BYTES};
-pub use self::metadata::{BatchMetadataEntryStream, ReleaseTimeSuffixHint};
+pub use self::metadata::{
+    BatchMetadataEntryStream, LocalProjectionProbeRequest, ReleaseTimeSuffixHint,
+};
 pub use self::projection::{
     MetadataProjection, NoProjection, OUTDATED_VERSIONS_PROJECTION_FORMAT, ProjectionBodyReader,
     ProjectionSlot, ResolutionMetadata, StaleResolverView,

@@ -794,7 +794,7 @@ pub const STREAM_INPUT_BUFFER_SIZE: usize = 128 * 1024;
 /// Compressed-input ceiling for file-backed install extraction on hosts with at
 /// least 4 GiB of effective memory. Constrained hosts (< 4 GiB) stay at 8 MiB
 /// via [`effective_hybrid_buffered_compressed_size`].
-pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 24 * 1024 * 1024;
+pub const MAX_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 16 * 1024 * 1024;
 const SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Maximum decompressed output held by the buffered libdeflate path.
@@ -807,8 +807,8 @@ const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
 /// at least 4 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
 /// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one large buffered decode
 /// is resident at once across all workers; larger archives stream).
-const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
-const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
+const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 32 * 1024 * 1024;
+const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 32 * 1024 * 1024;
 const LARGE_DECODE_GATE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 fn effective_hybrid_buffered_compressed_size_for_memory_limit(
@@ -883,7 +883,7 @@ pub fn file_fits_buffered_extraction(file: &std::fs::File) -> bool {
         // Advisory pre-check: if another worker already holds the single >16 MiB
         // buffered-decode slot, route straight to the pipelined decoder (which
         // keeps parallel writers and bounded 1.3 MiB buffers) instead of reading
-        // up to 24 MiB into memory only to lose the gate inside decode. (The
+        // up to 16 MiB into memory only to lose the gate inside decode. (The
         // authoritative gate acquisition happens inside libdeflate decode, with
         // an owned-buffer pipelined fallback for concurrent callers that race.)
         declared <= LARGE_DECODE_GATE_THRESHOLD_BYTES || LARGE_DECODE_GATE.has_available(1)
@@ -959,20 +959,13 @@ const DEFAULT_EXTRACTION_LIMITS: ExtractionLimits = ExtractionLimits {
     max_path_ledger_bytes: MAX_PATH_LEDGER_BYTES,
 };
 
-/// Maximum small decode buffer size eligible for retention in the decode
-/// buffer pool (`<= 4 MiB`).
+/// Maximum decode buffer size eligible for retention in the decode buffer pool
+/// (`<= 4 MiB`). Larger decodes use `SystemBuffer` directly so OS pages return
+/// immediately on drop instead of pinning idle multi-MiB slabs in RSS.
 const MAX_POOLED_DECODE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum large decode buffer size eligible for retention in the decode
-/// buffer pool (`4 MiB..=16 MiB` on `>= 4 GiB` hosts). Above this threshold,
-/// `SystemBuffer` allocates directly from the OS so pages return immediately
-/// on drop.
-const MAX_LARGE_POOLED_DECODE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-/// Independent idle byte ceiling for retained small decode slabs (`<= 4 MiB`).
-const SMALL_TIER_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024;
-/// Independent idle byte ceiling for retained large decode slabs (`4..=16 MiB`).
-const LARGE_TIER_MAX_IDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Idle byte ceiling for retained small decode slabs (`<= 4 MiB`).
+const SMALL_TIER_MAX_IDLE_BYTES: usize = 4 * 1024 * 1024;
 const MIN_MEMORY_FOR_DECODE_BUFFER_POOL_BYTES: u64 = 1024 * 1024 * 1024;
-const MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Default)]
 struct DecodeBufferTier {
@@ -1028,7 +1021,6 @@ impl DecodeBufferTier {
 #[derive(Default)]
 struct DecodeBufferPoolState {
     small: DecodeBufferTier,
-    large: DecodeBufferTier,
 }
 
 impl DecodeBufferPoolState {
@@ -1036,21 +1028,12 @@ impl DecodeBufferPoolState {
         self.small.take(len, MAX_POOLED_DECODE_BUFFER_BYTES)
     }
 
-    fn take_large(&mut self, len: usize) -> Option<Vec<u8>> {
-        self.large.take(len, MAX_LARGE_POOLED_DECODE_BUFFER_BYTES)
-    }
-
     fn return_small(&mut self, slab: Vec<u8>, max_idle_bytes: usize, max_slabs: usize) {
         self.small.return_slab(slab, max_idle_bytes, max_slabs);
     }
 
-    fn return_large(&mut self, slab: Vec<u8>, max_idle_bytes: usize, max_slabs: usize) {
-        self.large.return_slab(slab, max_idle_bytes, max_slabs);
-    }
-
     fn clear(&mut self) {
         self.small.clear();
-        self.large.clear();
     }
 }
 
@@ -1090,30 +1073,6 @@ fn small_decode_buffer_pool_idle_limit() -> usize {
     )
 }
 
-fn large_decode_buffer_pool_idle_limit_for_host(memory_limit_bytes: Option<u64>) -> usize {
-    if large_decode_buffer_pool_capacity_for_host(memory_limit_bytes) == 0 {
-        return 0;
-    }
-    LARGE_TIER_MAX_IDLE_BYTES
-}
-
-fn large_decode_buffer_pool_idle_limit() -> usize {
-    large_decode_buffer_pool_idle_limit_for_host(
-        lpm_common::resources::effective_memory_limit_bytes(),
-    )
-}
-
-fn large_decode_buffer_pool_capacity_for_host(memory_limit_bytes: Option<u64>) -> usize {
-    if memory_limit_bytes.is_some_and(|bytes| bytes < MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES) {
-        return 0;
-    }
-    1
-}
-
-fn large_decode_buffer_pool_capacity() -> usize {
-    large_decode_buffer_pool_capacity_for_host(lpm_common::resources::effective_memory_limit_bytes())
-}
-
 fn decode_buffer_pool() -> &'static std::sync::Mutex<DecodeBufferPoolState> {
     static POOL: std::sync::OnceLock<std::sync::Mutex<DecodeBufferPoolState>> =
         std::sync::OnceLock::new();
@@ -1131,21 +1090,16 @@ pub fn drain_decode_buffer_pool() {
 
 pub(crate) enum DecodedBuffer {
     Pooled(Vec<u8>),
-    LargePooled(Vec<u8>),
     System(system_buffer::SystemBuffer),
 }
 
 impl DecodedBuffer {
-    fn take_from_pool(len: usize, large: bool) -> Vec<u8> {
+    fn take_from_pool(len: usize) -> Vec<u8> {
         let recycled = {
             let mut pool = decode_buffer_pool()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if large {
-                pool.take_large(len)
-            } else {
-                pool.take_small(len)
-            }
+            pool.take_small(len)
         };
         match recycled {
             Some(mut existing) => {
@@ -1169,12 +1123,7 @@ impl DecodedBuffer {
     fn for_overwrite(len: usize) -> Self {
         let pool_cap = decode_buffer_pool_capacity();
         if pool_cap > 0 && len <= MAX_POOLED_DECODE_BUFFER_BYTES {
-            Self::Pooled(Self::take_from_pool(len, false))
-        } else if large_decode_buffer_pool_capacity() > 0
-            && len > MAX_POOLED_DECODE_BUFFER_BYTES
-            && len <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
-        {
-            Self::LargePooled(Self::take_from_pool(len, true))
+            Self::Pooled(Self::take_from_pool(len))
         } else {
             Self::System(system_buffer::SystemBuffer::zeroed(len))
         }
@@ -1182,19 +1131,14 @@ impl DecodedBuffer {
 
     fn truncate(&mut self, len: usize) {
         match self {
-            Self::Pooled(buf) | Self::LargePooled(buf) => buf.truncate(len),
+            Self::Pooled(buf) => buf.truncate(len),
             Self::System(buf) => buf.truncate(len),
         }
     }
 
     fn capacity(&self) -> usize {
         match self {
-            // Small pooled buffers (<= 4 MiB) are charged by logical decoded
-            // length; large pooled buffers (4..=16 MiB) are charged by their
-            // true Vec capacity so an oversized recycled slab cannot slip past
-            // `EXTRACT_BUDGET`.
             Self::Pooled(buf) => buf.len(),
-            Self::LargePooled(buf) => buf.capacity(),
             Self::System(buf) => buf.capacity(),
         }
     }
@@ -1210,7 +1154,7 @@ impl std::ops::Deref for DecodedBuffer {
 
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Pooled(buf) | Self::LargePooled(buf) => buf,
+            Self::Pooled(buf) => buf,
             Self::System(buf) => buf,
         }
     }
@@ -1219,7 +1163,7 @@ impl std::ops::Deref for DecodedBuffer {
 impl std::ops::DerefMut for DecodedBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         match self {
-            Self::Pooled(buf) | Self::LargePooled(buf) => buf,
+            Self::Pooled(buf) => buf,
             Self::System(buf) => buf,
         }
     }
@@ -1247,21 +1191,6 @@ impl Drop for DecodedBuffer {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .return_small(returned, small_idle_limit, small_max_slabs);
-                }
-            }
-            Self::LargePooled(buf) => {
-                let large_idle_limit = large_decode_buffer_pool_idle_limit();
-                let large_max_slabs = large_decode_buffer_pool_capacity();
-                if large_idle_limit > 0
-                    && large_max_slabs > 0
-                    && buf.capacity() > MAX_POOLED_DECODE_BUFFER_BYTES
-                    && buf.capacity() <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
-                {
-                    let returned = std::mem::take(buf);
-                    decode_buffer_pool()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .return_large(returned, large_idle_limit, large_max_slabs);
                 }
             }
             Self::System(_) => {}
@@ -1424,9 +1353,6 @@ fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
             let actual_cap_reservation = output.capacity().saturating_add(compressed.len()) as u64;
             if actual_cap_reservation > budget.bytes && !budget.try_grow_to(actual_cap_reservation)
             {
-                // A recycled `LargePooled` slab exceeded the available
-                // `EXTRACT_BUDGET` delta; return it to the pool and allocate an
-                // exact-sized buffer instead so the budget is never exceeded.
                 drop(output);
                 output = DecodedBuffer::System(system_buffer::SystemBuffer::zeroed(capacity));
             }
@@ -1503,7 +1429,7 @@ static EXTRACT_BUDGET: std::sync::LazyLock<AllocBudget> = std::sync::LazyLock::n
 });
 
 /// Single-slot gate limiting concurrent `>16 MiB` buffered `libdeflate`
-/// allocations to one at a time so the 48 MiB routed decode ceiling keeps
+/// allocations to one at a time so the 32 MiB routed decode ceiling keeps
 /// peak RSS bounded.
 /// Concurrent private-staging callers fall back to the pipelined decoder;
 /// legacy callback-mode (v1) callers fall back to serial streaming gzip.
@@ -7157,16 +7083,6 @@ mod tests {
             "small decode buffer pool must be bounded to at most 4 buffers globally"
         );
         assert_eq!(
-            large_decode_buffer_pool_capacity_for_host(Some(2 * 1024 * 1024 * 1024)),
-            0,
-            "<4 GiB hosts must disable large decode buffer pooling"
-        );
-        assert_eq!(
-            large_decode_buffer_pool_capacity_for_host(Some(4 * 1024 * 1024 * 1024)),
-            1,
-            ">=4 GiB hosts must allow large decode buffer pooling within the idle byte budget"
-        );
-        assert_eq!(
             small_decode_buffer_pool_idle_limit_for_host(Some(1024 * 1024 * 1024), 8),
             0,
             "<=1 GiB hosts must have 0 small-tier idle byte retention"
@@ -7174,17 +7090,7 @@ mod tests {
         assert_eq!(
             small_decode_buffer_pool_idle_limit_for_host(Some(4 * 1024 * 1024 * 1024), 16),
             SMALL_TIER_MAX_IDLE_BYTES,
-            "small-tier decode pool idle retention must be capped at 8 MiB"
-        );
-        assert_eq!(
-            large_decode_buffer_pool_idle_limit_for_host(Some(2 * 1024 * 1024 * 1024)),
-            0,
-            "<4 GiB hosts must have 0 large-tier idle byte retention"
-        );
-        assert_eq!(
-            large_decode_buffer_pool_idle_limit_for_host(Some(4 * 1024 * 1024 * 1024)),
-            LARGE_TIER_MAX_IDLE_BYTES,
-            ">=4 GiB hosts must have an independent 16 MiB large-tier idle budget"
+            "small-tier decode pool idle retention must be capped at 4 MiB"
         );
 
         if decode_buffer_pool_capacity() > 0 {
@@ -7206,61 +7112,27 @@ mod tests {
                 "second <=4 MiB decode should reuse the pooled allocation"
             );
             drop(second);
-        }
 
-        if large_decode_buffer_pool_capacity() > 0 {
-            drain_decode_buffer_pool();
-            let large_len = MAX_POOLED_DECODE_BUFFER_BYTES + 4096;
-            let first_large = DecodedBuffer::for_overwrite(large_len);
-            assert!(
-                matches!(first_large, DecodedBuffer::LargePooled(_)),
-                "4..=16 MiB decodes on >=4 GiB hosts use LargePooled"
-            );
-            assert!(first_large.capacity() >= large_len);
-            let large_ptr = first_large.as_ptr();
-            drop(first_large);
-
-            let second_large = DecodedBuffer::for_overwrite(large_len);
-            assert!(matches!(second_large, DecodedBuffer::LargePooled(_)));
-            assert_eq!(second_large.as_ptr(), large_ptr);
-            drop(second_large);
-
-            // Returning multiple slabs must stay within each tier's independent idle limit.
-            let a = DecodedBuffer::for_overwrite(10 * 1024 * 1024);
-            let b = DecodedBuffer::for_overwrite(10 * 1024 * 1024);
-            let c = DecodedBuffer::for_overwrite(3 * 1024 * 1024);
+            // Returning multiple slabs must stay within the 4 MiB idle limit.
+            let a = DecodedBuffer::for_overwrite(3 * 1024 * 1024);
+            let b = DecodedBuffer::for_overwrite(3 * 1024 * 1024);
             drop(a);
             drop(b);
-            drop(c);
             let guard = decode_buffer_pool()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 guard.small.idle_bytes <= SMALL_TIER_MAX_IDLE_BYTES,
-                "small-tier idle bytes {} exceeded 8 MiB limit",
+                "small-tier idle bytes {} exceeded 4 MiB limit",
                 guard.small.idle_bytes
-            );
-            assert!(
-                guard.large.idle_bytes <= LARGE_TIER_MAX_IDLE_BYTES,
-                "large-tier idle bytes {} exceeded 16 MiB limit",
-                guard.large.idle_bytes
             );
             drop(guard);
 
             drain_decode_buffer_pool();
         }
 
-        // Retaining a 14 MiB large slab must never starve small-slab reuse hits,
-        // and an oversized slab must never evict existing slabs in either tier.
+        // Returning an oversized slab (> tier budget) must not evict existing slabs.
         let mut pool = DecodeBufferPoolState::default();
-        pool.return_large(
-            Vec::with_capacity(14 * 1024 * 1024),
-            LARGE_TIER_MAX_IDLE_BYTES,
-            1,
-        );
-        assert_eq!(pool.large.slabs.len(), 1);
-        assert_eq!(pool.large.idle_bytes, 14 * 1024 * 1024);
-
         let small_seed = Vec::with_capacity(256 * 1024);
         let small_ptr = small_seed.as_ptr();
         pool.return_small(small_seed, SMALL_TIER_MAX_IDLE_BYTES, 4);
@@ -7268,17 +7140,11 @@ mod tests {
         for _ in 0..16 {
             let reused = pool
                 .take_small(128 * 1024)
-                .expect("small slab must achieve reuse hits while 14 MiB large slab is retained");
+                .expect("small slab must achieve reuse hits");
             assert_eq!(reused.as_ptr(), small_ptr);
             pool.return_small(reused, SMALL_TIER_MAX_IDLE_BYTES, 4);
         }
-        assert_eq!(
-            pool.large.slabs.len(),
-            1,
-            "small-slab reuse must leave the retained 14 MiB large slab intact"
-        );
 
-        // Returning an oversized slab (> tier budget) must not evict existing slabs.
         pool.return_small(
             Vec::with_capacity(SMALL_TIER_MAX_IDLE_BYTES + 1024),
             SMALL_TIER_MAX_IDLE_BYTES,
@@ -7289,27 +7155,15 @@ mod tests {
             1,
             "oversized small-tier slab must not evict existing reusable slabs"
         );
-        pool.return_large(
-            Vec::with_capacity(LARGE_TIER_MAX_IDLE_BYTES + 1024),
-            LARGE_TIER_MAX_IDLE_BYTES,
-            1,
-        );
-        assert_eq!(
-            pool.large.slabs.len(),
-            1,
-            "oversized large-tier slab must not evict existing reusable large slab"
-        );
 
         pool.clear();
         assert!(pool.small.slabs.is_empty());
-        assert!(pool.large.slabs.is_empty());
         assert_eq!(pool.small.idle_bytes, 0);
-        assert_eq!(pool.large.idle_bytes, 0);
 
-        let huge = DecodedBuffer::for_overwrite(MAX_LARGE_POOLED_DECODE_BUFFER_BYTES + 4096);
+        let above_small_cap = DecodedBuffer::for_overwrite(MAX_POOLED_DECODE_BUFFER_BYTES + 4096);
         assert!(
-            matches!(huge, DecodedBuffer::System(_)),
-            ">16 MiB decodes must use SystemBuffer so pages return directly to the OS"
+            matches!(above_small_cap, DecodedBuffer::System(_)),
+            ">4 MiB decodes must use SystemBuffer so pages return directly to the OS"
         );
     }
 

@@ -286,6 +286,42 @@ fn verified_private_metadata_cache_dirs() -> &'static std::sync::RwLock<Verified
     DIRS.get_or_init(|| std::sync::RwLock::new(VerifiedCacheDirMap::new()))
 }
 
+fn non_empty_metadata_cache_dirs()
+-> &'static std::sync::RwLock<std::collections::HashSet<std::path::PathBuf>> {
+    static DIRS: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+pub(super) fn mark_metadata_cache_dir_non_empty(dir: &std::path::Path) {
+    let dirs = non_empty_metadata_cache_dirs();
+    if dirs
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(dir)
+    {
+        return;
+    }
+    let mut guard = dirs
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf());
+}
+
+fn metadata_cache_disk_write_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let permits = lpm_common::resources::effective_cpu_count()
+            .div_ceil(2)
+            .clamp(2, 4);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
 pub(super) fn ensure_private_metadata_cache_dir_cached(
     path: &std::path::Path,
 ) -> std::io::Result<()> {
@@ -2590,6 +2626,44 @@ impl RegistryClient {
         self.read_metadata_cache_as_async(key).await
     }
 
+    fn cache_dir_is_empty_or_missing_local(dir: &std::path::Path) -> bool {
+        let dirs = non_empty_metadata_cache_dirs();
+        if dirs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(dir)
+        {
+            return false;
+        }
+        match std::fs::read_dir(dir) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    mark_metadata_cache_dir_non_empty(dir);
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` only when the metadata cache directory is absent or
+    /// confirmed empty on a local filesystem. Network/VM filesystems and
+    /// unreadable directories (e.g. mode `0300`, where direct file lookups
+    /// still work) return `false` so callers never skip valid cache hits or
+    /// stall async workers on remote directory reads.
+    pub fn cache_dir_is_empty_or_missing(&self) -> bool {
+        let Some(dir) = self.cache_dir.as_deref() else {
+            return true;
+        };
+        if cache_dir_avoids_inline_stat(dir) {
+            return false;
+        }
+        Self::cache_dir_is_empty_or_missing_local(dir)
+    }
+
     /// Return the cache path for `key`, skipping `spawn_blocking` on local
     /// filesystems when the entry is absent (~0.5 µs negative-dentry lookup).
     /// On remote or VM-shared filesystems (NFS, SMB, virtiofs/FUSE, 9p/DrvFs),
@@ -2601,6 +2675,9 @@ impl RegistryClient {
         let path = self.cache_path(key)?;
         if cache_dir_avoids_inline_stat(dir) {
             return Some(path);
+        }
+        if Self::cache_dir_is_empty_or_missing_local(dir) {
+            return None;
         }
         let meta = std::fs::symlink_metadata(&path).ok()?;
         meta.file_type().is_file().then_some(path)
@@ -3414,6 +3491,7 @@ impl RegistryClient {
         // `metadata_for_bg`, `prepared`, and `_slot_permit` have all dropped.
         let handle = runtime_handle.unwrap();
         let handle_for_blocking = handle.clone();
+        let disk_write_slots = Arc::clone(metadata_cache_disk_write_slots());
         let arc_write_slots = self.pending_cache_writes.arc_write_slots();
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
@@ -3424,7 +3502,10 @@ impl RegistryClient {
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
         handle.spawn(async move {
             let _pending_guard = pending_guard;
-            let Ok(slot_permit) = arc_write_slots.acquire_owned().await else {
+            let Ok(slot_permit) = disk_write_slots.acquire_owned().await else {
+                return;
+            };
+            let Ok(_arc_permit) = arc_write_slots.acquire_owned().await else {
                 return;
             };
             let _ = handle_for_blocking
@@ -3487,13 +3568,15 @@ impl RegistryClient {
         directive: MetadataCacheDirective,
         history_generation: Option<u64>,
     ) -> Result<(T, Option<MetadataCacheWrite>), LpmError> {
-        self.write_metadata_cache_entry_async_with_hook(
+        self.write_metadata_cache_entry_async_answering(
             key,
             metadata,
             etag,
             directive,
             history_generation,
             || {},
+            CacheWriteAnswer::Encoded,
+            true,
         )
         .await
     }
@@ -3517,10 +3600,12 @@ impl RegistryClient {
             None,
             || {},
             CacheWriteAnswer::OnDisk,
+            true,
         )
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn write_metadata_cache_entry_async_with_hook<
         T: serde::Serialize + Send + 'static,
     >(
@@ -3540,6 +3625,7 @@ impl RegistryClient {
             history_generation,
             before_finish,
             CacheWriteAnswer::Encoded,
+            false,
         )
         .await
     }
@@ -3554,6 +3640,7 @@ impl RegistryClient {
         history_generation: Option<u64>,
         before_finish: impl FnOnce() + Send + 'static,
         answer: CacheWriteAnswer,
+        bound_disk_write: bool,
     ) -> Result<(T, Option<MetadataCacheWrite>), LpmError> {
         let runtime_handle = tokio::runtime::Handle::try_current();
         let (mut prepared, written) =
@@ -3645,14 +3732,124 @@ impl RegistryClient {
         }
 
         let handle = runtime_handle.unwrap();
+        let handle_for_blocking = handle.clone();
         let key_owned = key.to_owned();
         let budget = Arc::clone(&self.pending_cache_write_bytes);
         let pending_guard = self.pending_cache_writes.enter();
         let span = tracing::debug_span!(target: "lpm_install_timeline", "metadata_cache_write");
         tracing::event!(name: "enqueue", target: "lpm_install_timeline", parent: &span, tracing::Level::DEBUG, {});
+        if answer == CacheWriteAnswer::Encoded {
+            // Version documents are ~2 KiB; encoding them inline keeps the
+            // resolver critical path off Tokio's blocking pool while zstd and
+            // disk writes stay bounded behind `metadata_cache_disk_write_slots`.
+            let inline_encode = (&metadata as &dyn std::any::Any).is::<VersionMetadata>();
+            let (metadata, encoded, mut prepared) = if inline_encode {
+                let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    encode_metadata_cache_buffer(
+                        &budget,
+                        &key_owned,
+                        &prepared.freshness,
+                        &prepared.etag_str,
+                        &prepared.content_id_line,
+                        &metadata,
+                    )
+                }));
+                (metadata, encoded, prepared)
+            } else {
+                let budget_for_encode = Arc::clone(&budget);
+                let key_for_encode = key_owned.clone();
+                let encode_span = span.clone();
+                handle
+                    .spawn_blocking(move || {
+                        let _entered = encode_span.enter();
+                        let encoded =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                encode_metadata_cache_buffer(
+                                    &budget_for_encode,
+                                    &key_for_encode,
+                                    &prepared.freshness,
+                                    &prepared.etag_str,
+                                    &prepared.content_id_line,
+                                    &metadata,
+                                )
+                            }));
+                        (metadata, encoded, prepared)
+                    })
+                    .await
+                    .map_err(|error| {
+                        LpmError::Internal(format!(
+                            "metadata cache worker failed unexpectedly: {error}"
+                        ))
+                    })?
+            };
+            return match encoded {
+                Ok(Ok((content, prefix_len, used_json_fallback))) => {
+                    prepared.handed_out_projection_source = true;
+                    let disk_write_slots =
+                        bound_disk_write.then(|| Arc::clone(metadata_cache_disk_write_slots()));
+                    handle.spawn(async move {
+                        let _pending_guard = pending_guard;
+                        let slot_permit = match disk_write_slots {
+                            Some(slots) => match slots.acquire_owned().await {
+                                Ok(permit) => Some(permit),
+                                Err(_) => return,
+                            },
+                            None => None,
+                        };
+                        let _ = handle_for_blocking
+                            .spawn_blocking(move || {
+                                let _slot_permit = slot_permit;
+                                let mut prepared = prepared;
+                                let _entered = span.enter();
+                                tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
+                                before_finish();
+                                finish_metadata_cache_write(
+                                    &key_owned,
+                                    content,
+                                    prefix_len,
+                                    used_json_fallback,
+                                    &budget,
+                                    &mut prepared,
+                                );
+                                tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
+                            })
+                            .await;
+                    });
+                    Ok((metadata, Some(written)))
+                }
+                Ok(Err(Some(BufferLimit::Budget))) => {
+                    tracing::debug!(
+                        "skipping best-effort metadata cache write because the allocation budget is full"
+                    );
+                    Ok((
+                        metadata,
+                        Some(MetadataCacheWrite {
+                            fresh_for: prepared.fresh_for,
+                            source: None,
+                        }),
+                    ))
+                }
+                Ok(Err(Some(BufferLimit::FileSize) | None)) => Ok((metadata, None)),
+                Err(_) => {
+                    let key_for_log = sanitize_cache_key_for_log(&key_owned);
+                    tracing::warn!("metadata cache serialization panicked for {key_for_log}");
+                    Ok((metadata, None))
+                }
+            };
+        }
+
+        let slot_permit = if bound_disk_write {
+            Arc::clone(metadata_cache_disk_write_slots())
+                .acquire_owned()
+                .await
+                .ok()
+        } else {
+            None
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         handle.spawn_blocking(move || {
             let _pending_guard = pending_guard;
+            let _slot_permit = slot_permit;
             let _entered = span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
             let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3669,27 +3866,16 @@ impl RegistryClient {
                 Ok(Ok((content, prefix_len, used_json_fallback))) => {
                     prepared.handed_out_projection_source = true;
                     let written = (metadata, Some(written));
-                    let finish = || {
-                        before_finish();
-                        finish_metadata_cache_write(
-                            &key_owned,
-                            content,
-                            prefix_len,
-                            used_json_fallback,
-                            &budget,
-                            &mut prepared,
-                        );
-                    };
-                    match answer {
-                        CacheWriteAnswer::Encoded => {
-                            let _ = tx.send(written);
-                            finish();
-                        }
-                        CacheWriteAnswer::OnDisk => {
-                            finish();
-                            let _ = tx.send(written);
-                        }
-                    }
+                    before_finish();
+                    finish_metadata_cache_write(
+                        &key_owned,
+                        content,
+                        prefix_len,
+                        used_json_fallback,
+                        &budget,
+                        &mut prepared,
+                    );
+                    let _ = tx.send(written);
                 }
                 Ok(Err(Some(BufferLimit::Budget))) => {
                     tracing::debug!(
@@ -4432,6 +4618,9 @@ fn finish_metadata_cache_write(
     {
         match write_metadata_cache_file(&prepared.path, &content, prepared.expires_at) {
             Ok(()) => {
+                if let Some(dir) = prepared.path.parent() {
+                    mark_metadata_cache_dir_non_empty(dir);
+                }
                 prepared
                     .mutation
                     .published_revision
@@ -6835,6 +7024,166 @@ mod timeline_tests {
         assert!(
             chosen_mixed.versions.contains_key("1.1.0"),
             "fresher Store entry must outrank older StoreUntilStale entry with longer TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_or_missing_metadata_cache_dir_skips_probes_until_entry_written() {
+        let root = tempfile::tempdir().unwrap();
+        let missing_dir = root.path().join("fresh-metadata-cache");
+        let client = RegistryClient::new().with_cache_dir(Some(missing_dir.clone()));
+
+        if cache_dir_avoids_inline_stat(root.path()) {
+            assert!(!client.cache_dir_is_empty_or_missing());
+            assert!(client.existing_cache_path("npm:alpha").is_some());
+        } else {
+            assert!(client.cache_dir_is_empty_or_missing());
+            assert!(client.existing_cache_path("npm:alpha").is_none());
+
+            std::fs::create_dir_all(&missing_dir).unwrap();
+            assert!(client.cache_dir_is_empty_or_missing());
+            assert!(client.existing_cache_path("npm:alpha").is_none());
+        }
+
+        let version_doc: VersionMetadata = serde_json::from_value(serde_json::json!({
+            "name": "alpha",
+            "version": "1.0.0",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/alpha/-/alpha-1.0.0.tgz",
+                "integrity": "sha512-alpha100"
+            }
+        }))
+        .unwrap();
+        let (_returned, written) = client
+            .write_metadata_cache_entry_async(
+                "npm:alpha",
+                version_doc,
+                None,
+                MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(written.is_some());
+        client.flush_pending_cache_writes().await;
+
+        assert!(!client.cache_dir_is_empty_or_missing());
+        assert!(client.existing_cache_path("npm:alpha").is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_async_version_doc_cache_writes_flush_without_dropping_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(Some(dir.path().to_path_buf())));
+        let mut handles = Vec::new();
+        for idx in 0..16 {
+            let client = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                let key = format!("npm-direct-version:pkg-{idx}@1.0.0");
+                let doc: VersionMetadata = serde_json::from_value(serde_json::json!({
+                    "name": format!("pkg-{idx}"),
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("https://registry.npmjs.org/pkg-{idx}/-/pkg-{idx}-1.0.0.tgz"),
+                        "integrity": format!("sha512-pkg{idx}")
+                    }
+                }))
+                .unwrap();
+                let (returned, written) = client
+                    .write_metadata_cache_entry_async(
+                        &key,
+                        doc,
+                        None,
+                        MetadataCacheDirective::Unspecified,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(returned.version, "1.0.0");
+                assert!(written.is_some());
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        client.flush_pending_cache_writes().await;
+        for idx in 0..16 {
+            let key = format!("npm-direct-version:pkg-{idx}@1.0.0");
+            let cached: Option<(VersionMetadata, Option<String>)> =
+                client.read_metadata_cache_as_async(&key).await;
+            assert!(
+                cached.is_some_and(|(doc, _)| doc.version == "1.0.0"),
+                "expected version doc cache entry {key} to persist on disk"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_metadata_cache_dir_is_not_treated_as_empty() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Root ignores mode 0300 directory read restrictions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let writer_dir = tempfile::tempdir().unwrap();
+        let writer_client = RegistryClient::new()
+            .with_cache_dir(Some(writer_dir.path().to_path_buf()))
+            .with_synchronous_cache_writes(true);
+        let key = "npm:alpha-unreadable";
+        let version_doc: VersionMetadata = serde_json::from_value(serde_json::json!({
+            "name": "alpha-unreadable",
+            "version": "1.0.0",
+            "dist": {
+                "tarball": "https://registry.npmjs.org/alpha-unreadable/-/alpha-unreadable-1.0.0.tgz",
+                "integrity": "sha512-alpha100"
+            }
+        }))
+        .unwrap();
+        let _ = writer_client
+            .write_metadata_cache_entry_async(
+                key,
+                version_doc,
+                None,
+                MetadataCacheDirective::Unspecified,
+                None,
+            )
+            .await
+            .unwrap();
+        let written_path = writer_client.existing_cache_path(key).unwrap();
+        let file_name = written_path.file_name().unwrap().to_owned();
+
+        // Copy into a brand-new dir not yet recorded in `non_empty_metadata_cache_dirs`,
+        // build the client, and then restrict the dir to `0o300` (execute+write without
+        // read): `read_dir` fails with PermissionDenied while direct file lookups still
+        // succeed.
+        let unreadable_dir = tempfile::tempdir().unwrap();
+        std::fs::copy(&written_path, unreadable_dir.path().join(&file_name)).unwrap();
+        let reader_client =
+            RegistryClient::new().with_cache_dir(Some(unreadable_dir.path().to_path_buf()));
+        std::fs::set_permissions(
+            unreadable_dir.path(),
+            std::fs::Permissions::from_mode(0o300),
+        )
+        .unwrap();
+        let is_empty = reader_client.cache_dir_is_empty_or_missing();
+        let found = reader_client.existing_cache_path(key);
+
+        // Restore permissions before assertions so tempdir cleanup always succeeds.
+        std::fs::set_permissions(
+            unreadable_dir.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        assert!(
+            !is_empty,
+            "0300 metadata cache directory must not be treated as confirmed empty"
+        );
+        assert!(
+            found.is_some(),
+            "direct file lookup must still find cached entries inside a 0300 directory"
         );
     }
 }
