@@ -88,14 +88,7 @@ impl ExecutionSignals {
     /// into its own session via `setsid()`), also intercepts `SIGHUP` and
     /// `SIGQUIT` so closing the terminal or pressing `^\` terminates the
     /// detached child tree instead of orphaning it.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "Unix signal registration is fallible"
-        )
-    )]
-    pub(crate) fn new_for_detached(detached: bool) -> Result<Self, LpmError> {
+    pub fn new_for_detached(detached: bool) -> Result<Self, LpmError> {
         #[cfg(unix)]
         let (handle_hup, handle_quit) = if detached {
             (
@@ -180,6 +173,13 @@ impl ExecutionSignals {
 
     pub fn is_stopped(&self) -> bool {
         self.signal.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns the OS signal number that stopped execution, if any
+    /// (for example `2` for SIGINT, `15` for SIGTERM, `1` for SIGHUP).
+    pub fn stop_signal_number(&self) -> Option<i32> {
+        let signal = self.signal.load(Ordering::Acquire);
+        (signal != 0).then_some(signal as i32)
     }
 
     #[cfg(unix)]

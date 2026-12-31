@@ -464,6 +464,56 @@ fn is_missing_macos_gui_domain_error(code: Option<i32>, stderr: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn macos_gui_domain_available(
+    program: &Path,
+    domain: &str,
+) -> Result<bool, UserServiceError> {
+    let output = Command::new(program)
+        .args(["print", domain])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(UserServiceError::Io)?;
+    Ok(output.status.success())
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn macos_service_loaded(program: &Path, target: &str) -> bool {
+    Command::new(program)
+        .args(["print", target])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn macos_service_disabled(program: &Path, domain: &str, label: &str) -> bool {
+    let Ok(output) = Command::new(program)
+        .args(["print-disabled", domain])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let needle = format!("\"{label}\"");
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&needle)
+            && let Some(rhs) = rest.trim().strip_prefix("=>")
+        {
+            let value = rhs.trim().trim_end_matches(';').trim();
+            if matches!(value, "disabled" | "true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn run_macos_bootout(command: &mut Command) -> Result<(), UserServiceError> {
     let output = command
         .stdin(std::process::Stdio::inherit())

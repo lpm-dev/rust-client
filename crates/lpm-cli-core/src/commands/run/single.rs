@@ -772,7 +772,7 @@ pub fn try_exec_sync(
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        super::ensure_folder_linked_for_run(project_dir, env_mode, None, json_output)?;
         let loaded_pkg = super::read_optional_package_with_content(project_dir);
         let pkg_content = loaded_pkg.content;
         let package = loaded_pkg.package;
@@ -896,7 +896,7 @@ pub fn try_run_file_sync(
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         check_file_target_within_focus(project_dir, file_path)?;
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        super::ensure_folder_linked_for_run(project_dir, env_mode, None, json_output)?;
         let loaded_pkg = super::read_optional_package_with_content(project_dir);
         let pkg_content = loaded_pkg.content;
         let package = loaded_pkg.package;

@@ -35,6 +35,7 @@ pub enum RunStatus {
     Failed,
     TimedOut,
     Replaced,
+    Cancelled,
     SkippedOverlap,
     SkippedProjectMissing,
     SkippedNeedsApproval,
@@ -50,6 +51,7 @@ impl RunStatus {
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
             Self::Replaced => "replaced",
+            Self::Cancelled => "cancelled",
             Self::SkippedOverlap => "skipped_overlap",
             Self::SkippedProjectMissing => "skipped_project_missing",
             Self::SkippedNeedsApproval => "skipped_needs_approval",
@@ -78,6 +80,7 @@ impl RunStatus {
             | Self::Failed
             | Self::TimedOut
             | Self::Replaced
+            | Self::Cancelled
             | Self::SecretsLocked
             | Self::EnvUnresolvable
             | Self::SpawnFailed => true,

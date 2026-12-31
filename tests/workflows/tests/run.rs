@@ -13058,7 +13058,7 @@ fn workspace_allows_mixed_member_envs_while_failing_closed_on_missing_script_map
     cron_proj.write_file("lpm.json", r#"{"tasks": { "b": { "dependsOn": ["a"] } }}"#);
     let cron_out = lpm(&cron_proj)
         .env("LPM_CRON", "1")
-        .env("LPM_CRON_ENV_PRELOADED", "1")
+        .env("LPM_CRON_ENV_PRELOADED", "preloaded-env")
         .args(["run", "b", "--env", "preloaded-env"])
         .output()
         .expect("run cron preloaded task with dependsOn");

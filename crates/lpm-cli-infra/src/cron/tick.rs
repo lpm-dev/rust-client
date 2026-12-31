@@ -75,45 +75,96 @@ pub fn run_tick_sync(lpm_home: &Path, injected_now: Option<i64>) -> i32 {
         }
     };
 
-    if decision.tz_changed
-        && let Ok(registry) = store.load_registry()
-    {
-        let local_tz = jiff::tz::TimeZone::system();
-        let hints = lpm_cron::compile_wake_hints(&registry.jobs, &local_tz);
-        let _ = super::platform::sync_os_dispatcher(lpm_home, &hints);
-    }
-
-    if decision.due.is_empty() {
-        return 0;
-    }
-
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            eprintln!("lpm internal-cron-tick: failed to locate lpm executable: {error}");
-            return 1;
-        }
-    };
-
     let mut any_failed = false;
-    for due in decision.due {
-        let trigger = match due.trigger {
-            lpm_cron::RunTrigger::Schedule => "schedule",
-            lpm_cron::RunTrigger::CatchUp => "catch_up",
-            lpm_cron::RunTrigger::Manual => "manual",
+    if !decision.due.is_empty() {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                eprintln!("lpm internal-cron-tick: failed to locate lpm executable: {error}");
+                return 1;
+            }
         };
-        if let Err(error) =
-            spawn_detached_runner(&exe, lpm_home, &due.job_id, due.slot_utc, trigger)
-        {
-            eprintln!(
-                "lpm internal-cron-tick: failed to spawn runner for {}: {error}",
-                due.job_id
-            );
-            any_failed = true;
+
+        for due in decision.due {
+            let trigger = match due.trigger {
+                lpm_cron::RunTrigger::Schedule => "schedule",
+                lpm_cron::RunTrigger::CatchUp => "catch_up",
+                lpm_cron::RunTrigger::Manual => "manual",
+            };
+            if let Err(error) =
+                spawn_detached_runner(&exe, lpm_home, &due.job_id, due.slot_utc, trigger)
+            {
+                eprintln!(
+                    "lpm internal-cron-tick: failed to spawn runner for {}: {error}",
+                    due.job_id
+                );
+                any_failed = true;
+            }
+        }
+    }
+
+    // Re-sync the OS dispatcher AFTER spawning due jobs so a macOS `launchctl
+    // bootout` cannot interrupt due-job dispatch.
+    if decision.tz_changed {
+        let local_tz = jiff::tz::TimeZone::system();
+        if std::env::var_os("LPM_CRON_SKIP_OS_SYNC").is_some_and(|v| v == "1") {
+            let _ = super::ops::with_cron_ops_lock(&store, || {
+                let registry = store
+                    .load_registry()
+                    .map_err(super::platform::cron_err_to_lpm)?;
+                let hints = lpm_cron::compile_wake_hints(&registry.jobs, &local_tz);
+                let _ = super::platform::sync_os_dispatcher_without_enable(lpm_home, &hints);
+                Ok(())
+            });
+        } else if cfg!(target_os = "macos") {
+            // Detach dispatcher resync into its own session so `launchctl bootout`
+            // does not terminate this tick process before `bootstrap` completes.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = spawn_detached_dispatcher_resync(&exe, lpm_home);
+            }
+        } else {
+            let _ = super::ops::with_cron_ops_lock(&store, || {
+                let registry = store
+                    .load_registry()
+                    .map_err(super::platform::cron_err_to_lpm)?;
+                let hints = lpm_cron::compile_wake_hints(&registry.jobs, &local_tz);
+                let _ = super::platform::sync_os_dispatcher_without_enable(lpm_home, &hints);
+                Ok(())
+            });
         }
     }
 
     i32::from(any_failed)
+}
+
+fn spawn_detached_dispatcher_resync(exe: &Path, lpm_home: &Path) -> std::io::Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("internal-cron-run")
+        .arg("--home")
+        .arg(lpm_home)
+        .arg("--resync-dispatcher")
+        .env("LPM_HOME", lpm_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and detaches the resync helper
+        // from the launchd tick session.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    cmd.spawn()?;
+    Ok(())
 }
 
 fn spawn_detached_runner(

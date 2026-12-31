@@ -301,8 +301,27 @@ fn prevalidate_workspace_environments(
     runnable_indices: &[usize],
     env_mode: Option<&str>,
 ) -> Result<Option<lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs>, LpmError> {
-    if runnable_indices.is_empty() || lpm_runner::dotenv::is_cron_env_preloaded() {
+    if runnable_indices.is_empty() {
         return Ok(None);
+    }
+    if lpm_runner::dotenv::is_cron_env_preloaded() {
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            &workspace.root,
+            env_mode,
+            root_lpm_config,
+        )?;
+        let preloaded_matches = match env_mode {
+            None => lpm_runner::dotenv::cron_preloaded_env_for_project(&workspace.root).is_some(),
+            Some(m) => lpm_runner::dotenv::cron_preloaded_env_matching_explicit(
+                &workspace.root,
+                m,
+                root_lpm_config,
+            )
+            .is_some(),
+        };
+        if preloaded_matches {
+            return Ok(None);
+        }
     }
 
     let global_allow_missing = lpm_runner::dotenv::allow_missing_env();

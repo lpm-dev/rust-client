@@ -1751,7 +1751,7 @@ pub(crate) async fn verify_missing_shortcut_bin_if_needed(
     else {
         return Ok(false);
     };
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    crate::commands::run::ensure_folder_linked_for_run(project_dir, None, None, json_output)?;
     if mode == VerifyDepsMode::Prompt && !prompt_to_install_stale_deps(json_output)? {
         return Err(stale_deps_error());
     }

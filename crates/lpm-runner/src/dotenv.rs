@@ -91,10 +91,785 @@ impl Drop for ScopedWorkspaceAllowedMissingEnvs {
     }
 }
 
-/// Returns whether a cron runner already preloaded the environment into this process.
+/// Environment variable carrying the cron job's preloaded `--env` resolved
+/// storage key (canonical profile identity).
+pub const LPM_CRON_ENV_PRELOADED: &str = "LPM_CRON_ENV_PRELOADED";
+
+/// Environment variable carrying the comma-separated list of keys injected by
+/// the cron runner from the job's approved `--env` profile.
+pub const LPM_CRON_ENV_KEYS: &str = "LPM_CRON_ENV_KEYS";
+
+/// Environment variable carrying the comma-separated list of keys injected from
+/// LPM Vault by the cron runner.
+pub const LPM_CRON_ENV_VAULT_KEYS: &str = "LPM_CRON_ENV_VAULT_KEYS";
+
+/// Environment variable carrying the comma-separated list of keys classified as
+/// hidden under Vault secret protection by the cron runner.
+pub const LPM_CRON_ENV_HIDDEN_KEYS: &str = "LPM_CRON_ENV_HIDDEN_KEYS";
+
+/// Environment variable set to `"1"` when the cron runner loaded the job's
+/// profile from a Vault-protected project.
+pub const LPM_CRON_ENV_PROTECTED: &str = "LPM_CRON_ENV_PROTECTED";
+
+/// Environment variable carrying the canonical project directory for which the
+/// cron runner preloaded `LPM_CRON_ENV_PRELOADED`.
+pub const LPM_CRON_ENV_PROJECT_DIR: &str = "LPM_CRON_ENV_PROJECT_DIR";
+
+static CRON_CLI_EXPLICIT_ENV: std::sync::RwLock<Option<Option<String>>> =
+    std::sync::RwLock::new(None);
+
+thread_local! {
+    static CRON_EXPLICIT_ENV_OVERRIDE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Record the explicit `--env` CLI flag (or its absence) for the current
+/// command invocation so implicit `env.default`, `env.<script>`, and
+/// `tasks.<name>.env` mappings never override a cron job's approved `--env`.
+pub fn set_cron_cli_explicit_env(explicit: Option<&str>) {
+    if let Ok(mut guard) = CRON_CLI_EXPLICIT_ENV.write() {
+        *guard = Some(explicit.map(ToOwned::to_owned));
+    }
+}
+
+/// Scoped override of the explicit `--env` CLI flag for the current thread.
+pub fn with_cron_explicit_env_scope<T>(explicit: Option<&str>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Option<String>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CRON_EXPLICIT_ENV_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = CRON_EXPLICIT_ENV_OVERRIDE
+        .with(|cell| (*cell.borrow_mut()).replace(explicit.map(ToOwned::to_owned)));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn detect_cli_explicit_env_from_args() -> Option<Option<String>> {
+    let mut args = std::env::args_os();
+    let _exe = args.next()?;
+    // Skip leading global flags (such as `--json`, `--color never`, `--cwd <dir>`)
+    // to find the actual subcommand.
+    let sub_os = loop {
+        let next = args.next()?;
+        let Some(s) = next.to_str() else {
+            break next;
+        };
+        if s == "--" {
+            return None;
+        }
+        if matches!(
+            s,
+            "--color"
+                | "--cwd"
+                | "--dir"
+                | "--registry"
+                | "--prefix"
+                | "-C"
+                | "--token"
+                | "--self-update-probe-executable"
+        ) {
+            let _ = args.next()?;
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        break next;
+    };
+    let sub = sub_os.to_str()?;
+    if !matches!(sub, "run" | "exec" | "__run-file" | "internal-cron-run") {
+        return None;
+    }
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if s == "--env" || s == "-e" {
+            return Some(iter.next().and_then(|v| v.into_string().ok()));
+        }
+        if let Some(val) = s.strip_prefix("--env=").or_else(|| s.strip_prefix("-e=")) {
+            return Some(Some(val.to_owned()));
+        }
+    }
+    Some(None)
+}
+
+fn effective_cron_cli_explicit_env() -> Option<Option<String>> {
+    let thread_override = CRON_EXPLICIT_ENV_OVERRIDE.with(|cell| cell.borrow().clone());
+    if thread_override.is_some() {
+        return thread_override;
+    }
+    if let Ok(guard) = CRON_CLI_EXPLICIT_ENV.read()
+        && let Some(val) = guard.as_ref()
+    {
+        return Some(val.clone());
+    }
+    detect_cli_explicit_env_from_args()
+}
+
+/// Returns whether a cron runner already preloaded an environment profile into
+/// this process.
 pub fn is_cron_env_preloaded() -> bool {
     std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
-        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+        && std::env::var_os(LPM_CRON_ENV_PRELOADED).is_some_and(|v| !v.is_empty())
+}
+
+struct CronPreloadedState {
+    profile: Option<String>,
+    keys: Vec<String>,
+    vault_keys: Vec<String>,
+    hidden_keys: BTreeSet<String>,
+    protected: bool,
+    project_dir: Option<PathBuf>,
+    job_name: Option<String>,
+}
+
+fn parse_csv_env_var(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cron_preloaded_state() -> Option<CronPreloadedState> {
+    if !std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let profile = std::env::var(LPM_CRON_ENV_PRELOADED)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let keys = parse_csv_env_var(LPM_CRON_ENV_KEYS);
+    let vault_keys = parse_csv_env_var(LPM_CRON_ENV_VAULT_KEYS);
+    let hidden_keys = parse_csv_env_var(LPM_CRON_ENV_HIDDEN_KEYS)
+        .into_iter()
+        .collect();
+    let protected = std::env::var_os(LPM_CRON_ENV_PROTECTED).is_some_and(|v| v == "1");
+    let project_dir = std::env::var_os(LPM_CRON_ENV_PROJECT_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let job_name = std::env::var("LPM_CRON_NAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(CronPreloadedState {
+        profile,
+        keys,
+        vault_keys,
+        hidden_keys,
+        protected,
+        project_dir,
+        job_name,
+    })
+}
+
+struct CachedCronWorkspace {
+    expected_dir: PathBuf,
+    expected_vault: Option<String>,
+    expected_config: Option<Arc<lpm_json::LpmJsonConfig>>,
+    expected_config_err: bool,
+    ws_root: Option<PathBuf>,
+    member_dirs: std::collections::HashSet<PathBuf>,
+    root_vault: Option<String>,
+    root_config: Option<Arc<lpm_json::LpmJsonConfig>>,
+    root_config_err: bool,
+}
+
+static CRON_WORKSPACE_CACHE: std::sync::RwLock<Option<Arc<CachedCronWorkspace>>> =
+    std::sync::RwLock::new(None);
+
+fn get_or_load_cron_workspace_cache(canon_expected: &Path) -> Arc<CachedCronWorkspace> {
+    if let Ok(guard) = CRON_WORKSPACE_CACHE.read()
+        && let Some(cached) = guard.as_ref()
+        && cached.expected_dir == canon_expected
+    {
+        return Arc::clone(cached);
+    }
+
+    // Serialize cold cache fills under the write lock with double-checking so
+    // concurrent threads do not run redundant full workspace discoveries.
+    let mut guard = CRON_WORKSPACE_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = guard.as_ref()
+        && cached.expected_dir == canon_expected
+    {
+        return Arc::clone(cached);
+    }
+
+    let (expected_config, expected_config_err) = match lpm_json::read_lpm_json(canon_expected) {
+        Ok(cfg) => (cfg.map(Arc::new), false),
+        Err(_) => (None, true),
+    };
+    let expected_vault = expected_config.as_ref().and_then(|c| c.vault.clone());
+    let (ws_root, member_dirs, root_vault, root_config, root_config_err) =
+        if let Ok(Some(ws)) = discover_workspace_for_dir(canon_expected) {
+            let canon_ws_root = std::fs::canonicalize(&ws.root).unwrap_or_else(|_| ws.root.clone());
+            let members: std::collections::HashSet<PathBuf> = ws
+                .members
+                .iter()
+                .map(|m| std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone()))
+                .collect();
+            let (root_config, root_config_err) = if canon_ws_root == canon_expected {
+                (expected_config.clone(), expected_config_err)
+            } else {
+                match lpm_json::read_lpm_json(&canon_ws_root) {
+                    Ok(cfg) => (cfg.map(Arc::new), false),
+                    Err(_) => (None, true),
+                }
+            };
+            let root_vault = root_config.as_ref().and_then(|c| c.vault.clone());
+            (
+                Some(canon_ws_root),
+                members,
+                root_vault,
+                root_config,
+                root_config_err,
+            )
+        } else {
+            (None, std::collections::HashSet::new(), None, None, false)
+        };
+
+    let entry = Arc::new(CachedCronWorkspace {
+        expected_dir: canon_expected.to_path_buf(),
+        expected_vault,
+        expected_config,
+        expected_config_err,
+        ws_root,
+        member_dirs,
+        root_vault,
+        root_config,
+        root_config_err,
+    });
+    *guard = Some(Arc::clone(&entry));
+    entry
+}
+
+fn cron_project_dir_matches(cron: &CronPreloadedState, project_dir: &Path) -> bool {
+    let Some(expected) = cron.project_dir.as_deref() else {
+        return true;
+    };
+    let canon_expected = std::fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    let canon_actual =
+        std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    // Exact-match fast path: avoid workspace discovery entirely when dirs match.
+    if canon_actual == canon_expected {
+        return true;
+    }
+
+    let cached = get_or_load_cron_workspace_cache(&canon_expected);
+    if cached.expected_config_err || cached.root_config_err {
+        return false;
+    }
+    let Some(ws_root) = cached.ws_root.as_ref() else {
+        return false;
+    };
+
+    // Asymmetric workspace matching:
+    // 1. Job registered at workspace root -> allow workspace members whose own
+    //    `vault` is None or matches the root's `vault` (fail closed on corrupt
+    //    member `lpm.json`).
+    if cached.expected_dir == *ws_root && cached.member_dirs.contains(&canon_actual) {
+        let Ok(actual_cfg) = lpm_json::read_lpm_json(&canon_actual) else {
+            return false;
+        };
+        let actual_vault = actual_cfg.and_then(|c| c.vault);
+        return actual_vault.is_none() || actual_vault == cached.root_vault;
+    }
+
+    // 2. Job registered at a workspace member -> allow the workspace root ONLY
+    //    when BOTH explicitly declare the exact same `Some(vault_id)`. Never
+    //    equate a Vault-less member job with a Vault-linked root or let a
+    //    member's `.env` bleed into root or sibling members.
+    if cached.member_dirs.contains(&cached.expected_dir) && canon_actual == *ws_root {
+        return cached.expected_vault.is_some() && cached.expected_vault == cached.root_vault;
+    }
+
+    false
+}
+
+fn cron_root_or_expected_config(cron: &CronPreloadedState) -> Option<Arc<lpm_json::LpmJsonConfig>> {
+    let expected = cron.project_dir.as_deref()?;
+    let canon_expected = std::fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    let cached = get_or_load_cron_workspace_cache(&canon_expected);
+    if cached.expected_config_err || cached.root_config_err {
+        return None;
+    }
+    cached
+        .expected_config
+        .clone()
+        .or_else(|| cached.root_config.clone())
+}
+
+/// If a cron runner preloaded an approved `--env` profile for `project_dir`
+/// (or a matching workspace root/member sharing the same Vault), returns that
+/// canonical storage key.
+pub fn cron_preloaded_env_for_project(project_dir: &Path) -> Option<String> {
+    let cron = cron_preloaded_state()?;
+    let profile = cron.profile.clone()?;
+    if cron_project_dir_matches(&cron, project_dir) {
+        Some(profile)
+    } else {
+        None
+    }
+}
+
+/// If a cron runner preloaded an approved `--env` profile for `project_dir`
+/// and `explicit_mode` matches that profile (either directly, via `lpm_config`,
+/// or via the workspace/job root's `lpm.json` aliases), returns the preloaded
+/// canonical storage key.
+pub fn cron_preloaded_env_matching_explicit(
+    project_dir: &Path,
+    explicit_mode: &str,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Option<String> {
+    let cron = cron_preloaded_state()?;
+    let preloaded_key = cron.profile.as_deref()?;
+    if !cron_project_dir_matches(&cron, project_dir) {
+        return None;
+    }
+    if cron_explicit_matches_preloaded(&cron, explicit_mode, preloaded_key, lpm_config) {
+        Some(preloaded_key.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Returns whether `project_dir` declares a `vault` in its `lpm.json` without
+/// treating unreadable/corrupt `lpm.json` as a linked Vault (for advisory warnings).
+pub fn project_declares_linked_vault(project_dir: &Path) -> bool {
+    lpm_json::read_lpm_json(project_dir)
+        .ok()
+        .flatten()
+        .and_then(|c| c.vault)
+        .is_some()
+}
+
+/// Returns whether `project_dir` has a linked Vault in its `lpm.json` metadata
+/// (fail-closed on unreadable `lpm.json`, without accessing key storage).
+pub fn project_has_linked_vault_metadata(project_dir: &Path) -> bool {
+    !lpm_vault::has_no_env_project(project_dir)
+}
+
+fn config_defines_env_name(cfg: &lpm_json::LpmJsonConfig, name: &str) -> bool {
+    cfg.env.contains_key(name)
+        || cfg
+            .environments
+            .as_ref()
+            .is_some_and(|envs| envs.envs.contains_key(name))
+}
+
+fn cron_strict_single_config_matches_preloaded(
+    explicit: &str,
+    preloaded_key: &str,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> bool {
+    resolve_project_environment(Some(explicit), lpm_config)
+        .is_ok_and(|resolved| resolved.storage_key == preloaded_key)
+}
+
+fn cron_explicit_matches_preloaded(
+    cron: &CronPreloadedState,
+    explicit: &str,
+    preloaded_key: &str,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> bool {
+    if let Some(cfg) = lpm_config
+        && config_defines_env_name(cfg, explicit)
+    {
+        // Local config explicitly defines `explicit`: resolve strictly against
+        // it with no raw-name shortcut and no root-alias override.
+        return resolve_project_environment(Some(explicit), Some(cfg))
+            .is_ok_and(|resolved| resolved.storage_key == preloaded_key);
+    }
+    if resolve_project_environment(Some(explicit), lpm_config)
+        .is_ok_and(|resolved| resolved.storage_key == preloaded_key)
+    {
+        return true;
+    }
+    // Fall back to the workspace/job root config ONLY when the local config
+    // does not define `explicit` itself (e.g. root-only `prod -> .env.production`
+    // evaluated inside a workspace member directory).
+    if let Some(root_cfg) = cron_root_or_expected_config(cron)
+        && resolve_project_environment(Some(explicit), Some(root_cfg.as_ref()))
+            .is_ok_and(|resolved| resolved.storage_key == preloaded_key)
+    {
+        return true;
+    }
+    false
+}
+
+fn cron_preloaded_matches_request(
+    cron: &CronPreloadedState,
+    project_dir: &Path,
+    env_name: Option<&str>,
+    requested_label: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> bool {
+    let Some(preloaded_key) = cron.profile.as_deref() else {
+        return false;
+    };
+    if !cron_project_dir_matches(cron, project_dir) {
+        return false;
+    }
+
+    // `LPM_CRON_ENV_PRELOADED` already holds the resolved canonical storage key;
+    // never re-resolve it as an alias on the child side.
+    match effective_cron_cli_explicit_env() {
+        // Inside an `lpm` CLI run/exec invocation without `--env`: the cron
+        // job's approved profile takes precedence over implicit `env.default`,
+        // `env.<script>`, and `tasks.<name>.env` mappings.
+        Some(None) => true,
+        Some(Some(explicit)) => {
+            cron_explicit_matches_preloaded(cron, &explicit, preloaded_key, lpm_config)
+        }
+        None => {
+            // Direct API call or non-run command (such as `lpm env inspect`,
+            // `lpm env check`, `lpm env push`): reuse the preloaded profile
+            // ONLY when no environment was requested (`env_name.is_none()`),
+            // or when the requested canonical environment matches `preloaded_key`.
+            let Some(req_env) = env_name else {
+                return true;
+            };
+            if cron_explicit_matches_preloaded(cron, req_env, preloaded_key, lpm_config) {
+                return true;
+            }
+            requested_label.is_some_and(|label| {
+                cron_explicit_matches_preloaded(cron, label, preloaded_key, lpm_config)
+            })
+        }
+    }
+}
+
+/// Enforce the cron environment approval gate purely from `lpm.json` metadata
+/// before any folder-link or key-storage check runs.
+pub fn check_cron_env_approval_for_run(
+    project_dir: &Path,
+    explicit_env_mode: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<(), LpmError> {
+    let Some(cron) = cron_preloaded_state() else {
+        return Ok(());
+    };
+    if let Some(preloaded_key) = cron.profile.as_deref()
+        && cron_project_dir_matches(&cron, project_dir)
+    {
+        let Some(explicit) = explicit_env_mode else {
+            return Ok(());
+        };
+        if cron_explicit_matches_preloaded(&cron, explicit, preloaded_key, lpm_config) {
+            return Ok(());
+        }
+        let resolved = resolve_project_environment(Some(explicit), lpm_config)?;
+        if project_has_linked_vault(project_dir, lpm_config) {
+            return Err(cron_env_not_approved_error(
+                cron.job_name.as_deref(),
+                &resolved.canonical,
+            ));
+        }
+        return Ok(());
+    }
+
+    if let Some(explicit) = explicit_env_mode
+        && project_has_linked_vault(project_dir, lpm_config)
+    {
+        let requested = resolve_project_environment(Some(explicit), lpm_config)
+            .map_or_else(|_| explicit.to_owned(), |r| r.canonical);
+        return Err(cron_env_not_approved_error(
+            cron.job_name.as_deref(),
+            &requested,
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce the cron Vault approval gate for an explicit `lpm env` subcommand
+/// that reads or mutates Vault environments, validating EVERY referenced
+/// environment (or failing closed for all-env Vault commands).
+pub fn check_cron_vault_env_access(
+    project_dir: &Path,
+    referenced_envs: &[&str],
+    accesses_all_envs: bool,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<(), LpmError> {
+    check_cron_vault_env_access_with_literals(
+        project_dir,
+        referenced_envs,
+        &[],
+        accesses_all_envs,
+        false,
+        lpm_config,
+    )
+}
+
+/// Enforce the cron Vault approval gate for an `lpm env` subcommand,
+/// separating alias-resolved explicit environment references from literal
+/// storage keys (such as omitted-`--env` commands that operate directly on the
+/// literal `"default"` Vault environment without consulting `lpm.json` aliases).
+pub fn check_cron_vault_env_access_with_literals(
+    project_dir: &Path,
+    referenced_envs: &[&str],
+    literal_envs: &[&str],
+    accesses_all_envs: bool,
+    require_approval_without_project_vault: bool,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<(), LpmError> {
+    let Some(cron) = cron_preloaded_state() else {
+        return Ok(());
+    };
+    if require_approval_without_project_vault {
+        return Err(cron_env_not_approved_error(cron.job_name.as_deref(), "all"));
+    }
+    if !project_has_linked_vault(project_dir, lpm_config) {
+        return Ok(());
+    }
+    if accesses_all_envs {
+        return Err(cron_env_not_approved_error(cron.job_name.as_deref(), "all"));
+    }
+    let approved = cron
+        .profile
+        .as_deref()
+        .filter(|_| cron_project_dir_matches(&cron, project_dir));
+    for &literal_env in literal_envs {
+        if approved != Some(literal_env) {
+            return Err(cron_env_not_approved_error(
+                cron.job_name.as_deref(),
+                literal_env,
+            ));
+        }
+    }
+    for &env_req in referenced_envs {
+        let is_approved = approved.is_some_and(|preloaded_key| {
+            cron_strict_single_config_matches_preloaded(env_req, preloaded_key, lpm_config)
+        });
+        if !is_approved {
+            let requested = resolve_project_environment(Some(env_req), lpm_config)
+                .map_or_else(|_| env_req.to_owned(), |r| r.canonical);
+            return Err(cron_env_not_approved_error(
+                cron.job_name.as_deref(),
+                &requested,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether nested `lpm` invocations running inside a cron job should
+/// skip key-storage folder-link checks (after [`check_cron_env_approval_for_run`]
+/// has already enforced the cron vault approval gate).
+pub fn cron_preloaded_covers_run(
+    _project_dir: &Path,
+    _explicit_env_mode: Option<&str>,
+    _lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> bool {
+    // Cron child processes never read vault storage directly: they either reuse
+    // the runner's preloaded variables or load `.env` files only (any unapproved
+    // vault request is rejected by `check_cron_env_approval_for_run` above).
+    cron_preloaded_state().is_some()
+}
+
+fn project_has_linked_vault(
+    project_dir: &Path,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> bool {
+    lpm_config.and_then(|c| c.vault.as_deref()).is_some()
+        || !lpm_vault::has_no_env_project(project_dir)
+}
+
+fn cron_env_not_approved_error(job_name: Option<&str>, requested: &str) -> LpmError {
+    let fix = match job_name {
+        Some(name) => format!("lpm cron update {name} --env {requested}"),
+        None => format!("lpm cron update <name> --env {requested}"),
+    };
+    LpmError::Cron {
+        code: "cron.env_not_approved",
+        message: format!(
+            "cron job requested unapproved vault environment `{requested}`; approve it with `{fix}`"
+        ),
+    }
+}
+
+fn build_cron_dotenv_pattern_set(
+    vars: &HashMap<String, String>,
+    schema: Option<&lpm_env::EnvSchema>,
+) -> Option<Arc<lpm_common::secret_mask::PatternSet>> {
+    use lpm_common::secret_mask::{PatternSet, SecretInput};
+
+    let mut inputs = Vec::new();
+    for (key, value) in vars {
+        if value.is_empty() {
+            continue;
+        }
+        let is_schema_secret = schema
+            .and_then(|s| s.vars.get(key))
+            .is_some_and(|rule| rule.secret);
+        if is_schema_secret {
+            inputs.push(SecretInput::forced_value(key, value.as_str()));
+        } else if lpm_common::secret_mask::is_secret_env_name(key)
+            || lpm_common::secret_mask::known_key_prefix(value).is_some()
+        {
+            inputs.push(SecretInput::value(key, value.as_str()));
+        }
+    }
+    if inputs.is_empty() {
+        None
+    } else {
+        Some(PatternSet::build(&inputs))
+    }
+}
+
+fn reconstruct_cron_preloaded_layers(
+    project_dir: &Path,
+    cron: &CronPreloadedState,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    options: &LayerLoadOptions<'_>,
+) -> ProjectEnvLayers {
+    let mut vars = HashMap::with_capacity(cron.keys.len());
+    for key in &cron.keys {
+        if let Ok(value) = std::env::var(key) {
+            vars.insert(key.clone(), value);
+        }
+    }
+    remove_dangerous_env_vars(&mut vars, "project env");
+
+    // `LPM_CRON_ENV_PRELOADED` already stores the resolved canonical storage key.
+    let env_name = cron
+        .profile
+        .as_deref()
+        .unwrap_or(lpm_env::DEFAULT_ENVIRONMENT)
+        .to_owned();
+
+    let mut unfiltered_vault_vars = HashMap::with_capacity(cron.vault_keys.len());
+    for key in &cron.vault_keys {
+        if let Some(value) = vars.get(key) {
+            unfiltered_vault_vars.insert(key.clone(), value.clone());
+        }
+    }
+
+    let mut vault_vars = unfiltered_vault_vars.clone();
+    let mut overrides = PersonalOverrides::default();
+
+    let contract_closure_allowlist: Option<Vec<String>> = options
+        .apply_strict_closure
+        .then(|| {
+            lpm_config
+                .and_then(|config| config.env_schema.as_ref())
+                .filter(|schema| schema.strict_closure)
+                .map(|schema| {
+                    let mut keys: Vec<String> = schema.vars.keys().cloned().collect();
+                    keys.sort();
+                    match options.vault_env {
+                        Some(task_allowed) => {
+                            let task_set = build_vault_key_set(task_allowed);
+                            keys.into_iter()
+                                .filter(|key| key_in_vault_key_set(key, &task_set))
+                                .collect()
+                        }
+                        None => keys,
+                    }
+                })
+        })
+        .flatten();
+    let effective_vault_env: Option<&[String]> =
+        contract_closure_allowlist.as_deref().or(options.vault_env);
+
+    let stripped_vault_keys = if let Some(allowed) = effective_vault_env {
+        let allowed_set = build_vault_key_set(allowed);
+        let mut stripped = filter_vault_env(&mut vault_vars, &mut overrides, &allowed_set);
+        if !stripped.is_empty() {
+            stripped.sort_unstable();
+            stripped.dedup();
+            let stripped_set = build_vault_key_set(&stripped);
+            vars.retain(|key, _| !key_in_vault_key_set(key, &stripped_set));
+        }
+        stripped
+    } else {
+        Vec::new()
+    };
+
+    let (protection, raw_vault_read) = if cron.protected {
+        let vault_id = lpm_config
+            .and_then(|config| config.vault.as_deref())
+            .filter(|id| lpm_vault::vault_id::is_safe_vault_id(id))
+            .unwrap_or("cron-preloaded");
+        let mut record = lpm_vault::ProtectionRecord::empty(vault_id);
+        let mut raw_values = unfiltered_vault_vars;
+        for key in &cron.hidden_keys {
+            if !raw_values.contains_key(key)
+                && let Ok(value) = std::env::var(key)
+            {
+                raw_values.insert(key.clone(), value);
+            }
+        }
+        for key in raw_values.keys() {
+            if !env_key_in_set(&cron.hidden_keys, key) {
+                record
+                    .public
+                    .entry(env_name.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+        let protection = lpm_vault::EffectiveProtection::Protected(record);
+        let raw = Arc::new(lpm_vault::RunEnvironment {
+            values: raw_values,
+            values_environment: env_name.clone(),
+            overrides: PersonalOverrides::default(),
+            overrides_identity: None,
+            protection: protection.clone(),
+            brokered: lpm_vault::EffectiveBrokered::None,
+            has_brokered_credentials: false,
+            other_env_values: HashMap::new(),
+            other_env_overrides: std::collections::BTreeMap::new(),
+            values_projected: false,
+            cross_class_tainted_keys: BTreeSet::new(),
+        });
+        (protection, Some(raw))
+    } else {
+        (lpm_vault::EffectiveProtection::Unprotected, None)
+    };
+
+    let vault_count = vault_vars.len();
+    ProjectEnvLayers {
+        vars,
+        overrides: Arc::new(overrides),
+        vault_count,
+        vault_values: vault_vars,
+        protection,
+        requested_environment: env_name,
+        raw_vault_read,
+        stripped_vault_keys,
+        vault_env_allowlist: effective_vault_env.map(<[String]>::to_vec),
+        environment_unchosen: cron.profile.is_none(),
+        project_dir: Some(project_dir.to_path_buf()),
+        ..ProjectEnvLayers::default()
+    }
+}
+
+/// Find the workspace root containing `dir`, if any.
+pub fn find_workspace_root_for_dir(dir: &Path) -> Option<PathBuf> {
+    lpm_workspace::find_workspace_root(dir).ok().flatten()
+}
+
+/// Discover the workspace containing `dir`, if any.
+pub fn discover_workspace_for_dir(
+    dir: &Path,
+) -> Result<Option<lpm_workspace::Workspace>, LpmError> {
+    lpm_workspace::discover_workspace(dir).map_err(|e| LpmError::Workspace(e.to_string()))
 }
 
 /// The error an env store failure becomes: an env project's refusal as
@@ -234,6 +1009,46 @@ pub fn load_project_env_with_config_and_context(
         policy,
         None,
     )
+}
+
+/// Load a scoped environment directly for the unattended cron runner itself,
+/// bypassing any outer `LPM_CRON` preloaded env hand-off markers and always
+/// excluding personal overrides.
+pub fn load_project_env_for_cron_runner(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    stage: lpm_env::EnvStage,
+) -> Result<ChildEnv, LpmError> {
+    let resolved = resolve_project_environment(env_name, config)?;
+    let mut cache = DotenvFileCache::default();
+    let mut child = load_project_env_layers_with_options(
+        project_dir,
+        resolved_load_mode(&resolved),
+        resolved.file_path.as_deref(),
+        config,
+        OverridePolicy::Exclude,
+        LayerLoadOptions {
+            requested_label: env_name.or(resolved.alias.as_deref()),
+            bypass_cron_preloaded: true,
+            ..LayerLoadOptions::default()
+        },
+        &mut cache,
+    )?
+    .compose(config, None)?;
+    let validator = config
+        .and_then(|config| config.env_schema.as_ref())
+        .map(lpm_env::EnvValidator::new);
+    validate_project_env_with_plan(
+        &mut child,
+        validator.as_ref(),
+        lpm_env::EvalContext {
+            environment: &resolved.canonical,
+            stage,
+            service: None,
+        },
+    )?;
+    Ok(child)
 }
 
 /// Like [`load_project_env_with_config_and_context`], with an explicit
@@ -472,6 +1287,9 @@ pub struct ProjectEnvLayers {
     project_dir: Option<PathBuf>,
     /// Unchanged outer project-injected env keys to strip when spawning a child.
     outer_injected_keys_to_strip: Vec<String>,
+    /// Secret-masking patterns compiled for `.env` values loaded by a nested
+    /// `lpm` process running inside a cron job on an unprotected project.
+    cron_dotenv_pattern_set: Option<Arc<lpm_common::secret_mask::PatternSet>>,
 }
 
 /// Cached classification `(hidden_keys, pattern_set)` reused across
@@ -502,6 +1320,7 @@ impl Default for ProjectEnvLayers {
             broker_binding_ids: None,
             project_dir: None,
             outer_injected_keys_to_strip: Vec::new(),
+            cron_dotenv_pattern_set: None,
         }
     }
 }
@@ -1060,6 +1879,7 @@ impl ProjectEnvLayers {
             broker_binding_ids: None,
             project_dir,
             outer_injected_keys_to_strip,
+            cron_dotenv_pattern_set: None,
         }
     }
 
@@ -1201,7 +2021,12 @@ impl ProjectEnvLayers {
         with_patterns: bool,
     ) -> ProtectedEnvClassification {
         if !self.protection.is_protected() {
-            return ProtectedEnvClassification::default();
+            return ProtectedEnvClassification {
+                hidden_keys: BTreeSet::new(),
+                pattern_set: with_patterns
+                    .then(|| self.cron_dotenv_pattern_set.clone())
+                    .flatten(),
+            };
         }
         if let Some(raw) = &self.raw_vault_read {
             let mut forced_keys: Vec<String> = schema
@@ -2230,6 +3055,7 @@ struct LayerLoadOptions<'a> {
     shell_precedence: bool,
     validate_raw_var_names: bool,
     requested_label: Option<&'a str>,
+    bypass_cron_preloaded: bool,
 }
 
 impl Default for LayerLoadOptions<'_> {
@@ -2241,6 +3067,7 @@ impl Default for LayerLoadOptions<'_> {
             shell_precedence: true,
             validate_raw_var_names: false,
             requested_label: None,
+            bypass_cron_preloaded: false,
         }
     }
 }
@@ -2279,18 +3106,17 @@ pub(crate) fn load_project_env_layers_with_vault_env_and_metadata(
 /// Loads project env layers and also resolves the winning `.env*` filename for
 /// `target_key` from the exact same `DotenvFileCache` snapshot without reading
 /// files twice or cloning secret values.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_project_env_layers_for_inspect(
     project_dir: &Path,
     env_name: Option<&str>,
+    requested_label: Option<&str>,
     configured_file_path: Option<&str>,
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
     target_key: &str,
 ) -> Result<(ProjectEnvLayers, Option<String>), LpmError> {
-    if is_cron_env_preloaded() {
-        return Ok((ProjectEnvLayers::default(), None));
-    }
     let mut cache = DotenvFileCache::default();
     let layers = load_project_env_layers_with_options(
         project_dir,
@@ -2300,10 +3126,16 @@ pub(crate) fn load_project_env_layers_for_inspect(
         policy,
         LayerLoadOptions {
             vault_env,
+            requested_label,
             ..LayerLoadOptions::default()
         },
         &mut cache,
     )?;
+    if let Some(cron) = cron_preloaded_state()
+        && cron_preloaded_matches_request(&cron, project_dir, env_name, requested_label, lpm_config)
+    {
+        return Ok((layers, None));
+    }
     let source = find_key_in_dotenv_cascade_cached(
         project_dir,
         env_name,
@@ -2324,8 +3156,96 @@ fn load_project_env_layers_with_options(
     options: LayerLoadOptions<'_>,
     cache: &mut DotenvFileCache,
 ) -> Result<ProjectEnvLayers, LpmError> {
-    if is_cron_env_preloaded() {
-        return Ok(ProjectEnvLayers::default());
+    if !options.bypass_cron_preloaded
+        && let Some(cron) = cron_preloaded_state()
+    {
+        // Same profile as the job (or no explicit `--env` override): reuse the
+        // preloaded job variables and Vault protection metadata so credentials
+        // survive child-env scrubbing without re-reading vault or personal
+        // overrides.
+        if cron_preloaded_matches_request(
+            &cron,
+            project_dir,
+            env_name,
+            options.requested_label,
+            lpm_config,
+        ) {
+            return Ok(reconstruct_cron_preloaded_layers(
+                project_dir,
+                &cron,
+                lpm_config,
+                &options,
+            ));
+        }
+
+        // Different profile requested (or cron job has no preloaded `--env`,
+        // such as `-- <program>` or `--script` without `--env`): fail closed
+        // when a different/explicit environment is requested on a project with
+        // a linked vault (never prompt); otherwise load `.env` files only
+        // without personal overrides and register secret values for active masking.
+        if let Some(env_name) = env_name {
+            lpm_env::resolver::validate_env_name(env_name).map_err(LpmError::EnvValidation)?;
+        }
+        let vault_env_requested = cron.profile.is_some()
+            || env_name.is_some()
+            || matches!(effective_cron_cli_explicit_env(), Some(Some(_)));
+        if vault_env_requested && project_has_linked_vault(project_dir, lpm_config) {
+            return Err(cron_env_not_approved_error(
+                cron.job_name.as_deref(),
+                env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+            ));
+        }
+
+        let mut outer_injected_set = if options.shell_precedence {
+            unchanged_outer_injected_env_keys()
+        } else {
+            BTreeSet::new()
+        };
+        for key in &cron.keys {
+            outer_injected_set.insert(key.clone());
+        }
+
+        let diff_env_label = options
+            .validate_raw_var_names
+            .then_some(env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT));
+        let mut loaded = load_project_env_files_with_config_cached_inner(
+            project_dir,
+            env_name,
+            configured_file_path,
+            options.requested_label,
+            lpm_config,
+            true,
+            &outer_injected_set,
+            options.shell_precedence,
+            diff_env_label,
+            cache,
+        )?;
+        if let Some(requested_name) = env_name {
+            let effective_allow_missing = options.allow_missing_env_override.unwrap_or_else(|| {
+                allow_missing_env() || is_workspace_missing_env_allowed(project_dir, requested_name)
+            });
+            if !effective_allow_missing {
+                ensure_requested_env_exists(
+                    project_dir,
+                    requested_name,
+                    configured_file_path,
+                    lpm_config,
+                    false,
+                )?;
+            }
+        }
+        remove_dangerous_env_vars(&mut loaded, "project env");
+        let cron_dotenv_pattern_set =
+            build_cron_dotenv_pattern_set(&loaded, lpm_config.and_then(|c| c.env_schema.as_ref()));
+        return Ok(ProjectEnvLayers {
+            vars: loaded,
+            requested_environment: env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT).to_owned(),
+            environment_unchosen: env_name.is_none() && configured_file_path.is_none(),
+            project_dir: Some(project_dir.to_path_buf()),
+            outer_injected_keys_to_strip: outer_injected_set.into_iter().collect(),
+            cron_dotenv_pattern_set,
+            ..ProjectEnvLayers::default()
+        });
     }
 
     if let Some(snapshot) = lpm_config.and_then(|config| config.env_schema_resolution.as_ref()) {
@@ -2528,6 +3448,7 @@ fn load_project_env_layers_with_options(
         cached_classification: None,
         project_dir: Some(project_dir.to_path_buf()),
         outer_injected_keys_to_strip: outer_injected_set.into_iter().collect(),
+        cron_dotenv_pattern_set: None,
     })
 }
 
@@ -2915,6 +3836,12 @@ pub fn resolve_execution_environment(
     config: Option<&lpm_json::LpmJsonConfig>,
 ) -> Result<(lpm_env::ResolvedEnv, bool), LpmError> {
     if env_name.is_none()
+        && let Some(cron_canonical) = cron_preloaded_env_for_project(project_dir)
+    {
+        let resolved = resolve_stored_project_environment(&cron_canonical, config)?;
+        return Ok((resolved, true));
+    }
+    if env_name.is_none()
         && let Some(outer_canonical) = outer_selected_env_for_project(project_dir)
     {
         let resolved = resolve_stored_project_environment(&outer_canonical, config)?;
@@ -3014,13 +3941,27 @@ pub fn prevalidate_resolved_environment(
     allow_missing_env_override: Option<bool>,
     cache: &mut DotenvFileCache,
 ) -> Result<(), LpmError> {
-    if is_cron_env_preloaded() {
-        return Ok(());
-    }
     let mode = resolved_load_mode(resolved);
     let configured_path = resolved.file_path.as_deref();
     if mode.is_none() && configured_path.is_none() {
         return Ok(());
+    }
+    if let Some(cron) = cron_preloaded_state() {
+        if cron_preloaded_matches_request(
+            &cron,
+            project_dir,
+            mode,
+            requested_label.or(resolved.alias.as_deref()),
+            config,
+        ) {
+            return Ok(());
+        }
+        if project_has_linked_vault(project_dir, config) {
+            return Err(cron_env_not_approved_error(
+                cron.job_name.as_deref(),
+                mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
+            ));
+        }
     }
     // Always enforce configured file existence (even when --allow-missing-env is set).
     let _ = load_project_env_files_with_config_cached_inner(
@@ -5555,6 +6496,7 @@ mod tests {
             cached_classification: None,
             project_dir: None,
             outer_injected_keys_to_strip: Vec::new(),
+            cron_dotenv_pattern_set: None,
         };
         layers.cache_classification(&classified);
 
@@ -6254,5 +7196,646 @@ mod tests {
 
         ensure_requested_env_exists(dir.path(), "nonexistent", None, None, true)
             .expect("allow_missing_env must short-circuit before touching the vault");
+    }
+
+    static CRON_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII guard that snapshots and restores process environment variables even
+    /// if a test panics, serialized via `CRON_TEST_ENV_LOCK`.
+    struct CronTestEnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CronTestEnvGuard {
+        fn new(keys: &[&str]) -> Self {
+            let lock = CRON_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = keys
+                .iter()
+                .map(|k| ((*k).to_owned(), std::env::var_os(k)))
+                .collect();
+            Self { saved, _lock: lock }
+        }
+
+        fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+            // SAFETY: serialized by `CRON_TEST_ENV_LOCK`.
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+
+        fn remove(&self, key: &str) {
+            // SAFETY: serialized by `CRON_TEST_ENV_LOCK`.
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
+    impl Drop for CronTestEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by `CRON_TEST_ENV_LOCK`.
+            unsafe {
+                for (key, value) in &self.saved {
+                    match value {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cron_preloaded_layers_preserve_vault_protection_and_vault_env_filtering() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_VAULT_KEYS,
+            LPM_CRON_ENV_HIDDEN_KEYS,
+            LPM_CRON_ENV_PROTECTED,
+            LPM_CRON_ENV_PROJECT_DIR,
+            "STRIPPED_VAULT_SECRET",
+            "ALLOWED_VAULT_SECRET",
+            "PUBLIC_API_URL",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = lpm_json::parse_lpm_json(r#"{"vault":"test-protected-vault"}"#).unwrap();
+
+        let secret_val = "s3cr3t-vault-token-xyz987654";
+        let allowed_secret = "allowed-secret-abc123456";
+        let public_val = "https://api.example.com";
+
+        env.set("LPM_CRON", "1");
+        env.set(LPM_CRON_ENV_PRELOADED, "production");
+        env.set(
+            LPM_CRON_ENV_KEYS,
+            "ALLOWED_VAULT_SECRET,PUBLIC_API_URL,STRIPPED_VAULT_SECRET",
+        );
+        env.set(
+            LPM_CRON_ENV_VAULT_KEYS,
+            "ALLOWED_VAULT_SECRET,PUBLIC_API_URL,STRIPPED_VAULT_SECRET",
+        );
+        env.set(
+            LPM_CRON_ENV_HIDDEN_KEYS,
+            "ALLOWED_VAULT_SECRET,STRIPPED_VAULT_SECRET",
+        );
+        env.set(LPM_CRON_ENV_PROTECTED, "1");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, dir.path());
+        env.set("STRIPPED_VAULT_SECRET", secret_val);
+        env.set("ALLOWED_VAULT_SECRET", allowed_secret);
+        env.set("PUBLIC_API_URL", public_val);
+
+        let vault_env = vec![
+            "ALLOWED_VAULT_SECRET".to_owned(),
+            "PUBLIC_API_URL".to_owned(),
+        ];
+        let mut cache = DotenvFileCache::default();
+        let layers = with_cron_explicit_env_scope(None, || {
+            load_project_env_layers_with_options(
+                dir.path(),
+                Some("production"),
+                Some(".env.production"),
+                Some(&cfg),
+                OverridePolicy::Apply,
+                LayerLoadOptions {
+                    vault_env: Some(&vault_env),
+                    ..LayerLoadOptions::default()
+                },
+                &mut cache,
+            )
+            .expect("reconstruct preloaded protected layers")
+        });
+
+        assert!(
+            layers.protection().is_protected(),
+            "reconstructed cron layers must preserve EffectiveProtection::Protected"
+        );
+        assert!(
+            !layers.vars.contains_key("STRIPPED_VAULT_SECRET"),
+            "disallowed vault key must be stripped by vaultEnv"
+        );
+        assert_eq!(
+            layers.stripped_vault_keys(),
+            &["STRIPPED_VAULT_SECRET".to_owned()]
+        );
+        assert_eq!(
+            layers.vars.get("ALLOWED_VAULT_SECRET").map(String::as_str),
+            Some(allowed_secret)
+        );
+        assert_eq!(
+            layers.vars.get("PUBLIC_API_URL").map(String::as_str),
+            Some(public_val)
+        );
+
+        let classification = layers.classify_hidden_values("production", None);
+        assert!(
+            classification.hidden_keys.contains("ALLOWED_VAULT_SECRET"),
+            "hidden vault key must remain classified hidden: {:?}",
+            classification.hidden_keys
+        );
+        assert!(
+            !classification.hidden_keys.contains("PUBLIC_API_URL"),
+            "public vault key must remain public: {:?}",
+            classification.hidden_keys
+        );
+        let ps = classification
+            .pattern_set
+            .expect("protected cron layers must build masking PatternSet");
+        let masked = lpm_common::secret_mask::mask_str(&ps, allowed_secret);
+        assert!(
+            !masked.contains(allowed_secret),
+            "mask_str must redact hidden vault secret: {masked}"
+        );
+
+        let (public_id, hidden_vault_vals) =
+            layers.partitioned_vault_values(&classification.hidden_keys);
+        assert!(
+            public_id.is_some(),
+            "public vault key must produce public identity"
+        );
+        assert_eq!(
+            hidden_vault_vals
+                .get("ALLOWED_VAULT_SECRET")
+                .map(String::as_str),
+            Some(allowed_secret)
+        );
+    }
+
+    #[test]
+    fn cron_preloaded_env_matches_alias_without_double_resolution() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+            "ENV_TAG",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env.production"), "ENV_TAG=prod-file\n").unwrap();
+        fs::write(dir.path().join(".env.staging"), "ENV_TAG=staging-file\n").unwrap();
+        // Chained alias: `prod` resolves to `production`, while `production`
+        // points at `.env.staging`. Child must NOT double-resolve the already
+        // canonical `LPM_CRON_ENV_PRELOADED=production` into `staging`.
+        let cfg = lpm_json::parse_lpm_json(
+            r#"{"env":{"prod":".env.production","production":".env.staging"}}"#,
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set(LPM_CRON_ENV_PRELOADED, "production");
+        env.set(LPM_CRON_ENV_KEYS, "ENV_TAG");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, dir.path());
+        env.set("ENV_TAG", "preloaded-prod");
+
+        let mut cache = DotenvFileCache::default();
+        let alias_layers = with_cron_explicit_env_scope(Some("prod"), || {
+            load_project_env_layers_with_options(
+                dir.path(),
+                Some("production"),
+                Some(".env.production"),
+                Some(&cfg),
+                OverridePolicy::Apply,
+                LayerLoadOptions {
+                    requested_label: Some("prod"),
+                    ..LayerLoadOptions::default()
+                },
+                &mut cache,
+            )
+            .expect("alias matching canonical storage key must reuse preloaded env without double resolution")
+        });
+        assert_eq!(
+            alias_layers.vars.get("ENV_TAG").map(String::as_str),
+            Some("preloaded-prod")
+        );
+        assert_eq!(alias_layers.requested_environment(), "production");
+    }
+
+    #[test]
+    fn cron_preloaded_env_beats_implicit_mappings_when_no_cli_env_flag() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+            "ENV_TAG",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = lpm_json::parse_lpm_json(
+            r#"{"env":{"default":".env.development","build":".env.production"}}"#,
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set(LPM_CRON_ENV_PRELOADED, "staging");
+        env.set(LPM_CRON_ENV_KEYS, "ENV_TAG");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, dir.path());
+        env.set("ENV_TAG", "preloaded-staging");
+
+        let mut cache = DotenvFileCache::default();
+        let implicit_layers = with_cron_explicit_env_scope(None, || {
+            load_project_env_layers_with_options(
+                dir.path(),
+                Some("development"),
+                Some(".env.development"),
+                Some(&cfg),
+                OverridePolicy::Apply,
+                LayerLoadOptions::default(),
+                &mut cache,
+            )
+            .expect("implicit env.default must not override preloaded cron env")
+        });
+        assert_eq!(
+            implicit_layers.vars.get("ENV_TAG").map(String::as_str),
+            Some("preloaded-staging")
+        );
+    }
+
+    #[test]
+    fn cron_non_run_env_commands_cannot_bypass_gate_for_different_profile() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            "LPM_CRON_NAME",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+            "ENV_TAG",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = lpm_json::parse_lpm_json(r#"{"vault":"linked-vault-id"}"#).unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set("LPM_CRON_NAME", "nightly-staging");
+        env.set(LPM_CRON_ENV_PRELOADED, "staging");
+        env.set(LPM_CRON_ENV_KEYS, "ENV_TAG");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, dir.path());
+        env.set("ENV_TAG", "staging-val");
+
+        // Simulates `lpm env inspect/check/push --env production` (outside a
+        // CLI `run` scope, `requested_label = None`, `env_name = Some("production")`):
+        // must NOT reuse staging and must fail closed with `cron.env_not_approved`.
+        let err = load_project_env_layers_for_inspect(
+            dir.path(),
+            Some("production"),
+            None,
+            None,
+            Some(&cfg),
+            OverridePolicy::Exclude,
+            None,
+            "ENV_TAG",
+        )
+        .expect_err("non-run command requesting different vault env must fail closed");
+        match err {
+            LpmError::Cron { code, message } => {
+                assert_eq!(code, "cron.env_not_approved");
+                assert!(message.contains("production"), "msg: {message}");
+            }
+            other => panic!("expected cron.env_not_approved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cron_exec_without_preloaded_env_loads_dotenv_and_masks_secrets() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "FROM_DOTENV=plain-dotenv-val\nDOTENV_API_KEY=sk-dotenv-secret-value-98765\n",
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.remove(LPM_CRON_ENV_PRELOADED);
+        env.remove(LPM_CRON_ENV_KEYS);
+        env.remove(LPM_CRON_ENV_PROJECT_DIR);
+
+        let mut exec_cache = DotenvFileCache::default();
+        let exec_layers = with_cron_explicit_env_scope(None, || {
+            load_project_env_layers_with_options(
+                dir.path(),
+                None,
+                None,
+                None,
+                OverridePolicy::Apply,
+                LayerLoadOptions::default(),
+                &mut exec_cache,
+            )
+            .expect("Exec cron job without preloaded env must still load .env")
+        });
+
+        assert_eq!(
+            exec_layers.vars.get("FROM_DOTENV").map(String::as_str),
+            Some("plain-dotenv-val")
+        );
+        let exec_class = exec_layers.classify_hidden_values("default", None);
+        assert!(
+            exec_class.hidden_keys.is_empty(),
+            "unprotected .env project must keep hidden_keys empty"
+        );
+        let ps = exec_class
+            .pattern_set
+            .expect("nested .env secret must compile masking PatternSet");
+        let masked = lpm_common::secret_mask::mask_str(&ps, "sk-dotenv-secret-value-98765");
+        assert!(
+            !masked.contains("sk-dotenv-secret-value-98765"),
+            "nested .env secret must be masked: {masked}"
+        );
+    }
+
+    #[test]
+    fn cron_preloaded_env_matches_workspace_member_without_distinct_vault_only() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+        ]);
+        let ws = tempfile::tempdir().unwrap();
+        let member_shared = ws.path().join("packages").join("shared");
+        let member_same_vault = ws.path().join("packages").join("same-vault");
+        let member_own_vault = ws.path().join("packages").join("isolated");
+        let member_corrupt = ws.path().join("packages").join("corrupt");
+        let unrelated_nested = ws.path().join("vendor-other");
+        fs::create_dir_all(&member_shared).unwrap();
+        fs::create_dir_all(&member_same_vault).unwrap();
+        fs::create_dir_all(&member_own_vault).unwrap();
+        fs::create_dir_all(&member_corrupt).unwrap();
+        fs::create_dir_all(&unrelated_nested).unwrap();
+
+        fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(ws.path().join("lpm.json"), r#"{"vault":"root-vault"}"#).unwrap();
+        fs::write(
+            member_shared.join("package.json"),
+            r#"{"name":"@ws/shared"}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_same_vault.join("package.json"),
+            r#"{"name":"@ws/same-vault"}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_same_vault.join("lpm.json"),
+            r#"{"vault":"root-vault"}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_own_vault.join("package.json"),
+            r#"{"name":"@ws/isolated"}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_own_vault.join("lpm.json"),
+            r#"{"vault":"distinct-member-vault"}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_corrupt.join("package.json"),
+            r#"{"name":"@ws/corrupt"}"#,
+        )
+        .unwrap();
+        fs::write(member_corrupt.join("lpm.json"), "{not-valid-json").unwrap();
+        fs::write(
+            unrelated_nested.join("package.json"),
+            r#"{"name":"unrelated"}"#,
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set(LPM_CRON_ENV_PRELOADED, "staging");
+        env.set(LPM_CRON_ENV_KEYS, "TOKEN");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, ws.path());
+
+        assert_eq!(
+            cron_preloaded_env_for_project(ws.path()).as_deref(),
+            Some("staging")
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_shared).as_deref(),
+            Some("staging"),
+            "workspace member without its own vault must inherit root preloaded env"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_same_vault).as_deref(),
+            Some("staging"),
+            "workspace member declaring the same vault ID must inherit root preloaded env"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_own_vault),
+            None,
+            "workspace member declaring a distinct vault ID must NOT inherit root preloaded env"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_corrupt),
+            None,
+            "corrupt member lpm.json must fail closed"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&unrelated_nested),
+            None,
+            "unrelated nested folder outside workspace members must NOT inherit root preloaded env"
+        );
+
+        // Asymmetric rule: a Vault-less member cron job MUST NOT match the
+        // Vault-linked workspace root (nor any sibling member).
+        env.set(LPM_CRON_ENV_PROJECT_DIR, &member_shared);
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_shared).as_deref(),
+            Some("staging"),
+            "exact match on member must still succeed"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(ws.path()),
+            None,
+            "Vault-less member cron job must NOT match Vault-linked workspace root"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_same_vault),
+            None,
+            "member cron job must NOT match sibling member"
+        );
+
+        // Member explicitly declaring the EXACT same `Some(vault_id)` as root
+        // matches the workspace root, but still never matches sibling members.
+        env.set(LPM_CRON_ENV_PROJECT_DIR, &member_same_vault);
+        assert_eq!(
+            cron_preloaded_env_for_project(ws.path()).as_deref(),
+            Some("staging"),
+            "workspace root must match a member job declaring the same vault ID"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_shared),
+            None,
+            "member job must NOT match sibling member"
+        );
+        assert_eq!(
+            cron_preloaded_env_for_project(&member_own_vault),
+            None,
+            "distinct-vault sibling must NOT match a member-registered job"
+        );
+    }
+
+    #[test]
+    fn cron_strict_alias_conflict_rejects_remapped_env() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            "LPM_CRON_NAME",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+        ]);
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("packages").join("app");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws-alias","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("lpm.json"),
+            r#"{"vault":"ws-vault","env":{"live":".env.staging","root_only":".env.staging"}}"#,
+        )
+        .unwrap();
+        fs::write(member.join("package.json"), r#"{"name":"@ws/app"}"#).unwrap();
+        fs::write(
+            member.join("lpm.json"),
+            r#"{"vault":"ws-vault","env":{"live":".env.production","staging":".env.production"}}"#,
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set("LPM_CRON_NAME", "nightly-staging");
+        env.set(LPM_CRON_ENV_PRELOADED, "staging");
+        env.set(LPM_CRON_ENV_KEYS, "TOKEN");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, ws.path());
+
+        let member_cfg = lpm_json::read_lpm_json(&member).unwrap().unwrap();
+
+        // Conflicting member alias (`live -> production` vs root `live -> staging`):
+        // BOTH direct Vault gate AND `cron_preloaded_env_matching_explicit` must reject it.
+        assert_eq!(
+            cron_preloaded_env_matching_explicit(&member, "live", Some(&member_cfg)),
+            None,
+            "member's own conflicting alias must not be overridden by root fallback"
+        );
+        assert!(
+            matches!(
+                check_cron_vault_env_access(&member, &["live"], false, Some(&member_cfg)),
+                Err(LpmError::Cron {
+                    code: "cron.env_not_approved",
+                    ..
+                })
+            ),
+            "lpm env access for conflicting member alias must fail closed"
+        );
+
+        // Local remap (`staging -> production`): must NOT raw-shortcut `staging == staging`.
+        assert_eq!(
+            cron_preloaded_env_matching_explicit(&member, "staging", Some(&member_cfg)),
+            None,
+            "remapped staging alias must not raw-shortcut to preloaded staging"
+        );
+        assert!(
+            matches!(
+                check_cron_vault_env_access(&member, &["staging"], false, Some(&member_cfg)),
+                Err(LpmError::Cron {
+                    code: "cron.env_not_approved",
+                    ..
+                })
+            ),
+            "lpm env access for locally remapped staging must fail closed"
+        );
+
+        // Root-only alias NOT defined in member: allowed in `cron_preloaded_env_matching_explicit`
+        // for `lpm run`/filtered scripts, while direct `check_cron_vault_env_access` stays strict.
+        assert_eq!(
+            cron_preloaded_env_matching_explicit(&member, "root_only", Some(&member_cfg))
+                .as_deref(),
+            Some("staging"),
+            "root-only alias absent from member config must still match for filtered scripts"
+        );
+    }
+
+    #[test]
+    fn literal_default_gate_ignores_env_default_alias_and_blocks_cloud_delete_without_vault() {
+        let env = CronTestEnvGuard::new(&[
+            "LPM_CRON",
+            "LPM_CRON_NAME",
+            LPM_CRON_ENV_PRELOADED,
+            LPM_CRON_ENV_KEYS,
+            LPM_CRON_ENV_PROJECT_DIR,
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("app");
+        let non_vault = tmp.path().join("plain");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&non_vault).unwrap();
+        fs::write(
+            project.join("lpm.json"),
+            r#"{"vault":"vault_test_default","env":{"default":".env.staging"}}"#,
+        )
+        .unwrap();
+
+        env.set("LPM_CRON", "1");
+        env.set("LPM_CRON_NAME", "default-alias-job");
+        env.set(LPM_CRON_ENV_PRELOADED, "staging");
+        env.set(LPM_CRON_ENV_KEYS, "SECRET");
+        env.set(LPM_CRON_ENV_PROJECT_DIR, &project);
+
+        let cfg = lpm_json::read_lpm_json(&project).unwrap().unwrap();
+        // Explicit `--env default` follows the alias -> staging -> approved.
+        assert!(
+            check_cron_vault_env_access_with_literals(
+                &project,
+                &["default"],
+                &[],
+                false,
+                false,
+                Some(&cfg),
+            )
+            .is_ok(),
+            "explicit --env default aliased to staging should be approved"
+        );
+        // Omitted `--env` checks literal storage key `"default"` -> must NOT
+        // follow `env.default` alias and must fail closed.
+        assert!(
+            matches!(
+                check_cron_vault_env_access_with_literals(
+                    &project,
+                    &[],
+                    &["default"],
+                    false,
+                    false,
+                    Some(&cfg),
+                ),
+                Err(LpmError::Cron {
+                    code: "cron.env_not_approved",
+                    ..
+                })
+            ),
+            "omitted --env targeting literal default must reject even when env.default aliases staging"
+        );
+        // Cloud Vault deletion must fail closed even from a non-Vault directory.
+        assert!(
+            matches!(
+                check_cron_vault_env_access_with_literals(&non_vault, &[], &[], true, true, None),
+                Err(LpmError::Cron {
+                    code: "cron.env_not_approved",
+                    ..
+                })
+            ),
+            "cloud delete must fail closed under cron even outside a linked Vault directory"
+        );
     }
 }

@@ -5,7 +5,7 @@ use crate::dotenv::{
     self, OverridePolicy, brokered_entry_for_platform, env_key_in_set, env_map_get,
 };
 use crate::lpm_json;
-use crate::script::environment::{ResolvedScriptEnv, resolve_env_for_script};
+use crate::script::environment::{ResolvedScriptEnv, resolve_env_for_script_in_project};
 use lpm_broker_client::BrokerClient;
 use lpm_broker_protocol::{BindingMetadataProjection, InspectBindingsRequest};
 use lpm_common::secret_mask::{
@@ -295,7 +295,12 @@ pub fn inspect_project_env_key(
         source: resolution_source,
         vault_env,
         ..
-    } = resolve_env_for_script(options.script, options.env, config.as_ref())?;
+    } = resolve_env_for_script_in_project(
+        options.script.is_none().then_some(project_dir),
+        options.script,
+        options.env,
+        config.as_ref(),
+    )?;
 
     let canonical_env = resolved.canonical.clone();
     let alias = resolved.alias.clone();
@@ -306,6 +311,7 @@ pub fn inspect_project_env_key(
     let (layers, dotenv_file_label) = dotenv::load_project_env_layers_for_inspect(
         project_dir,
         load_mode,
+        requested_env.as_deref(),
         file_path,
         config.as_ref(),
         OverridePolicy::Apply,

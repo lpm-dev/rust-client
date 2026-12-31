@@ -39,5 +39,6 @@ expression: ran
     "message": null,
     "log_file": "[log_file]",
     "lpm_version": "[lpm_version]"
-  }
+  },
+  "warnings": []
 }

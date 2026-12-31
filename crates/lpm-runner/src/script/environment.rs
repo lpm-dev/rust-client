@@ -408,14 +408,6 @@ pub fn resolve_script_env_for_prevalidation(
     })
 }
 
-pub(crate) fn resolve_env_for_script<'a>(
-    script_name: Option<&str>,
-    explicit_mode: Option<&str>,
-    config: Option<&'a lpm_json::LpmJsonConfig>,
-) -> Result<ResolvedScriptEnv<'a>, LpmError> {
-    resolve_env_for_script_in_project(None, script_name, explicit_mode, config)
-}
-
 pub(crate) fn resolve_env_for_script_in_project<'a>(
     inherit_project_dir: Option<&Path>,
     script_name: Option<&str>,
@@ -423,13 +415,26 @@ pub(crate) fn resolve_env_for_script_in_project<'a>(
     config: Option<&'a lpm_json::LpmJsonConfig>,
 ) -> Result<ResolvedScriptEnv<'a>, LpmError> {
     let (resolved, source, inherited_outer, requested_label) = if let Some(m) = explicit_mode {
-        let resolved = match config {
-            Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
-                .map_err(LpmError::EnvValidation)?,
-            None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
-                .map_err(LpmError::EnvValidation)?,
-        };
-        (resolved, "--env flag", false, Some(m.to_owned()))
+        if let Some(project_dir) = inherit_project_dir
+            && let Some(cron_canonical) =
+                dotenv::cron_preloaded_env_matching_explicit(project_dir, m, config)
+        {
+            let resolved = dotenv::resolve_stored_project_environment(&cron_canonical, config)?;
+            (resolved, "cron --env", true, Some(m.to_owned()))
+        } else {
+            let resolved = match config {
+                Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
+                    .map_err(LpmError::EnvValidation)?,
+                None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
+                    .map_err(LpmError::EnvValidation)?,
+            };
+            (resolved, "--env flag", false, Some(m.to_owned()))
+        }
+    } else if let Some(project_dir) = inherit_project_dir
+        && let Some(cron_canonical) = dotenv::cron_preloaded_env_for_project(project_dir)
+    {
+        let resolved = dotenv::resolve_stored_project_environment(&cron_canonical, config)?;
+        (resolved, "cron --env", true, None)
     } else if let Some(script) = script_name
         && let Some(task_mode) = config
             .and_then(|config| config.tasks.get(script))

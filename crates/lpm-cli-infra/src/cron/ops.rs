@@ -1,10 +1,13 @@
 //! User-facing `lpm cron` subcommand implementations.
 
 use super::platform::{
-    cron_err_to_lpm, inspect_os_dispatcher, macos_tcc_protected_folder, resolve_stable_exe,
-    sync_os_dispatcher,
+    CronWarning, cron_err_to_lpm, inspect_os_dispatcher, macos_tcc_protected_folder,
+    resolve_stable_exe, sync_os_dispatcher, sync_os_dispatcher_without_enable,
 };
-use super::runner::{execute_job, resolve_unattended_env};
+use super::runner::{
+    ActiveRunMarker, capture_sanitized_path, execute_job, read_active_run_marker,
+    resolve_installed_pinned_runtimes, resolve_unattended_env, resolve_workspace_boundary,
+};
 use super::tick::current_utc_secs;
 use crate::cron_args::{
     CronAddArgs, CronListArgs, CronLogsArgs, CronNextArgs, CronRemoveArgs, CronRepairArgs,
@@ -12,16 +15,18 @@ use crate::cron_args::{
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use lpm_cli_ui::prompt::PromptResultExt as _;
 use lpm_cli_ui::{install_ui, output};
 use lpm_common::{LpmError, LpmRoot};
 use lpm_cron::{
     CronExpr, CronJob, CronStore, CronTarget, JobScope, JobView, ProjectIdentity, RunRecord,
-    RunTrigger, build_snapshot, compile_wake_hints, has_duplicate_in_scope, next_n_fires,
-    read_recent_runs, resolve_job, resolve_timezone, validate_job_name,
+    RunStatus, RunTrigger, build_snapshot, compile_wake_hints, has_duplicate_in_scope,
+    next_n_fires, read_recent_runs, resolve_job, resolve_timezone, validate_job_name,
+    verify_safe_project_dir,
 };
 use serde_json::{Value, json};
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Schema version for `lpm cron --json` output envelopes.
 pub const CRON_JSON_SCHEMA_VERSION: u32 = 1;
@@ -122,11 +127,24 @@ pub(crate) fn detect_current_project() -> Option<PathBuf> {
 pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmError> {
     refuse_inside_script_child()?;
 
+    if args.global && args.cwd.is_some() {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: "--cwd cannot be combined with --global".to_string(),
+        });
+    }
+    if args.global && args.filter.is_some() {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: "--filter cannot be combined with --global".to_string(),
+        });
+    }
+
     let root = LpmRoot::from_env()?;
     let store = CronStore::new(root.root());
     let now_utc = current_utc_secs();
 
-    let (name, schedule, target) = if args.name.is_none()
+    let (name, schedule, raw_target) = if args.name.is_none()
         && args.schedule.is_none()
         && !json_output
         && std::io::stdin().is_terminal()
@@ -145,6 +163,18 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         let target = extract_target(&args)?;
         (name, schedule, target)
     };
+
+    if args.filter.is_some()
+        && !matches!(
+            raw_target,
+            CronTarget::Script { .. } | CronTarget::Task { .. }
+        )
+    {
+        return Err(LpmError::Cron {
+            code: "cron.schedule_invalid",
+            message: "--filter is only supported with --script and --task targets".to_string(),
+        });
+    }
 
     validate_job_name(&name).map_err(cron_err_to_lpm)?;
     let parsed_expr = CronExpr::parse(&schedule).map_err(cron_err_to_lpm)?;
@@ -172,6 +202,10 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         }
     };
 
+    let target = resolve_relative_target_paths(raw_target, &scope, args.cwd.as_deref())?;
+    let captured_path = capture_sanitized_path(root.root());
+    let mut warnings = validate_job_registration(&scope, &target, &captured_path, root.root())?;
+
     // Dry-resolve --env at registration time; require TTY-only confirmation
     // (no `--yes` bypass) when LPM Vault secrets are attached.
     let mut vault_confirmed = false;
@@ -195,6 +229,7 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
     let mut job = CronJob::new(name, scope, schedule, args.tz.clone(), target, now_utc)
         .map_err(cron_err_to_lpm)?;
     job.env_profile = args.env.clone();
+    job.captured_path = Some(captured_path);
     job.vault_confirmed = vault_confirmed;
     job.approved_vault_keys = approved_vault_keys;
     if let Some(ref timeout_str) = args.timeout {
@@ -214,13 +249,28 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
         .map(|z| z.to_string())
         .collect();
 
-    let mut warnings = Vec::new();
+    if job.env_profile.is_none()
+        && let Some(project_root) = job.scope.project_root()
+        && lpm_runner::dotenv::project_declares_linked_vault(project_root)
+    {
+        warnings.push(CronWarning::new(
+            "cron.vault_env_omitted",
+            format!(
+                "project links a Vault, but job `{}` has no `--env` profile; Vault secrets will not be loaded (pass `--env <profile>` to attach one)",
+                job.name
+            ),
+        ));
+    }
+
     if cfg!(target_os = "macos")
         && let Some(project_root) = job.scope.project_root()
         && let Some(folder) = macos_tcc_protected_folder(project_root)
     {
-        warnings.push(format!(
-            "project is inside macOS protected folder `{folder}`; background LaunchAgents may hit EPERM until folder access is granted"
+        warnings.push(CronWarning::new(
+            "cron.macos_tcc_protected_folder",
+            format!(
+                "project is inside macOS protected folder `{folder}`; background LaunchAgents may hit EPERM until folder access is granted"
+            ),
         ));
     }
 
@@ -247,7 +297,7 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
                 println!("  next: {next}");
             }
             for warn in &warnings {
-                output::warn(warn);
+                output::warn(&warn.message);
             }
         }
         return Ok(());
@@ -266,6 +316,24 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
                 Ok(())
             })
             .map_err(cron_err_to_lpm)?;
+
+        if !job.enabled {
+            if std::env::var_os("LPM_CRON_SKIP_OS_SYNC").is_some_and(|v| v == "1") {
+                return Ok(super::platform::DispatcherSyncOutcome {
+                    backend: super::platform::detect_backend_kind(),
+                    installed: registry.jobs.iter().any(|j| j.enabled),
+                    executable: PathBuf::new(),
+                    warnings: Vec::new(),
+                });
+            }
+            let inspection = inspect_os_dispatcher(root.root());
+            return Ok(super::platform::DispatcherSyncOutcome {
+                backend: inspection.backend,
+                installed: inspection.installed,
+                executable: inspection.registered_exe.unwrap_or_default(),
+                warnings: Vec::new(),
+            });
+        }
 
         let local_tz = TimeZone::system();
         let hints = compile_wake_hints(&registry.jobs, &local_tz);
@@ -310,7 +378,7 @@ pub(crate) fn cmd_add(args: CronAddArgs, json_output: bool) -> Result<(), LpmErr
             println!("  backend:  {}", sync.backend.as_str());
         }
         for warn in &warnings {
-            output::warn(warn);
+            output::warn(&warn.message);
         }
     }
 
@@ -385,11 +453,16 @@ pub(crate) fn cmd_list(args: CronListArgs, json_output: bool) -> Result<(), LpmE
             .as_ref()
             .map_or_else(|| "never".to_string(), |r| r.status.as_str().to_string());
         let next = view.next_fire_rfc3339.as_deref().unwrap_or("paused");
+        let schedule_col = if view.schedule_description == view.job.schedule {
+            view.job.schedule.clone()
+        } else {
+            format!("{} ({})", view.job.schedule, view.schedule_description)
+        };
         println!(
-            "  {:<20} {:<15} {:<24} next={}  last={}  [{}]",
+            "  {:<20} {:<15} {:<32} next={}  last={}  [{}]",
             view.job.name,
             view.state.as_str(),
-            view.schedule_description,
+            schedule_col,
             next,
             last,
             view.job.scope.display_label()
@@ -454,6 +527,7 @@ pub(crate) fn cmd_show(args: CronShowArgs, json_output: bool) -> Result<(), LpmE
         println!("Env profile: {env}");
     }
     println!("Timeout:     {}s", job.timeout_secs);
+    println!("Jitter:      {}s", job.jitter_secs);
     println!("Overlap:     {:?}", job.overlap);
     println!("Catch-up:    {:?}", job.catch_up);
     println!("Log policy:  {:?}", job.log_policy);
@@ -466,12 +540,13 @@ pub(crate) fn cmd_show(args: CronShowArgs, json_output: bool) -> Result<(), LpmE
     if !recent_runs.is_empty() {
         println!("\nRecent runs:");
         for run in recent_runs.iter().rev() {
+            let outcome_detail = format_run_exit_detail(run);
             println!(
-                "  {}  {:<18}  exit={:?}  {}ms",
+                "  {}  {:<18}  {}ms{}",
                 run.run_id,
                 run.status.as_str(),
-                run.exit_code,
-                run.duration_ms
+                run.duration_ms,
+                outcome_detail,
             );
         }
     }
@@ -565,6 +640,8 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         None
     };
 
+    let needs_path_capture = resolved_new_cwd.is_some() || preview_existing.captured_path.is_none();
+    let fresh_captured_path = needs_path_capture.then(|| capture_sanitized_path(root.root()));
     let apply_patch = |existing: &CronJob| -> CronJob {
         let mut updated = existing.clone();
         let mut schedule_or_tz_changed = false;
@@ -625,6 +702,9 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         if let Some(lp) = args.log_policy {
             updated.log_policy = lp.into();
         }
+        if let Some(ref captured) = fresh_captured_path {
+            updated.captured_path = Some(captured.clone());
+        }
         if schedule_or_tz_changed {
             updated.effective_from = now_utc;
         }
@@ -632,8 +712,19 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
         updated
     };
 
+    let preview_updated = apply_patch(&preview_existing);
+    let mut warnings = Vec::new();
+    if needs_path_capture {
+        let effective_path = preview_updated.captured_path.as_deref().unwrap_or(&[]);
+        warnings.extend(validate_job_registration(
+            &preview_updated.scope,
+            &preview_updated.target,
+            effective_path,
+            root.root(),
+        )?);
+    }
+
     if args.dry_run {
-        let preview_updated = apply_patch(&preview_existing);
         if json_output {
             print_json(&json!({
                 "schema_version": CRON_JSON_SCHEMA_VERSION,
@@ -641,17 +732,21 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
                 "command": "cron update",
                 "dry_run": true,
                 "job": job_to_json(&preview_updated),
+                "warnings": warnings,
             }))?;
         } else {
             install_ui::done_untrusted(&format!(
                 "Dry run: would update `{}`",
                 preview_updated.name
             ));
+            for warn in &warnings {
+                output::warn(&warn.message);
+            }
         }
         return Ok(());
     }
 
-    let updated = with_cron_ops_lock(&store, || {
+    let (updated, sync_warnings) = with_cron_ops_lock(&store, || {
         let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
         let existing = resolve_job(
             &existing_reg,
@@ -697,25 +792,31 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
             .map_err(cron_err_to_lpm)?;
 
         let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-        if new_hints != old_hints
-            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
-        {
-            let rollback = existing;
-            let _ = store.update_registry(now_utc, |reg| {
-                if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == new_id) {
-                    *slot = rollback;
+        let sync_warnings = if new_hints != old_hints {
+            match sync_os_dispatcher_without_enable(root.root(), &new_hints) {
+                Ok(outcome) => outcome.warnings,
+                Err(error) => {
+                    let rollback = existing;
+                    let _ = store.update_registry(now_utc, |reg| {
+                        if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == new_id) {
+                            *slot = rollback;
+                        }
+                        Ok(())
+                    });
+                    return Err(error);
                 }
-                Ok(())
-            });
-            return Err(error);
-        }
+            }
+        } else {
+            Vec::new()
+        };
 
         if new_id != old_id {
             migrate_job_history_and_logs(&store, &old_id, &new_id);
         }
 
-        Ok(patched)
+        Ok((patched, sync_warnings))
     })?;
+    warnings.extend(sync_warnings);
 
     if json_output {
         print_json(&json!({
@@ -724,9 +825,13 @@ pub(crate) fn cmd_update(args: CronUpdateArgs, json_output: bool) -> Result<(), 
             "command": "cron update",
             "dry_run": false,
             "job": job_to_json(&updated),
+            "warnings": warnings,
         }))?;
     } else {
         install_ui::done_untrusted(&format!("Updated cron job `{}`", updated.name));
+        for warn in &warnings {
+            output::warn(&warn.message);
+        }
     }
 
     Ok(())
@@ -758,7 +863,7 @@ pub(crate) fn cmd_set_enabled(
     let current_project = detect_current_project();
     let scope_filter = selector_scope_filter(args.project.as_deref(), args.global);
 
-    let updated_job = with_cron_ops_lock(&store, || {
+    let (updated_job, warnings) = with_cron_ops_lock(&store, || {
         let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
         let local_tz = TimeZone::system();
         let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
@@ -794,18 +899,35 @@ pub(crate) fn cmd_set_enabled(
         let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
         let needs_sync =
             new_hints != old_hints || (enabled && !inspect_os_dispatcher(root.root()).installed);
-        if needs_sync && let Err(error) = sync_os_dispatcher(root.root(), &new_hints) {
-            let rollback = previous;
-            let _ = store.update_registry(now_utc, |reg| {
-                if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == target_id) {
-                    *slot = rollback;
-                }
-                Ok(())
-            });
-            return Err(error);
-        }
+        let sync_res = if needs_sync {
+            if enabled {
+                sync_os_dispatcher(root.root(), &new_hints)
+            } else {
+                sync_os_dispatcher_without_enable(root.root(), &new_hints)
+            }
+        } else {
+            Ok(super::platform::DispatcherSyncOutcome {
+                backend: super::platform::detect_backend_kind(),
+                installed: !matches!(new_hints, lpm_cron::WakeHints::Empty),
+                executable: PathBuf::new(),
+                warnings: Vec::new(),
+            })
+        };
+        let sync_outcome = match sync_res {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let rollback = previous;
+                let _ = store.update_registry(now_utc, |reg| {
+                    if let Some(slot) = reg.jobs.iter_mut().find(|j| j.id == target_id) {
+                        *slot = rollback;
+                    }
+                    Ok(())
+                });
+                return Err(error);
+            }
+        };
 
-        Ok(updated_job)
+        Ok((updated_job, sync_outcome.warnings))
     })?;
 
     let command = if enabled { "cron resume" } else { "cron pause" };
@@ -815,11 +937,17 @@ pub(crate) fn cmd_set_enabled(
             "success": true,
             "command": command,
             "job": job_to_json(&updated_job),
+            "warnings": warnings,
         }))?;
-    } else if enabled {
-        install_ui::done_untrusted(&format!("Resumed cron job `{}`", updated_job.name));
     } else {
-        install_ui::done_untrusted(&format!("Paused cron job `{}`", updated_job.name));
+        if enabled {
+            install_ui::done_untrusted(&format!("Resumed cron job `{}`", updated_job.name));
+        } else {
+            install_ui::done_untrusted(&format!("Paused cron job `{}`", updated_job.name));
+        }
+        for warn in &warnings {
+            output::warn(&warn.message);
+        }
     }
 
     Ok(())
@@ -866,7 +994,7 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
         ))
         .initial_value(false)
         .interact()
-        .map_err(|error| LpmError::Cron {
+        .map_prompt_err(|error| LpmError::Cron {
             code: "cron.confirmation_required",
             message: format!("confirmation aborted: {error}"),
         })?;
@@ -878,7 +1006,7 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
         }
     }
 
-    let targets = with_cron_ops_lock(&store, || {
+    let (targets, warnings) = with_cron_ops_lock(&store, || {
         let existing_reg = store.load_registry().map_err(cron_err_to_lpm)?;
         let local_tz = TimeZone::system();
         let old_hints = compile_wake_hints(&existing_reg.jobs, &local_tz);
@@ -906,20 +1034,25 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
             .map_err(cron_err_to_lpm)?;
 
         let new_hints = compile_wake_hints(&new_reg.jobs, &local_tz);
-        if new_hints != old_hints
-            && let Err(error) = sync_os_dispatcher(root.root(), &new_hints)
-        {
-            let restore = targets.clone();
-            let _ = store.update_registry(now_utc, |reg| {
-                for job in restore {
-                    if !reg.jobs.iter().any(|j| j.id == job.id) {
-                        reg.jobs.push(job);
-                    }
+        let sync_warnings = if new_hints != old_hints {
+            match sync_os_dispatcher_without_enable(root.root(), &new_hints) {
+                Ok(outcome) => outcome.warnings,
+                Err(error) => {
+                    let restore = targets.clone();
+                    let _ = store.update_registry(now_utc, |reg| {
+                        for job in restore {
+                            if !reg.jobs.iter().any(|j| j.id == job.id) {
+                                reg.jobs.push(job);
+                            }
+                        }
+                        Ok(())
+                    });
+                    return Err(error);
                 }
-                Ok(())
-            });
-            return Err(error);
-        }
+            }
+        } else {
+            Vec::new()
+        };
 
         for id in &remove_ids {
             let _ = std::fs::remove_file(store.runs_dir().join(format!("{id}.jsonl")));
@@ -940,7 +1073,7 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
             }
         }
 
-        Ok(targets)
+        Ok((targets, sync_warnings))
     })?;
 
     if json_output {
@@ -951,10 +1084,14 @@ pub(crate) fn cmd_remove(args: CronRemoveArgs, json_output: bool) -> Result<(), 
             "command": "cron remove",
             "count": removed_json.len(),
             "removed": removed_json,
+            "warnings": warnings,
         }))?;
     } else {
         for job in &targets {
             install_ui::done_untrusted(&format!("Removed cron job `{}` ({})", job.name, job.id));
+        }
+        for warn in &warnings {
+            output::warn(&warn.message);
         }
     }
 
@@ -979,7 +1116,7 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
 
     let now_utc = current_utc_secs();
     let follow = args.follow && !json_output;
-    let record = execute_job(
+    let outcome = execute_job(
         &store,
         root.root(),
         &job,
@@ -987,11 +1124,17 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
         RunTrigger::Manual,
         follow,
     )?;
+    let record = outcome.record;
+    let warnings = outcome.warnings;
 
     let run_failed = record.status.is_failure()
         || matches!(
             record.status,
-            lpm_cron::RunStatus::SkippedNeedsApproval | lpm_cron::RunStatus::SkippedProjectMissing
+            RunStatus::SkippedOverlap
+                | RunStatus::SkippedNeedsApproval
+                | RunStatus::SkippedProjectMissing
+                | RunStatus::Replaced
+                | RunStatus::Cancelled
         );
 
     if json_output {
@@ -1001,20 +1144,40 @@ pub(crate) fn cmd_run(args: CronRunArgs, json_output: bool) -> Result<(), LpmErr
             "command": "cron run",
             "job": job_to_json(&job),
             "run": run_record_to_json(&record),
+            "warnings": warnings,
         }))?;
     } else {
-        install_ui::done_untrusted(&format!(
-            "Job `{}` finished: {} ({}ms, exit={:?})",
+        let detail = format_run_exit_detail(&record);
+        let summary = format!(
+            "Job `{}` finished: {} ({}ms{detail})",
             job.name,
             record.status.as_str(),
             record.duration_ms,
-            record.exit_code
-        ));
+        );
+        match record.status {
+            RunStatus::Succeeded => install_ui::done_untrusted(&summary),
+            RunStatus::SkippedOverlap
+            | RunStatus::SkippedProjectMissing
+            | RunStatus::SkippedNeedsApproval => install_ui::skipped_untrusted(&summary),
+            RunStatus::Replaced | RunStatus::Cancelled => install_ui::warn_untrusted(&summary),
+            RunStatus::Failed
+            | RunStatus::TimedOut
+            | RunStatus::SecretsLocked
+            | RunStatus::EnvUnresolvable
+            | RunStatus::SpawnFailed => install_ui::failed_untrusted(&summary),
+        }
         if let Some(ref msg) = record.message {
             output::warn(msg);
+        } else {
+            for warn in &warnings {
+                output::warn(&warn.message);
+            }
         }
     }
 
+    if record.status == RunStatus::Cancelled {
+        return Err(LpmError::ExitCode(128 + record.signal.unwrap_or(2)));
+    }
     if run_failed {
         return Err(LpmError::ExitCode(record.exit_code.unwrap_or(1)));
     }
@@ -1036,24 +1199,47 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
     )
     .map_err(cron_err_to_lpm)?;
 
-    // When following without an explicit `--run`, check if a live run is currently writing.
-    let active_log_file = if args.run.is_none() {
-        std::fs::read_to_string(store.job_logs_dir(&job.id).join(".active"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+    let lock_path = store.job_lock_path(&job.id);
+    let active_marker = if is_job_lock_held(&lock_path) {
+        read_active_run_marker(&store.job_logs_dir(&job.id).join(".active"))
     } else {
         None
     };
 
     let runs = read_recent_runs(&store.runs_dir(), &job.id, lpm_cron::MAX_RUN_HISTORY)
         .map_err(cron_err_to_lpm)?;
+
+    enum SelectedRun<'a> {
+        Active(ActiveRunMarker),
+        Completed(&'a RunRecord),
+        None,
+    }
+
     let selected = match args.run.as_deref() {
-        Some(run_id) => runs.iter().find(|r| r.run_id == run_id),
-        None => runs.last(),
+        Some(run_id) => {
+            if let Some(active) = active_marker.filter(|m| m.run_id == run_id) {
+                SelectedRun::Active(active)
+            } else if let Some(rec) = runs.iter().find(|r| r.run_id == run_id) {
+                SelectedRun::Completed(rec)
+            } else {
+                return Err(LpmError::Cron {
+                    code: "cron.run_not_found",
+                    message: format!("run `{run_id}` not found for cron job `{}`", job.name),
+                });
+            }
+        }
+        None => {
+            if let Some(active) = active_marker {
+                SelectedRun::Active(active)
+            } else if let Some(rec) = runs.last() {
+                SelectedRun::Completed(rec)
+            } else {
+                SelectedRun::None
+            }
+        }
     };
 
-    if selected.is_none() && active_log_file.is_none() {
+    if matches!(selected, SelectedRun::None) {
         if json_output {
             print_json(&json!({
                 "schema_version": CRON_JSON_SCHEMA_VERSION,
@@ -1069,16 +1255,19 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
         return Ok(());
     }
 
-    let chosen_log_file = active_log_file
-        .as_deref()
-        .or_else(|| selected.and_then(|r| r.log_file.as_deref()));
+    let chosen_log_file = match &selected {
+        SelectedRun::Active(active) => active.log_file.as_deref(),
+        SelectedRun::Completed(record) => record.log_file.as_deref(),
+        SelectedRun::None => None,
+    };
 
-    let log_content = if let Some(log_file) = chosen_log_file {
+    let (log_content, initial_offset) = if let Some(log_file) = chosen_log_file {
         let full_path = store.job_logs_dir(&job.id).join(log_file);
         match std::fs::read(&full_path) {
             Ok(bytes) => {
+                let offset = bytes.len() as u64;
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                if args.lines == 0 {
+                let rendered = if args.lines == 0 {
                     text
                 } else {
                     let all_lines: Vec<&str> = text.lines().collect();
@@ -1088,45 +1277,62 @@ pub(crate) fn cmd_logs(args: CronLogsArgs, json_output: bool) -> Result<(), LpmE
                         sliced.push('\n');
                     }
                     sliced
-                }
+                };
+                (rendered, offset)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), 0),
             Err(error) => return Err(LpmError::Io(error)),
         }
     } else {
-        String::new()
+        (String::new(), 0)
     };
 
     if json_output {
+        let run_json = match &selected {
+            SelectedRun::Active(active) => active_run_to_json(active),
+            SelectedRun::Completed(record) => run_record_to_json(record),
+            SelectedRun::None => Value::Null,
+        };
         print_json(&json!({
             "schema_version": CRON_JSON_SCHEMA_VERSION,
             "success": true,
             "command": "cron logs",
             "job_id": job.id,
-            "run": selected.map_or(Value::Null, run_record_to_json),
+            "run": run_json,
             "content": log_content,
         }))?;
         return Ok(());
     }
 
     if log_content.is_empty() && !args.follow {
-        if let Some(record) = selected {
-            install_ui::done_untrusted(&format!(
-                "Run {} ({}) produced no captured log output.",
-                record.run_id,
-                record.status.as_str()
-            ));
+        match &selected {
+            SelectedRun::Active(active) => {
+                install_ui::done_untrusted(&format!(
+                    "Run {} (running) has no captured log output yet.",
+                    active.run_id
+                ));
+            }
+            SelectedRun::Completed(record) => {
+                install_ui::done_untrusted(&format!(
+                    "Run {} ({}) produced no captured log output.",
+                    record.run_id,
+                    record.status.as_str()
+                ));
+            }
+            SelectedRun::None => {}
         }
     } else if !log_content.is_empty() {
         print!("{}", lpm_common::sanitize_terminal_multiline(&log_content));
     }
 
     if args.follow
+        && matches!(selected, SelectedRun::Active(_))
         && let Some(log_file) = chosen_log_file
     {
         follow_log_file(
             &store.job_logs_dir(&job.id).join(log_file),
-            &store.job_lock_path(&job.id),
+            &lock_path,
+            initial_offset,
         )?;
     }
 
@@ -1227,12 +1433,27 @@ pub(crate) fn cmd_repair(args: CronRepairArgs, json_output: bool) -> Result<(), 
         return Ok(());
     }
 
+    let captured_path = capture_sanitized_path(root.root());
     let sync = with_cron_ops_lock(&store, || {
         let fresh_reg = store.load_registry().map_err(cron_err_to_lpm)?;
         let fresh_hints = compile_wake_hints(&fresh_reg.jobs, &local_tz);
         let sync = sync_os_dispatcher(root.root(), &fresh_hints)?;
         let now_utc = current_utc_secs();
-        let _ = store.update_registry(now_utc, |_| Ok(()));
+        store
+            .update_registry(now_utc, |reg| {
+                for job in &mut reg.jobs {
+                    let needs_refresh = job
+                        .captured_path
+                        .as_ref()
+                        .is_none_or(|dirs| dirs.iter().any(|d| !d.is_dir()));
+                    if needs_refresh {
+                        job.captured_path = Some(captured_path.clone());
+                        job.updated_at = now_utc;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(cron_err_to_lpm)?;
         Ok(sync)
     })?;
 
@@ -1257,7 +1478,7 @@ pub(crate) fn cmd_repair(args: CronRepairArgs, json_output: bool) -> Result<(), 
         install_ui::done("No enabled cron jobs; removed OS dispatcher entry.");
     }
     for warn in &sync.warnings {
-        output::warn(warn);
+        output::warn(&warn.message);
     }
 
     Ok(())
@@ -1297,7 +1518,7 @@ fn confirm_vault_secret_grant(
     let confirmed = cliclack::confirm("Grant unattended Vault secret access to this cron job?")
         .initial_value(false)
         .interact()
-        .map_err(|error| LpmError::Cron {
+        .map_prompt_err(|error| LpmError::Cron {
             code: "cron.vault_confirmation_required",
             message: format!("confirmation aborted: {error}"),
         })?;
@@ -1314,7 +1535,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
     let name: String = cliclack::input("Job name (lowercase letters, digits, `-`, `_`)")
         .validate(|input: &String| validate_job_name(input).map_err(|e| e.to_string()))
         .interact()
-        .map_err(|e| LpmError::Cron {
+        .map_prompt_err(|e| LpmError::Cron {
             code: "cron.invalid_name",
             message: e.to_string(),
         })?;
@@ -1338,7 +1559,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
         )
         .item("custom".to_string(), "Custom 5-field cron expression", "")
         .interact()
-        .map_err(|e| LpmError::Cron {
+        .map_prompt_err(|e| LpmError::Cron {
             code: "cron.schedule_invalid",
             message: e.to_string(),
         })?;
@@ -1351,7 +1572,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
                     .map_err(|e| e.to_string())
             })
             .interact()
-            .map_err(|e| LpmError::Cron {
+            .map_prompt_err(|e| LpmError::Cron {
                 code: "cron.schedule_invalid",
                 message: e.to_string(),
             })?
@@ -1372,7 +1593,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
             .item("lpm", "Built-in lpm command", "e.g. cache prune, audit")
             .item("exec", "Direct command", "program + args")
             .interact()
-            .map_err(|e| LpmError::Cron {
+            .map_prompt_err(|e| LpmError::Cron {
                 code: "cron.schedule_invalid",
                 message: e.to_string(),
             })?;
@@ -1380,7 +1601,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
             "script" => {
                 let script_name: String = cliclack::input("Script name in package.json")
                     .interact()
-                    .map_err(|e| LpmError::Cron {
+                    .map_prompt_err(|e| LpmError::Cron {
                         code: "cron.schedule_invalid",
                         message: e.to_string(),
                     })?;
@@ -1392,7 +1613,7 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
             "lpm" => {
                 let raw: String = cliclack::input("lpm subcommand arguments (e.g. `cache prune`)")
                     .interact()
-                    .map_err(|e| LpmError::Cron {
+                    .map_prompt_err(|e| LpmError::Cron {
                         code: "cron.schedule_invalid",
                         message: e.to_string(),
                     })?;
@@ -1403,16 +1624,25 @@ fn interactive_add_wizard(args: &CronAddArgs) -> Result<(String, String, CronTar
                 CronTarget::Lpm { args: parsed }
             }
             _ => {
-                let program: String =
-                    cliclack::input("Program executable")
-                        .interact()
-                        .map_err(|e| LpmError::Cron {
-                            code: "cron.schedule_invalid",
-                            message: e.to_string(),
-                        })?;
+                let raw: String = cliclack::input("Command (program and optional arguments)")
+                    .interact()
+                    .map_prompt_err(|e| LpmError::Cron {
+                        code: "cron.schedule_invalid",
+                        message: e.to_string(),
+                    })?;
+                let parsed = shlex::split(&raw).ok_or_else(|| LpmError::Cron {
+                    code: "cron.schedule_invalid",
+                    message: "unbalanced quotes in command".to_string(),
+                })?;
+                let Some((program, rest)) = parsed.split_first() else {
+                    return Err(LpmError::Cron {
+                        code: "cron.schedule_invalid",
+                        message: "command cannot be empty".to_string(),
+                    });
+                };
                 CronTarget::Exec {
-                    program,
-                    args: Vec::new(),
+                    program: program.clone(),
+                    args: rest.to_vec(),
                 }
             }
         }
@@ -1441,6 +1671,12 @@ fn extract_target(args: &CronAddArgs) -> Result<CronTarget, LpmError> {
         });
     }
     if let Some(ref task) = args.task {
+        if !args.command_args.is_empty() {
+            return Err(LpmError::Cron {
+                code: "cron.schedule_invalid",
+                message: "trailing arguments after `--` are not supported with --task".to_string(),
+            });
+        }
         return Ok(CronTarget::Task {
             name: task.clone(),
             cached: args.cached,
@@ -1453,6 +1689,12 @@ fn extract_target(args: &CronAddArgs) -> Result<CronTarget, LpmError> {
         });
     }
     if let Some(ref lpm_cmd) = args.lpm {
+        if !args.command_args.is_empty() {
+            return Err(LpmError::Cron {
+                code: "cron.schedule_invalid",
+                message: "trailing arguments after `--` are not supported with --lpm; include arguments inside `--lpm \"...\"`".to_string(),
+            });
+        }
         let parsed = shlex::split(lpm_cmd).ok_or_else(|| LpmError::Cron {
             code: "cron.schedule_invalid",
             message: "unbalanced quotes in --lpm arguments".to_string(),
@@ -1489,7 +1731,7 @@ fn selector_scope_filter(project: Option<&Path>, global: bool) -> Option<Option<
     }
 }
 
-fn with_cron_ops_lock<T>(
+pub(super) fn with_cron_ops_lock<T>(
     store: &CronStore,
     f: impl FnOnce() -> Result<T, LpmError>,
 ) -> Result<T, LpmError> {
@@ -1500,36 +1742,544 @@ fn with_cron_ops_lock<T>(
     f()
 }
 
-fn follow_log_file(path: &Path, lock_path: &Path) -> Result<(), LpmError> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+fn symlink_safe_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never collapse `..` lexically across a symlinked path
+                // component: resolve the symlink target first so `symlink/..`
+                // follows OS filesystem semantics, while preserving symlinks
+                // not followed by `..` (e.g. `./current/job.sh`), preserving
+                // `..` after dangling symlinks, and never producing `/..`.
+                match std::fs::symlink_metadata(&out) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if let Ok(resolved) = canonicalize_project_path(&out) {
+                            out = resolved;
+                            out.pop();
+                        } else {
+                            out.push(comp.as_os_str());
+                        }
+                    }
+                    _ => {
+                        let last = out.components().next_back();
+                        if matches!(last, Some(Component::Normal(_))) {
+                            out.pop();
+                        } else if !matches!(last, Some(Component::RootDir)) {
+                            out.push(comp.as_os_str());
+                        }
+                    }
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    normalize_project_path(out)
+}
 
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(LpmError::Io(error)),
+fn resolve_relative_target_paths(
+    target: CronTarget,
+    scope: &JobScope,
+    explicit_cwd: Option<&Path>,
+) -> Result<CronTarget, LpmError> {
+    let base_dir = match explicit_cwd {
+        Some(cwd) => canonicalize_project_path(cwd).map_err(|error| LpmError::Cron {
+            code: "cron.project_missing",
+            message: format!("invalid --cwd {}: {error}", cwd.display()),
+        })?,
+        None => std::env::current_dir()
+            .and_then(|d| canonicalize_project_path(&d))
+            .map_err(LpmError::Io)?,
     };
-    file.seek(SeekFrom::End(0)).map_err(LpmError::Io)?;
+
+    let resolve_against_base = |rel: &Path| -> PathBuf {
+        // Normalize without dereferencing symlinks unless `..` crosses one, so
+        // symlinked targets like `./current/job.sh` stay stable across releases
+        // while `./current/../shared/job.sh` preserves OS symlink semantics.
+        symlink_safe_normalize(&base_dir.join(rel))
+    };
+
+    match target {
+        CronTarget::File { path, args } if !path.is_absolute() => {
+            let resolved = resolve_against_base(&path);
+            let stored = match scope.project_root() {
+                Some(root) if resolved.starts_with(root) => resolved
+                    .strip_prefix(root)
+                    .map_or_else(|_| resolved.clone(), Path::to_path_buf),
+                _ => resolved,
+            };
+            Ok(CronTarget::File { path: stored, args })
+        }
+        CronTarget::Exec { program, args }
+            if !Path::new(&program).is_absolute()
+                && (program.contains('/') || program.contains('\\')) =>
+        {
+            let resolved = resolve_against_base(Path::new(&program));
+            let stored = match scope.project_root() {
+                Some(root) if resolved.starts_with(root) => {
+                    let rel = resolved
+                        .strip_prefix(root)
+                        .map_or_else(|_| resolved.clone(), Path::to_path_buf);
+                    if rel.components().count() == 1 {
+                        format!("./{}", rel.display())
+                    } else {
+                        rel.display().to_string()
+                    }
+                }
+                _ => resolved.display().to_string(),
+            };
+            Ok(CronTarget::Exec {
+                program: stored,
+                args,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// Unified registration validator for `cron add`, `--dry-run`, `update --cwd`,
+/// and the interactive wizard. Checks folder safety, workspace filter, target
+/// existence (script, task, file, program against captured `PATH`, or `lpm`
+/// subcommand), and returns structured warnings for missing pinned runtimes.
+fn validate_job_registration(
+    scope: &JobScope,
+    target: &CronTarget,
+    captured_path: &[PathBuf],
+    lpm_home: &Path,
+) -> Result<Vec<CronWarning>, LpmError> {
+    let mut warnings = Vec::new();
+    let mut pinned_bins = Vec::new();
+    let work_dir = match scope {
+        JobScope::Global => dirs::home_dir().unwrap_or_else(|| lpm_home.to_path_buf()),
+        JobScope::Project { root, .. } => {
+            verify_safe_project_dir(root).map_err(cron_err_to_lpm)?;
+            let (bins, runtime_warnings) = resolve_installed_pinned_runtimes(root);
+            pinned_bins = bins;
+            warnings.extend(runtime_warnings);
+            root.clone()
+        }
+    };
+
+    let matched_member_dirs: Option<Vec<PathBuf>> = match scope {
+        JobScope::Project {
+            root,
+            filter: Some(filter),
+            ..
+        } => {
+            let ws = lpm_runner::dotenv::discover_workspace_for_dir(root)?.ok_or_else(|| {
+                LpmError::Cron {
+                    code: "cron.target_invalid",
+                    message: format!(
+                        "--filter `{filter}` requires a workspace (none found at {})",
+                        root.display()
+                    ),
+                }
+            })?;
+            let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&ws);
+            let expr = lpm_task::filter::parse(filter).map_err(|error| LpmError::Cron {
+                code: "cron.target_invalid",
+                message: format!("invalid --filter `{filter}`: {error}"),
+            })?;
+            let engine = lpm_task::filter::FilterEngine::new(&ws_graph, &ws.root);
+            let matched = engine.evaluate(&[expr]).map_err(|error| LpmError::Cron {
+                code: "cron.target_invalid",
+                message: format!("invalid --filter `{filter}`: {error}"),
+            })?;
+            if matched.is_empty() {
+                let available: Vec<&str> =
+                    ws_graph.members.iter().map(|m| m.name.as_str()).collect();
+                let hint = if available.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (available members: {})", available.join(", "))
+                };
+                return Err(LpmError::Cron {
+                    code: "cron.target_invalid",
+                    message: format!("no workspace member matched --filter `{filter}`{hint}"),
+                });
+            }
+            Some(
+                matched
+                    .into_iter()
+                    .map(|idx| ws_graph.members[idx].path.clone())
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+
+    match target {
+        CronTarget::Script { name, .. } => {
+            let dirs_to_check: Vec<PathBuf> =
+                matched_member_dirs.unwrap_or_else(|| vec![work_dir.clone()]);
+            let found = dirs_to_check
+                .iter()
+                .any(|dir| package_json_has_script(dir, name));
+            if !found {
+                return Err(LpmError::Cron {
+                    code: "cron.target_invalid",
+                    message: format!(
+                        "script `{name}` not found in package.json under {}",
+                        work_dir.display()
+                    ),
+                });
+            }
+        }
+        CronTarget::Task { name, .. } => {
+            let dirs_to_check: Vec<PathBuf> =
+                matched_member_dirs.unwrap_or_else(|| vec![work_dir.clone()]);
+            let ws_root: Option<PathBuf> = match scope {
+                JobScope::Project { root, .. } => {
+                    let boundary = resolve_workspace_boundary(root);
+                    Some(boundary)
+                }
+                JobScope::Global => None,
+            };
+            let root_cfg = match ws_root.as_deref() {
+                Some(root_dir) => read_lpm_json_checked(root_dir)?,
+                None => None,
+            };
+            let root_has_task = root_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.tasks.contains_key(name));
+
+            let mut found = false;
+            for dir in &dirs_to_check {
+                let canon_dir = canonicalize_project_path(dir).unwrap_or_else(|_| dir.clone());
+                let is_root_dir = ws_root.as_deref().is_some_and(|r| r == canon_dir);
+                if is_root_dir {
+                    if root_has_task {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    let member_cfg = read_lpm_json_checked(dir)?;
+                    let member_declares_task = member_cfg
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.tasks.contains_key(name));
+                    // Workspace root tasks are inherited by a member only when
+                    // the member explicitly declares the task or defines a
+                    // matching script in its package.json (root `command` is
+                    // never inherited into members lacking that script/task).
+                    let inherits_root_task = root_has_task && package_json_has_script(dir, name);
+                    if member_declares_task || inherits_root_task {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                let script_hint = if dirs_to_check
+                    .iter()
+                    .any(|dir| package_json_has_script(dir, name))
+                {
+                    format!(" (found package.json script `{name}`; use `--script {name}` instead)")
+                } else {
+                    String::new()
+                };
+                return Err(LpmError::Cron {
+                    code: "cron.target_invalid",
+                    message: format!(
+                        "task `{name}` not found in lpm.json under {}{script_hint}",
+                        work_dir.display()
+                    ),
+                });
+            }
+        }
+        CronTarget::File { path, .. } => {
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                work_dir.join(path)
+            };
+            if !resolved.is_file() {
+                return Err(LpmError::Cron {
+                    code: "cron.target_invalid",
+                    message: format!("target file not found: {}", resolved.display()),
+                });
+            }
+        }
+        CronTarget::Exec { program, .. } => {
+            validate_exec_program(&work_dir, program, captured_path, &pinned_bins, lpm_home)?;
+        }
+        CronTarget::Lpm { args } => {
+            validate_lpm_subcommand(args, lpm_home)?;
+        }
+    }
+
+    Ok(warnings)
+}
+
+fn package_json_has_script(dir: &Path, name: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    manifest
+        .get("scripts")
+        .and_then(|s| s.get(name))
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+fn read_lpm_json_checked(
+    dir: &Path,
+) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
+    lpm_runner::lpm_json::read_lpm_json(dir).map_err(|error| LpmError::Cron {
+        code: "cron.target_invalid",
+        message: format!("failed to parse {}/lpm.json: {error}", dir.display()),
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn validate_exec_program(
+    work_dir: &Path,
+    program: &str,
+    captured_path: &[PathBuf],
+    pinned_bins: &[PathBuf],
+    lpm_home: &Path,
+) -> Result<(), LpmError> {
+    let p = Path::new(program);
+    if p.is_absolute() || program.contains('/') || program.contains('\\') {
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            work_dir.join(p)
+        };
+        if !is_executable_file(&resolved) {
+            return Err(LpmError::Cron {
+                code: "cron.target_invalid",
+                message: format!(
+                    "executable not found or not executable: {}",
+                    resolved.display()
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.extend(pinned_bins.iter().cloned());
+    let lpm_bin = lpm_home.join("bin");
+    if lpm_bin.is_dir() {
+        search_dirs.push(lpm_bin);
+    }
+    search_dirs.extend(captured_path.iter().cloned());
+
+    let found = search_dirs.iter().any(|dir| {
+        let direct = dir.join(program);
+        if is_executable_file(&direct) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+                if dir.join(format!("{program}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+
+    if !found {
+        return Err(LpmError::Cron {
+            code: "cron.target_invalid",
+            message: format!(
+                "program `{program}` not found in captured PATH (pass an absolute path or add its directory to PATH)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_lpm_subcommand(args: &[String], lpm_home: &Path) -> Result<(), LpmError> {
+    let Some(first) = args.first() else {
+        return Err(LpmError::Cron {
+            code: "cron.target_invalid",
+            message: "--lpm command cannot be empty".to_string(),
+        });
+    };
+    if first.eq_ignore_ascii_case("lpm")
+        || first.eq_ignore_ascii_case("lpm-rs")
+        || first.eq_ignore_ascii_case("lpm.exe")
+    {
+        return Err(LpmError::Cron {
+            code: "cron.target_invalid",
+            message: "omit the leading `lpm` in --lpm (example: `--lpm \"cache prune\"`)"
+                .to_string(),
+        });
+    }
+    if first.starts_with('-') {
+        return Err(LpmError::Cron {
+            code: "cron.target_invalid",
+            message: format!("expected an lpm subcommand in --lpm, found flag `{first}`"),
+        });
+    }
+
+    let current_lpm = std::env::current_exe().map_err(LpmError::Io)?;
+    let probe_first = std::process::Command::new(&current_lpm)
+        .args(["help", first])
+        .env("LPM_HOME", lpm_home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(LpmError::Io)?;
+    if !probe_first.status.success() {
+        return Err(LpmError::Cron {
+            code: "cron.target_invalid",
+            message: format!("unknown lpm subcommand `{first}` in --lpm"),
+        });
+    }
+
+    // If the subcommand itself has nested subcommands (e.g. `cache prune`),
+    // also validate the second non-flag token when provided.
+    let help_text = String::from_utf8_lossy(&probe_first.stdout);
+    if help_text.contains("\nCommands:")
+        && let Some(second) = args.get(1)
+        && !second.starts_with('-')
+    {
+        let probe_second = std::process::Command::new(&current_lpm)
+            .args(["help", first, second])
+            .env("LPM_HOME", lpm_home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(LpmError::Io)?;
+        if !probe_second.status.success() {
+            return Err(LpmError::Cron {
+                code: "cron.target_invalid",
+                message: format!("unknown lpm subcommand `{first} {second}` in --lpm"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn is_job_lock_held(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = lpm_cron::open_lock_file(lock_path) else {
+        return false;
+    };
+    let mut rw = fd_lock::RwLock::new(file);
+    matches!(rw.try_write(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+fn format_run_exit_detail(run: &RunRecord) -> String {
+    if let Some(code) = run.exit_code {
+        format!(", exit {code}")
+    } else if let Some(sig) = run.signal {
+        format!(", signal {sig}")
+    } else {
+        String::new()
+    }
+}
+
+fn active_run_to_json(active: &ActiveRunMarker) -> Value {
+    let elapsed_secs = current_utc_secs()
+        .saturating_sub(active.started_at_utc)
+        .max(0) as u64;
+    json!({
+        "run_id": active.run_id,
+        "job_id": active.job_id,
+        "slot_utc": active.slot_utc,
+        "started_at_utc": active.started_at_utc,
+        "ended_at_utc": Value::Null,
+        "duration_ms": elapsed_secs.saturating_mul(1000),
+        "exit_code": Value::Null,
+        "signal": Value::Null,
+        "status": "running",
+        "trigger": active.trigger,
+        "message": Value::Null,
+        "log_file": active.log_file,
+        "lpm_version": active.lpm_version,
+    })
+}
+
+fn follow_log_file(path: &Path, lock_path: &Path, initial_offset: u64) -> Result<(), LpmError> {
+    let mut stdout = std::io::stdout();
+    follow_log_file_into(path, lock_path, initial_offset, &mut stdout)
+}
+
+fn follow_log_file_into<W: std::io::Write>(
+    path: &Path,
+    lock_path: &Path,
+    initial_offset: u64,
+    out: &mut W,
+) -> Result<(), LpmError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file: Option<std::fs::File> = None;
     let mut buf = [0u8; 4096];
     loop {
-        match file.read(&mut buf) {
+        if file.is_none() {
+            match std::fs::File::open(path) {
+                Ok(mut opened) => {
+                    opened
+                        .seek(SeekFrom::Start(initial_offset))
+                        .map_err(LpmError::Io)?;
+                    file = Some(opened);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_job_lock_held(lock_path) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                Err(error) => return Err(LpmError::Io(error)),
+            }
+        }
+
+        let f = file.as_mut().expect("opened above");
+        match f.read(&mut buf) {
             Ok(0) => {
                 // Exit cleanly once the job's execution lock is released and EOF is reached.
-                let is_idle = !lock_path.exists()
-                    || lpm_cron::open_lock_file(lock_path)
-                        .ok()
-                        .is_some_and(|f| fd_lock::RwLock::new(f).try_write().is_ok());
-                if is_idle {
-                    return Ok(());
+                if !is_job_lock_held(lock_path) {
+                    // Drain any final bytes flushed right before lock release.
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => return Ok(()),
+                            Ok(n) => {
+                                let text = String::from_utf8_lossy(&buf[..n]);
+                                let safe = lpm_common::sanitize_terminal_multiline(&text);
+                                out.write_all(safe.as_bytes()).map_err(LpmError::Io)?;
+                                out.flush().map_err(LpmError::Io)?;
+                            }
+                            Err(error) => return Err(LpmError::Io(error)),
+                        }
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Ok(n) => {
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let safe = lpm_common::sanitize_terminal_multiline(&text);
-                std::io::stdout()
-                    .write_all(safe.as_bytes())
-                    .map_err(LpmError::Io)?;
-                std::io::stdout().flush().map_err(LpmError::Io)?;
+                out.write_all(safe.as_bytes()).map_err(LpmError::Io)?;
+                out.flush().map_err(LpmError::Io)?;
             }
             Err(error) => return Err(LpmError::Io(error)),
         }
@@ -1640,5 +2390,67 @@ mod tests {
             normalize_project_path(PathBuf::from("/tmp/project")),
             PathBuf::from("/tmp/project")
         );
+    }
+
+    #[test]
+    fn follow_does_not_skip_output_written_while_it_attaches() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("run.log");
+        let lock_path = dir.path().join("job.lock");
+
+        // Initial snapshot written before `--follow` attaches.
+        std::fs::write(&log_path, b"line-1\n").unwrap();
+        let initial_bytes = std::fs::read(&log_path).unwrap();
+        let initial_offset = initial_bytes.len() as u64;
+
+        // Output written AFTER the initial read and BEFORE `follow_log_file_into`
+        // opens the file (the gap where seeking to `End(0)` used to drop lines).
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(b"line-2-during-attach\n").unwrap();
+            f.flush().unwrap();
+        }
+
+        let mut followed = Vec::new();
+        follow_log_file_into(&log_path, &lock_path, initial_offset, &mut followed).unwrap();
+        let followed_text = String::from_utf8(followed).unwrap();
+        assert_eq!(followed_text, "line-2-during-attach\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_safe_normalize_preserves_direct_symlinks_and_resolves_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_project_path(dir.path()).unwrap();
+        let v1 = root.join("releases").join("v1");
+        let shared = root.join("releases").join("shared");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(&v1, root.join("current")).unwrap();
+
+        // Direct symlink path stays un-canonicalized.
+        let direct = symlink_safe_normalize(&root.join("./current/job.sh"));
+        assert_eq!(direct, root.join("current").join("job.sh"));
+
+        // `..` crossing a symlink resolves the symlink first to match OS semantics.
+        let parent_crossing = symlink_safe_normalize(&root.join("./current/../shared/job.sh"));
+        assert_eq!(parent_crossing, shared.join("job.sh"));
+
+        // `..` at filesystem root stays `/` rather than producing `/..`.
+        assert_eq!(symlink_safe_normalize(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            symlink_safe_normalize(Path::new("/../../tmp")),
+            PathBuf::from("/tmp")
+        );
+
+        // Dangling symlink followed by `..` does not lexically collapse away the symlink.
+        std::os::unix::fs::symlink(root.join("missing-target"), root.join("dangling")).unwrap();
+        let dangling = symlink_safe_normalize(&root.join("./dangling/../job.sh"));
+        assert_eq!(dangling, root.join("dangling").join("..").join("job.sh"));
     }
 }

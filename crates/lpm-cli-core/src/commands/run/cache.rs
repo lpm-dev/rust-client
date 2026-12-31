@@ -1122,8 +1122,14 @@ fn evaluate_non_fs_cache_contract(
     );
     // Internal LPM coordination markers differ per run or per process and
     // change nothing a task builds, so they must never split cache keys.
+    // Cron runtime metadata (`LPM_CRON`, `LPM_CRON_*`) is also excluded unless
+    // the task explicitly lists the variable in `cacheEnv`.
     child_env.retain(|key, value| {
         !is_internal_lpm_marker_env(key)
+            && !(is_cron_runtime_env(key)
+                && cache_env
+                    .as_ref()
+                    .is_none_or(|names| !names.contains(key.as_os_str())))
             && !(is_default_injected_pnpm_verify_deps_env(key, value)
                 && cache_env
                     .as_ref()
@@ -1584,6 +1590,18 @@ fn is_default_injected_pnpm_verify_deps_env(
         key == lpm_runner::script::PNPM_VERIFY_DEPS_BEFORE_RUN_ENV
     };
     key_matches && value == "false"
+}
+
+fn is_cron_runtime_env(key: &std::ffi::OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    if cfg!(windows) {
+        bytes.eq_ignore_ascii_case(b"LPM_CRON")
+            || bytes
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LPM_CRON_"))
+    } else {
+        bytes == b"LPM_CRON" || bytes.starts_with(b"LPM_CRON_")
+    }
 }
 
 fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
@@ -3256,5 +3274,18 @@ mod tests {
             top_level_key, nested_key,
             "outer LPM-injected NODE_PATH and marker must not change nested task cache keys"
         );
+    }
+
+    #[test]
+    fn cron_runtime_env_keys_are_ignored_unless_listed_in_cache_env() {
+        use std::ffi::OsStr;
+
+        assert!(is_cron_runtime_env(OsStr::new("LPM_CRON")));
+        assert!(is_cron_runtime_env(OsStr::new("LPM_CRON_RUN_ID")));
+        assert!(is_cron_runtime_env(OsStr::new("LPM_CRON_SCHEDULED_TIME")));
+        assert!(is_cron_runtime_env(OsStr::new("LPM_CRON_ENV_PRELOADED")));
+        assert!(is_cron_runtime_env(OsStr::new("LPM_CRON_ENV_KEYS")));
+        assert!(!is_cron_runtime_env(OsStr::new("LPM_CRONICLE")));
+        assert!(!is_cron_runtime_env(OsStr::new("APP_ENV")));
     }
 }

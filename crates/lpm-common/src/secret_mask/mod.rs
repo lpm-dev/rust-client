@@ -29,6 +29,7 @@ mod active;
 mod display;
 mod escape;
 mod mask;
+pub mod names;
 mod variants;
 
 pub use active::{
@@ -48,6 +49,7 @@ pub use mask::{
     Masker, PatternBuildStats, PatternSet, Release, mask_bytes, mask_bytes_cow, mask_str,
     matches_any,
 };
+pub use names::is_secret_env_name;
 pub use variants::{
     MAX_PATTERN_BYTES, MIN_PATTERN_BYTES, SEGMENT_BYTES, SecretInput, SecretKind,
     WORD_BOUNDARY_MAX_CHARS,

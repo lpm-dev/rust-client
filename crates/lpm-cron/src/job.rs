@@ -363,6 +363,10 @@ pub struct CronJob {
     /// Optional `lpm env` / `.env` profile name only — never secret values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_profile: Option<String>,
+    /// Sanitized `PATH` directories captured when the job was added, updated,
+    /// or repaired so manual and scheduled runs resolve the exact same tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_path: Option<Vec<PathBuf>>,
     /// True when the user explicitly confirmed Vault-backed secrets on a TTY.
     #[serde(default)]
     pub vault_confirmed: bool,
@@ -424,6 +428,7 @@ impl CronJob {
             tz,
             target,
             env_profile: None,
+            captured_path: None,
             vault_confirmed: false,
             approved_vault_keys: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,

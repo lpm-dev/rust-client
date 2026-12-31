@@ -39,6 +39,44 @@ use parallel::{TaskStart, run_tasks_parallel};
 use sequential::run_tasks_sequential;
 use task::reject_direct_hidden_scripts;
 
+/// Shared pre-link cron approval guard for all sync and async run/exec/file
+/// entry points: records the explicit CLI `--env`, enforces the metadata-only
+/// cron Vault approval gate before key storage is touched, and skips
+/// `ensure_folder_linked` when running inside a cron child process.
+pub(crate) fn ensure_folder_linked_for_run(
+    project_dir: &Path,
+    explicit_env_mode: Option<&str>,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    lpm_runner::dotenv::set_cron_cli_explicit_env(explicit_env_mode);
+    let owned_config;
+    let effective_config = match lpm_config {
+        Some(cfg) => Some(cfg),
+        None if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") => {
+            owned_config =
+                lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
+                    .ok()
+                    .flatten();
+            owned_config.as_ref()
+        }
+        None => None,
+    };
+    lpm_runner::dotenv::check_cron_env_approval_for_run(
+        project_dir,
+        explicit_env_mode,
+        effective_config,
+    )?;
+    if lpm_runner::dotenv::cron_preloaded_covers_run(
+        project_dir,
+        explicit_env_mode,
+        effective_config,
+    ) {
+        return Ok(());
+    }
+    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)
+}
+
 /// Run scripts in a single package, with task dependency enforcement.
 ///
 /// Always builds a task dependency graph from lpm.json, expanding `dependsOn`
@@ -85,6 +123,12 @@ pub fn try_run_multi_sync(
             lpm_config,
             package,
         )?;
+        lpm_runner::dotenv::set_cron_cli_explicit_env(env_mode);
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            project_dir,
+            env_mode,
+            plan.config.as_ref(),
+        )?;
         // Remote task cache requires an authenticated SessionManager and async
         // background-upload drain (`finish_background_work`); fall back before
         // probing runtimes so engine warnings are never emitted twice.
@@ -101,7 +145,7 @@ pub fn try_run_multi_sync(
         }
         // Authorize the project folder before probing project-local `node_modules/.bin/node`
         // or running dependency freshness checks.
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, env_mode, plan.config.as_ref(), json_output)?;
         let preloaded = pkg_content.as_deref().zip(plan.package.as_ref());
         let preloaded_ws = Some(
             discovered_ws
@@ -1254,10 +1298,16 @@ fn try_run_external_shortcut_sync_inner(
         Some(lpm_config.as_ref()),
     );
     if in_pkg_scripts || in_lpm_tasks {
+        lpm_runner::dotenv::set_cron_cli_explicit_env(None);
+        lpm_runner::dotenv::check_cron_env_approval_for_run(
+            project_dir,
+            None,
+            lpm_config.as_ref(),
+        )?;
         if crate::commands::remote_cache::remote_cache_requested(lpm_config.as_ref()) {
             return Ok(None);
         }
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
         if matches!(
             crate::verify_deps::verify_deps_sync_with_workspace(
                 crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -1320,13 +1370,13 @@ fn try_run_external_shortcut_sync_inner(
                 lpm_registry_url,
             )?
         {
-            crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+            ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
             return Ok(None);
         }
         return Err(missing_external_shortcut_error(command_name));
     }
 
-    crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+    ensure_folder_linked_for_run(project_dir, None, lpm_config.as_ref(), json_output)?;
     if matches!(
         crate::verify_deps::verify_deps_sync_with_workspace(
             crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -1386,7 +1436,7 @@ pub async fn run_external_shortcut(
     };
 
     if script_or_task_exists(project_dir, command_name)? {
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, None, json_output)?;
         crate::verify_deps::verify_deps_async(
             client,
             crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -1430,7 +1480,7 @@ pub async fn run_external_shortcut(
     }
 
     if !verified_for_bin {
-        crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        ensure_folder_linked_for_run(project_dir, None, None, json_output)?;
         crate::verify_deps::verify_deps_async(
             client,
             crate::verify_deps_config::VerifyDepsCommand::Exec,

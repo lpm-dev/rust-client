@@ -1510,15 +1510,27 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         Commands::Cron(args) => Some(commands::cron::run((**args).clone(), cli.json)),
         Commands::Env(args) => {
             let json = cli.json;
-            commands::env::try_run_local_sync(
-                || {
-                    let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-                    project_root_for_state(&cwd, json)
-                },
-                &args.extra,
-                json,
-                &CliEnvHost,
-            )
+            let cron_gate = if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+                && let Ok(cwd_path) = std::env::current_dir()
+                && let Ok(project_dir) = project_root_for_state(&cwd_path, json)
+            {
+                check_cron_env_subcommand_approval(&project_dir, &args.extra).err()
+            } else {
+                None
+            };
+            if let Some(err) = cron_gate {
+                Some(Err(err))
+            } else {
+                commands::env::try_run_local_sync(
+                    || {
+                        let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+                        project_root_for_state(&cwd, json)
+                    },
+                    &args.extra,
+                    json,
+                    &CliEnvHost,
+                )
+            }
         }
         Commands::Run(args) => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
@@ -4154,9 +4166,12 @@ async fn async_main(
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let project_dir = if commands::env::is_account_action(&extra) {
+                check_cron_env_subcommand_approval(&cwd, &extra)?;
                 cwd
             } else {
-                project_root_for_state(&cwd, cli.json)?
+                let dir = project_root_for_state(&cwd, cli.json)?;
+                check_cron_env_subcommand_approval(&dir, &extra)?;
+                dir
             };
             commands::env::run(&client, &project_dir, &extra, cli.json, &CliEnvHost).await
         },
@@ -4202,7 +4217,22 @@ async fn async_main(
             };
             if !workspace_mode {
                 crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
-                commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+                commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
+            } else {
+                lpm_runner::dotenv::set_cron_cli_explicit_env(env.as_deref());
+                if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") {
+                    let ws_root = lpm_runner::dotenv::find_workspace_root_for_dir(&cwd)
+                        .unwrap_or_else(|| cwd.clone());
+                    let ws_config =
+                        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(&ws_root)
+                            .ok()
+                            .flatten();
+                    lpm_runner::dotenv::check_cron_env_approval_for_run(
+                        &ws_root,
+                        env.as_deref(),
+                        ws_config.as_ref(),
+                    )?;
+                }
             }
             debug_assert!(
                 workspace_concurrency.is_none() || workspace_mode,
@@ -4309,7 +4339,7 @@ async fn async_main(
             announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+            commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Exec,
@@ -4340,7 +4370,7 @@ async fn async_main(
             lpm_runner::script::set_skip_verify_deps(no_verify_deps);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::run::check_file_target_within_focus(&cwd, &file)?;
-            commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
+            commands::run::ensure_folder_linked_for_run(&cwd, env.as_deref(), None, cli.json)?;
             crate::verify_deps::verify_deps_async(
                 &client,
                 crate::verify_deps_config::VerifyDepsCommand::Run,
@@ -6175,6 +6205,294 @@ fn resolve_command_cwd(
         }
         Err(error) => Err(lpm_common::LpmError::Io(error)),
     }
+}
+
+/// Enforce the metadata-only cron Vault environment approval gate on `lpm env`
+/// subcommands before `lpm-cli-env` touches folder links or key storage.
+fn check_cron_env_subcommand_approval(
+    project_dir: &std::path::Path,
+    extra: &[String],
+) -> Result<(), lpm_common::LpmError> {
+    if !std::env::var_os("LPM_CRON").is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+
+    let mut subcommand: Option<&str> = None;
+    let mut explicit_env: Option<&str> = None;
+    let mut script_target: Option<&str> = None;
+    let mut accesses_all_envs = false;
+    let mut has_cloud = false;
+    let mut has_undo = false;
+    let mut has_platform_target = false;
+    let mut after_double_dash = false;
+    let mut positionals: Vec<&str> = Vec::new();
+
+    let mut iter = extra.iter();
+    while let Some(arg) = iter.next() {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                return Ok(());
+            }
+            if arg == "--env" || arg == "-e" {
+                if let Some(val) = iter.next() {
+                    explicit_env = Some(val.as_str());
+                }
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--env=")
+                .or_else(|| arg.strip_prefix("-e="))
+            {
+                explicit_env = Some(val);
+                continue;
+            }
+            if arg == "--script" {
+                if let Some(val) = iter.next() {
+                    script_target = Some(val.as_str());
+                }
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--script=") {
+                script_target = Some(val);
+                continue;
+            }
+            if arg == "--all" || arg == "--all-envs" {
+                accesses_all_envs = true;
+                continue;
+            }
+            if arg == "--cloud" {
+                has_cloud = true;
+                continue;
+            }
+            if arg == "--undo" {
+                has_undo = true;
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--undo=") {
+                has_undo = true;
+                continue;
+            }
+            if matches!(arg.as_str(), "--to" | "--from" | "--platform") {
+                has_platform_target = true;
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--to=")
+                || arg.starts_with("--from=")
+                || arg.starts_with("--platform=")
+            {
+                has_platform_target = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                // Skip known value-taking `lpm env` flags so their values are not
+                // misinterpreted as subcommands or positional environment names.
+                if matches!(
+                    arg.as_str(),
+                    "--file"
+                        | "-f"
+                        | "--format"
+                        | "--service"
+                        | "--stage"
+                        | "--before"
+                        | "--key"
+                        | "--vault-id"
+                        | "--from-file"
+                        | "--out-dir"
+                        | "--adapter"
+                        | "--source"
+                        | "--limit"
+                ) {
+                    let _ = iter.next();
+                }
+                continue;
+            }
+        }
+        if subcommand.is_none() {
+            subcommand = Some(arg.as_str());
+        } else {
+            positionals.push(arg.as_str());
+        }
+    }
+
+    // Scope implicit-profile reuse strictly to single-profile read commands
+    // (`print`, and `inspect` without `--script`) when `--env` is absent so
+    // multi-env commands (`diff`, `copy`, `check`, `push`, `pull`, `inspect --script`)
+    // never overwrite their target environment with the preloaded cron profile.
+    if matches!(subcommand, Some("print" | "inspect"))
+        && script_target.is_none()
+        && explicit_env.is_none()
+    {
+        lpm_runner::dotenv::set_cron_cli_explicit_env(None);
+    }
+
+    // Non-Vault-value allowlist: subcommands that never read or mutate Vault secrets.
+    if matches!(
+        subcommand,
+        Some(
+            "help"
+                | "schema"
+                | "example"
+                | "generate"
+                | "links"
+                | "unpair"
+                | "pair"
+                | "list-remote"
+                | "ls-remote"
+                | "rotate-sharing-key"
+        )
+    ) {
+        return Ok(());
+    }
+
+    // Destructive cloud Vault deletion can target any remote Vault by
+    // `--vault-id` even from a directory without `lpm.json`; always fail closed
+    // under cron before the local-Vault early return.
+    if matches!(subcommand, Some("delete" | "rm" | "unset")) && has_cloud {
+        return lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+            project_dir,
+            &[],
+            &[],
+            true,
+            true,
+            None,
+        );
+    }
+
+    let config_result =
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir);
+    let config_err = config_result.is_err();
+    let config = config_result.ok().flatten();
+
+    // Non-vault projects need no Vault approval check.
+    let has_vault = config.as_ref().and_then(|c| c.vault.as_deref()).is_some()
+        || lpm_runner::dotenv::project_has_linked_vault_metadata(project_dir);
+    if !has_vault {
+        return Ok(());
+    }
+    if config_err {
+        return lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+            project_dir,
+            &[],
+            &[],
+            true,
+            false,
+            None,
+        );
+    }
+
+    let mut owned_envs: Vec<String> = Vec::new();
+    let mut literal_envs: Vec<&'static str> = Vec::new();
+    match subcommand {
+        // Single-implicit-profile reuse: when `--env` is absent, allow if the
+        // cron job has an approved profile for this project (reusing it without
+        // checking literal `"default"`); when `--env` is given, validate strictly.
+        Some("print") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else if !accesses_all_envs {
+                if lpm_runner::dotenv::cron_preloaded_env_for_project(project_dir).is_some() {
+                    return Ok(());
+                }
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        Some("inspect") if script_target.is_none() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else if !accesses_all_envs {
+                if lpm_runner::dotenv::cron_preloaded_env_for_project(project_dir).is_some() {
+                    return Ok(());
+                }
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Single literal-`"default"` commands (plus bare `lpm env`): when
+        // `--env` is explicit, validate with alias resolution; when omitted,
+        // those commands open the literal `"default"` storage key directly
+        // without resolving `env.default` aliases.
+        None | Some("get" | "list" | "export" | "set" | "validate" | "import") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        Some("delete" | "rm" | "unset") if !has_cloud => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            } else {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Positional multi-env commands: validate EVERY positional env arg
+        // (including after `--` and 1-arg `diff production`).
+        Some("copy" | "cp") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+            if positionals.is_empty() {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            } else {
+                for &pos in &positionals {
+                    owned_envs.push(pos.to_owned());
+                }
+            }
+        }
+        Some("diff") => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+            for &pos in &positionals {
+                owned_envs.push(pos.to_owned());
+            }
+            if owned_envs.is_empty() {
+                literal_envs.push(lpm_env::DEFAULT_ENVIRONMENT);
+            }
+        }
+        // Conditionally single-env commands: require explicit `--env` (and safe
+        // scoping flags), otherwise fail closed.
+        Some("rollback") if !has_undo && explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("push" | "pull") if has_platform_target && explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("check") if explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        Some("inspect") if explicit_env.is_some() => {
+            if let Some(e) = explicit_env {
+                owned_envs.push(e.to_owned());
+            }
+        }
+        // All-environment / dynamic-environment commands and any unrecognized
+        // subcommand fail closed.
+        Some(_) => {
+            accesses_all_envs = true;
+        }
+    }
+
+    let refs: Vec<&str> = owned_envs.iter().map(String::as_str).collect();
+    lpm_runner::dotenv::check_cron_vault_env_access_with_literals(
+        project_dir,
+        &refs,
+        &literal_envs,
+        accesses_all_envs,
+        false,
+        config.as_ref(),
+    )
 }
 
 #[cfg(test)]

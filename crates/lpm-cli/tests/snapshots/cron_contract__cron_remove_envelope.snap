@@ -27,5 +27,6 @@ expression: removed
       "created_at": "[ts]",
       "updated_at": "[ts]"
     }
-  ]
+  ],
+  "warnings": []
 }
