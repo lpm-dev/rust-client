@@ -1296,6 +1296,32 @@ fn find_installed_package_baseline_impl(
         } else if let Ok(object_entries) = std::fs::read_dir(store_v2.paths().objects_root()) {
             let mut selected_object: Option<InstalledPackageBaseline> = None;
             let mut selected_object_dir: Option<PathBuf> = None;
+            let mut seen_sris: HashSet<String> = HashSet::new();
+            let mut seen_stems: HashSet<std::ffi::OsString> = HashSet::new();
+            let mut consider_object_candidate =
+                |object_dir: PathBuf, integrity: String| -> Result<(), LpmError> {
+                    if reject_ambiguous_identity
+                        && selected_object
+                            .as_ref()
+                            .is_some_and(|current| current.integrity != integrity)
+                    {
+                        return Err(ambiguous_identity_error());
+                    }
+                    if selected_object_dir
+                        .as_ref()
+                        .is_some_and(|current| current <= &object_dir)
+                    {
+                        return Ok(());
+                    }
+                    selected_object_dir = Some(object_dir.clone());
+                    selected_object = Some(InstalledPackageBaseline {
+                        package_dir: object_dir.clone(),
+                        pristine_dir: object_dir,
+                        integrity,
+                        layout: PackageBaselineLayout::V2,
+                    });
+                    Ok(())
+                };
             for entry in object_entries.flatten() {
                 let Ok(file_type) = entry.file_type() else {
                     continue;
@@ -1303,33 +1329,73 @@ fn find_installed_package_baseline_impl(
                 if file_type.is_symlink() || !file_type.is_dir() {
                     continue;
                 }
+                seen_stems.insert(entry.file_name());
                 let object_dir = entry.path();
-                let Some(integrity) = read_stored_integrity(&object_dir) else {
-                    continue;
-                };
                 if !object_dir_matches_coords(&object_dir, name, version) {
                     continue;
                 }
-                if reject_ambiguous_identity
-                    && selected_object
-                        .as_ref()
-                        .is_some_and(|current| current.integrity != integrity)
-                {
-                    return Err(ambiguous_identity_error());
-                }
-                if selected_object_dir
-                    .as_ref()
-                    .is_some_and(|current| current <= &object_dir)
-                {
+                let Some(integrity) = read_stored_integrity(&object_dir).or_else(|| {
+                    crate::v2::object_record::read_object_record(&object_dir)
+                        .map(|record| record.source_sri)
+                }) else {
                     continue;
+                };
+                seen_sris.insert(integrity.clone());
+                consider_object_candidate(object_dir, integrity)?;
+            }
+            let meta_dir = store_v2
+                .paths()
+                .objects_root()
+                .join(crate::v2::integrity::OBJECT_METADATA_DIR);
+            if is_real_directory(&meta_dir)
+                && let Ok(meta_entries) = std::fs::read_dir(&meta_dir)
+            {
+                for entry in meta_entries.flatten() {
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    if file_type.is_symlink() || !file_type.is_file() {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let Some(stem) = file_name.to_str().and_then(|s| s.strip_suffix(".json"))
+                    else {
+                        continue;
+                    };
+                    if seen_stems.contains(std::ffi::OsStr::new(stem)) {
+                        continue;
+                    }
+                    let pseudo_object_dir = store_v2.paths().objects_root().join(stem);
+                    let Some(record) =
+                        crate::v2::object_record::read_object_record_with_parent_check(
+                            &pseudo_object_dir,
+                            false,
+                        )
+                    else {
+                        continue;
+                    };
+                    if record.adopted_link_pkg_dir.is_none()
+                        || !seen_sris.insert(record.source_sri.clone())
+                    {
+                        continue;
+                    }
+                    let has_identity = record.manifest_name.is_some()
+                        || record.manifest_version.is_some()
+                        || !record.verified_for.is_empty();
+                    if has_identity && !record.matches_requested_identity(name, version) {
+                        continue;
+                    }
+                    let Ok(resolved_dir) = store_v2.paths().resolved_object_dir(&record.source_sri)
+                    else {
+                        continue;
+                    };
+                    if !is_real_directory(&resolved_dir)
+                        || !object_dir_matches_coords(&resolved_dir, name, version)
+                    {
+                        continue;
+                    }
+                    consider_object_candidate(resolved_dir, record.source_sri)?;
                 }
-                selected_object_dir = Some(object_dir.clone());
-                selected_object = Some(InstalledPackageBaseline {
-                    package_dir: object_dir.clone(),
-                    pristine_dir: object_dir,
-                    integrity,
-                    layout: PackageBaselineLayout::V2,
-                });
             }
             if let Some(candidate) = selected_object {
                 if !reject_ambiguous_identity {
@@ -3365,5 +3431,86 @@ mod tests {
         .unwrap();
         let bad_index = V2BaselineIndex::for_project(&project, &lpm_root);
         assert!(!bad_index.is_flat_hoisted());
+    }
+
+    #[test]
+    fn unique_baseline_lookup_finds_record_backed_and_adopted_v2_objects_without_integrity_marker()
+    {
+        let root_dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(root_dir.path().to_path_buf());
+        let store = crate::v2::Store::from_lpm_root_for_version(&lpm_root, crate::StoreVersion::V2);
+        let snapshot = crate::v2::integrity::TreeSnapshot::for_object_tree(
+            crate::v2::tree_hash::TreeContentSchema::EntryDigestV2,
+            &format!("sha256-{}", "a".repeat(64)),
+            &format!("sha256-{}", "b".repeat(64)),
+            &format!("sha256-{}", "c".repeat(64)),
+        );
+
+        // 1. Record-backed object under `objects/<sri>/` with NO `.integrity` marker.
+        let sri_record = crate::compute_sri_hash(b"record-pkg-tarball-bytes");
+        let obj_dir = store.paths().object_dir(&sri_record).unwrap();
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(
+            obj_dir.join("package.json"),
+            r#"{"name":"record-pkg","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        let record = crate::v2::object_record::ObjectRecord::new(
+            &sri_record,
+            format!("sha256-{}", "d".repeat(64)),
+            snapshot.clone(),
+        );
+        crate::v2::object_record::write_object_record_before_publish(&obj_dir, &record).unwrap();
+
+        let found_record = find_unique_installed_package_baseline(&lpm_root, "record-pkg", "1.2.3")
+            .unwrap()
+            .expect("record-backed object without .integrity marker must be discovered");
+        assert_eq!(found_record.integrity, sri_record);
+        assert_eq!(found_record.pristine_dir, obj_dir);
+
+        // 2. Adopted object with NO `objects/<sri>/` directory — only metadata record
+        //    pointing to `links/<graph-key>/node_modules/<pkg>`.
+        let sri_adopted = crate::compute_sri_hash(b"adopted-pkg-tarball-bytes");
+        let adopted_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "adopted-pkg",
+            "2.0.0",
+            crate::v2::PlatformTuple::new("darwin", "arm64", None),
+            crate::v2::LinkerModeTag::Isolated,
+        ));
+        let adopted_obj_dir = store.paths().object_dir(&sri_adopted).unwrap();
+        write_object(
+            &store,
+            &sri_adopted,
+            &[(
+                "package.json",
+                b"{\"name\":\"adopted-pkg\",\"version\":\"2.0.0\"}",
+            )],
+        );
+        let link_result = store
+            .populate_link_entry(LinkEntryRequest {
+                graph_key: std::sync::Arc::new(adopted_key.clone()),
+                source_sri: sri_adopted.clone(),
+                object_dir: adopted_obj_dir.clone(),
+                deps: vec![],
+                platform: std::sync::Arc::new(sample_meta_platform()),
+            })
+            .unwrap();
+        let adopted_dir = link_result.link_dir.join("node_modules/adopted-pkg");
+        let adopted_rel = format!("links/{}/node_modules/adopted-pkg", adopted_key.dir_name());
+        std::fs::remove_dir_all(&adopted_obj_dir).unwrap();
+        let mut adopted_record = crate::v2::object_record::ObjectRecord::new(
+            &sri_adopted,
+            format!("sha256-{}", "e".repeat(64)),
+            snapshot,
+        );
+        adopted_record.adopted_link_pkg_dir = Some(adopted_rel);
+        crate::v2::object_record::replace_object_record(&adopted_obj_dir, &adopted_record).unwrap();
+
+        let found_adopted =
+            find_unique_installed_package_baseline(&lpm_root, "adopted-pkg", "2.0.0")
+                .unwrap()
+                .expect("adopted object must be discovered from object metadata record");
+        assert_eq!(found_adopted.integrity, sri_adopted);
+        assert_eq!(found_adopted.pristine_dir, adopted_dir);
     }
 }

@@ -1335,6 +1335,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) route_table: RouteTable,
     pub(super) project_dir: &'a Path,
     pub(super) policy_project_dir: &'a Path,
+    pub(super) trusted_dependencies_override: Option<&'a lpm_workspace::TrustedDependencies>,
     pub(super) self_package_name: Option<&'a str>,
     pub(super) packages: Vec<InstallPackage>,
     pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
@@ -1355,6 +1356,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) require_locked_applied_patches: bool,
+    pub(super) dedupe_identical_overlapping_range_patches: bool,
     pub(super) lockfile_provenance:
         &'a std::collections::BTreeMap<String, lpm_lockfile::LockedProvenance>,
     pub(super) trust_policy: &'a lpm_resolver::ResolverPolicy,
@@ -1695,6 +1697,7 @@ pub(super) async fn run_online_fetch_phase(
         route_table,
         project_dir,
         policy_project_dir,
+        trusted_dependencies_override,
         self_package_name,
         mut packages,
         mut packages_for_lockfile,
@@ -1714,6 +1717,7 @@ pub(super) async fn run_online_fetch_phase(
         current_patches,
         current_lockfile_patches,
         require_locked_applied_patches,
+        dedupe_identical_overlapping_range_patches,
         lockfile_provenance,
         trust_policy,
         used_lockfile,
@@ -1826,6 +1830,7 @@ pub(super) async fn run_online_fetch_phase(
         current_lockfile_patches,
         Some(project_dir),
         require_locked_applied_patches,
+        dedupe_identical_overlapping_range_patches,
         packages.iter().map(|pkg| {
             (
                 pkg.name.as_str(),
@@ -1972,10 +1977,15 @@ pub(super) async fn run_online_fetch_phase(
                 global_config.get_sigstore_availability().as_deref(),
             )
             .is_ok_and(|mode| mode.is_strict())
-            || matches!(
-                &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies,
-                lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
-            );
+            || {
+                let cached_policy = super::linking::cached_security_policy(policy_project_dir);
+                let effective_trusted =
+                    trusted_dependencies_override.unwrap_or(&cached_policy.trusted_dependencies);
+                matches!(
+                    effective_trusted,
+                    lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
+                )
+            };
     let can_unify_optional_peers = v2_mode
         && !serial_link
         && !strict_hoist
@@ -3579,8 +3589,8 @@ pub(super) async fn run_online_fetch_phase(
         || any_package_subject_to_trust_policy
         || availability_mode.is_strict()
     {
-        let trusted =
-            &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies;
+        let cached_policy = super::linking::cached_security_policy(policy_project_dir);
+        let trusted = trusted_dependencies_override.unwrap_or(&cached_policy.trusted_dependencies);
 
         // Short-circuit the whole gate when there's no rich-form
         // approval to compare against. Projects with only legacy approvals

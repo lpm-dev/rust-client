@@ -2233,6 +2233,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_patches: &HashMap<String, PatchedDependencyEntry>,
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
+    dedupe_identical_range_overlap: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     let allow_trust_local_store = true;
     if linker_mode == lpm_linker::LinkerMode::Hoisted
@@ -2279,6 +2280,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         current_patches,
         current_lockfile_patches,
         require_locked_applied,
+        dedupe_identical_range_overlap,
         store_v2,
         &v2_targets,
     )?;
@@ -2499,6 +2501,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) require_locked_applied_patches: bool,
+    pub(super) dedupe_identical_overlapping_range_patches: bool,
     pub(super) unified_optional_peer_ids: &'a HashSet<lpm_common::PackageInstanceId>,
 }
 
@@ -2598,6 +2601,7 @@ pub(super) async fn run_online_link_phase(
         current_patches,
         current_lockfile_patches,
         require_locked_applied_patches,
+        dedupe_identical_overlapping_range_patches,
         unified_optional_peer_ids,
     } = input;
 
@@ -2742,6 +2746,7 @@ pub(super) async fn run_online_link_phase(
                 current_patches,
                 current_lockfile_patches,
                 require_locked_applied_patches,
+                dedupe_identical_overlapping_range_patches,
             )?;
             pre_sealed_patch_counts = sealed;
             result
@@ -2871,11 +2876,24 @@ pub(super) async fn run_link_and_finish(
     if !inherited_root_keys.is_empty() {
         workspace_lockfile::register_inherited_root_patches(inherited_root_keys);
     }
+    if !current_patches_for_link.is_empty() {
+        check_unused_patches_for_lockfile(
+            &current_patches_for_link,
+            packages.iter(),
+            Some(omitted_patch_targets),
+            Some(current_lockfile_patches),
+            None,
+            false,
+            allow_unused_patches,
+            true,
+        )?;
+    }
     let patch_fingerprints = compute_patch_fingerprints(
         &current_patches_for_link,
         current_lockfile_patches,
         Some(project_dir),
         true,
+        false,
         packages
             .iter()
             .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
@@ -2972,6 +2990,7 @@ pub(super) async fn run_link_and_finish(
             &current_patches_for_link,
             current_lockfile_patches,
             true,
+            false,
         )?;
         pre_sealed_patch_counts = sealed;
         result
@@ -3041,6 +3060,8 @@ pub(super) async fn run_link_and_finish(
         lpm_root,
         true,
         allow_unused_patches,
+        None,
+        false,
         json_output,
     )?;
 

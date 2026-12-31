@@ -69,7 +69,9 @@ use self::build_cache::{
 pub use self::hints::scriptable_package_rows;
 pub use self::hints::{all_scripted_packages_trusted_in_context, show_install_build_hint};
 pub use self::lifecycle_tools::{RegistryPackages, script_reach};
+#[cfg(test)]
 use self::package_dir::prepare_live_package_dir;
+use self::package_dir::prepare_live_package_dir_for_root;
 #[cfg(test)]
 use self::sandbox_env::build_sanitized_env;
 pub use self::script_execution::NPM_CONFIG_NODE_GYP;
@@ -478,6 +480,41 @@ pub fn run_with_report<'fut>(
     })
 }
 
+tokio::task_local! {
+    static SCOPED_REBUILD_LPM_ROOT: lpm_common::LpmRoot;
+    static SCOPED_REBUILD_TRUSTED_DEPS: Option<lpm_workspace::TrustedDependencies>;
+}
+
+pub(crate) async fn scope_rebuild_lpm_root<F: std::future::Future>(
+    lpm_root: lpm_common::LpmRoot,
+    future: F,
+) -> F::Output {
+    SCOPED_REBUILD_LPM_ROOT.scope(lpm_root, future).await
+}
+
+pub(crate) async fn scope_rebuild_trusted_dependencies_override<F: std::future::Future>(
+    trusted_dependencies: Option<lpm_workspace::TrustedDependencies>,
+    future: F,
+) -> F::Output {
+    SCOPED_REBUILD_TRUSTED_DEPS
+        .scope(trusted_dependencies, future)
+        .await
+}
+
+pub(super) fn active_rebuild_lpm_root() -> Result<lpm_common::LpmRoot, LpmError> {
+    match SCOPED_REBUILD_LPM_ROOT.try_with(Clone::clone) {
+        Ok(root) => Ok(root),
+        Err(_) => lpm_common::LpmRoot::from_env(),
+    }
+}
+
+fn active_rebuild_trusted_dependencies_override() -> Option<lpm_workspace::TrustedDependencies> {
+    SCOPED_REBUILD_TRUSTED_DEPS
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with_report_and_query(
     project_dir: &Path,
@@ -509,7 +546,7 @@ async fn run_with_report_and_query(
     // script hashes, and (for already-built check) inspect the
     // `.lpm-built` markers. A concurrent `lpm cache prune --apply` could
     // remove an entry mid-traversal without this gate.
-    let lock_path = lpm_common::LpmRoot::from_env()?.store_lock();
+    let lock_path = active_rebuild_lpm_root()?.store_lock();
     let effective_policy_dir = policy_project_dir.unwrap_or(project_dir);
     if expand_workspace_at_root
         && lpm_workspace::is_same_directory(effective_policy_dir, project_dir)
@@ -636,7 +673,7 @@ async fn run_workspace_under_store_lock(
         return Ok(RebuildRunReport::default());
     }
 
-    let lpm_root = lpm_common::LpmRoot::from_env()?;
+    let lpm_root = active_rebuild_lpm_root()?;
     let user_bound = crate::security_approval::authorized_capability_user_bound();
     let strict_provenance = provenance_check == ProvenanceCheck::Lockfile
         && crate::provenance_fetch::AvailabilityMode::from_config(
@@ -1439,6 +1476,7 @@ async fn run_workspace_under_store_lock(
             .collect();
         let to_build_layers = package_build_layers(to_build_refs, &member.lockfile);
         let summary = execute_rebuild_packages(
+            &lpm_root,
             &member.member_dir,
             &member.member_dir,
             &member.lockfile,
@@ -1684,9 +1722,13 @@ async fn run_under_store_lock(
     // Without this, every virtual-store scripted package silently skipped
     // at the `pkg_json_path.exists()` check below — i.e., lifecycle
     // scripts never executed for virtual-store installs.
-    let lpm_root = lpm_common::LpmRoot::from_env()?;
-    let policy =
+    let lpm_root = active_rebuild_lpm_root()?;
+    let trusted_dependencies_override = active_rebuild_trusted_dependencies_override();
+    let mut policy =
         crate::commands::install::security_policy_with_workspace_denials(policy_project_dir);
+    if let Some(ref trusted) = trusted_dependencies_override {
+        policy.trusted_dependencies = trusted.clone();
+    }
 
     // Load lockfile to get installed packages with their scripts
     let owned_lockfile = crate::commands::install::workspace_lockfile::read_project(project_dir)
@@ -1708,11 +1750,20 @@ async fn run_under_store_lock(
         .get_bool("force-security-floor")
         .unwrap_or(false);
 
-    crate::security_approval::ensure_project_policy_authorized(
-        policy_project_dir,
-        json_output,
-        crate::security_approval::ApprovalSource::ProjectConfig,
-    )?;
+    if let Some(ref trusted) = trusted_dependencies_override {
+        crate::security_approval::verify_project_trust_candidate_authorized(
+            policy_project_dir,
+            trusted,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    } else {
+        crate::security_approval::ensure_project_policy_authorized(
+            policy_project_dir,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    }
 
     // Parse the project's capability
     // request and read the user's configured bounds. Both values
@@ -2466,6 +2517,7 @@ async fn run_under_store_lock(
         build_cache_metrics,
         mut withheld_links,
     } = execute_rebuild_packages(
+        &lpm_root,
         project_dir,
         policy_project_dir,
         lockfile,
@@ -2588,6 +2640,7 @@ async fn run_under_store_lock(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_rebuild_packages(
+    lpm_root: &lpm_common::LpmRoot,
     project_dir: &Path,
     policy_project_dir: &Path,
     lockfile: &lpm_lockfile::Lockfile,
@@ -2736,11 +2789,10 @@ fn execute_rebuild_packages(
         &sandbox_options,
     );
 
-    let lpm_root = lpm_common::paths::LpmRoot::from_env()?;
     if !matches!(sandbox_mode, SandboxMode::Enforce) {
         lpm_store::v2::distrust_clone_guards();
         for package_dir in baseline_index.package_dirs() {
-            lpm_store::drop_v2_link_guard(package_dir, &lpm_root);
+            lpm_store::drop_v2_link_guard(package_dir, lpm_root);
         }
     }
     let store_root = lpm_root.store_root();
@@ -3005,7 +3057,7 @@ fn execute_rebuild_packages(
                             }
                         };
                         let virtual_store = lpm_store::v2::Store::from_lpm_root_for_version(
-                            &lpm_root,
+                            lpm_root,
                             package_store_version,
                         );
                         let _build_entry_lock =
@@ -3026,7 +3078,7 @@ fn execute_rebuild_packages(
                                 None
                             };
 
-                        let live_pkg_dir = match prepare_live_package_dir(
+                        let live_pkg_dir = match prepare_live_package_dir_for_root(
                             project_dir,
                             &pkg.name,
                             &pkg.version,
@@ -3034,6 +3086,7 @@ fn execute_rebuild_packages(
                             &pkg.store_path,
                             &store_root,
                             Some(baseline_index),
+                            Some(lpm_root),
                         ) {
                             Ok(d) => d,
                             Err(e) => {
@@ -3150,11 +3203,8 @@ fn execute_rebuild_packages(
                             result.build_cache.bypassed += 1;
                         }
                         let _build_key_lock = if let Some(key) = build_key.as_ref() {
-                            let lpm_root = lpm_common::LpmRoot::from_env()
-                                .ok()
-                                .map(|root| root.root().to_path_buf());
                             match acquire_build_key_lock_for_root(
-                                lpm_root.as_deref(),
+                                Some(lpm_root.root()),
                                 virtual_store.paths(),
                                 key.as_str(),
                             ) {
@@ -3446,7 +3496,7 @@ fn execute_rebuild_packages(
 
                         if pkg.graph_key_digest.is_some()
                             && let Err(error) =
-                                lpm_store::forget_v2_link_snapshot(&live_pkg_dir, &lpm_root)
+                                lpm_store::forget_v2_link_snapshot(&live_pkg_dir, lpm_root)
                         {
                             result.failures.push(failed.package(
                                 pkg,
@@ -3530,6 +3580,7 @@ fn execute_rebuild_packages(
                                         &managed_runtime_read_roots,
                                         active_node_version.as_deref(),
                                         &store_root,
+                                        Some(lpm_root),
                                         &home_dir,
                                         &script_tmpdir,
                                         policy_project_dir,
@@ -3780,7 +3831,7 @@ fn execute_rebuild_packages(
                     let integrity = lp.integrity.as_deref().filter(|s| !s.is_empty());
                     if let Some(b) = lpm_store::find_installed_package_baseline_by_identity_indexed(
                         baseline_index,
-                        &lpm_root,
+                        lpm_root,
                         &lp.name,
                         &lp.version,
                         integrity,
@@ -3789,7 +3840,7 @@ fn execute_rebuild_packages(
                     }
                     scripts::package_baseline_dir_indexed(
                         baseline_index,
-                        &lpm_root,
+                        lpm_root,
                         &lp.name,
                         &lp.version,
                     )

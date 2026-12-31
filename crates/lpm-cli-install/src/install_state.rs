@@ -75,13 +75,49 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
     pre_lock_content: &str,
     post_lock_content: &str,
 ) -> std::io::Result<bool> {
+    let Ok(pkg_content) = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return Ok(false);
+    };
+    refresh_install_hash_after_manifest_and_lockfile_sync(
+        project_dir,
+        lockfile_path,
+        &pkg_content,
+        pre_lock_content,
+        &pkg_content,
+        post_lock_content,
+    )
+}
+
+/// Refresh `.lpm/install-hash` after a post-install metadata reconciliation
+/// updates `package.json` and/or `lpm.lock` without altering linked packages.
+/// Leaves stale or missing install-hash files untouched so a stale install is
+/// never falsely marked fresh.
+pub fn refresh_install_hash_after_manifest_and_lockfile_sync(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    pre_pkg_content: &str,
+    pre_lock_content: &str,
+    post_pkg_content: &str,
+    post_lock_content: &str,
+) -> std::io::Result<bool> {
     let hash_path = project_dir.join(".lpm").join("install-hash");
     let original = match lpm_common::read_text_file_capped(
         &hash_path,
         lpm_common::STATE_FILE_SIZE_CAP_BYTES,
     ) {
         Ok(content) => content,
-        Err(_) => return Ok(false),
+        Err(_) => {
+            return refresh_omit_install_state_after_manifest_and_lockfile_sync(
+                project_dir,
+                pre_pkg_content,
+                pre_lock_content,
+                post_pkg_content,
+                post_lock_content,
+            );
+        }
     };
     let mut lines = original.lines();
     let Some(recorded_hash) = lines.next().map(str::trim) else {
@@ -92,6 +128,7 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
     let mut platform_str = None;
     let mut security_analysis_str = None;
     let mut dependency_engine_key = None;
+    let mut recorded_pf = None;
     for line in lines {
         if let Some(v) = line.strip_prefix("l:") {
             linker_str = Some(v);
@@ -103,6 +140,8 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
             security_analysis_str = Some(v);
         } else if let Some(v) = line.strip_prefix("e:") {
             dependency_engine_key = Some(v);
+        } else if let Some(v) = line.strip_prefix("pf:") {
+            recorded_pf = Some(v);
         }
     }
     let Some(linker_mode) = linker_str.and_then(|s| lpm_linker::LinkerMode::parse_str(s).ok())
@@ -137,25 +176,21 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
     let Some(dependency_engine_key) = dependency_engine_key else {
         return Ok(false);
     };
-    let Ok(pkg_content) = lpm_common::read_text_file_capped(
-        &project_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) else {
-        return Ok(false);
-    };
-    let file_link_bytes = collect_file_link_manifest_bytes_shared(
+    let store_version = lpm_store::StoreVersion::from_env();
+    let pre_file_link_input = collect_file_link_manifest_input(
         project_dir,
-        &pkg_content,
-        lpm_store::StoreVersion::from_env(),
+        pre_pkg_content,
+        store_version,
+        LockRootPeerHint::FromContent(pre_lock_content),
     );
     let context = InstallHashContext {
         dependency_engine_key,
         security_analysis_policy,
     };
-    let expected_old_hash = compute_install_hash_v10(
-        &pkg_content,
-        pre_lock_content,
-        file_link_bytes.as_ref(),
+    let expected_old_hash = compute_install_hash_v10_streamed_with_manifests(
+        pre_pkg_content,
+        |hasher| hasher.update(pre_lock_content.as_bytes()),
+        |hasher| pre_file_link_input.feed_to_hasher(hasher),
         linker_mode,
         integrity_policy,
         &platform,
@@ -164,20 +199,56 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
     if recorded_hash != expected_old_hash {
         return Ok(false);
     }
-    let new_hash = compute_install_hash_v10(
-        &pkg_content,
-        post_lock_content,
-        file_link_bytes.as_ref(),
+    let expected_old_pf =
+        match effective_patched_dependencies_with_base(project_dir, pre_pkg_content) {
+            EffectivePatchedDeps::None => None,
+            EffectivePatchedDeps::InvalidManifest => return Ok(false),
+            EffectivePatchedDeps::Entries(entries) => {
+                let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
+                    return Ok(false);
+                };
+                Some(hash)
+            }
+        };
+    if recorded_pf != expected_old_pf.as_deref() {
+        return Ok(false);
+    }
+    let post_file_link_input = collect_file_link_manifest_input(
+        project_dir,
+        post_pkg_content,
+        store_version,
+        LockRootPeerHint::FromContent(post_lock_content),
+    );
+    let new_hash = compute_install_hash_v10_streamed_with_manifests(
+        post_pkg_content,
+        |hasher| hasher.update(post_lock_content.as_bytes()),
+        |hasher| post_file_link_input.feed_to_hasher(hasher),
         linker_mode,
         integrity_policy,
         &platform,
         context,
     );
+    let pkg_path = project_dir.join("package.json");
+    let (post_pkg_ns, _) = mtime_ns_and_len(&pkg_path).unwrap_or((0, 0));
+    let post_pkg_compact = SyncNoopFileStamp::from_path(&pkg_path)
+        .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
     let (post_lock_ns, _) = mtime_ns_and_len(lockfile_path).unwrap_or((0, 0));
     let post_lock_compact = SyncNoopFileStamp::from_path(lockfile_path)
         .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
 
+    let next_pf = match effective_patched_dependencies_with_base(project_dir, post_pkg_content) {
+        EffectivePatchedDeps::None => None,
+        EffectivePatchedDeps::InvalidManifest => return Ok(false),
+        EffectivePatchedDeps::Entries(entries) => {
+            let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
+                return Ok(false);
+            };
+            Some(hash)
+        }
+    };
+
     let mut updated = String::with_capacity(original.len() + 64);
+    let mut wrote_pf = false;
     for (idx, line) in original.lines().enumerate() {
         if idx == 0 {
             updated.push_str(&new_hash);
@@ -190,22 +261,31 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
         if line.starts_with("f:") {
             continue;
         }
+        if line.starts_with("pf:") {
+            if let Some(pf) = &next_pf {
+                updated.push_str("pf:");
+                updated.push_str(pf);
+                updated.push('\n');
+                wrote_pf = true;
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("m:")
             && let Some((pkg_ns, _)) = rest.split_once(':')
             && pkg_ns != "stale"
         {
             updated.push_str("m:");
-            updated.push_str(pkg_ns);
+            updated.push_str(&post_pkg_ns.to_string());
             updated.push(':');
             updated.push_str(&post_lock_ns.to_string());
             updated.push('\n');
             continue;
         }
         if let Some(rest) = line.strip_prefix("t:")
-            && let Some((pkg_compact, _)) = rest.split_once(':')
+            && rest.contains(':')
         {
             updated.push_str("t:");
-            updated.push_str(pkg_compact);
+            updated.push_str(&post_pkg_compact);
             updated.push(':');
             updated.push_str(&post_lock_compact);
             updated.push('\n');
@@ -214,10 +294,89 @@ pub fn refresh_install_hash_after_lockfile_runtimes_sync(
         updated.push_str(line);
         updated.push('\n');
     }
+    if !wrote_pf && let Some(pf) = &next_pf {
+        updated.push_str("pf:");
+        updated.push_str(pf);
+        updated.push('\n');
+    }
     if updated == original {
         return Ok(false);
     }
     write_state_file_owner_only(&hash_path, updated.as_bytes())?;
+    Ok(true)
+}
+
+fn refresh_omit_install_state_after_manifest_and_lockfile_sync(
+    project_dir: &Path,
+    pre_pkg_content: &str,
+    pre_lock_content: &str,
+    post_pkg_content: &str,
+    post_lock_content: &str,
+) -> std::io::Result<bool> {
+    let path = omit_install_state_path(project_dir);
+    let Ok(raw) = lpm_common::read_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES) else {
+        return Ok(false);
+    };
+    let Ok(mut state) = serde_json::from_slice::<OmitInstallState>(&raw) else {
+        return Ok(false);
+    };
+    let Ok(linker_mode) = lpm_linker::LinkerMode::parse_str(&state.linker) else {
+        return Ok(false);
+    };
+    let store_version = lpm_store::StoreVersion::from_env();
+    let expected_old_pf = patched_dependencies_fingerprint(project_dir, pre_pkg_content);
+    if state.patch_fingerprint != expected_old_pf {
+        return Ok(false);
+    }
+    let candidate_policies = [
+        (ObjectIntegrityPolicy::Tree, SecurityAnalysisPolicy::Enabled),
+        (
+            ObjectIntegrityPolicy::Tree,
+            SecurityAnalysisPolicy::Disabled,
+        ),
+        (
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Enabled,
+        ),
+        (
+            ObjectIntegrityPolicy::Source,
+            SecurityAnalysisPolicy::Disabled,
+        ),
+    ];
+    let Some((object_integrity_policy, security_analysis_policy)) = candidate_policies
+        .into_iter()
+        .find(|&(integrity_policy, analysis_policy)| {
+            compute_project_install_fingerprint(
+                project_dir,
+                pre_pkg_content,
+                pre_lock_content,
+                linker_mode,
+                integrity_policy,
+                analysis_policy,
+                store_version,
+            ) == state.install_hash
+        })
+    else {
+        return Ok(false);
+    };
+    state.install_hash = compute_project_install_fingerprint(
+        project_dir,
+        post_pkg_content,
+        post_lock_content,
+        linker_mode,
+        object_integrity_policy,
+        security_analysis_policy,
+        store_version,
+    );
+    state.patch_fingerprint = patched_dependencies_fingerprint(project_dir, post_pkg_content);
+    let Ok(bytes) = serde_json::to_vec(&state) else {
+        return Ok(false);
+    };
+    lpm_common::write_file_atomic_with_options(
+        &path,
+        &bytes,
+        lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+    )?;
     Ok(true)
 }
 

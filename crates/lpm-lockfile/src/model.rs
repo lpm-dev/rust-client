@@ -1799,6 +1799,13 @@ impl Lockfile {
 
         let mut updated = self.clone();
         updated.replace_workspace_importers_in_place([(importer.to_string(), standalone)])?;
+        if !updated.has_workspace_projections()
+            && updated.patches.is_empty()
+            && let Some(root_importer) = updated.importers.get(".")
+            && !root_importer.patches.is_empty()
+        {
+            updated.patches = root_importer.patches.clone();
+        }
         *self = updated;
         Ok(())
     }

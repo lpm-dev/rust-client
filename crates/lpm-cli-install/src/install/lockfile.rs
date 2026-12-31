@@ -3406,6 +3406,8 @@ pub(super) async fn run_offline_install_phase(
         locked
             .iter()
             .chain(v2_workspace_root_pre_resolve.install_pkgs.iter()),
+        Some(current_lockfile_patches),
+        false,
     )?;
     // The workspace members join the locked graph before the omit filters, as
     // online: a member reached only as another's peer is reachable through the

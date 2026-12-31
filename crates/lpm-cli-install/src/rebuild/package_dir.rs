@@ -1,6 +1,7 @@
 use lpm_store::V2BaselineIndex;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 pub(super) fn live_package_dir(
     project_dir: &Path,
     name: &str,
@@ -9,13 +10,36 @@ pub(super) fn live_package_dir(
     store_path: &Path,
     baseline_index: Option<&V2BaselineIndex>,
 ) -> std::path::PathBuf {
-    // The production virtual-store handle resolves once per
-    // call from the active `~/.lpm/`. Tests use the
-    // [`live_package_dir_with_v2`] compatibility seam with a synthetic
-    // store rooted in a tempdir, so the env-coupled wrapper here
-    // stays simple.
-    let virtual_store = lpm_common::LpmRoot::from_env().ok().map(|root| {
-        lpm_store::v2::Store::from_lpm_root_for_version(&root, lpm_store::StoreVersion::from_env())
+    live_package_dir_for_root(
+        project_dir,
+        name,
+        version,
+        wrapper_id,
+        store_path,
+        baseline_index,
+        None,
+    )
+}
+
+pub(super) fn live_package_dir_for_root(
+    project_dir: &Path,
+    name: &str,
+    version: &str,
+    wrapper_id: Option<&str>,
+    store_path: &Path,
+    baseline_index: Option<&V2BaselineIndex>,
+    explicit_lpm_root: Option<&lpm_common::LpmRoot>,
+) -> std::path::PathBuf {
+    let owned_root;
+    let resolved_root = match explicit_lpm_root {
+        Some(root) => Some(root),
+        None => {
+            owned_root = super::active_rebuild_lpm_root().ok();
+            owned_root.as_ref()
+        }
+    };
+    let virtual_store = resolved_root.map(|root| {
+        lpm_store::v2::Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::from_env())
     });
     live_package_dir_with_v2(
         project_dir,
@@ -188,6 +212,7 @@ pub(super) fn live_package_dir_with_v2(
 /// fallback. The error string is caller-formatted (printed to stdout
 /// in pretty mode + stderr always for JSON consumers) so this
 /// function itself stays free of UI concerns.
+#[cfg(test)]
 pub(super) fn prepare_live_package_dir(
     project_dir: &Path,
     pkg_name: &str,
@@ -197,16 +222,40 @@ pub(super) fn prepare_live_package_dir(
     store_root: &Path,
     baseline_index: Option<&V2BaselineIndex>,
 ) -> Result<PathBuf, String> {
+    prepare_live_package_dir_for_root(
+        project_dir,
+        pkg_name,
+        pkg_version,
+        wrapper_id,
+        store_path,
+        store_root,
+        baseline_index,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_live_package_dir_for_root(
+    project_dir: &Path,
+    pkg_name: &str,
+    pkg_version: &str,
+    wrapper_id: Option<&str>,
+    store_path: &Path,
+    store_root: &Path,
+    baseline_index: Option<&V2BaselineIndex>,
+    explicit_lpm_root: Option<&lpm_common::LpmRoot>,
+) -> Result<PathBuf, String> {
     let live = if path_is_virtual_link_entry(store_path, project_dir, store_root) {
         store_path.to_path_buf()
     } else {
-        live_package_dir(
+        live_package_dir_for_root(
             project_dir,
             pkg_name,
             pkg_version,
             wrapper_id,
             store_path,
             baseline_index,
+            explicit_lpm_root,
         )
     };
 

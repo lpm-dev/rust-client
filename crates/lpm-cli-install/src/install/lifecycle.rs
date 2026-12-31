@@ -342,6 +342,7 @@ pub(super) struct OnlineLifecyclePrepareInput<'a> {
     pub(super) lpm_root: &'a lpm_common::LpmRoot,
     pub(super) scriptless_store: Option<&'a lpm_store::v2::Store>,
     pub(super) blocked_set_prefetch: Option<&'a BlockedSetMetadataPrefetch>,
+    pub(super) trusted_dependencies_override: Option<&'a lpm_workspace::TrustedDependencies>,
 }
 
 /// Detect installed Git dependencies whose materialized `package.json` declares
@@ -450,9 +451,13 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
         lpm_root,
         scriptless_store,
         blocked_set_prefetch,
+        trusted_dependencies_override,
     } = input;
 
-    let policy = super::linking::security_policy_with_workspace_denials(policy_project_dir);
+    let mut policy = super::linking::security_policy_with_workspace_denials(policy_project_dir);
+    if let Some(trusted) = trusted_dependencies_override {
+        policy.trusted_dependencies = trusted.clone();
+    }
     let installed_with_integrity = script_owner_coordinates(project_dir, packages);
     let registry_packages = registry_packages(packages);
 
@@ -609,10 +614,14 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
     );
 
     let trust_snap_start = std::time::Instant::now();
-    let snap = crate::trust_snapshot::TrustSnapshot::capture_current(package.lpm.as_ref().map_or(
-        &lpm_workspace::TrustedDependencies::Legacy(Vec::new()),
-        |l| &l.trusted_dependencies,
-    ));
+    let empty_trusted = lpm_workspace::TrustedDependencies::Legacy(Vec::new());
+    let effective_trusted = trusted_dependencies_override.unwrap_or_else(|| {
+        package
+            .lpm
+            .as_ref()
+            .map_or(&empty_trusted, |l| &l.trusted_dependencies)
+    });
+    let snap = crate::trust_snapshot::TrustSnapshot::capture_current(effective_trusted);
     if let Err(e) = crate::trust_snapshot::stage_install_snapshot(project_dir, snap) {
         tracing::warn!("failed to write trust-snapshot.json: {e}");
     }
@@ -660,6 +669,7 @@ pub(super) struct OnlineAutoBuildPhaseInput<'a> {
     pub(super) blocked_set_metadata: &'a crate::build_state::BlockedSetMetadata,
     pub(super) requested_capabilities: &'a crate::capability::CapabilitySet,
     pub(super) user_bound: &'a crate::capability::UserBound,
+    pub(super) trusted_dependencies_override: Option<&'a lpm_workspace::TrustedDependencies>,
 }
 
 pub(super) struct OnlineAutoBuildPhaseResult {
@@ -698,6 +708,7 @@ pub(super) async fn run_online_auto_build_phase(
         blocked_set_metadata,
         requested_capabilities,
         user_bound,
+        trusted_dependencies_override,
     } = input;
 
     if auto_build_attempted {
@@ -713,23 +724,29 @@ pub(super) async fn run_online_auto_build_phase(
 
     let mut auto_build_report = crate::commands::rebuild::RebuildRunReport::default();
     if auto_build_attempted {
-        match crate::commands::rebuild::run_with_report(
-            project_dir,
-            &[],
-            false,
-            false,
-            false,
-            None,
-            json_output,
-            false,
-            no_sandbox,
-            strict_sandbox,
-            false,
-            effective_policy,
-            advisor_session.map(|s| s.approvals()),
-            false,
-            Some(policy_project_dir),
-            crate::commands::rebuild::ProvenanceCheck::CheckedByInstall,
+        match crate::commands::rebuild::scope_rebuild_trusted_dependencies_override(
+            trusted_dependencies_override.cloned(),
+            crate::commands::rebuild::scope_rebuild_lpm_root(
+                lpm_root.clone(),
+                crate::commands::rebuild::run_with_report(
+                    project_dir,
+                    &[],
+                    false,
+                    false,
+                    false,
+                    None,
+                    json_output,
+                    false,
+                    no_sandbox,
+                    strict_sandbox,
+                    false,
+                    effective_policy,
+                    advisor_session.map(|s| s.approvals()),
+                    false,
+                    Some(policy_project_dir),
+                    crate::commands::rebuild::ProvenanceCheck::CheckedByInstall,
+                ),
+            ),
         )
         .await
         {

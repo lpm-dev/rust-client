@@ -2853,6 +2853,9 @@ async fn async_main(
                                     before_cutoff_nanos,
                                     extra_declared_deps: Vec::new(),
                                     suppress_phantom_warning: false,
+                                    trusted_dependencies_override: None,
+                                    allow_unused_patch_selectors: std::collections::HashSet::new(),
+                                    dedupe_identical_overlapping_range_patches: false,
                                 }),
                                 lpm_root,
                             )
@@ -4568,10 +4571,17 @@ async fn async_main(
                 no_optional,
                 dry_run,
                 allow_secrets,
+                trust_committed_approvals,
+                trust_manifest_hash,
             } = *args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            let committed_scope = build_committed_approval_scope(
+                &cwd,
+                trust_committed_approvals,
+                trust_manifest_hash.as_deref(),
+            )?;
             let output_path = std::path::PathBuf::from(&output);
-            commands::deploy::run(
+            commands::deploy::run_with_committed_approvals(
                 &client,
                 &cwd,
                 &output_path,
@@ -4585,6 +4595,7 @@ async fn async_main(
                 dry_run,
                 allow_secrets,
                 cli.json,
+                committed_scope,
             )
             .await
         }

@@ -15,6 +15,7 @@ pub(super) struct InstallSetupInput<'a> {
     pub(super) timing: bool,
     pub(super) extra_declared_deps: &'a [String],
     pub(super) emit_notices: bool,
+    pub(super) trusted_dependencies_override: Option<&'a lpm_workspace::TrustedDependencies>,
 }
 
 pub(super) struct InstallSetupContext {
@@ -85,6 +86,7 @@ pub fn validate_dependency_free_dev_config(project_dir: &Path) -> Result<(), Lpm
         timing: false,
         extra_declared_deps: &[],
         emit_notices: false,
+        trusted_dependencies_override: None,
     })?;
     crate::source_analysis_config::resolve_install_time_source_analysis(
         &setup.global_config,
@@ -202,6 +204,7 @@ pub(super) fn prepare_install_setup_context(
         &pkg,
         input.json_output,
         input.extra_declared_deps,
+        input.trusted_dependencies_override,
     )?;
     let socket_firewall = super::socket_firewall::SocketFirewall::resolve(
         &global_config,
@@ -435,6 +438,7 @@ pub(super) fn check_project_policy(
         package,
         json_output,
         &[],
+        None,
     )
     .map(|(firewall, _)| firewall)
 }
@@ -449,6 +453,7 @@ fn check_project_policy_with_strict_imports(
     package: &lpm_workspace::PackageJson,
     json_output: bool,
     extra_declared_deps: &[String],
+    trusted_dependencies_override: Option<&lpm_workspace::TrustedDependencies>,
 ) -> Result<
     (
         crate::npm_firewall_config::RuntimeFirewall,
@@ -457,11 +462,20 @@ fn check_project_policy_with_strict_imports(
     LpmError,
 > {
     let strict_deps_imports = super::strict_deps::check(project_dir, package, extra_declared_deps)?;
-    crate::security_approval::ensure_project_policy_authorized(
-        policy_project_dir,
-        json_output,
-        crate::security_approval::ApprovalSource::ProjectConfig,
-    )?;
+    if let Some(trusted) = trusted_dependencies_override {
+        crate::security_approval::verify_project_trust_candidate_authorized(
+            policy_project_dir,
+            trusted,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    } else {
+        crate::security_approval::ensure_project_policy_authorized(
+            policy_project_dir,
+            json_output,
+            crate::security_approval::ApprovalSource::ProjectConfig,
+        )?;
+    }
     let firewall = crate::npm_firewall_config::resolve_runtime_firewall(
         global_config,
         policy_project_dir,
@@ -905,6 +919,7 @@ mod tests {
             timing: false,
             extra_declared_deps: &[],
             emit_notices: false,
+            trusted_dependencies_override: None,
         }
     }
 

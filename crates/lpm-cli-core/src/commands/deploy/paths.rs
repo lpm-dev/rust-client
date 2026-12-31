@@ -862,6 +862,33 @@ pub(in crate::commands::deploy) fn remove_output(output: &Path) -> std::io::Resu
     }
 }
 
+/// Removes every entry inside `output` while leaving `output` itself intact,
+/// without crossing into another volume or mount point.
+#[cfg(unix)]
+pub(in crate::commands::deploy) fn clear_output_contents(output: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let directory = rustix::fs::open(
+        output,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let device = rustix::fs::fstat(&directory)?.st_dev;
+    let mut children = Vec::new();
+    for child in rustix::fs::Dir::read_from(&directory)? {
+        let child = child?;
+        let child = child.file_name().to_bytes();
+        if child != b"." && child != b".." {
+            children.push(std::ffi::OsString::from(std::ffi::OsStr::from_bytes(child)));
+        }
+    }
+    for child in &children {
+        remove_tree_on(directory.as_fd(), child, device, &output.join(child))?;
+    }
+    Ok(())
+}
+
 /// Removes `name` in `parent`, entering a directory only on `device` and
 /// only where no mount starts.
 #[cfg(unix)]
@@ -988,4 +1015,19 @@ pub(in crate::commands::deploy) fn parse_mount_id(info: &[u8]) -> Option<u64> {
 #[cfg(not(unix))]
 pub(in crate::commands::deploy) fn remove_output(output: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(output)
+}
+
+#[cfg(not(unix))]
+pub(in crate::commands::deploy) fn clear_output_contents(output: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(output)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            lpm_common::symlink::remove_path_entry(&path)?;
+        }
+    }
+    Ok(())
 }

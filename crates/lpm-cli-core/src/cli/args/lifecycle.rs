@@ -656,10 +656,9 @@ pub(crate) struct UninstallArgs {
     #[arg(long)]
     pub(crate) fail_if_no_match: bool,
 
-    /// (): skip the interactive
-    /// confirmation prompt when a filtered uninstall will mutate more
-    /// than one workspace member's `package.json`. See the matching
-    /// flag on `lpm install` for the full rationale.
+    /// Skip the interactive confirmation prompt when a filtered uninstall
+    /// will mutate more than one workspace member's `package.json`. See the
+    /// matching flag on `lpm install` for the full rationale.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
 
@@ -1138,6 +1137,24 @@ pub(crate) struct DeployArgs {
     /// recommended).
     #[arg(long)]
     pub(crate) allow_secrets: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "deploy_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "deploy_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

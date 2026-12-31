@@ -60,6 +60,7 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) resolution_mode: Option<&'a str>,
     pub(super) auto_install_peers: bool,
     pub(super) frozen_lockfile_active: bool,
+    pub(super) offline: bool,
     pub(super) force: bool,
     pub(super) json_output: bool,
 }
@@ -427,6 +428,8 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
         &current.lockfile_patches,
         &current.inherited_root_keys,
         root_locked_patch_state.as_ref().map(|(_, patches)| patches),
+        false,
+        false,
         false,
     )?;
     if force {
@@ -950,6 +953,22 @@ pub(super) fn validate_install_lockfile_state(
                     && locked.patches_fingerprint.as_deref() == own_patches_fingerprint.as_deref()
             })
         });
+    let lockfile_records_same_fingerprint = lockfile_for_validation
+        .as_ref()
+        .and_then(|lockfile| lockfile.importers.get("."))
+        .is_some_and(|locked| {
+            locked.patches_fingerprint == current_importer_snapshot.patches_fingerprint
+        });
+    let root_lockfile_unreadable = !inherited_root_keys.is_empty()
+        && matches!(
+            root_patch_state,
+            workspace_lockfile::RootImporterPatchState::Unavailable
+        )
+        && input
+            .workspace_root_dir
+            .is_some_and(|root| root.join(lpm_lockfile::LOCKFILE_NAME).is_file());
+    let allow_added_or_removed_selectors =
+        !input.frozen_lockfile_active && !input.offline && !lockfile_records_same_fingerprint;
     if let Some(lockfile) = lockfile_for_validation.as_ref() {
         validate_lockfile_patch_records(
             input.lockfile_path,
@@ -958,6 +977,8 @@ pub(super) fn validate_install_lockfile_state(
             &inherited_root_keys,
             root_locked_patch_state.as_ref().map(|(_, patches)| patches),
             allow_missing_root_importer,
+            allow_added_or_removed_selectors,
+            root_lockfile_unreadable,
         )?;
         for (selector, record) in &mut current_lockfile_patches {
             if record.original_integrity.is_none()
@@ -1174,6 +1195,7 @@ fn legacy_empty_lockfile_matches_importer(
         && !lockfile.metadata.auto_isolated_peer_conflicts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_lockfile_patch_records(
     lockfile_path: &Path,
     lockfile: &lpm_lockfile::Lockfile,
@@ -1181,6 +1203,8 @@ fn validate_lockfile_patch_records(
     inherited_root_keys: &HashSet<String>,
     root_locked_patches: Option<&lpm_lockfile::LockfilePatches>,
     allow_missing_root_importer: bool,
+    allow_added_or_removed_selectors: bool,
+    root_lockfile_unreadable: bool,
 ) -> Result<(), LpmError> {
     let Some(diff) = first_lockfile_patch_diff(
         current,
@@ -1188,16 +1212,19 @@ fn validate_lockfile_patch_records(
         inherited_root_keys,
         root_locked_patches,
         allow_missing_root_importer,
+        allow_added_or_removed_selectors,
+        root_lockfile_unreadable,
     ) else {
         return Ok(());
     };
     Err(LpmError::Lockfile(format!(
-        "Patch lockfile mismatch\n  patch       {}\n  field       {}\n  current     {}\n  lockfile    {}\n  file        {}\n  hint        restore the patch file recorded in lpm.lock, or re-run `lpm patch` and `lpm patch-commit`",
+        "Patch lockfile mismatch\n  patch       {}\n  field       {}\n  current     {}\n  lockfile    {}\n  file        {}\n  hint        restore the patch file recorded in lpm.lock, re-run `lpm patch` and `lpm patch-commit`, or remove it with `lpm patch-remove {}`",
         diff.selector,
         diff.field,
         diff.current,
         diff.lockfile,
         lockfile_path.display(),
+        diff.selector,
     )))
 }
 
@@ -1214,6 +1241,8 @@ fn first_lockfile_patch_diff(
     inherited_root_keys: &HashSet<String>,
     root_locked_patches: Option<&lpm_lockfile::LockfilePatches>,
     allow_missing_root_importer: bool,
+    allow_added_or_removed_selectors: bool,
+    root_lockfile_unreadable: bool,
 ) -> Option<LockfilePatchDiff> {
     if current.len() == locked.len()
         && current
@@ -1300,9 +1329,13 @@ fn first_lockfile_patch_diff(
                         }
                         continue;
                     }
-                    if allow_missing_root_importer {
+                    if allow_missing_root_importer
+                        || (allow_added_or_removed_selectors && !root_lockfile_unreadable)
+                    {
                         continue;
                     }
+                } else if allow_added_or_removed_selectors {
+                    continue;
                 }
                 return Some(LockfilePatchDiff {
                     selector: selector.clone(),
@@ -1317,6 +1350,9 @@ fn first_lockfile_patch_diff(
                 });
             }
             (None, Some(locked)) => {
+                if allow_added_or_removed_selectors {
+                    continue;
+                }
                 return Some(LockfilePatchDiff {
                     selector: selector.clone(),
                     field: "record",
@@ -1510,6 +1546,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: false,
+            offline: false,
             force,
             json_output: true,
         })
@@ -1582,6 +1619,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: false,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1676,6 +1714,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: false,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1700,6 +1739,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: true,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1746,6 +1786,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: false,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1828,6 +1869,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: true,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1879,6 +1921,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: true,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -1965,6 +2008,7 @@ mod tests {
                 resolution_mode: None,
                 auto_install_peers: true,
                 frozen_lockfile_active: false,
+                offline: false,
                 force,
                 json_output: true,
             })
@@ -1990,6 +2034,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: true,
+            offline: false,
             force: false,
             json_output: true,
         })
@@ -2091,6 +2136,7 @@ mod tests {
                 resolution_mode: None,
                 auto_install_peers: true,
                 frozen_lockfile_active: false,
+                offline: false,
                 force,
                 json_output: true,
             })
@@ -2132,6 +2178,7 @@ mod tests {
             resolution_mode: None,
             auto_install_peers: true,
             frozen_lockfile_active: false,
+            offline: false,
             force: false,
             json_output: true,
         })

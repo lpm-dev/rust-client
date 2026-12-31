@@ -23,6 +23,7 @@ enum VersionOperation {
 pub(crate) fn abort(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     let project = PublishSource::open(project_dir)?;
     let project_dir = project.project_dir();
+    ensure_version_manifest_exists(project_dir)?;
     let (root, _allowed_manifests) = version_transaction_scope(&project)?;
     let transaction_root = root.project_dir();
     let lock_directory = lpm_common::ProjectLockDirectory::open_or_create(
@@ -58,6 +59,17 @@ pub(crate) fn abort(project_dir: &Path, json_output: bool) -> Result<(), LpmErro
     Ok(())
 }
 
+fn ensure_version_manifest_exists(project_dir: &Path) -> Result<(), LpmError> {
+    let manifest_path = project_dir.join("package.json");
+    if !manifest_path.is_file() {
+        return Err(LpmError::NotFound(format!(
+            "package.json not found at {} — run `lpm version` from a directory with a package.json",
+            manifest_path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     project_dir: &Path,
     bump: &VersionBump,
@@ -69,6 +81,7 @@ pub(crate) fn run(
 ) -> Result<(), LpmError> {
     let project = PublishSource::open(project_dir)?;
     let project_dir = project.project_dir();
+    ensure_version_manifest_exists(project_dir)?;
     let (root, allowed_manifests) = version_transaction_scope(&project)?;
     let transaction_root = root.project_dir();
     let transaction_operation =

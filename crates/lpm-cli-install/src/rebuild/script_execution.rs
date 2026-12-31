@@ -239,6 +239,7 @@ impl PreparedPackageScripts {
         managed_runtime_read_roots: &[PathBuf],
         active_node_version: Option<&str>,
         store_root: &Path,
+        explicit_lpm_root: Option<&lpm_common::LpmRoot>,
         home_dir: &Path,
         tmpdir: &Path,
         policy_project_dir: &Path,
@@ -394,7 +395,7 @@ impl PreparedPackageScripts {
             dependency_package_roots: if sandbox_options.build_cache_isolation {
                 Vec::new()
             } else {
-                store_package_roots(project_dir)
+                store_package_roots(project_dir, explicit_lpm_root)
             },
             workspace_read_dirs: tools.workspace_read_dirs.clone(),
             source_read_dirs: Vec::new(),
@@ -736,6 +737,7 @@ pub(super) fn execute_script(
         &[],
         None,
         store_root,
+        None,
         home_dir,
         tmpdir,
         policy_project_dir,
@@ -1209,16 +1211,27 @@ pub(super) fn host_path(path: &OsStr, project_dir: &Path) -> OsString {
 /// store of its own. Each must be the store's own `links` folder, never a
 /// link to one, so a stale link can't widen a grant to wherever it leads.
 /// Other backends never widen, so they get none.
-fn store_package_roots(project_dir: &Path) -> Vec<PathBuf> {
+fn store_package_roots(
+    project_dir: &Path,
+    explicit_lpm_root: Option<&lpm_common::LpmRoot>,
+) -> Vec<PathBuf> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
     let mut roots = Vec::new();
-    if let Ok(lpm_root) = lpm_common::LpmRoot::from_env() {
+    let owned_root;
+    let resolved_root = match explicit_lpm_root {
+        Some(root) => Some(root),
+        None => {
+            owned_root = super::active_rebuild_lpm_root().ok();
+            owned_root.as_ref()
+        }
+    };
+    if let Some(lpm_root) = resolved_root {
         roots.extend(
             [
-                lpm_store::v2::StoreV2Paths::from_lpm_root(&lpm_root).links_root(),
-                lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&lpm_root).links_root(),
+                lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root).links_root(),
+                lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root).links_root(),
             ]
             .into_iter()
             .filter(|links| {
@@ -1376,7 +1389,7 @@ pub(super) fn spawn_lifecycle_child(
         secret_read_allow: extra_secret_read_allow.to_vec(),
         dependency_read_dirs: reads.dependency_dirs.clone(),
         dependency_links: Vec::new(),
-        dependency_package_roots: store_package_roots(project_dir),
+        dependency_package_roots: store_package_roots(project_dir, None),
         workspace_read_dirs: Vec::new(),
         source_read_dirs: reads.source_dirs.clone(),
         // Only the publish lifecycle spawns here, with the network denied,

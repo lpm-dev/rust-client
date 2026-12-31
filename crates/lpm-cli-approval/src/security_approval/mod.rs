@@ -71,6 +71,7 @@ pub use approval::{
     resolve_runtime_socket_firewall_with_effective,
     resolve_runtime_trust_policy_ignore_after_with_effective,
     resolve_runtime_trust_policy_with_effective, tighten_persistent_npm_firewall_policies,
+    verify_project_trust_candidate_authorized,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::{

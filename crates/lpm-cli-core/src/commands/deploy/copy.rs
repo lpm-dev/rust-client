@@ -96,6 +96,14 @@ impl MemberSelection {
     pub(in crate::commands::deploy) fn warnings(&self) -> &[String] {
         &self.warnings
     }
+
+    pub(in crate::commands::deploy) fn copied_rel_paths(&self) -> HashSet<String> {
+        self.files
+            .iter()
+            .filter(|file| !deploy_denies(&file.path))
+            .map(|file| file.path.clone())
+            .collect()
+    }
 }
 
 /// [`MemberSelection`] for the package in `src_dir`, writing nothing, with
@@ -141,19 +149,14 @@ pub(in crate::commands::deploy) fn select_member_source(
         let source = Arc::new(publish_common::open_tarball_source_root(&canonical)?);
         let identity =
             publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?;
-        let mut warnings = if provider.is_some() {
+        let mut warnings =
             crate::commands::manifest_projection::validate_executable_ts_entrypoints_in_dir(
                 &manifest,
                 Some(&canonical),
                 &package,
                 "deploy",
                 false,
-            )?
-        } else {
-            crate::commands::manifest_projection::validate_no_executable_ts_exports(
-                &manifest, &package, "deploy",
-            )?
-        };
+            )?;
         let (files, file_warnings) =
             publish_common::collect_package_files_with_source_root_and_warnings(
                 &manifest,
@@ -378,7 +381,14 @@ pub(in crate::commands::deploy) fn write_member_source(
             return Err(source_changed(&src_dir.join("lpm.json")));
         }
     }
-    std::fs::create_dir_all(dst_dir).map_err(|e| {
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.mode(0o755);
+    }
+    dir_builder.create(dst_dir).map_err(|e| {
         LpmError::Io(std::io::Error::new(
             e.kind(),
             format!("failed to create deploy output dir: {e}"),

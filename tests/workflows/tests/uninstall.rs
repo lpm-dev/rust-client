@@ -405,7 +405,7 @@ fn uninstall_human_output_uses_slim_ui_diff_and_done_lines() {
         "expected versioned removal diff rows, got:\n{stderr}"
     );
     assert!(
-        stderr.contains("✓ Freed ") && stderr.contains(" on disk"),
+        stderr.contains("✓ Removed ") && stderr.contains(" from node_modules"),
         "expected freed-disk line, got:\n{stderr}"
     );
     assert!(
@@ -893,5 +893,1009 @@ fn uninstall_w_and_filter_together_is_rejected() {
     assert!(
         stderr.contains("`-w`") || stderr.contains("`--filter`") || stderr.contains("filter"),
         "stderr must explain the mutual-exclusion, got:\n{stderr}",
+    );
+}
+
+async fn publish_versions(
+    registry: &MockRegistry,
+    name: &str,
+    versions: &[(&str, serde_json::Value, &[(&str, &[u8])])],
+) -> Vec<String> {
+    let mut versions_map = serde_json::Map::new();
+    let mut tarballs = Vec::with_capacity(versions.len());
+    let mut integrities = Vec::with_capacity(versions.len());
+    let mut latest = "";
+    for (version, pkg_json, files) in versions {
+        latest = version;
+        let tarball = make_tarball_from_pkg_json(pkg_json.clone(), files);
+        let integrity = lpm_store::compute_sri_hash(&tarball);
+        integrities.push(integrity.clone());
+        let mut entry = pkg_json.clone();
+        entry["dist"] = serde_json::json!({
+            "tarball": format!("{}{}", registry.url(), MockRegistry::tarball_path(name, version)),
+            "integrity": integrity,
+        });
+        versions_map.insert((*version).to_string(), entry);
+        tarballs.push((*version, tarball));
+    }
+    let metadata = serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": latest },
+        "versions": versions_map,
+    });
+    registry
+        .with_package_metadata_and_tarballs(name, metadata, &tarballs)
+        .await;
+    integrities
+}
+
+#[tokio::test]
+async fn uninstall_removes_the_package_folders_from_the_project_store() {
+    let registry = MockRegistry::start().await;
+    let dep_json = serde_json::json!({
+        "name": "store-prune-pkg",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    publish_versions(
+        &registry,
+        "store-prune-pkg",
+        &[(
+            "1.0.0",
+            dep_json,
+            &[("index.js", b"module.exports = 'prune-me';\n")],
+        )],
+    )
+    .await;
+
+    let kept_json = serde_json::json!({
+        "name": "store-keep-pkg",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    publish_versions(
+        &registry,
+        "store-keep-pkg",
+        &[(
+            "1.0.0",
+            kept_json,
+            &[("index.js", b"module.exports = 'keep-me';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"store-cleanup-test","version":"1.0.0","dependencies":{"store-prune-pkg":"1.0.0","store-keep-pkg":"1.0.0"}}"#,
+    );
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("install");
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let store_root = project.path().join("node_modules/.lpm");
+    let has_store_entry = |prefix: &str| {
+        std::fs::read_dir(&store_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(prefix))
+    };
+    assert!(has_store_entry("store-prune-pkg@1.0.0"));
+    assert!(has_store_entry("store-keep-pkg@1.0.0"));
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "store-prune-pkg"])
+        .output()
+        .expect("uninstall");
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&uninstall.stderr);
+    assert!(
+        stderr.contains("Removed ") && stderr.contains("from node_modules"),
+        "expected apparent size removed from node_modules, got:\n{stderr}"
+    );
+    assert!(
+        !has_store_entry("store-prune-pkg@1.0.0"),
+        "uninstalled package folder must be removed from node_modules/.lpm"
+    );
+    assert!(
+        has_store_entry("store-keep-pkg@1.0.0"),
+        "remaining package folder must stay in node_modules/.lpm"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_deletes_the_patch_file_of_a_removed_package() {
+    let registry = MockRegistry::start().await;
+    let dep_json = serde_json::json!({
+        "name": "patched-remove-pkg",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    let integrities = publish_versions(
+        &registry,
+        "patched-remove-pkg",
+        &[(
+            "1.0.0",
+            dep_json,
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await;
+    let integrity = &integrities[0];
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "uninstall-patch-file",
+            "version": "1.0.0",
+            "dependencies": {{ "patched-remove-pkg": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "patched-remove-pkg@1.0.0": {{
+                        "path": "patches/patched-remove-pkg@1.0.0.patch",
+                        "originalIntegrity": "{integrity}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/patched-remove-pkg@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+    assert!(
+        lpm_with_registry(&project, &registry.url())
+            .args(["install"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "patched-remove-pkg"])
+        .output()
+        .expect("uninstall patched pkg");
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(
+        !project
+            .path()
+            .join("patches/patched-remove-pkg@1.0.0.patch")
+            .exists(),
+        "unreferenced patch file must be deleted when package is uninstalled"
+    );
+}
+
+#[test]
+fn uninstall_of_an_optional_dependency_says_how_to_remove_it() {
+    let project = TempProject::empty(
+        r#"{"name":"opt-dep-test","version":"1.0.0","optionalDependencies":{"is-odd":"3.0.1"}}"#,
+    );
+
+    let out = lpm(&project)
+        .args(["uninstall", "is-odd"])
+        .output()
+        .expect("uninstall optional dep");
+    assert!(out.status.success(), "uninstall optional dep must exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("optionalDependencies") && stderr.contains("package.json"),
+        "output must explain optionalDependencies and how to remove it:\n{stderr}"
+    );
+
+    let json_out = lpm(&project)
+        .args(["--json", "uninstall", "is-odd"])
+        .output()
+        .expect("uninstall optional dep --json");
+    assert!(json_out.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        payload["kept_in_other_sections"],
+        serde_json::json!({ "is-odd": ["optionalDependencies"] })
+    );
+    insta::assert_json_snapshot!(
+        "uninstall_kept_in_other_sections_json",
+        serde_json::json!({
+            "success": payload["success"],
+            "removed": payload["removed"],
+            "not_found": payload["not_found"],
+            "kept_in_other_sections": payload["kept_in_other_sections"],
+        })
+    );
+}
+
+#[test]
+fn uninstall_without_package_json_names_the_missing_file() {
+    let project = TempProject::empty(r#"{"name":"temp","version":"1.0.0"}"#);
+    std::fs::remove_file(project.path().join("package.json")).unwrap();
+    let out = lpm(&project)
+        .args(["--json", "uninstall", "nonexistent"])
+        .output()
+        .expect("uninstall without package.json");
+    assert!(!out.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["error_code"], "not_found");
+    let msg = payload["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("package.json"),
+        "error must name missing package.json, got: {msg}"
+    );
+}
+
+#[test]
+fn version_without_package_json_names_the_missing_file_and_creates_no_state() {
+    let project = TempProject::empty(r#"{"name":"temp","version":"1.0.0"}"#);
+    std::fs::remove_file(project.path().join("package.json")).unwrap();
+    let out = lpm(&project)
+        .args(["--json", "version", "patch"])
+        .output()
+        .expect("version without package.json");
+    assert!(!out.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["error_code"], "not_found");
+    let msg = payload["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("package.json"),
+        "error must name missing package.json, got: {msg}"
+    );
+    assert!(
+        !project.path().join(".lpm").exists(),
+        "version without package.json must not create .lpm state"
+    );
+}
+
+#[test]
+fn uninstall_at_workspace_root_asks_where_to_remove_from() {
+    let project = TempProject::empty(
+        r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0"}"#,
+    );
+
+    let out = lpm(&project)
+        .args(["uninstall", "lodash"])
+        .output()
+        .expect("uninstall at workspace root");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remove") && !stderr.contains("WHERE to add"),
+        "uninstall at workspace root must ask where to remove from, got:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_keeps_a_command_that_a_remaining_alias_provides() {
+    let registry = MockRegistry::start().await;
+    let bin_v1 = serde_json::json!({
+        "name": "cli-tool",
+        "version": "1.0.0",
+        "bin": { "mycli": "bin/cli.js" }
+    });
+    let bin_v2 = serde_json::json!({
+        "name": "cli-tool",
+        "version": "2.0.0",
+        "bin": { "mycli": "bin/cli.js" }
+    });
+    publish_versions(
+        &registry,
+        "cli-tool",
+        &[
+            (
+                "1.0.0",
+                bin_v1,
+                &[(
+                    "bin/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log('cli-v1');\n",
+                )],
+            ),
+            (
+                "2.0.0",
+                bin_v2,
+                &[(
+                    "bin/cli.js",
+                    b"#!/usr/bin/env node\nconsole.log('cli-v2');\n",
+                )],
+            ),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "alias-bin-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "cli-tool": "2.0.0",
+                "cli-tool-old": "npm:cli-tool@1.0.0"
+            }
+        }"#,
+    );
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("install");
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "cli-tool"])
+        .output()
+        .expect("uninstall cli-tool");
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let shim = project_bin_path(&project, "mycli");
+    assert!(
+        shim.exists(),
+        "bin shim for remaining alias provider must stay available at {}",
+        shim.display()
+    );
+    let run_bin = std::process::Command::new(&shim)
+        .current_dir(project.path())
+        .output()
+        .expect("execute restored mycli shim");
+    assert!(
+        run_bin.status.success(),
+        "restored mycli shim failed: {}",
+        String::from_utf8_lossy(&run_bin.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "cli-v1");
+}
+
+#[tokio::test]
+async fn uninstall_keeps_virtual_store_entry_when_another_alias_or_transitive_still_uses_it() {
+    let registry = MockRegistry::start().await;
+    let leaf_json = serde_json::json!({
+        "name": "shared-leaf",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    publish_versions(
+        &registry,
+        "shared-leaf",
+        &[(
+            "1.0.0",
+            leaf_json,
+            &[("index.js", b"module.exports = 'leaf';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "alias-retain-test",
+            "version": "1.0.0",
+            "dependencies": {
+                "shared-leaf": "1.0.0",
+                "backup-leaf": "npm:shared-leaf@1.0.0"
+            }
+        }"#,
+    );
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("install");
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "shared-leaf"])
+        .output()
+        .expect("uninstall shared-leaf");
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    assert!(
+        !project.path().join("node_modules/shared-leaf").exists(),
+        "direct root symlink for removed shared-leaf must be removed"
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/backup-leaf/index.js")
+            .is_file(),
+        "aliased package must remain intact and readable after removing the non-aliased entry"
+    );
+    let content =
+        std::fs::read_to_string(project.path().join("node_modules/backup-leaf/index.js")).unwrap();
+    assert_eq!(content, "module.exports = 'leaf';\n");
+}
+
+#[tokio::test]
+async fn uninstall_at_workspace_root_preserves_member_dependencies_in_shared_store() {
+    let registry = MockRegistry::start().await;
+    let root_dep_json = serde_json::json!({
+        "name": "root-tool",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    let member_dep_json = serde_json::json!({
+        "name": "member-lib",
+        "version": "1.0.0",
+        "main": "index.js"
+    });
+    publish_versions(
+        &registry,
+        "root-tool",
+        &[(
+            "1.0.0",
+            root_dep_json,
+            &[("index.js", b"module.exports = 'root';\n")],
+        )],
+    )
+    .await;
+    publish_versions(
+        &registry,
+        "member-lib",
+        &[(
+            "1.0.0",
+            member_dep_json,
+            &[("index.js", b"module.exports = 'member';\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root-prune",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "root-tool": "1.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {
+                "member-lib": "1.0.0"
+            }
+        }"#,
+    );
+
+    let install = lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "-w", "root-tool"])
+        .output()
+        .expect("workspace root uninstall");
+    assert!(
+        uninstall.status.success(),
+        "workspace root uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let member_index = project
+        .path()
+        .join("packages/app/node_modules/member-lib/index.js");
+    assert!(
+        member_index.is_file(),
+        "member dependency must remain readable after workspace-root uninstall"
+    );
+    assert_eq!(
+        std::fs::read_to_string(member_index).unwrap(),
+        "module.exports = 'member';\n"
+    );
+}
+
+#[test]
+fn uninstall_dual_declared_dependency_reports_it_as_kept_in_optional_section() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "dual-dep-app",
+            "version": "1.0.0",
+            "dependencies": { "dual-pkg": "1.0.0" },
+            "optionalDependencies": { "dual-pkg": "1.0.0" }
+        }"#,
+    );
+
+    let out = lpm(&project)
+        .args(["--json", "uninstall", "dual-pkg"])
+        .output()
+        .expect("uninstall dual-declared dep");
+    assert!(
+        out.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["removed"], serde_json::json!(["dual-pkg"]));
+    assert_eq!(
+        payload["kept_in_other_sections"],
+        serde_json::json!({ "dual-pkg": ["optionalDependencies"] })
+    );
+}
+
+#[tokio::test]
+async fn uninstall_at_workspace_root_preserves_root_patch_still_used_by_workspace_member() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    let sri = publish_versions(
+        &registry,
+        "shared-patched",
+        &[(
+            "1.0.0",
+            serde_json::json!({"name":"shared-patched","version":"1.0.0","main":"index.js"}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await
+    .pop()
+    .unwrap();
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": {{ "shared-patched": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "shared-patched@1.0.0": {{
+                        "path": "patches/shared-patched@1.0.0.patch",
+                        "originalIntegrity": "{sri}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/shared-patched@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"shared-patched":"1.0.0"}}"#,
+    );
+
+    let install = support::lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "-w", "shared-patched"])
+        .output()
+        .expect("uninstall shared-patched from workspace root");
+    assert!(
+        uninstall.status.success(),
+        "workspace-root uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let root_pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert!(
+        root_pkg["lpm"]["patchedDependencies"]
+            .get("shared-patched@1.0.0")
+            .is_some(),
+        "workspace-root uninstall must keep root patch registration while a workspace member still depends on the package: {root_pkg}"
+    );
+    assert!(
+        project
+            .path()
+            .join("patches/shared-patched@1.0.0.patch")
+            .is_file(),
+        "workspace-root patch file must remain on disk while a workspace member still depends on the package"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_without_lockfile_preserves_transitive_dependency_in_virtual_store() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    publish_versions(
+        &registry,
+        "nolock-leaf",
+        &[(
+            "1.0.0",
+            serde_json::json!({"name":"nolock-leaf","version":"1.0.0","main":"index.js"}),
+            &[("index.js", b"module.exports = 'leaf-ok';\n")],
+        )],
+    )
+    .await;
+    publish_versions(
+        &registry,
+        "nolock-parent",
+        &[(
+            "1.0.0",
+            serde_json::json!({
+                "name": "nolock-parent",
+                "version": "1.0.0",
+                "main": "index.js",
+                "dependencies": { "nolock-leaf": "1.0.0" }
+            }),
+            &[("index.js", b"module.exports = require('nolock-leaf');\n")],
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "nolock-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "nolock-parent": "1.0.0",
+                "nolock-leaf": "1.0.0"
+            }
+        }"#,
+    );
+    let install = support::lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("install");
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    // Delete lpm.lock before uninstalling direct dep `nolock-leaf`.
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
+    let lockb = project.path().join("lpm.lockb");
+    if lockb.exists() {
+        std::fs::remove_file(lockb).unwrap();
+    }
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "nolock-leaf"])
+        .output()
+        .expect("uninstall without lockfile");
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .args(["-e", "process.stdout.write(require('nolock-parent'))"])
+        .output()
+        .expect("require nolock-parent after lockfile-less uninstall");
+    assert!(
+        check.status.success(),
+        "surviving parent dependency must still resolve its transitive dep in virtual store: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&check.stdout), "leaf-ok");
+}
+
+#[tokio::test]
+async fn uninstall_at_workspace_root_prunes_root_patch_overridden_by_member() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    let sri = publish_versions(
+        &registry,
+        "overridden-leaf",
+        &[(
+            "1.0.0",
+            serde_json::json!({"name":"overridden-leaf","version":"1.0.0","main":"index.js"}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await
+    .pop()
+    .unwrap();
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": {{ "overridden-leaf": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "overridden-leaf@1.0.0": {{
+                        "path": "patches/root-override.patch",
+                        "originalIntegrity": "{sri}"
+                    }}
+                }}
+            }}
+        }}"#
+    ));
+    project.write_file(
+        "patches/root-override.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'root';\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {{ "overridden-leaf": "1.0.0" }},
+                "lpm": {{
+                    "patchedDependencies": {{
+                        "overridden-leaf@1.0.0": {{
+                            "path": "patches/member-override.patch",
+                            "originalIntegrity": "{sri}"
+                        }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "packages/app/patches/member-override.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'member';\n",
+    );
+
+    let install = support::lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "-w", "overridden-leaf"])
+        .output()
+        .expect("uninstall overridden-leaf from workspace root");
+    assert!(
+        uninstall.status.success(),
+        "workspace-root uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let root_pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert!(
+        root_pkg["lpm"]["patchedDependencies"].is_null(),
+        "root patch overridden by member must be pruned when root uninstalls the package: {root_pkg}"
+    );
+    assert!(
+        !project.path().join("patches/root-override.patch").exists(),
+        "overridden root patch file must be deleted when root uninstalls the package"
+    );
+    assert!(
+        project
+            .path()
+            .join("packages/app/patches/member-override.patch")
+            .is_file(),
+        "member's own overriding patch file must remain intact"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_at_workspace_root_keeps_root_patch_for_unprojected_member_with_different_selector()
+ {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    let sri_v1 = publish_versions(
+        &registry,
+        "multi-leaf",
+        &[
+            (
+                "1.0.0",
+                serde_json::json!({"name":"multi-leaf","version":"1.0.0","main":"index.js"}),
+                &[("index.js", b"module.exports = 'v1';\n")],
+            ),
+            (
+                "2.0.0",
+                serde_json::json!({"name":"multi-leaf","version":"2.0.0","main":"index.js"}),
+                &[("index.js", b"module.exports = 'v2';\n")],
+            ),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": {{ "multi-leaf": "1.0.0" }},
+            "lpm": {{
+                "patchedDependencies": {{
+                    "multi-leaf@1.0.0": {{
+                        "path": "patches/root-v1.patch",
+                        "originalIntegrity": "{}"
+                    }}
+                }}
+            }}
+        }}"#,
+        sri_v1[0]
+    ));
+    project.write_file(
+        "patches/root-v1.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'v1';\n+module.exports = 'root-v1';\n",
+    );
+
+    // Install root before adding `packages/app` so `lpm.lock` exists for the
+    // workspace root while `packages/app` has no importer projection yet.
+    let install = support::lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace root install");
+    assert!(
+        install.status.success(),
+        "workspace root install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {{
+                    "leaf-v1": "npm:multi-leaf@1.0.0",
+                    "leaf-v2": "npm:multi-leaf@2.0.0"
+                }},
+                "lpm": {{
+                    "patchedDependencies": {{
+                        "multi-leaf@2.0.0": {{
+                            "path": "patches/member-v2.patch",
+                            "originalIntegrity": "{}"
+                        }}
+                    }}
+                }}
+            }}"#,
+            sri_v1[1]
+        ),
+    );
+    project.write_file(
+        "packages/app/patches/member-v2.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'v2';\n+module.exports = 'member-v2';\n",
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "-w", "multi-leaf"])
+        .output()
+        .expect("uninstall multi-leaf from workspace root with unprojected member");
+    assert!(
+        uninstall.status.success(),
+        "workspace-root uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let root_pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).unwrap();
+    assert!(
+        root_pkg["lpm"]["patchedDependencies"]["multi-leaf@1.0.0"].is_object(),
+        "root patch for 1.0.0 must be preserved when an unprojected member only overrides 2.0.0: {root_pkg}"
+    );
+    assert!(
+        project.path().join("patches/root-v1.patch").is_file(),
+        "root patch file for 1.0.0 must remain on disk"
+    );
+}
+
+#[tokio::test]
+async fn uninstall_at_workspace_root_syncs_sibling_importer_fingerprint_for_lpm_ci() {
+    let registry = support::mock_registry::MockRegistry::start().await;
+    let sri = publish_versions(
+        &registry,
+        "shadowed-leaf",
+        &[(
+            "1.0.0",
+            serde_json::json!({"name":"shadowed-leaf","version":"1.0.0","main":"index.js"}),
+            &[("index.js", b"module.exports = 'orig';\n")],
+        )],
+    )
+    .await
+    .pop()
+    .unwrap();
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "shadowed-leaf": "1.0.0" },
+            "lpm": {
+                "patchedDependencies": {
+                    "shadowed-leaf@^1.0.0": {
+                        "path": "patches/root-range.patch"
+                    }
+                }
+            }
+        }"#,
+    );
+    project.write_file(
+        "patches/root-range.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'root';\n",
+    );
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {{ "shadowed-leaf": "1.0.0" }},
+                "lpm": {{
+                    "patchedDependencies": {{
+                        "shadowed-leaf@1.0.0": {{
+                            "path": "patches/member-exact.patch",
+                            "originalIntegrity": "{sri}"
+                        }}
+                    }}
+                }}
+            }}"#
+        ),
+    );
+    project.write_file(
+        "packages/app/patches/member-exact.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'member';\n",
+    );
+
+    let install = support::lpm_with_registry(&project, &registry.url())
+        .args(["install"])
+        .output()
+        .expect("workspace install");
+    assert!(
+        install.status.success(),
+        "workspace install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = lpm(&project)
+        .args(["uninstall", "-w", "shadowed-leaf"])
+        .output()
+        .expect("uninstall shadowed-leaf from workspace root");
+    assert!(
+        uninstall.status.success(),
+        "workspace-root uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+
+    let ci = support::lpm_with_registry(&project, &registry.url())
+        .args(["ci"])
+        .output()
+        .expect("lpm ci across workspace after pruning shadowed root range patch");
+    assert!(
+        ci.status.success(),
+        "lpm ci must succeed across the workspace after pruning a shadowed root range selector:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci.stdout),
+        String::from_utf8_lossy(&ci.stderr),
     );
 }

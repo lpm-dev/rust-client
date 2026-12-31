@@ -220,11 +220,39 @@ fn parse_sorted_patch_entries(
     Ok(parsed_entries)
 }
 
+fn resolve_patch_entry<'a>(
+    patch_index: &patch_engine::PatchIndex<'a, &'a PatchedDependencyEntry>,
+    name: &str,
+    version: &str,
+    dedupe_identical_range_overlap: bool,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+) -> Result<
+    Option<(
+        &'a str,
+        &'a patch_engine::ParsedPatchKey,
+        &'a &'a PatchedDependencyEntry,
+    )>,
+    LpmError,
+> {
+    patch_index.resolve_with_overlap_dedup(name, version, |k1, e1, k2, e2| {
+        if !dedupe_identical_range_overlap {
+            return false;
+        }
+        if let Some(records) = patch_records
+            && let (Some(r1), Some(r2)) = (records.get(k1), records.get(k2))
+        {
+            return r1.sha256 == r2.sha256;
+        }
+        e1.path == e2.path
+    })
+}
+
 pub(super) fn compute_patch_fingerprints<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     patch_records: &lpm_lockfile::LockfilePatches,
     project_dir: Option<&Path>,
     require_locked_applied: bool,
+    dedupe_identical_range_overlap: bool,
     packages: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
 ) -> Result<HashMap<(String, String), String>, LpmError> {
     use sha2::{Digest, Sha256};
@@ -268,7 +296,14 @@ pub(super) fn compute_patch_fingerprints<'a>(
         if !patch_index.contains_name(name) || !seen_coords.insert((name, version)) {
             continue;
         }
-        let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+        let Some((key, parsed_key, entry)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )?
+        else {
             continue;
         };
         let record = &patch_records[key];
@@ -342,11 +377,13 @@ pub(super) struct V2PatchSealer {
 }
 
 impl V2PatchSealer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         project_dir: &Path,
         patches: &HashMap<String, PatchedDependencyEntry>,
         patch_records: &lpm_lockfile::LockfilePatches,
         require_locked_applied: bool,
+        dedupe_identical_range_overlap: bool,
         store_v2: &lpm_store::v2::Store,
         v2_targets: &[lpm_linker::v2::V2Target],
     ) -> Result<Self, LpmError> {
@@ -380,7 +417,14 @@ impl V2PatchSealer {
             if !patch_index.contains_name(name) {
                 continue;
             }
-            let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+            let Some((key, parsed_key, entry)) = resolve_patch_entry(
+                &patch_index,
+                name,
+                version,
+                dedupe_identical_range_overlap,
+                Some(patch_records),
+            )?
+            else {
                 continue;
             };
             if !seen.insert((name, version, target.source_sri.as_str())) {
@@ -669,6 +713,8 @@ impl V2PatchSealer {
 pub(super) fn registered_patch_targets<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     packages: impl Iterator<Item = &'a InstallPackage>,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+    dedupe_identical_range_overlap: bool,
 ) -> Result<HashMap<(String, String), Option<String>>, LpmError> {
     if patches.is_empty() {
         return Ok(HashMap::new());
@@ -680,9 +726,14 @@ pub(super) fn registered_patch_targets<'a>(
         if !patch_index.contains_name(&package.name) {
             continue;
         }
-        if patch_index
-            .resolve(&package.name, &package.version)?
-            .is_some()
+        if resolve_patch_entry(
+            &patch_index,
+            &package.name,
+            &package.version,
+            dedupe_identical_range_overlap,
+            patch_records,
+        )?
+        .is_some()
         {
             targets
                 .entry((package.name.clone(), package.version.clone()))
@@ -692,9 +743,32 @@ pub(super) fn registered_patch_targets<'a>(
     Ok(targets)
 }
 
+fn unused_patch_error(
+    key: &str,
+    parsed: &patch_engine::ParsedPatchKey,
+    resolved_versions_by_name: &HashMap<&str, std::collections::BTreeSet<&str>>,
+) -> LpmError {
+    if let Some(versions) = resolved_versions_by_name.get(parsed.name())
+        && let Some(new_version) = versions.iter().next()
+    {
+        return LpmError::NotFound(format!(
+            "{key} declared in lpm.patchedDependencies did not match resolved version {name}@{new_version} — re-patch with `lpm patch {name}@{new_version}` or remove the stale registration with `lpm patch-remove {key}`",
+            name = parsed.name(),
+        ));
+    }
+    LpmError::NotFound(format!(
+        "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_unused_patches_for_lockfile<'a>(
     patches: &HashMap<String, PatchedDependencyEntry>,
     packages: impl Iterator<Item = &'a InstallPackage>,
+    omitted_patch_targets: Option<&HashMap<(String, String), Option<String>>>,
+    patch_records: Option<&lpm_lockfile::LockfilePatches>,
+    allow_unused_patch_selectors: Option<&HashSet<String>>,
+    dedupe_identical_range_overlap: bool,
     allow_unused_patches: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -704,22 +778,60 @@ pub(super) fn check_unused_patches_for_lockfile<'a>(
     let parsed_entries = parse_sorted_patch_entries(patches)?;
     let patch_index = patch_engine::PatchIndex::build(&parsed_entries);
     let mut matched_selectors: HashSet<&str> = HashSet::with_capacity(parsed_entries.len());
+    let mut resolved_versions_by_name: HashMap<&str, std::collections::BTreeSet<&str>> =
+        HashMap::new();
     for package in packages {
         if !patch_index.contains_name(&package.name) {
             continue;
         }
-        if let Some((selector, _, _)) = patch_index.resolve(&package.name, &package.version)? {
+        resolved_versions_by_name
+            .entry(package.name.as_str())
+            .or_default()
+            .insert(package.version.as_str());
+        if let Some((selector, _, _)) = resolve_patch_entry(
+            &patch_index,
+            &package.name,
+            &package.version,
+            dedupe_identical_range_overlap,
+            patch_records,
+        )? {
             matched_selectors.insert(selector);
             if super::workspace_lockfile::is_active_target_root_patch_deferred(selector) {
                 super::workspace_lockfile::record_matched_root_patch(selector);
             }
         }
     }
-    for (key, _, _) in &parsed_entries {
+    if let Some(omitted) = omitted_patch_targets {
+        for (name, version) in omitted.keys() {
+            if !patch_index.contains_name(name) {
+                continue;
+            }
+            resolved_versions_by_name
+                .entry(name.as_str())
+                .or_default()
+                .insert(version.as_str());
+            if let Some((selector, _, _)) = resolve_patch_entry(
+                &patch_index,
+                name,
+                version,
+                dedupe_identical_range_overlap,
+                patch_records,
+            )? {
+                matched_selectors.insert(selector);
+                if super::workspace_lockfile::is_active_target_root_patch_deferred(selector) {
+                    super::workspace_lockfile::record_matched_root_patch(selector);
+                }
+            }
+        }
+    }
+    for (key, parsed, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
             continue;
         }
         if super::workspace_lockfile::is_active_target_root_patch_deferred(key) {
+            continue;
+        }
+        if allow_unused_patch_selectors.is_some_and(|set| set.contains(key.as_str())) {
             continue;
         }
         if allow_unused_patches {
@@ -729,9 +841,7 @@ pub(super) fn check_unused_patches_for_lockfile<'a>(
                 ));
             }
         } else {
-            return Err(LpmError::NotFound(format!(
-                "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
-            )));
+            return Err(unused_patch_error(key, parsed, &resolved_versions_by_name));
         }
     }
     Ok(())
@@ -774,6 +884,8 @@ pub(super) fn apply_patches_for_install(
     lpm_root: &lpm_common::LpmRoot,
     require_locked_applied: bool,
     allow_unused_patches: bool,
+    allow_unused_patch_selectors: Option<&HashSet<String>>,
+    dedupe_identical_range_overlap: bool,
     json_output: bool,
 ) -> Result<ApplyPatchesOutcome, LpmError> {
     if patches.is_empty() {
@@ -797,7 +909,13 @@ pub(super) fn apply_patches_for_install(
 
     let mut matched_selectors: HashSet<&str> = HashSet::with_capacity(parsed_entries.len());
     for (name, version) in omitted_targets.keys() {
-        if let Some((key, _, _)) = patch_index.resolve(name, version)? {
+        if let Some((key, _, _)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )? {
             matched_selectors.insert(key);
         }
     }
@@ -813,7 +931,14 @@ pub(super) fn apply_patches_for_install(
     let mut apply_plan: Vec<PlannedPatchApply<'_>> = Vec::new();
     let mut needed_artifact_paths: HashSet<&str> = HashSet::new();
     for ((name, version), locations) in &by_coords {
-        let Some((key, parsed_key, entry)) = patch_index.resolve(name, version)? else {
+        let Some((key, parsed_key, entry)) = resolve_patch_entry(
+            &patch_index,
+            name,
+            version,
+            dedupe_identical_range_overlap,
+            Some(patch_records),
+        )?
+        else {
             continue;
         };
         matched_selectors.insert(key);
@@ -1069,8 +1194,26 @@ pub(super) fn apply_patches_for_install(
         results.push(applied);
     }
 
+    let mut installed_versions_by_name: HashMap<&str, std::collections::BTreeSet<&str>> =
+        HashMap::new();
+    for location in &link_result.materialized {
+        if patch_index.contains_name(&location.name) {
+            installed_versions_by_name
+                .entry(location.name.as_str())
+                .or_default()
+                .insert(location.version.as_str());
+        }
+    }
+    for (name, version) in omitted_targets.keys() {
+        if patch_index.contains_name(name) {
+            installed_versions_by_name
+                .entry(name.as_str())
+                .or_default()
+                .insert(version.as_str());
+        }
+    }
     let mut unused = Vec::new();
-    for (key, _, _) in &parsed_entries {
+    for (key, parsed, _) in &parsed_entries {
         if matched_selectors.contains(key.as_str()) {
             if patch_ctx.is_deferred(key) {
                 super::workspace_lockfile::record_matched_root_patch(key);
@@ -1078,6 +1221,10 @@ pub(super) fn apply_patches_for_install(
             continue;
         }
         if patch_ctx.is_deferred(key) {
+            continue;
+        }
+        if allow_unused_patch_selectors.is_some_and(|set| set.contains(key.as_str())) {
+            unused.push(key.clone());
             continue;
         }
         if allow_unused_patches {
@@ -1088,9 +1235,7 @@ pub(super) fn apply_patches_for_install(
             }
             unused.push(key.clone());
         } else {
-            return Err(LpmError::NotFound(format!(
-                "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
-            )));
+            return Err(unused_patch_error(key, parsed, &installed_versions_by_name));
         }
     }
 
@@ -1107,20 +1252,26 @@ pub(super) fn record_applied_range_patch_integrities(
     patch_records: &mut lpm_lockfile::LockfilePatches,
     applied: &[patch_engine::AppliedPatch],
     omitted_targets: &HashMap<(String, String), Option<String>>,
+    dedupe_identical_overlapping_range_patches: bool,
 ) {
-    let parsed_records: Vec<(String, patch_engine::ParsedPatchKey, ())> = patch_records
-        .keys()
-        .filter_map(|selector| {
+    let parsed_records: Vec<(String, patch_engine::ParsedPatchKey, String)> = patch_records
+        .iter()
+        .filter_map(|(selector, record)| {
             patch_engine::parse_persisted_patch_key(selector)
                 .ok()
-                .map(|parsed| (selector.clone(), parsed, ()))
+                .map(|parsed| (selector.clone(), parsed, record.sha256.clone()))
         })
         .collect();
     let patch_index = patch_engine::PatchIndex::build(&parsed_records);
 
     let mut omitted_by_selector: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     for ((name, version), integrity) in omitted_targets {
-        if let Ok(Some((selector, parsed, _))) = patch_index.resolve(name, version)
+        let resolved = if dedupe_identical_overlapping_range_patches {
+            patch_index.resolve_with_overlap_dedup(name, version, |_, left, _, right| left == right)
+        } else {
+            patch_index.resolve(name, version)
+        };
+        if let Ok(Some((selector, parsed, _))) = resolved
             && !parsed.is_exact()
         {
             omitted_by_selector
@@ -1247,6 +1398,7 @@ mod tests {
             &records,
             Some(project.path()),
             false,
+            false,
             [("pkg", "1.0.0", Some("sha512-baseline"))],
         )
         .unwrap();
@@ -1288,6 +1440,7 @@ mod tests {
             &patches,
             &records,
             None,
+            false,
             false,
             [("pkg", "1.0.0", Some("sha512-baseline"))],
         )
@@ -1332,6 +1485,10 @@ mod tests {
         let err = check_unused_patches_for_lockfile(
             &exact_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             false,
             true,
         )
@@ -1341,9 +1498,39 @@ mod tests {
             "stale exact patch must fail before mutating lockfile: {err}"
         );
 
+        let omitted = HashMap::from([(("foo".to_string(), "1.0.0".to_string()), None)]);
+        check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::empty(),
+            Some(&omitted),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .expect("omitted patch target must satisfy check_unused_patches_for_lockfile");
+
+        let allowed_selectors = HashSet::from(["foo@1.0.0".to_string()]);
         check_unused_patches_for_lockfile(
             &exact_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            Some(&allowed_selectors),
+            false,
+            false,
+            true,
+        )
+        .expect("explicitly allowed selector must pass check_unused_patches_for_lockfile");
+
+        check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             true,
             true,
         )
@@ -1355,6 +1542,10 @@ mod tests {
         check_unused_patches_for_lockfile(
             &range_patches,
             std::iter::once(&updated_pkg),
+            None,
+            None,
+            None,
+            false,
             false,
             true,
         )

@@ -65,6 +65,14 @@ pub fn install_root_for(manifest: &Path) -> &Path {
         .expect("manifest path must have a parent directory")
 }
 
+/// Whether [`resolve_install_targets_for_action`] is resolving targets for
+/// adding packages (`lpm install`) or removing them (`lpm uninstall`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallTargetAction {
+    Add,
+    Remove,
+}
+
 /// Resolve install/uninstall targets from CLI flags.
 ///
 /// See the module-level docs for the precedence rules. The behavior matrix
@@ -102,6 +110,29 @@ pub fn resolve_install_targets(
     test_pattern: &[String],
     workspace_root_flag: bool,
     has_packages: bool,
+) -> Result<InstallTargets, LpmError> {
+    resolve_install_targets_for_action(
+        cwd,
+        filters,
+        filter_prod,
+        changed_files_ignore_pattern,
+        test_pattern,
+        workspace_root_flag,
+        has_packages,
+        InstallTargetAction::Add,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_install_targets_for_action(
+    cwd: &Path,
+    filters: &[String],
+    filter_prod: &[String],
+    changed_files_ignore_pattern: &[String],
+    test_pattern: &[String],
+    workspace_root_flag: bool,
+    has_packages: bool,
+    action: InstallTargetAction,
 ) -> Result<InstallTargets, LpmError> {
     debug_assert!(
         !workspace_root_flag
@@ -156,11 +187,14 @@ pub fn resolve_install_targets(
     }) = location
     else {
         if workspace_root_flag {
-            return Err(LpmError::Workspace(
+            let cmd = match action {
+                InstallTargetAction::Add => "lpm install",
+                InstallTargetAction::Remove => "lpm uninstall",
+            };
+            return Err(LpmError::Workspace(format!(
                 "`-w` requires a workspace. The current directory is a standalone project — \
-                 just run `lpm install` without `-w` to operate on the local package.json."
-                    .into(),
-            ));
+                 just run `{cmd}` without `-w` to operate on the local package.json."
+            )));
         }
         if !filters.is_empty()
             || !filter_prod.is_empty()
@@ -215,14 +249,23 @@ pub fn resolve_install_targets(
     // packages → bare refresh, target = root.
     if cwd == root {
         if has_packages {
-            return Err(LpmError::Ambiguous(
-                "workspace root: `lpm install <pkg>` (or uninstall) here needs to know WHERE to \
-                 add the package. Use one of:\n  \
-                 - `-w` to add to the root package.json itself\n  \
-                 - `--filter <member>` to add to a specific workspace member\n  \
-                 - `cd packages/<member>` and run again"
-                    .into(),
-            ));
+            let message = match action {
+                InstallTargetAction::Add => {
+                    "workspace root: `lpm install <pkg>` here needs to know WHERE to \
+                     add the package. Use one of:\n  \
+                     - `-w` to add to the root package.json itself\n  \
+                     - `--filter <member>` to add to a specific workspace member\n  \
+                     - `cd packages/<member>` and run again"
+                }
+                InstallTargetAction::Remove => {
+                    "workspace root: `lpm uninstall <pkg>` here needs to know WHERE to \
+                     remove the package from. Use one of:\n  \
+                     - `-w` to remove from the root package.json itself\n  \
+                     - `--filter <member>` to remove from a specific workspace member\n  \
+                     - `cd packages/<member>` and run again"
+                }
+            };
+            return Err(LpmError::Ambiguous(message.into()));
         }
         // Bare `lpm install` at workspace root: refresh from root package.json.
         let root_manifest = root.join("package.json");

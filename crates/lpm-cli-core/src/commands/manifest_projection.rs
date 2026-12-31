@@ -162,6 +162,7 @@ fn ts_opt_in_hint(context: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_no_executable_ts_exports(
     pkg: &serde_json::Value,
     package_label: &str,

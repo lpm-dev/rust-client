@@ -1551,7 +1551,7 @@ fn copy_workspace_dependency_closure_copies_unpublished_member_and_localizes_spe
         copy_workspace_dependency_closure(
             output.path(),
             &workspace_root,
-            "@scope/api",
+            &workspace_root.join("packages/api"),
             DependencyMode::Production,
             false,
         )

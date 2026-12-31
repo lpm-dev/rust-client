@@ -1,0 +1,14 @@
+---
+source: tests/workflows/tests/harnesses/../uninstall.rs
+expression: "serde_json::json!({\n    \"success\": payload[\"success\"], \"removed\": payload[\"removed\"], \"not_found\":\n    payload[\"not_found\"], \"kept_in_other_sections\":\n    payload[\"kept_in_other_sections\"],\n})"
+---
+{
+  "success": true,
+  "removed": [],
+  "not_found": [],
+  "kept_in_other_sections": {
+    "is-odd": [
+      "optionalDependencies"
+    ]
+  }
+}

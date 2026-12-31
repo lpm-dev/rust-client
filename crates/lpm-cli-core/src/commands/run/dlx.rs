@@ -394,6 +394,9 @@ async fn install_dlx_target(
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
             suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: std::collections::HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }),
         lpm_common::LpmRoot::from_env()?,
     )

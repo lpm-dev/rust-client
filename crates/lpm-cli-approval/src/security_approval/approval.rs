@@ -570,6 +570,22 @@ fn ensure_project_policy_candidate_authorized(
     json_output: bool,
     source: ApprovalSource,
 ) -> Result<(), LpmError> {
+    ensure_project_policy_candidate_authorized_inner(
+        project_dir,
+        current,
+        json_output,
+        source,
+        true,
+    )
+}
+
+fn ensure_project_policy_candidate_authorized_inner(
+    project_dir: &Path,
+    current: &ApprovedProjectPolicyState,
+    json_output: bool,
+    source: ApprovalSource,
+    persist: bool,
+) -> Result<(), LpmError> {
     if let Some(scope) = super::committed_approvals::current_committed_approval_scope()
         && scope.explicit_cli_opt_in
         && super::committed_approvals::try_authorize_committed_approvals_for_project(
@@ -584,7 +600,7 @@ fn ensure_project_policy_candidate_authorized(
     let approved = load_approved_project_policy_state(project_dir)?;
     let required_scopes = project_policy_required_scopes(current, &approved);
     if required_scopes.is_empty() {
-        if !same_project_policy_shape(current, &approved) {
+        if persist && !same_project_policy_shape(current, &approved) {
             persist_project_policy_state(project_dir, current)?;
         }
         return Ok(());
@@ -652,7 +668,9 @@ fn ensure_project_policy_candidate_authorized(
         }
     }
 
-    persist_project_policy_state(project_dir, current)?;
+    if persist {
+        persist_project_policy_state(project_dir, current)?;
+    }
     record_audit_event(
         AuditRecord::new(
             "project-policy-authorized",
@@ -664,7 +682,11 @@ fn ensure_project_policy_candidate_authorized(
         )
         .project_root(canonical_project_root(project_dir))
         .source(source)
-        .detail("persisted approved project trust/capability state"),
+        .detail(if persist {
+            "persisted approved project trust/capability state"
+        } else {
+            "verified approved project trust/capability state (read-only)"
+        }),
     );
     Ok(())
 }
@@ -686,6 +708,27 @@ pub fn ensure_project_trust_candidate_authorized(
 ) -> Result<(), LpmError> {
     let current = candidate_project_policy_state(project_dir, trusted)?;
     ensure_project_policy_candidate_authorized(project_dir, &current, json_output, source)
+}
+
+/// Read-only variant of [`ensure_project_trust_candidate_authorized`] for
+/// narrowed trust views (such as `lpm deploy` pruning dev-only approvals while
+/// keeping workspace policy anchored at the source member). Verifies committed
+/// approvals, saved signed workstation approvals, or active unlocks without
+/// ever persisting or overwriting `project_dir`'s saved approval state.
+pub fn verify_project_trust_candidate_authorized(
+    project_dir: &Path,
+    trusted: &lpm_workspace::TrustedDependencies,
+    json_output: bool,
+    source: ApprovalSource,
+) -> Result<(), LpmError> {
+    let current = candidate_project_policy_state(project_dir, trusted)?;
+    ensure_project_policy_candidate_authorized_inner(
+        project_dir,
+        &current,
+        json_output,
+        source,
+        false,
+    )
 }
 
 /// Validates unlock authorization for a project trust candidate without

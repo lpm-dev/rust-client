@@ -1002,6 +1002,258 @@ fn key_dir_matches_package_name(key_dir: &str, pkg_name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('@'))
 }
 
+fn strip_store_key_digest(key_dir: &str) -> &str {
+    if let Some((base, suffix)) = key_dir.rsplit_once('+')
+        && suffix.len() == GraphKey::SHORT_HEX_LEN
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return base;
+    }
+    key_dir
+}
+
+fn apparent_tree_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_symlink_or_junction(&meta) || meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_symlink_or_junction(&entry_meta) || entry_meta.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            } else if entry_meta.is_dir() {
+                stack.push(entry_path);
+            }
+        }
+    }
+    total
+}
+
+/// Deferred shared workspace virtual store reconciliation returned when an
+/// uninstall updates a member or root manifest backed by a shared workspace
+/// virtual store. Callers updating multiple members in one batch can collect
+/// these and invoke [`finalize_shared_workspace_store_prune`] once per
+/// workspace root.
+#[derive(Debug, Clone)]
+pub struct DeferredSharedStorePrune {
+    pub workspace_root: PathBuf,
+    pub dropped_keys: Vec<String>,
+    pub strict_hoist: bool,
+}
+
+fn shared_workspace_root_for_store(
+    project_dir: &Path,
+    virtual_store_root: &Path,
+) -> Option<PathBuf> {
+    let local_store = project_virtual_store_root(project_dir);
+    let candidate_root = virtual_store_root.parent().and_then(Path::parent)?;
+    if !lpm_workspace::is_same_directory(&local_store, virtual_store_root) {
+        return Some(candidate_root.to_path_buf());
+    }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(candidate_root)
+        && !workspace.members.is_empty()
+        && lpm_workspace::is_same_directory(&workspace.root, candidate_root)
+    {
+        return Some(workspace.root);
+    }
+    None
+}
+
+/// Update `<project_dir>/node_modules/.lpm/.manifest.json` after an uninstall,
+/// finalizing immediately when the store is isolated to `project_dir`, or
+/// returning a [`DeferredSharedStorePrune`] when backed by a shared workspace
+/// virtual store so multi-member uninstalls can reconcile once.
+pub fn update_project_store_after_uninstall(
+    project_dir: &Path,
+    removed_root_entries: &[&str],
+    removed_package_versions: &[(&str, &str)],
+    removed_bin_shims: &[&str],
+    track_removed_bytes: bool,
+) -> Result<(u64, Option<DeferredSharedStorePrune>), LpmError> {
+    let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir) else {
+        return Ok((0, None));
+    };
+
+    let mut changed = false;
+    for entry in removed_root_entries {
+        if manifest.root_entries.remove(*entry) {
+            changed = true;
+        }
+    }
+    if !removed_bin_shims.is_empty()
+        && let Some(shims) = manifest.bin_shims.as_mut()
+    {
+        let drop_set: HashSet<&str> = removed_bin_shims.iter().copied().collect();
+        let before = shims.len();
+        shims.retain(|shim| !drop_set.contains(shim.as_str()));
+        if shims.len() != before {
+            changed = true;
+        }
+    }
+
+    let mut dropped_keys = Vec::new();
+    if !removed_package_versions.is_empty() {
+        let removed_encoded: HashSet<String> = removed_package_versions
+            .iter()
+            .map(|(name, version)| {
+                if name.contains(['/', '\\']) {
+                    format!("{}@{version}", name.replace(['/', '\\'], "+"))
+                } else {
+                    format!("{name}@{version}")
+                }
+            })
+            .collect();
+        let keys_to_drop: Vec<String> = manifest
+            .store_keys
+            .iter()
+            .filter(|key| removed_encoded.contains(strip_store_key_digest(key)))
+            .cloned()
+            .collect();
+        for key in keys_to_drop {
+            if manifest.store_keys.remove(&key) {
+                dropped_keys.push(key);
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return Ok((0, None));
+    }
+
+    manifest.write_atomic(project_dir)?;
+
+    let Some(virtual_store_root) = manifest.resolve_virtual_store_root(project_dir) else {
+        return Ok((0, None));
+    };
+
+    if let Some(workspace_root) = shared_workspace_root_for_store(project_dir, &virtual_store_root)
+    {
+        return Ok((
+            0,
+            Some(DeferredSharedStorePrune {
+                workspace_root,
+                dropped_keys,
+                strict_hoist: manifest.strict_hoist,
+            }),
+        ));
+    }
+
+    let removed_bytes = if track_removed_bytes {
+        dropped_keys
+            .iter()
+            .map(|key| apparent_tree_bytes(&virtual_store_root.join(key)))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        0
+    };
+    finalize_deferred_isolated_store(project_dir, manifest.strict_hoist)?;
+    Ok((removed_bytes, None))
+}
+
+/// Reconcile a shared workspace virtual store once after one or more member or
+/// root ownership manifests have been updated by uninstall, reusing a single
+/// importer scan for both hidden-fallback reconciliation and stale-entry
+/// pruning.
+pub fn finalize_shared_workspace_store_prune(
+    workspace_root: &Path,
+    extra_importer_dirs: &[PathBuf],
+    dropped_keys: &[String],
+    fallback_strict_hoist: bool,
+    track_removed_bytes: bool,
+) -> Result<u64, LpmError> {
+    let mut importer_dirs = vec![workspace_root.to_path_buf()];
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(workspace_root) {
+        for member in workspace.members {
+            importer_dirs.push(member.path);
+        }
+    }
+    for dir in extra_importer_dirs {
+        if !importer_dirs
+            .iter()
+            .any(|existing| lpm_workspace::is_same_directory(existing, dir))
+        {
+            importer_dirs.push(dir.clone());
+        }
+    }
+
+    let root_strict_hoist = ProjectOwnershipManifest::read_from(workspace_root)
+        .map_or(fallback_strict_hoist, |root_manifest| {
+            root_manifest.strict_hoist
+        });
+    let scan = match reconcile_shared_workspace_hidden_fallback_with_scan(
+        workspace_root,
+        &importer_dirs,
+        root_strict_hoist,
+    )? {
+        Some(scan) => scan,
+        None => scan_shared_workspace_ownership(workspace_root, &importer_dirs),
+    };
+
+    let virtual_store_root = project_virtual_store_root(workspace_root);
+    let removed_bytes = if track_removed_bytes && !dropped_keys.is_empty() && scan.can_safely_prune
+    {
+        let unique_dropped: HashSet<&str> = dropped_keys.iter().map(String::as_str).collect();
+        unique_dropped
+            .into_iter()
+            .filter(|key| !scan.active_keys.contains(*key))
+            .map(|key| apparent_tree_bytes(&virtual_store_root.join(key)))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        0
+    };
+
+    prune_shared_workspace_virtual_store_with_scan(workspace_root, &scan)?;
+    Ok(removed_bytes)
+}
+
+/// Drop removed root entries and `(name, version)` store keys from
+/// `<project_dir>/node_modules/.lpm/.manifest.json`, then reconcile and prune
+/// unused entries from the project-local or shared workspace virtual store.
+///
+/// Returns the apparent byte size of removed virtual-store entries when
+/// `track_removed_bytes` is `true`, or `0` otherwise.
+pub fn prune_removed_packages_from_project_store(
+    project_dir: &Path,
+    removed_root_entries: &[&str],
+    removed_package_versions: &[(&str, &str)],
+    removed_bin_shims: &[&str],
+    track_removed_bytes: bool,
+) -> Result<u64, LpmError> {
+    let (local_bytes, deferred) = update_project_store_after_uninstall(
+        project_dir,
+        removed_root_entries,
+        removed_package_versions,
+        removed_bin_shims,
+        track_removed_bytes,
+    )?;
+    if let Some(shared) = deferred {
+        let shared_bytes = finalize_shared_workspace_store_prune(
+            &shared.workspace_root,
+            &[project_dir.to_path_buf()],
+            &shared.dropped_keys,
+            shared.strict_hoist,
+            track_removed_bytes,
+        )?;
+        return Ok(local_bytes.saturating_add(shared_bytes));
+    }
+    Ok(local_bytes)
+}
+
 impl ProjectOwnershipManifest {
     /// Resolve and validate the owning virtual store root recorded in this
     /// manifest. Returns `None` if `virtual_store_rel` escapes the project's
@@ -6492,5 +6744,175 @@ mod tests {
         )
         .expect("writing hidden fallback entries must succeed on first install");
         assert!(written >= 1);
+    }
+
+    #[test]
+    fn strip_store_key_digest_requires_exact_short_hex_boundary() {
+        assert_eq!(
+            strip_store_key_digest("foo@1.0.0+0123456789abcdef"),
+            "foo@1.0.0"
+        );
+        assert_eq!(
+            strip_store_key_digest("foo@1.0.0+build.1+0123456789abcdef"),
+            "foo@1.0.0+build.1"
+        );
+        assert_ne!(
+            strip_store_key_digest("foo@1.0.0+build.1+0123456789abcdef"),
+            "foo@1.0.0"
+        );
+        assert_eq!(
+            strip_store_key_digest("@scope+pkg@2.0.0+fedcba9876543210"),
+            "@scope+pkg@2.0.0"
+        );
+    }
+
+    #[test]
+    fn workspace_root_store_prune_preserves_member_owned_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path();
+        let member_dir = ws_root.join("packages/app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let shared_vstore = project_virtual_store_root(ws_root);
+        let root_key = "root-only@1.0.0+0123456789abcdef";
+        let member_key = "member-only@2.0.0+fedcba9876543210";
+        for key in [root_key, member_key] {
+            let dir = shared_vstore.join(key).join("node_modules/pkg");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.js"), "module.exports = 1;\n").unwrap();
+        }
+        let _store_id = ensure_virtual_store_id(&shared_vstore).unwrap();
+
+        let root_manifest = ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries: BTreeSet::from(["root-only".to_string()]),
+            store_keys: BTreeSet::from([root_key.to_string()]),
+            bin_shims: None,
+        };
+        root_manifest.write_atomic(ws_root).unwrap();
+
+        let member_manifest = ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some("../../../../node_modules/.lpm".to_string()),
+            root_entries: BTreeSet::from(["member-only".to_string()]),
+            store_keys: BTreeSet::from([member_key.to_string()]),
+            bin_shims: None,
+        };
+        member_manifest.write_atomic(&member_dir).unwrap();
+
+        prune_removed_packages_from_project_store(
+            ws_root,
+            &["root-only"],
+            &[("root-only", "1.0.0")],
+            &[],
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            !shared_vstore.join(root_key).exists(),
+            "root-only virtual store entry must be pruned"
+        );
+        assert!(
+            shared_vstore.join(member_key).is_dir(),
+            "member-only virtual store entry must survive workspace-root uninstall"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apparent_tree_bytes_does_not_follow_cyclic_directory_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("pkg");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("index.js"), b"hello").unwrap();
+        std::os::unix::fs::symlink(&tree, tree.join("loop")).unwrap();
+
+        let bytes = apparent_tree_bytes(&tree);
+        assert!((5..10_000).contains(&bytes));
+    }
+
+    #[test]
+    fn shared_workspace_prune_preserves_member_strict_hoist_without_root_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path();
+        let member_dir = ws_root.join("packages/app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let shared_vstore = project_virtual_store_root(ws_root);
+        let removed_key = "removed-dep@1.0.0+0123456789abcdef";
+        let kept_key = "kept-dep@1.0.0+fedcba9876543210";
+        for (key, pkg) in [(removed_key, "removed-dep"), (kept_key, "kept-dep")] {
+            let pkg_dir = shared_vstore.join(key).join("node_modules").join(pkg);
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                format!(r#"{{"name":"{pkg}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+        }
+
+        // Workspace root has NO .manifest.json, only the member has one with strict_hoist = true.
+        let member_manifest = ProjectOwnershipManifest {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "isolated".to_string(),
+            strict_hoist: true,
+            virtual_store_rel: Some("../../../../node_modules/.lpm".to_string()),
+            root_entries: BTreeSet::from(["removed-dep".to_string(), "kept-dep".to_string()]),
+            store_keys: BTreeSet::from([removed_key.to_string(), kept_key.to_string()]),
+            bin_shims: None,
+        };
+        member_manifest.write_atomic(&member_dir).unwrap();
+
+        let (_, deferred) = update_project_store_after_uninstall(
+            &member_dir,
+            &["removed-dep"],
+            &[("removed-dep", "1.0.0")],
+            &[],
+            false,
+        )
+        .unwrap();
+        let deferred = deferred.expect("shared workspace prune should be deferred");
+        finalize_shared_workspace_store_prune(
+            &deferred.workspace_root,
+            std::slice::from_ref(&member_dir),
+            &deferred.dropped_keys,
+            deferred.strict_hoist,
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            !shared_vstore.join("node_modules").join("kept-dep").exists(),
+            "strict_hoist = true workspace without a root manifest must not materialize hidden fallback symlinks"
+        );
     }
 }

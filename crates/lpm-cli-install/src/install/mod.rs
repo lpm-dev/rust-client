@@ -1247,6 +1247,9 @@ pub struct InstallExpectations {
     before_cutoff_nanos: Option<i128>,
     extra_declared_deps: Vec<String>,
     suppress_phantom_warning: bool,
+    trusted_dependencies_override: Option<lpm_workspace::TrustedDependencies>,
+    allow_unused_patch_selectors: HashSet<String>,
+    dedupe_identical_overlapping_range_patches: bool,
 }
 
 impl InstallExpectations {
@@ -1340,6 +1343,17 @@ pub struct InstallCallerContext<'a> {
     /// Suppress install's built-in phantom dependency warning (used by `lpm migrate`,
     /// which runs a broader post-migration phantom scan and prints its own report).
     pub suppress_phantom_warning: bool,
+    /// Optional override for `lpm.trustedDependencies` when the caller pruned
+    /// omitted dependencies while keeping `policy_project_dir` anchored at the
+    /// source workspace member.
+    pub trusted_dependencies_override: Option<lpm_workspace::TrustedDependencies>,
+    /// Patch selectors permitted to remain unused during this install (e.g.
+    /// speculative patches carried into a lockfile-less deploy).
+    pub allow_unused_patch_selectors: HashSet<String>,
+    /// Allow overlapping range patches that share identical patch content to
+    /// resolve deterministically (used by lockfile-less `lpm deploy` before
+    /// post-install selector reconciliation).
+    pub dedupe_identical_overlapping_range_patches: bool,
 }
 
 impl From<RouteTable> for InstallCallerContext<'_> {
@@ -1358,6 +1372,9 @@ impl From<RouteTable> for InstallCallerContext<'_> {
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
             suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 }
@@ -1379,6 +1396,9 @@ impl<'a> InstallCallerContext<'a> {
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
             suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 
@@ -1399,6 +1419,9 @@ impl<'a> InstallCallerContext<'a> {
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
             suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 
@@ -1419,6 +1442,9 @@ impl<'a> InstallCallerContext<'a> {
             before_cutoff_nanos: None,
             extra_declared_deps: Vec::new(),
             suppress_phantom_warning: false,
+            trusted_dependencies_override: None,
+            allow_unused_patch_selectors: HashSet::new(),
+            dedupe_identical_overlapping_range_patches: false,
         }
     }
 
@@ -2459,6 +2485,10 @@ async fn run_install_pipeline(
                         before_cutoff_nanos: context.before_cutoff_nanos,
                         extra_declared_deps: context.extra_declared_deps,
                         suppress_phantom_warning: context.suppress_phantom_warning,
+                        trusted_dependencies_override: context.trusted_dependencies_override,
+                        allow_unused_patch_selectors: context.allow_unused_patch_selectors,
+                        dedupe_identical_overlapping_range_patches: context
+                            .dedupe_identical_overlapping_range_patches,
                     },
                 )
             })
@@ -3296,6 +3326,7 @@ async fn run_with_options_under_store_lock_inner(
             timing,
             extra_declared_deps: &expectations.extra_declared_deps,
             emit_notices: true,
+            trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
         })
     })?;
     if let Some(finalizer) = manifest_finalizer.as_ref()
@@ -3524,12 +3555,18 @@ async fn run_with_options_under_store_lock_inner(
     // schema for this surface yet — callers will learn the additions
     // via `lpm trust diff` once that lands in chunk C).
     if !json_output {
-        let current_snapshot = crate::trust_snapshot::TrustSnapshot::capture_current(
-            policy_package.lpm.as_ref().map_or(
-                &lpm_workspace::TrustedDependencies::Legacy(Vec::new()),
-                |l| &l.trusted_dependencies,
-            ),
-        );
+        let empty_trusted = lpm_workspace::TrustedDependencies::Legacy(Vec::new());
+        let effective_trusted = expectations
+            .trusted_dependencies_override
+            .as_ref()
+            .unwrap_or_else(|| {
+                policy_package
+                    .lpm
+                    .as_ref()
+                    .map_or(&empty_trusted, |l| &l.trusted_dependencies)
+            });
+        let current_snapshot =
+            crate::trust_snapshot::TrustSnapshot::capture_current(effective_trusted);
         let previous_snapshot = crate::trust_snapshot::read_snapshot(project_dir);
         let additions = current_snapshot.diff_additions(previous_snapshot.as_ref());
         if let Some(notice) = crate::trust_snapshot::format_new_bindings_notice(&additions) {
@@ -3743,6 +3780,7 @@ async fn run_with_options_under_store_lock_inner(
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
         frozen_lockfile_active,
+        offline,
         force,
         json_output,
     })?;
@@ -3786,7 +3824,10 @@ async fn run_with_options_under_store_lock_inner(
             for key in &sorted_keys {
                 let entry = &current_patches[*key];
                 let deferred = patch_ctx.is_deferred(key);
-                if !deferred && !allow_unused_patches {
+                let allowed_selector = expectations
+                    .allow_unused_patch_selectors
+                    .contains(key.as_str());
+                if !deferred && !allow_unused_patches && !allowed_selector {
                     return Err(LpmError::NotFound(format!(
                         "{key} declared in lpm.patchedDependencies but this project has no dependencies — remove the stale registration with `lpm patch-remove {key}`"
                     )));
@@ -3812,7 +3853,7 @@ async fn run_with_options_under_store_lock_inner(
                 }
                 if !deferred {
                     empty_unused_patches.push((*key).clone());
-                    if !json_output {
+                    if !allowed_selector && !json_output {
                         output::warn(&format!(
                             "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
                         ));
@@ -5156,16 +5197,22 @@ async fn run_with_options_under_store_lock_inner(
             }
         }
     }
+    if !current_patches.is_empty() {
+        let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
+        let allowed_unused_selectors = (!expectations.allow_unused_patch_selectors.is_empty())
+            .then_some(&expectations.allow_unused_patch_selectors);
+        check_unused_patches_for_lockfile(
+            &current_patches,
+            lockfile_pkgs.iter(),
+            None,
+            Some(&current_lockfile_patches),
+            allowed_unused_selectors,
+            expectations.dedupe_identical_overlapping_range_patches,
+            allow_unused_patches,
+            json_output || !skip_node_modules_mutation,
+        )?;
+    }
     if skip_node_modules_mutation {
-        if !current_patches.is_empty() {
-            let lockfile_pkgs = packages_for_lockfile.as_deref().unwrap_or(&packages);
-            check_unused_patches_for_lockfile(
-                &current_patches,
-                lockfile_pkgs.iter(),
-                allow_unused_patches,
-                json_output,
-            )?;
-        }
         if let Some(check) = deferred_engine_check {
             for warning in check.verdict().await? {
                 dependency_engine_policy.warn_dependency_mismatch(&warning);
@@ -5418,11 +5465,16 @@ async fn run_with_options_under_store_lock_inner(
             .lpm
             .as_ref()
             .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
-        let policy_dir_has_trusted = policy_project_dir != project_dir
-            && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
-                .ok()
-                .and_then(|root_pkg| root_pkg.lpm)
-                .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let policy_dir_has_trusted = match &expectations.trusted_dependencies_override {
+            Some(trusted) => !trusted.is_empty(),
+            None => {
+                policy_project_dir != project_dir
+                    && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
+                        .ok()
+                        .and_then(|root_pkg| root_pkg.lpm)
+                        .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty())
+            }
+        };
         let defer_detach = matches!(
             effective_policy,
             Some(crate::script_policy_config::ScriptPolicy::Deny)
@@ -5459,6 +5511,7 @@ async fn run_with_options_under_store_lock_inner(
         route_table: route_table.clone(),
         project_dir,
         policy_project_dir,
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
         self_package_name: pkg.name.as_deref(),
         packages,
         packages_for_lockfile,
@@ -5478,6 +5531,8 @@ async fn run_with_options_under_store_lock_inner(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
+        dedupe_identical_overlapping_range_patches: expectations
+            .dedupe_identical_overlapping_range_patches,
         lockfile_provenance: &lockfile_provenance,
         trust_policy: &resolver_policy,
         used_lockfile,
@@ -5685,7 +5740,12 @@ async fn run_with_options_under_store_lock_inner(
     let omitted_patch_targets = if let Some(all_packages) = packages_for_lockfile.as_deref()
         && all_packages.len() != packages.len()
     {
-        let mut targets = registered_patch_targets(&current_patches, all_packages.iter())?;
+        let mut targets = registered_patch_targets(
+            &current_patches,
+            all_packages.iter(),
+            Some(&current_lockfile_patches),
+            expectations.dedupe_identical_overlapping_range_patches,
+        )?;
         retain_omitted_patch_targets(&mut targets, packages.iter());
         targets
     } else {
@@ -5718,6 +5778,8 @@ async fn run_with_options_under_store_lock_inner(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
+        dedupe_identical_overlapping_range_patches: expectations
+            .dedupe_identical_overlapping_range_patches,
         unified_optional_peer_ids: &unified_optional_peer_ids,
     })
     .await?;
@@ -5787,6 +5849,9 @@ async fn run_with_options_under_store_lock_inner(
         lpm_root,
         frozen_lockfile_active || offline,
         allow_unused_patches,
+        (!expectations.allow_unused_patch_selectors.is_empty())
+            .then_some(&expectations.allow_unused_patch_selectors),
+        expectations.dedupe_identical_overlapping_range_patches,
         json_output,
     )?;
     if !frozen_lockfile_active && !offline {
@@ -5794,6 +5859,7 @@ async fn run_with_options_under_store_lock_inner(
             &mut current_lockfile_patches,
             &applied_patches,
             &omitted_patch_targets,
+            expectations.dedupe_identical_overlapping_range_patches,
         );
     }
 
@@ -5871,6 +5937,7 @@ async fn run_with_options_under_store_lock_inner(
         lpm_root,
         scriptless_store,
         blocked_set_prefetch: blocked_set_prefetch.as_deref(),
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
     })
     .await?;
 
@@ -6330,6 +6397,7 @@ async fn run_with_options_under_store_lock_inner(
         blocked_set_metadata: &blocked_set_metadata,
         requested_capabilities: &install_requested_capabilities,
         user_bound: &install_user_bound,
+        trusted_dependencies_override: expectations.trusted_dependencies_override.as_ref(),
     })
     .await?;
     drop(v2_plan);

@@ -99,18 +99,21 @@ pub use self::flat_hoist::{
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
-    PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
-    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedFallbackEntryMeta,
-    SharedWorkspaceScan, detect_foreign_package_manager, ensure_virtual_store_id,
-    finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
-    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
-    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    DeferredSharedStorePrune, PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME,
+    PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest,
+    SharedFallbackEntryMeta, SharedWorkspaceScan, detect_foreign_package_manager,
+    ensure_virtual_store_id, finalize_deferred_isolated_store,
+    finalize_shared_workspace_store_prune, is_lpm_managed_symlink, link_dir_in,
+    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
+    project_link_package_dir, project_manifest_path, project_virtual_store_root,
+    prune_orphaned_local_store_entries, prune_removed_packages_from_project_store,
     prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
     read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
     restore_pristine_project_package_dir, scan_shared_workspace_ownership,
+    update_project_store_after_uninstall,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;

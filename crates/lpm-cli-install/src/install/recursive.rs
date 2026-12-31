@@ -2545,6 +2545,9 @@ async fn run_workspace_target_install(
         before_cutoff_nanos: options.before_cutoff_nanos,
         extra_declared_deps: Vec::new(),
         suppress_phantom_warning: options.suppress_phantom_warning,
+        trusted_dependencies_override: None,
+        allow_unused_patch_selectors: HashSet::new(),
+        dedupe_identical_overlapping_range_patches: false,
     });
     let install = super::boxed_future(|| {
         assert_send(super::defer_dependency_skills(
@@ -4161,6 +4164,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         timing: options.timing,
         extra_declared_deps: &[],
         emit_notices: false,
+        trusted_dependencies_override: None,
     })
     .ok()?;
     if !setup.store_version.uses_virtual_store()

@@ -327,6 +327,19 @@ impl<'a, T> PatchIndex<'a, T> {
         name: &str,
         version: &str,
     ) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
+        self.resolve_with_overlap_dedup(name, version, |_, _, _, _| false)
+    }
+
+    /// Resolve the winning patch selector for `(name, version)`, allowing
+    /// callers such as lockfile-less `lpm deploy` to deterministically pick the
+    /// first matching range selector when all overlapping range selectors carry
+    /// identical patch content.
+    pub fn resolve_with_overlap_dedup(
+        &self,
+        name: &str,
+        version: &str,
+        is_identical_overlap: impl Fn(&str, &T, &str, &T) -> bool,
+    ) -> Result<Option<(&'a str, &'a ParsedPatchKey, &'a T)>, LpmError> {
         let Some(bucket) = self.by_name.get(name) else {
             return Ok(None);
         };
@@ -345,11 +358,13 @@ impl<'a, T> PatchIndex<'a, T> {
                 if !req.matches(&parsed_version) {
                     continue;
                 }
-                if let Some((first_key, _, _)) = matched {
-                    if ambiguous_keys.is_empty() {
-                        ambiguous_keys.push(first_key);
+                if let Some((first_key, _, first_value)) = matched {
+                    if !is_identical_overlap(first_key, first_value, key, value) {
+                        if ambiguous_keys.is_empty() {
+                            ambiguous_keys.push(first_key);
+                        }
+                        ambiguous_keys.push(key);
                     }
-                    ambiguous_keys.push(key);
                 } else {
                     matched = Some((key, parsed, value));
                 }
@@ -665,7 +680,11 @@ pub fn resolve_patch_selector(
     // if applicable). Preserve insertion order so the list-and-exit
     // output is deterministic (the lockfile is already sorted).
     let mut matches: Vec<&LockedPackage> = Vec::new();
-    for pkg in &lockfile.packages {
+    for pkg in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
         if pkg.name != name {
             continue;
         }

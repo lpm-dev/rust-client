@@ -81,14 +81,28 @@ pub async fn run_patch(
     lpm_common::with_shared_lock_async(lock_path, run_patch_inner(target, json_output)).await
 }
 
+fn read_lockfile_for_patch_project(
+    project_dir: &Path,
+) -> Result<Lockfile, lpm_lockfile::LockfileError> {
+    let is_workspace_root = lpm_workspace::find_workspace_root(project_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|root| lpm_workspace::is_same_directory(&root, project_dir));
+    if is_workspace_root {
+        Lockfile::read_full_for_project(project_dir)
+    } else {
+        Lockfile::read_for_project(project_dir).map(|project| project.lockfile)
+    }
+}
+
 /// Read the project lockfile, or surface an actionable error if the
 /// project hasn't been installed yet. Bare-name / range selectors
 /// REQUIRE a lockfile — exact pins do not (the legacy workflow tests
 /// exercise `lpm patch <name>@<exact>` on projects with no lockfile,
 /// and that capability must be preserved).
 fn read_lockfile_for_patch_selector(project_dir: &Path) -> Result<Lockfile, LpmError> {
-    match Lockfile::read_for_project(project_dir) {
-        Ok(project) => Ok(project.lockfile),
+    match read_lockfile_for_patch_project(project_dir) {
+        Ok(lockfile) => Ok(lockfile),
         Err(lpm_lockfile::LockfileError::NotFound(_)) => Err(LpmError::NotFound(
             "bare-name and semver-range selectors require a project lockfile. \
              Run `lpm install` first, or pass an exact pin like \
@@ -204,6 +218,49 @@ fn compute_persisted_patch_key(
     Ok(candidate)
 }
 
+fn installed_project_integrity_for_coordinates(
+    project_dir: &Path,
+    name: &str,
+    version: &str,
+) -> Option<String> {
+    let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+    let mut candidate_dirs = vec![project_dir.to_path_buf()];
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+        && lpm_workspace::is_same_directory(&workspace.root, project_dir)
+    {
+        for member in workspace.members {
+            candidate_dirs.push(member.path);
+        }
+    }
+    let mut integrities = BTreeSet::new();
+    for dir in candidate_dirs {
+        let pkg_dir = dir.join("node_modules").join(name);
+        let manifest_path = pkg_dir.join("package.json");
+        let Ok(content) = lpm_common::read_text_file_capped(
+            &manifest_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(doc) =
+            serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+        else {
+            continue;
+        };
+        if doc.get("name").and_then(serde_json::Value::as_str) != Some(name)
+            || doc.get("version").and_then(serde_json::Value::as_str) != Some(version)
+        {
+            continue;
+        }
+        if let Some(baseline) =
+            lpm_store::find_v2_baseline_for_project_package_dir(&dir, &pkg_dir, &lpm_root)
+        {
+            integrities.insert(baseline.integrity);
+        }
+    }
+    (integrities.len() == 1).then(|| integrities.pop_first().unwrap())
+}
+
 fn resolve_patch_target(
     project_dir: &Path,
     selector: &PatchSelector,
@@ -211,8 +268,8 @@ fn resolve_patch_target(
 ) -> Result<PatchTarget, LpmError> {
     match selector {
         PatchSelector::Exact { name, version } => {
-            let lockfile = match Lockfile::read_for_project(project_dir) {
-                Ok(project) => Some(project.lockfile),
+            let lockfile = match read_lockfile_for_patch_project(project_dir) {
+                Ok(lockfile) => Some(lockfile),
                 Err(lpm_lockfile::LockfileError::NotFound(_)) => None,
                 Err(error) => {
                     return Err(LpmError::Lockfile(format!(
@@ -224,7 +281,10 @@ fn resolve_patch_target(
                 .as_ref()
                 .map(|lockfile| locked_integrity_for_coordinates(lockfile, name, version))
                 .transpose()?
-                .flatten();
+                .flatten()
+                .or_else(|| {
+                    installed_project_integrity_for_coordinates(project_dir, name, version)
+                });
             let persisted_key = compute_persisted_patch_key(selector, range, name, version)?;
             Ok(PatchTarget {
                 name: name.clone(),
@@ -236,7 +296,10 @@ fn resolve_patch_target(
         PatchSelector::BareName(_) | PatchSelector::Range { .. } => {
             let lockfile = read_lockfile_for_patch_selector(project_dir)?;
             let (name, version) = resolve_patch_selector(&lockfile, selector)?;
-            let integrity = locked_integrity_for_coordinates(&lockfile, &name, &version)?;
+            let integrity =
+                locked_integrity_for_coordinates(&lockfile, &name, &version)?.or_else(|| {
+                    installed_project_integrity_for_coordinates(project_dir, &name, &version)
+                });
             let persisted_key = compute_persisted_patch_key(selector, range, &name, &version)?;
             Ok(PatchTarget {
                 name,
@@ -254,7 +317,11 @@ fn locked_integrity_for_coordinates(
     version: &str,
 ) -> Result<Option<String>, LpmError> {
     let mut identities = BTreeSet::new();
-    for package in &lockfile.packages {
+    for package in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
         if package.name == name && package.version == version {
             identities.insert((package.source.clone(), package.integrity.clone()));
         }
@@ -803,6 +870,7 @@ struct PatchRemovalPlan {
     outcome: PatchRemovalOutcome,
     manifest: serde_json::Value,
     manifest_bytes: Vec<u8>,
+    manifest_changed: bool,
     files_to_delete: BTreeMap<PathBuf, String>,
 }
 
@@ -828,6 +896,156 @@ fn same_patch_path(project_dir: &Path, left: &Path, right: &Path) -> bool {
             .ok()
             .zip(project_dir.join(right).canonicalize().ok())
             .is_some_and(|(left, right)| left == right)
+}
+
+fn discover_untracked_patch_files(
+    project_dir: &Path,
+    project_root: &crate::patch_fs::SafeRoot,
+    selectors: &[PatchRemoveSelector],
+    known_keys: &BTreeMap<String, String>,
+    protected_paths: &[PathBuf],
+) -> BTreeMap<String, String> {
+    let mut discovered = BTreeMap::new();
+    let is_protected = |rel: &Path| {
+        protected_paths
+            .iter()
+            .any(|other| same_patch_path(project_dir, other, rel))
+    };
+    for selector in selectors {
+        match selector {
+            PatchRemoveSelector::Exact { name, version } => {
+                let key = format!("{name}@{version}");
+                if known_keys.contains_key(&key) {
+                    continue;
+                }
+                let candidate = patch_file_relative_path(name, &key);
+                if let Ok(rel) = crate::patch_fs::validate_manifest_patch_path(&candidate)
+                    && !is_protected(&rel)
+                    && project_root.regular_file_exists(&rel).unwrap_or(false)
+                {
+                    discovered.insert(key, candidate);
+                }
+            }
+            PatchRemoveSelector::Range { name, range } => {
+                let key = format!("{name}@{range}");
+                if known_keys.contains_key(&key) {
+                    continue;
+                }
+                let candidate = patch_file_relative_path(name, &key);
+                if let Ok(rel) = crate::patch_fs::validate_manifest_patch_path(&candidate)
+                    && !is_protected(&rel)
+                    && project_root.regular_file_exists(&rel).unwrap_or(false)
+                {
+                    discovered.insert(key, candidate);
+                }
+            }
+            PatchRemoveSelector::BareName(name) => {
+                let patches_dir = project_dir.join("patches");
+                let Ok(meta) = std::fs::symlink_metadata(&patches_dir) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&patches_dir) else {
+                    continue;
+                };
+                let escaped_prefix = name.replace('/', "+");
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_file() {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let Some(file_str) = file_name.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = file_str.strip_suffix(".patch") else {
+                        continue;
+                    };
+                    let candidate_key = if stem == name || stem == escaped_prefix {
+                        name.clone()
+                    } else if let Some(rest) = stem
+                        .strip_prefix(&format!("{name}@"))
+                        .or_else(|| stem.strip_prefix(&format!("{escaped_prefix}@")))
+                    {
+                        format!("{name}@{rest}")
+                    } else {
+                        continue;
+                    };
+                    if known_keys.contains_key(&candidate_key) {
+                        continue;
+                    }
+                    let rel_str = format!("patches/{file_str}");
+                    if let Ok(rel) = crate::patch_fs::validate_manifest_patch_path(&rel_str)
+                        && !is_protected(&rel)
+                        && project_root.regular_file_exists(&rel).unwrap_or(false)
+                    {
+                        discovered.insert(candidate_key, rel_str);
+                    }
+                }
+            }
+        }
+    }
+    discovered
+}
+
+fn inherited_workspace_root_patches(project_dir: &Path) -> Option<(PathBuf, BTreeSet<String>)> {
+    let workspace = lpm_workspace::discover_workspace(project_dir).ok()??;
+    if lpm_workspace::is_same_directory(&workspace.root, project_dir) {
+        return None;
+    }
+    let root_keys: BTreeSet<String> = workspace
+        .root_package
+        .lpm
+        .as_ref()
+        .map(|lpm| lpm.patched_dependencies.keys().cloned().collect())
+        .unwrap_or_default();
+    if root_keys.is_empty() {
+        return None;
+    }
+    Some((workspace.root, root_keys))
+}
+
+fn collect_pnpm_patch_paths(project_dir: &Path, value: &serde_json::Value) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(pnpm_patches) = value
+        .get("pnpm")
+        .and_then(|pnpm| pnpm.get("patchedDependencies"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for raw_path in pnpm_patches.values().filter_map(serde_json::Value::as_str) {
+            if let Ok(validated) = crate::patch_fs::validate_manifest_patch_path(raw_path) {
+                paths.push(validated);
+            }
+        }
+    }
+    if let Ok(yaml_settings) = lpm_workspace::read_pnpm_workspace_patch_settings(project_dir) {
+        for raw_path in yaml_settings.patched_dependencies.values() {
+            if let Ok(validated) = crate::patch_fs::validate_manifest_patch_path(raw_path) {
+                paths.push(validated);
+            }
+        }
+    }
+    if let Ok(Some(ws_root)) = lpm_workspace::find_workspace_root(project_dir)
+        && !lpm_workspace::is_same_directory(&ws_root, project_dir)
+        && let Ok(yaml_settings) = lpm_workspace::read_pnpm_workspace_patch_settings(&ws_root)
+    {
+        let project_canon =
+            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        for raw_path in yaml_settings.patched_dependencies.values() {
+            if let Ok(validated) = crate::patch_fs::validate_manifest_patch_path(raw_path) {
+                let full = ws_root.join(&validated);
+                let canon = std::fs::canonicalize(&full).unwrap_or(full);
+                if let Ok(rel) = canon.strip_prefix(&project_canon) {
+                    paths.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    paths
 }
 
 fn plan_package_json_patch_removal(
@@ -860,7 +1078,7 @@ fn plan_package_json_patch_removal(
 
     let no_registrations =
         || LpmError::NotFound("package.json has no `lpm.patchedDependencies` entries".into());
-    let patches_obj = value
+    let manifest_patches_obj = value
         .as_object()
         .ok_or_else(|| LpmError::PackageJson("package.json root is not an object".into()))?
         .get("lpm")
@@ -870,71 +1088,234 @@ fn plan_package_json_patch_removal(
         })
         .transpose()?
         .and_then(|lpm| lpm.get("patchedDependencies"))
-        .ok_or_else(no_registrations)?
-        .as_object()
-        .ok_or_else(|| {
-            LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
-        })?;
-    if patches_obj.is_empty() {
+        .map(|patches| {
+            patches.as_object().ok_or_else(|| {
+                LpmError::PackageJson(
+                    "package.json `lpm.patchedDependencies` is not an object".into(),
+                )
+            })
+        })
+        .transpose()?;
+
+    let pnpm_patch_paths = collect_pnpm_patch_paths(project_dir, &value);
+    let inherited_root = inherited_workspace_root_patches(project_dir);
+
+    let mut manifest_raw_paths = BTreeMap::<String, String>::new();
+    let mut manifest_keys = BTreeSet::<String>::new();
+    let mut manifest_name_to_keys = BTreeMap::<String, Vec<String>>::new();
+    let mut normalized_paths = BTreeMap::<String, PathBuf>::new();
+
+    if let Some(patches_obj) = manifest_patches_obj {
+        for (key, entry) in patches_obj {
+            let raw_path = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    LpmError::Patch(format!(
+                        "package.json `lpm.patchedDependencies[{key}].path` is missing or not a string"
+                    ))
+                })?;
+            normalized_paths.insert(
+                key.clone(),
+                crate::patch_fs::validate_manifest_patch_path(raw_path)?,
+            );
+            manifest_raw_paths.insert(key.clone(), raw_path.to_string());
+            manifest_keys.insert(key.clone());
+            let parsed = crate::patch_engine::parse_persisted_patch_key(key)?;
+            manifest_name_to_keys
+                .entry(parsed.name().to_string())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    for keys in manifest_name_to_keys.values_mut() {
+        keys.sort();
+        keys.dedup();
+    }
+
+    let mut lockfile_raw_paths = BTreeMap::<String, String>::new();
+    let mut lockfile_name_to_keys = BTreeMap::<String, Vec<String>>::new();
+    let mut inherited_name_to_keys = BTreeMap::<String, Vec<String>>::new();
+    if let Some((_, root_keys)) = &inherited_root {
+        for key in root_keys {
+            if manifest_keys.contains(key) {
+                continue;
+            }
+            if let Ok(parsed) = crate::patch_engine::parse_persisted_patch_key(key) {
+                inherited_name_to_keys
+                    .entry(parsed.name().to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        for keys in inherited_name_to_keys.values_mut() {
+            keys.sort();
+            keys.dedup();
+        }
+    }
+    if let Ok(lockfile) = crate::commands::install::workspace_lockfile::read_project(project_dir) {
+        for (key, record) in &lockfile.patches {
+            if manifest_raw_paths.contains_key(key) {
+                continue;
+            }
+            if inherited_root
+                .as_ref()
+                .is_some_and(|(_, root_keys)| root_keys.contains(key))
+            {
+                continue;
+            }
+            if let Ok(validated) = crate::patch_fs::validate_manifest_patch_path(&record.path) {
+                normalized_paths.insert(key.clone(), validated);
+                lockfile_raw_paths.insert(key.clone(), record.path.clone());
+                if let Ok(parsed) = crate::patch_engine::parse_persisted_patch_key(key) {
+                    lockfile_name_to_keys
+                        .entry(parsed.name().to_string())
+                        .or_default()
+                        .push(key.clone());
+                }
+            }
+        }
+    }
+    for keys in lockfile_name_to_keys.values_mut() {
+        keys.sort();
+        keys.dedup();
+    }
+
+    let mut raw_paths_by_key = manifest_raw_paths.clone();
+    for (key, path) in &lockfile_raw_paths {
+        raw_paths_by_key
+            .entry(key.clone())
+            .or_insert_with(|| path.clone());
+    }
+
+    let mut protected_paths: Vec<PathBuf> = normalized_paths.values().cloned().collect();
+    protected_paths.extend(pnpm_patch_paths.iter().cloned());
+
+    let mut requested = BTreeSet::new();
+    let mut unresolved_selectors = Vec::new();
+    for selector in selectors {
+        // Priority 1: explicit `lpm.patchedDependencies` entries in package.json.
+        match resolve_patch_remove_selector(selector, &manifest_raw_paths, &manifest_name_to_keys) {
+            Ok(key) => {
+                requested.insert(key);
+                continue;
+            }
+            Err(LpmError::Ambiguous(msg)) => return Err(LpmError::Ambiguous(msg)),
+            Err(LpmError::NotFound(_)) => {}
+            Err(other) => return Err(other),
+        }
+
+        // Priority 2: local (non-inherited) lockfile patch records.
+        match resolve_patch_remove_selector(selector, &lockfile_raw_paths, &lockfile_name_to_keys) {
+            Ok(key) => {
+                requested.insert(key);
+                continue;
+            }
+            Err(LpmError::Ambiguous(msg)) => return Err(LpmError::Ambiguous(msg)),
+            Err(LpmError::NotFound(_)) => {}
+            Err(other) => return Err(other),
+        }
+
+        // Reject inherited workspace-root patches with an actionable error
+        // pointing to the workspace root rather than silently succeeding or
+        // falling through to untracked local `patches/` discovery.
+        if let Some((ws_root, root_keys)) = &inherited_root {
+            let root_map: BTreeMap<String, String> = root_keys
+                .iter()
+                .filter(|k| !manifest_keys.contains(*k))
+                .map(|k| (k.clone(), String::new()))
+                .collect();
+            match resolve_patch_remove_selector(selector, &root_map, &inherited_name_to_keys) {
+                Ok(inherited_key) => {
+                    return Err(LpmError::Patch(format!(
+                        "patch `{inherited_key}` is declared at the workspace root ({}); run `lpm patch-remove {inherited_key}` from the workspace root",
+                        ws_root.display()
+                    )));
+                }
+                Err(LpmError::Ambiguous(msg)) => {
+                    return Err(LpmError::Patch(format!(
+                        "{msg} — those patches are declared at the workspace root ({}); run `lpm patch-remove <selector>` from the workspace root",
+                        ws_root.display()
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+
+        unresolved_selectors.push(selector.clone());
+    }
+
+    // Priority 3: only when no registered or local lockfile entry matched,
+    // scan untracked files under `patches/` (excluding registered/pnpm files).
+    if !unresolved_selectors.is_empty() {
+        let mut untracked_raw_paths = BTreeMap::<String, String>::new();
+        let mut untracked_name_to_keys = BTreeMap::<String, Vec<String>>::new();
+        for (key, raw_path) in discover_untracked_patch_files(
+            project_dir,
+            &project_root,
+            &unresolved_selectors,
+            &raw_paths_by_key,
+            &protected_paths,
+        ) {
+            if let Ok(validated) = crate::patch_fs::validate_manifest_patch_path(&raw_path) {
+                normalized_paths.insert(key.clone(), validated);
+                untracked_raw_paths.insert(key.clone(), raw_path.clone());
+                raw_paths_by_key.insert(key.clone(), raw_path);
+                if let Ok(parsed) = crate::patch_engine::parse_persisted_patch_key(&key) {
+                    untracked_name_to_keys
+                        .entry(parsed.name().to_string())
+                        .or_default()
+                        .push(key);
+                } else if let Some((name, _)) = key.rsplit_once('@') {
+                    untracked_name_to_keys
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(key);
+                } else {
+                    untracked_name_to_keys
+                        .entry(key.clone())
+                        .or_default()
+                        .push(key);
+                }
+            }
+        }
+        for keys in untracked_name_to_keys.values_mut() {
+            keys.sort();
+            keys.dedup();
+        }
+        if raw_paths_by_key.is_empty() {
+            return Err(no_registrations());
+        }
+        for selector in &unresolved_selectors {
+            requested.insert(resolve_patch_remove_selector(
+                selector,
+                &untracked_raw_paths,
+                &untracked_name_to_keys,
+            )?);
+        }
+    }
+
+    if raw_paths_by_key.is_empty() {
         return Err(no_registrations());
     }
 
-    let mut normalized_paths = BTreeMap::new();
-    let mut name_to_keys = BTreeMap::<String, Vec<String>>::new();
-    for (key, entry) in patches_obj {
-        let raw_path = entry
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                LpmError::Patch(format!(
-                    "package.json `lpm.patchedDependencies[{key}].path` is missing or not a string"
-                ))
-            })?;
-        normalized_paths.insert(
-            key.clone(),
-            crate::patch_fs::validate_manifest_patch_path(raw_path)?,
-        );
-        let parsed = crate::patch_engine::parse_persisted_patch_key(key)?;
-        name_to_keys
-            .entry(parsed.name().to_string())
-            .or_default()
-            .push(key.clone());
-    }
-    for keys in name_to_keys.values_mut() {
-        keys.sort();
-    }
-
-    let mut requested = BTreeSet::new();
-    for selector in selectors {
-        requested.insert(resolve_patch_remove_selector(
-            selector,
-            patches_obj,
-            &name_to_keys,
-        )?);
-    }
-
-    let remaining_file_refs: BTreeSet<&PathBuf> = normalized_paths
+    let mut remaining_file_refs: BTreeSet<&PathBuf> = normalized_paths
         .iter()
         .filter_map(|(key, path)| (!requested.contains(key)).then_some(path))
         .collect();
+    remaining_file_refs.extend(pnpm_patch_paths.iter());
     let mut removals = Vec::with_capacity(requested.len());
     let mut files_to_delete = BTreeMap::<PathBuf, String>::new();
 
     for key in &requested {
-        let entry = patches_obj.get(key).ok_or_else(|| {
-            LpmError::Internal(format!(
-                "patch entry {key:?} disappeared while planning removal"
-            ))
-        })?;
-        let patch_file = entry
-            .get("path")
-            .and_then(serde_json::Value::as_str)
+        let patch_file = raw_paths_by_key
+            .get(key)
             .ok_or_else(|| {
-                LpmError::Patch(format!(
-                    "package.json `lpm.patchedDependencies[{key}].path` is missing or not a string"
+                LpmError::Internal(format!(
+                    "patch entry {key:?} disappeared while planning removal"
                 ))
             })?
-            .to_string();
+            .clone();
         let normalized_path = &normalized_paths[key];
 
         let (deleted_patch_file, retained_reason) = if keep_file {
@@ -973,14 +1354,21 @@ fn plan_package_json_patch_removal(
         });
     }
 
-    if !dry_run {
-        remove_patch_entries_from_value(&mut value, &requested)?;
+    let manifest_keys_to_remove: BTreeSet<String> = requested
+        .iter()
+        .filter(|key| manifest_keys.contains(*key))
+        .cloned()
+        .collect();
+    let manifest_changed = !manifest_keys_to_remove.is_empty();
+    if !dry_run && manifest_changed {
+        remove_patch_entries_from_value(&mut value, &manifest_keys_to_remove)?;
     }
 
     Ok(PatchRemovalPlan {
         outcome: PatchRemovalOutcome { removed: removals },
         manifest: value,
         manifest_bytes: raw_bytes,
+        manifest_changed,
         files_to_delete,
     })
 }
@@ -999,7 +1387,9 @@ fn apply_package_json_patch_removal(
             "package.json changed after patch removal was planned; retry the command".into(),
         ));
     }
-    write_package_json_value(project_dir, &plan.manifest)?;
+    if plan.manifest_changed {
+        write_package_json_value(project_dir, &plan.manifest)?;
+    }
 
     let mut delete_errors = Vec::new();
     for (relative, raw) in plan.files_to_delete {
@@ -1037,7 +1427,7 @@ pub(crate) fn parse_patch_remove_selector(input: &str) -> Result<PatchRemoveSele
 
 fn resolve_patch_remove_selector(
     selector: &PatchRemoveSelector,
-    patches: &serde_json::Map<String, serde_json::Value>,
+    patches: &BTreeMap<String, String>,
     name_to_keys: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, LpmError> {
     match selector {

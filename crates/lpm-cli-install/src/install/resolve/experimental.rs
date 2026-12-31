@@ -571,8 +571,12 @@ pub(in crate::install) async fn run(
             ));
         }
     };
-    let mut omitted_patch_targets =
-        registered_patch_targets(current_patches, install_packages.iter())?;
+    let mut omitted_patch_targets = registered_patch_targets(
+        current_patches,
+        install_packages.iter(),
+        Some(current_lockfile_patches),
+        false,
+    )?;
     filter_dependency_engine_packages_for_install(
         &mut install_packages,
         dependency_engine_policy,
@@ -634,6 +638,7 @@ pub(in crate::install) async fn run(
         current_lockfile_patches,
         Some(project_dir),
         require_locked_applied_patches,
+        false,
         install_packages
             .iter()
             .map(|p| (p.name.as_str(), p.version.as_str(), p.integrity.as_deref())),
@@ -800,6 +805,8 @@ pub(in crate::install) async fn run(
         lpm_root,
         require_locked_applied_patches,
         allow_unused_patches,
+        None,
+        false,
         json_output,
     )?;
     if !applied_patches.is_empty()
@@ -1260,6 +1267,7 @@ fn link_experimental_targets(
             current_patches,
             current_lockfile_patches,
             require_locked_applied_patches,
+            false,
         );
     }
 
