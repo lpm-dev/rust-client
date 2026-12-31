@@ -11,11 +11,12 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod paths;
+pub(crate) mod project;
 mod requirement_edit;
 mod tool_output;
 
-use tool_output::run_forwarding_output;
-pub(crate) use tool_output::{swift_failure_reason, tool_diagnostic};
+use tool_output::run_forwarding_output_with_diagnostics;
+pub(crate) use tool_output::{extract_diagnostic_excerpt, swift_failure_reason, tool_diagnostic};
 
 const SWIFT_PROCESS_OUTPUT_LIMIT: usize = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES as usize;
 
@@ -93,38 +94,152 @@ fn spm_targets_with_program(
 }
 
 /// Result of editing a Package.swift manifest.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ManifestEdit {
     pub already_exists: bool,
+    pub package_added: bool,
+    pub requirement_updated: bool,
+    pub product_added: bool,
+    pub target_name: String,
+    pub product_name: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SwiftRequirement {
     UpToNextMajor(String),
-    UpToNextMinor { lower: String, upper: String },
+    Range { lower: String, upper: String },
     Exact(String),
 }
 
 impl SwiftRequirement {
-    fn render(&self, se0292_id: &str) -> String {
+    pub(crate) fn render_requirement_expr(&self) -> String {
         match self {
-            Self::UpToNextMajor(version) => {
-                format!(".package(id: \"{se0292_id}\", from: \"{version}\")")
-            }
-            Self::UpToNextMinor { lower, upper } => {
-                format!(".package(id: \"{se0292_id}\", \"{lower}\"..<\"{upper}\")")
-            }
-            Self::Exact(version) => {
-                format!(".package(id: \"{se0292_id}\", exact: \"{version}\")")
-            }
+            Self::UpToNextMajor(version) => format!("from: \"{version}\""),
+            Self::Range { lower, upper } => format!("\"{lower}\"..<\"{upper}\""),
+            Self::Exact(version) => format!("exact: \"{version}\""),
         }
+    }
+
+    fn render(&self, se0292_id: &str) -> String {
+        format!(
+            ".package(id: \"{se0292_id}\", {})",
+            self.render_requirement_expr()
+        )
     }
 
     fn version(&self) -> &str {
         match self {
             Self::UpToNextMajor(version) | Self::Exact(version) => version,
-            Self::UpToNextMinor { lower, .. } => lower,
+            Self::Range { lower, .. } => lower,
         }
     }
+
+    /// Checks whether a resolved SwiftPM package version satisfies this requirement.
+    /// Rejects prerelease versions unless a range bound itself is a prerelease.
+    pub(crate) fn matches_version(&self, resolved: &lpm_semver::Version) -> Result<bool, LpmError> {
+        match self {
+            Self::Exact(expected) => {
+                let expected = lpm_semver::Version::parse(expected)?;
+                Ok(resolved == &expected)
+            }
+            Self::UpToNextMajor(lower_str) => {
+                let lower = lpm_semver::Version::parse(lower_str)?;
+                if resolved.is_prerelease() && !lower.is_prerelease() {
+                    return Ok(false);
+                }
+                let next_major = lower.major().checked_add(1).ok_or_else(|| {
+                    LpmError::InvalidVersionRange(format!(
+                        "Swift requirement upper bound overflows major version for `{lower_str}`"
+                    ))
+                })?;
+                let upper = lpm_semver::Version::parse(&format!("{next_major}.0.0"))?;
+                Ok(resolved >= &lower && resolved < &upper)
+            }
+            Self::Range { lower, upper } => {
+                let lower = lpm_semver::Version::parse(lower)?;
+                let upper = lpm_semver::Version::parse(upper)?;
+                if resolved.is_prerelease() && !lower.is_prerelease() && !upper.is_prerelease() {
+                    return Ok(false);
+                }
+                Ok(resolved >= &lower && resolved < &upper)
+            }
+        }
+    }
+}
+
+/// Index of existing registry package declarations and target/product consumers in a manifest.
+#[derive(Clone, Debug, Default)]
+pub struct ManifestConsumerIndex {
+    pub existing_packages: std::collections::HashSet<String>,
+    pub existing_consumers: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// True when `targets:` or any target's `name:` / `dependencies:` uses a computed
+    /// or conditional expression, meaning consumer bindings cannot be exhaustively proven.
+    pub consumer_index_incomplete: bool,
+}
+
+/// Inspects a Swift manifest to find existing SE-0292 dependencies and target/product bindings.
+pub fn index_registry_consumers(manifest_path: &Path) -> Result<ManifestConsumerIndex, LpmError> {
+    let label = project::manifest_display_name(manifest_path);
+    let content = read_managed_text(manifest_path, &label)?;
+    let Some((package_open, package_close)) = find_package_call(&content) else {
+        return Ok(ManifestConsumerIndex::default());
+    };
+    let mut index = ManifestConsumerIndex::default();
+    if let Some(deps_array) =
+        find_direct_argument_array(&content, package_open, package_close, "dependencies")
+    {
+        for call in direct_calls_in_array(&content, deps_array) {
+            if let Some(id) = find_direct_string_argument(&content, call.open, call.close, "id") {
+                index.existing_packages.insert(id);
+            }
+        }
+    }
+    let targets_label_present =
+        find_direct_argument_label(&content, package_open, package_close, "targets").is_some();
+    if let Some(targets_array) =
+        find_direct_argument_array(&content, package_open, package_close, "targets")
+    {
+        if targets_array_has_non_literal_entries(&content, targets_array) {
+            index.consumer_index_incomplete = true;
+        }
+        for target in direct_calls_in_array(&content, targets_array) {
+            let Some(target_name) =
+                find_direct_string_argument(&content, target.open, target.close, "name")
+            else {
+                index.consumer_index_incomplete = true;
+                continue;
+            };
+            let target_deps_label_present =
+                find_direct_argument_label(&content, target.open, target.close, "dependencies")
+                    .is_some();
+            let Some(target_deps) =
+                find_direct_argument_array(&content, target.open, target.close, "dependencies")
+            else {
+                if target_deps_label_present {
+                    index.consumer_index_incomplete = true;
+                }
+                continue;
+            };
+            if target_deps_array_has_non_literal_entries(&content, target_deps) {
+                index.consumer_index_incomplete = true;
+            }
+            for product in direct_calls_in_array(&content, target_deps) {
+                if let (Some(pkg), Some(prod_name)) = (
+                    find_direct_string_argument(&content, product.open, product.close, "package"),
+                    find_direct_string_argument(&content, product.open, product.close, "name"),
+                ) {
+                    let bindings = index.existing_consumers.entry(pkg).or_default();
+                    let pair = (target_name.clone(), prod_name);
+                    if !bindings.contains(&pair) {
+                        bindings.push(pair);
+                    }
+                }
+            }
+        }
+    } else if targets_label_present {
+        index.consumer_index_incomplete = true;
+    }
+    Ok(index)
 }
 
 pub struct RegistryDependency<'a> {
@@ -211,7 +326,7 @@ fn validate_regular_single_link_file(
     Ok(metadata)
 }
 
-fn read_managed_text(path: &Path, label: &str) -> Result<String, LpmError> {
+pub(crate) fn read_managed_text(path: &Path, label: &str) -> Result<String, LpmError> {
     let metadata = validate_regular_single_link_file(path, label)?;
     if metadata.len() > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
         return Err(LpmError::Swift(format!(
@@ -1726,11 +1841,20 @@ fn find_first_direct_argument_label_other_than<'a>(
     None
 }
 
+fn detect_newline(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 fn plan_new_target_dependencies_insert(
     content: &str,
     target_open: usize,
     target_close: usize,
     entries: &[String],
+    newline: &str,
 ) -> Result<(std::ops::Range<usize>, String), LpmError> {
     if let Some((kw_pos, label)) = find_first_direct_argument_label_other_than(
         content,
@@ -1740,7 +1864,7 @@ fn plan_new_target_dependencies_insert(
     ) {
         if label == "dependencies" {
             return Err(LpmError::Swift(
-                "Target 'dependencies:' in Package.swift is not an inline array literal; update it manually".into(),
+                "Target 'dependencies:' in Package.swift uses a computed or conditional expression instead of an inline array literal; update it manually".into(),
             ));
         }
         let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
@@ -1748,14 +1872,16 @@ fn plan_new_target_dependencies_insert(
         if on_own_line {
             let kw_indent = get_line_indent(content, kw_pos);
             let entry_indent = indent_one_level_from_context(content, &kw_indent);
-            let mut new_deps = format!("{kw_indent}dependencies: [\n");
+            let mut new_deps = format!("{kw_indent}dependencies: [{newline}");
             for entry in entries {
                 new_deps.push_str(&entry_indent);
                 new_deps.push_str(entry);
-                new_deps.push_str(",\n");
+                new_deps.push(',');
+                new_deps.push_str(newline);
             }
             new_deps.push_str(&kw_indent);
-            new_deps.push_str("],\n");
+            new_deps.push_str("],");
+            new_deps.push_str(newline);
             return Ok((line_start..line_start, new_deps));
         }
         let joined = entries.join(", ");
@@ -1781,11 +1907,13 @@ fn plan_new_target_dependencies_insert(
 
     let format_deps_block = |out: &mut String| {
         out.push_str(&target_indent);
-        out.push_str("dependencies: [\n");
+        out.push_str("dependencies: [");
+        out.push_str(newline);
         for entry in entries {
             out.push_str(&entry_indent);
             out.push_str(entry);
-            out.push_str(",\n");
+            out.push(',');
+            out.push_str(newline);
         }
         out.push_str(&target_indent);
         out.push(']');
@@ -1798,26 +1926,26 @@ fn plan_new_target_dependencies_insert(
             new_deps.push_str(leading_comma);
             new_deps.push_str(between);
             if !between.ends_with('\n') {
-                new_deps.push('\n');
+                new_deps.push_str(newline);
             }
             format_deps_block(&mut new_deps);
             if close_on_own_line {
-                new_deps.push('\n');
+                new_deps.push_str(newline);
             }
             return Ok((last_code_end..tail_end, new_deps));
         }
-        let mut new_deps = format!("{leading_comma}\n");
+        let mut new_deps = format!("{leading_comma}{newline}");
         format_deps_block(&mut new_deps);
         return Ok((last_code_end..last_code_end, new_deps));
     }
 
     let mut new_deps = String::new();
     if !close_on_own_line {
-        new_deps.push('\n');
+        new_deps.push_str(newline);
     }
     format_deps_block(&mut new_deps);
     if close_on_own_line {
-        new_deps.push('\n');
+        new_deps.push_str(newline);
     }
     Ok((tail_end..tail_end, new_deps))
 }
@@ -1893,8 +2021,13 @@ fn find_direct_string_argument(
                 let colon = skip_space_and_comments(content, word_end, call_close);
                 if bytes.get(colon) == Some(&b':') {
                     let value_start = skip_space_and_comments(content, colon + 1, call_close);
-                    return parse_string_literal(content, value_start, call_close)
-                        .map(|(value, _)| value);
+                    let (value, value_end) =
+                        parse_string_literal(content, value_start, call_close)?;
+                    let after = skip_space_and_comments(content, value_end, call_close);
+                    if after == call_close || bytes.get(after) == Some(&b',') {
+                        return Some(value);
+                    }
+                    return None;
                 }
             }
             index = word_end;
@@ -2070,17 +2203,19 @@ fn plan_array_entries_insert(
     bracket_start: usize,
     close_pos: usize,
     entries: &[String],
+    newline: &str,
 ) -> (std::ops::Range<usize>, String) {
     let indent = detect_indent(content, bracket_start, close_pos);
+    let close_indent = get_line_indent(content, bracket_start);
     let inner = content[bracket_start + 1..close_pos].trim();
     if inner.is_empty() {
-        let close_indent = get_line_indent(content, bracket_start);
         let mut insert = String::new();
-        insert.push('\n');
+        insert.push_str(newline);
         for entry in entries {
             insert.push_str(&indent);
             insert.push_str(entry);
-            insert.push_str(",\n");
+            insert.push(',');
+            insert.push_str(newline);
         }
         insert.push_str(&close_indent);
         return (bracket_start + 1..close_pos, insert);
@@ -2105,31 +2240,130 @@ fn plan_array_entries_insert(
         let mut insert = String::new();
         insert.push(',');
         if between.trim().is_empty() {
-            insert.push('\n');
+            insert.push_str(newline);
         } else {
             insert.push_str(between);
             if !between.ends_with('\n') {
-                insert.push('\n');
+                insert.push_str(newline);
             }
         }
         for entry in entries {
             insert.push_str(&indent);
             insert.push_str(entry);
-            insert.push_str(",\n");
+            insert.push(',');
+            insert.push_str(newline);
+        }
+        if !close_on_own_line {
+            insert.push_str(&close_indent);
         }
         (last_code_end..close_line_start, insert)
     } else {
         let mut insert = String::new();
         if !close_on_own_line {
-            insert.push('\n');
+            insert.push_str(newline);
         }
         for entry in entries {
             insert.push_str(&indent);
             insert.push_str(entry);
-            insert.push_str(",\n");
+            insert.push(',');
+            insert.push_str(newline);
+        }
+        if !close_on_own_line {
+            insert.push_str(&close_indent);
         }
         (close_line_start..close_line_start, insert)
     }
+}
+
+fn targets_array_has_non_literal_entries(content: &str, array: ArgumentArray) -> bool {
+    let calls = direct_calls_in_array(content, array);
+    for call in &calls {
+        if find_direct_argument_label(content, call.open, call.close, "name").is_some()
+            && find_direct_string_argument(content, call.open, call.close, "name").is_none()
+        {
+            return true;
+        }
+    }
+    // Check if there is non-whitespace/non-comma/non-comment code outside direct calls
+    // (such as variable references, conditional branches, or helper functions).
+    let bytes = content.as_bytes();
+    let mut cursor = array.open + 1;
+    let mut call_idx = 0usize;
+    while cursor < array.close {
+        cursor = skip_space_and_comments(content, cursor, array.close);
+        if cursor >= array.close {
+            break;
+        }
+        if bytes[cursor] == b',' {
+            cursor += 1;
+            continue;
+        }
+        if let Some(call) = calls.get(call_idx)
+            && cursor == call.start
+        {
+            cursor = call.close + 1;
+            call_idx += 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn target_deps_array_has_non_literal_entries(content: &str, array: ArgumentArray) -> bool {
+    let calls = direct_calls_in_array(content, array);
+    let bytes = content.as_bytes();
+    let mut cursor = array.open + 1;
+    let mut call_idx = 0usize;
+    while cursor < array.close {
+        cursor = skip_space_and_comments(content, cursor, array.close);
+        if cursor >= array.close {
+            break;
+        }
+        if bytes[cursor] == b',' {
+            cursor += 1;
+            continue;
+        }
+        if bytes[cursor] == b'"' {
+            let Some((_, next_pos)) = parse_string_literal(content, cursor, array.close) else {
+                return true;
+            };
+            let after = skip_space_and_comments(content, next_pos, array.close);
+            if after < array.close && bytes[after] != b',' {
+                return true;
+            }
+            cursor = after;
+            continue;
+        }
+        if let Some(call) = calls.get(call_idx)
+            && cursor == call.start
+        {
+            let callee = content[call.start + 1..call.open].trim();
+            let recognized = match callee {
+                "product" => {
+                    find_direct_string_argument(content, call.open, call.close, "name").is_some()
+                        && find_direct_string_argument(content, call.open, call.close, "package")
+                            .is_some()
+                }
+                "target" | "targetItem" | "byName" | "byNameItem" => {
+                    find_direct_string_argument(content, call.open, call.close, "name").is_some()
+                }
+                _ => false,
+            };
+            if !recognized {
+                return true;
+            }
+            let after = skip_space_and_comments(content, call.close + 1, array.close);
+            if after < array.close && bytes[after] != b',' {
+                return true;
+            }
+            cursor = after;
+            call_idx += 1;
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 pub fn reconcile_registry_dependencies(
@@ -2137,25 +2371,51 @@ pub fn reconcile_registry_dependencies(
     target_name: &str,
     dependencies: &[RegistryDependency<'_>],
 ) -> Result<Vec<ManifestEdit>, LpmError> {
+    reconcile_registry_dependencies_inner(manifest_path, Some(target_name), dependencies, false)
+}
+
+pub fn reconcile_registry_dependencies_preserving_consumers(
+    manifest_path: &Path,
+    target_name: Option<&str>,
+    dependencies: &[RegistryDependency<'_>],
+) -> Result<Vec<ManifestEdit>, LpmError> {
+    reconcile_registry_dependencies_inner(manifest_path, target_name, dependencies, true)
+}
+
+fn reconcile_registry_dependencies_inner(
+    manifest_path: &Path,
+    target_name: Option<&str>,
+    dependencies: &[RegistryDependency<'_>],
+    preserve_existing_consumers: bool,
+) -> Result<Vec<ManifestEdit>, LpmError> {
     use std::collections::{HashMap, HashSet};
 
     for dependency in dependencies {
         validate_registry_identity(dependency.se0292_id)?;
         validate_manifest_value(dependency.requirement.version(), "version")?;
-        if let SwiftRequirement::UpToNextMinor { upper, .. } = &dependency.requirement {
+        if let SwiftRequirement::Range { upper, .. } = &dependency.requirement {
             validate_manifest_value(upper, "version")?;
         }
         validate_manifest_value(dependency.product_name, "product_name")?;
     }
-    let content = read_managed_text(manifest_path, "Package.swift")?;
+    let label = project::manifest_display_name(manifest_path);
+    let content = read_managed_text(manifest_path, &label)?;
     if dependencies.is_empty() {
         return Ok(Vec::new());
     }
+    let newline = detect_newline(&content);
 
     let (package_open, package_close) = find_package_call(&content)
-        .ok_or_else(|| LpmError::Swift("Could not find Package(...) in Package.swift".into()))?;
+        .ok_or_else(|| LpmError::Swift(format!("Could not find Package(...) in {label}")))?;
+    let deps_label_present =
+        find_direct_argument_label(&content, package_open, package_close, "dependencies").is_some();
     let deps_array =
         find_direct_argument_array(&content, package_open, package_close, "dependencies");
+    if deps_label_present && deps_array.is_none() {
+        return Err(LpmError::Swift(format!(
+            "{label} defines `dependencies:` using a computed or conditional expression instead of an inline array literal. Update {label} manually."
+        )));
+    }
     let mut existing_pkg_calls: HashMap<String, CallSpan> = HashMap::new();
     if let Some(array) = deps_array {
         for call in direct_calls_in_array(&content, array) {
@@ -2165,36 +2425,125 @@ pub fn reconcile_registry_dependencies(
         }
     }
 
-    let target = find_direct_argument_array(&content, package_open, package_close, "targets")
-        .and_then(|targets| {
-            direct_calls_in_array(&content, targets)
-                .into_iter()
-                .find(|call| {
-                    find_direct_string_argument(&content, call.open, call.close, "name").as_deref()
-                        == Some(target_name)
-                })
-        })
-        .ok_or_else(|| {
-            LpmError::Swift(format!(
-                "Could not find target '{target_name}' in Package.swift"
-            ))
-        })?;
-    let target_deps_array =
-        find_direct_argument_array(&content, target.open, target.close, "dependencies");
-    let mut existing_target_products: HashMap<String, HashSet<String>> = HashMap::new();
-    if let Some(array) = target_deps_array {
-        for call in direct_calls_in_array(&content, array) {
-            if let (Some(pkg), Some(name)) = (
-                find_direct_string_argument(&content, call.open, call.close, "package"),
-                find_direct_string_argument(&content, call.open, call.close, "name"),
-            ) {
-                existing_target_products
-                    .entry(pkg)
-                    .or_default()
-                    .insert(name);
+    let targets_label_present =
+        find_direct_argument_label(&content, package_open, package_close, "targets").is_some();
+    let targets_array =
+        find_direct_argument_array(&content, package_open, package_close, "targets");
+
+    // Index existing (target, product) consumers across all literal targets so version updates
+    // preserve existing target and product bindings without adding the package to another target.
+    let mut existing_consumers_by_pkg: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut consumer_index_incomplete = targets_label_present && targets_array.is_none();
+    if let Some(targets) = targets_array {
+        if targets_array_has_non_literal_entries(&content, targets) {
+            consumer_index_incomplete = true;
+        }
+        for target_call in direct_calls_in_array(&content, targets) {
+            let Some(t_name) =
+                find_direct_string_argument(&content, target_call.open, target_call.close, "name")
+            else {
+                consumer_index_incomplete = true;
+                continue;
+            };
+            let t_deps_label = find_direct_argument_label(
+                &content,
+                target_call.open,
+                target_call.close,
+                "dependencies",
+            )
+            .is_some();
+            let Some(t_deps) = find_direct_argument_array(
+                &content,
+                target_call.open,
+                target_call.close,
+                "dependencies",
+            ) else {
+                if t_deps_label {
+                    consumer_index_incomplete = true;
+                }
+                continue;
+            };
+            if target_deps_array_has_non_literal_entries(&content, t_deps) {
+                consumer_index_incomplete = true;
+            }
+            for product in direct_calls_in_array(&content, t_deps) {
+                if let (Some(pkg), Some(prod_name)) = (
+                    find_direct_string_argument(&content, product.open, product.close, "package"),
+                    find_direct_string_argument(&content, product.open, product.close, "name"),
+                ) {
+                    let bindings = existing_consumers_by_pkg.entry(pkg).or_default();
+                    let pair = (t_name.clone(), prod_name);
+                    if !bindings.contains(&pair) {
+                        bindings.push(pair);
+                    }
+                }
             }
         }
     }
+
+    let is_preserved_existing_update = |se0292_id: &str| -> bool {
+        preserve_existing_consumers
+            && (existing_consumers_by_pkg.contains_key(se0292_id)
+                || (consumer_index_incomplete && existing_pkg_calls.contains_key(se0292_id)))
+    };
+
+    let needs_new_target_binding = if preserve_existing_consumers {
+        dependencies
+            .iter()
+            .any(|dep| !is_preserved_existing_update(dep.se0292_id))
+    } else {
+        true
+    };
+
+    let (selected_target_name, target_span, target_deps_array) = if needs_new_target_binding {
+        if targets_label_present && targets_array.is_none() {
+            return Err(LpmError::Swift(format!(
+                "{label} defines `targets:` using a computed or conditional expression instead of an inline array literal. Add the dependency manually in {label}."
+            )));
+        }
+        let target_name = target_name.ok_or_else(|| {
+            LpmError::Swift(format!(
+                "No target was selected for a new Swift dependency in {label}."
+            ))
+        })?;
+        let Some(targets) = targets_array else {
+            return Err(LpmError::Swift(format!(
+                "Could not find target '{target_name}' in {label}"
+            )));
+        };
+        let target = direct_calls_in_array(&content, targets)
+            .into_iter()
+            .find(|call| {
+                find_direct_string_argument(&content, call.open, call.close, "name").as_deref()
+                    == Some(target_name)
+            });
+        let target = match target {
+            Some(found) => found,
+            None if targets_array_has_non_literal_entries(&content, targets) => {
+                return Err(LpmError::Swift(format!(
+                    "Could not safely edit target '{target_name}' in {label} because the manifest uses computed or conditional target declarations. Add the dependency manually in {label}."
+                )));
+            }
+            None => {
+                return Err(LpmError::Swift(format!(
+                    "Could not find target '{target_name}' in {label}"
+                )));
+            }
+        };
+        let target_deps_label_present =
+            find_direct_argument_label(&content, target.open, target.close, "dependencies")
+                .is_some();
+        let target_deps_array =
+            find_direct_argument_array(&content, target.open, target.close, "dependencies");
+        if target_deps_label_present && target_deps_array.is_none() {
+            return Err(LpmError::Swift(format!(
+                "Target '{target_name}' in {label} defines `dependencies:` using a computed or conditional expression instead of an inline array literal. Update {label} manually."
+            )));
+        }
+        (Some(target_name), Some(target), target_deps_array)
+    } else {
+        (target_name, None, None)
+    };
 
     // Track last requested requirement per existing package ID if repeated in one batch.
     let mut planned_existing_reqs: HashMap<&str, &SwiftRequirement> = HashMap::new();
@@ -2204,11 +2553,11 @@ pub fn reconcile_registry_dependencies(
     let mut new_target_products: HashSet<(&str, &str)> = HashSet::new();
     let mut edits = Vec::with_capacity(dependencies.len());
 
-    // Pre-pass: check if any dependency repeats an existing se0292_id with a different requirement;
-    // when distinct (the common case), single pass computes exact edits.
     let mut byte_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for dependency in dependencies {
-        let mut dep_changed = false;
+        let mut package_added = false;
+        let mut requirement_updated = false;
+        let mut product_added = false;
 
         if let Some(&call) = existing_pkg_calls.get(dependency.se0292_id) {
             let prev = planned_existing_reqs.insert(dependency.se0292_id, &dependency.requirement);
@@ -2219,11 +2568,10 @@ pub fn reconcile_registry_dependencies(
                     &dependency.requirement,
                 )?;
                 if !repls.is_empty() {
-                    dep_changed = true;
+                    requirement_updated = true;
                     byte_edits.extend(repls);
                 }
             } else if prev != Some(&dependency.requirement) {
-                // Rare duplicate ID with differing requirements in one batch: fall back to last-wins replacement.
                 let repls = requirement_edit::requirement_replacements(
                     &content,
                     call,
@@ -2231,72 +2579,108 @@ pub fn reconcile_registry_dependencies(
                 )?;
                 byte_edits.retain(|(r, _)| !(r.start >= call.open && r.end <= call.close));
                 if !repls.is_empty() {
-                    dep_changed = true;
+                    requirement_updated = true;
                     byte_edits.extend(repls);
                 }
             }
         } else if new_pkg_ids.insert(dependency.se0292_id) {
             new_pkg_entries.push(dependency.requirement.render(dependency.se0292_id));
-            dep_changed = true;
+            package_added = true;
         }
 
-        let product_key = (dependency.se0292_id, dependency.product_name);
-        let already_in_target = existing_target_products
-            .get(dependency.se0292_id)
-            .is_some_and(|names| names.contains(dependency.product_name));
-        if !already_in_target && new_target_products.insert(product_key) {
-            new_target_entries.push(format!(
-                ".product(name: \"{}\", package: \"{}\")",
-                dependency.product_name, dependency.se0292_id
-            ));
-            dep_changed = true;
-        }
+        let (resolved_target, resolved_product) = if preserve_existing_consumers
+            && let Some(existing_bindings) = existing_consumers_by_pkg.get(dependency.se0292_id)
+        {
+            let (existing_target, existing_product) = &existing_bindings[0];
+            (existing_target.clone(), existing_product.clone())
+        } else if is_preserved_existing_update(dependency.se0292_id) {
+            // Existing package in a manifest with computed target dependencies:
+            // update only the top-level requirement and leave targets untouched.
+            (String::new(), dependency.product_name.to_owned())
+        } else {
+            let target_for_new = selected_target_name.unwrap_or_default();
+            let already_in_selected_target = existing_consumers_by_pkg
+                .get(dependency.se0292_id)
+                .is_some_and(|bindings| {
+                    bindings.iter().any(|(target, product)| {
+                        target == target_for_new && product == dependency.product_name
+                    })
+                });
+            let product_key = (dependency.se0292_id, dependency.product_name);
+            if !already_in_selected_target && new_target_products.insert(product_key) {
+                new_target_entries.push(format!(
+                    ".product(name: \"{}\", package: \"{}\")",
+                    dependency.product_name, dependency.se0292_id
+                ));
+                product_added = true;
+            }
+            (
+                target_for_new.to_owned(),
+                dependency.product_name.to_owned(),
+            )
+        };
 
+        let dep_changed = package_added || requirement_updated || product_added;
         edits.push(ManifestEdit {
             already_exists: !dep_changed,
+            package_added,
+            requirement_updated,
+            product_added,
+            target_name: resolved_target,
+            product_name: resolved_product,
         });
     }
 
     if !new_pkg_entries.is_empty() {
         let pkg_edit = if let Some(array) = deps_array {
-            plan_array_entries_insert(&content, array.open, array.close, &new_pkg_entries)
+            plan_array_entries_insert(&content, array.open, array.close, &new_pkg_entries, newline)
         } else if let Some(kw_pos) =
             find_direct_argument_label(&content, package_open, package_close, "targets")
         {
             let kw_indent = get_line_indent(&content, kw_pos);
-            let entry_indent = indent_one_level(&kw_indent);
+            let entry_indent = indent_one_level_from_context(&content, &kw_indent);
             let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
             let on_own_line = content[line_start..kw_pos].trim().is_empty();
             let insertion = if on_own_line { line_start } else { kw_pos };
             let leading_indent = if on_own_line { kw_indent.as_str() } else { "" };
             let trailing_indent = if on_own_line { "" } else { kw_indent.as_str() };
-            let mut new_deps = format!("{leading_indent}dependencies: [\n");
+            let mut new_deps = format!("{leading_indent}dependencies: [{newline}");
             for entry in &new_pkg_entries {
                 new_deps.push_str(&entry_indent);
                 new_deps.push_str(entry);
-                new_deps.push_str(",\n");
+                new_deps.push(',');
+                new_deps.push_str(newline);
             }
             new_deps.push_str(&kw_indent);
-            new_deps.push_str("],\n");
+            new_deps.push_str("],");
+            new_deps.push_str(newline);
             new_deps.push_str(trailing_indent);
             (insertion..insertion, new_deps)
         } else {
-            return Err(LpmError::Swift(
-                "Could not find 'dependencies:' in Package.swift".into(),
-            ));
+            return Err(LpmError::Swift(format!(
+                "Could not find 'dependencies:' in {label}"
+            )));
         };
         byte_edits.push(pkg_edit);
     }
 
     if !new_target_entries.is_empty() {
+        let target = target_span.expect("target span resolved when adding target entries");
         let target_edit = if let Some(array) = target_deps_array {
-            plan_array_entries_insert(&content, array.open, array.close, &new_target_entries)
+            plan_array_entries_insert(
+                &content,
+                array.open,
+                array.close,
+                &new_target_entries,
+                newline,
+            )
         } else {
             plan_new_target_dependencies_insert(
                 &content,
                 target.open,
                 target.close,
                 &new_target_entries,
+                newline,
             )?
         };
         byte_edits.push(target_edit);
@@ -2305,7 +2689,7 @@ pub fn reconcile_registry_dependencies(
     if !byte_edits.is_empty() {
         let updated = apply_byte_edits(&content, byte_edits);
         if updated != content {
-            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+            replace_managed_text(manifest_path, &label, &content, &updated)?;
         }
     }
     Ok(edits)
@@ -2320,7 +2704,8 @@ pub fn remove_registry_dependencies(
     for se0292_id in se0292_ids {
         validate_registry_identity(se0292_id)?;
     }
-    let content = read_managed_text(manifest_path, "Package.swift")?;
+    let label = project::manifest_display_name(manifest_path);
+    let content = read_managed_text(manifest_path, &label)?;
     let mut removals: Vec<ManifestRemoval> = (0..se0292_ids.len())
         .map(|_| ManifestRemoval::default())
         .collect();
@@ -2406,7 +2791,7 @@ pub fn remove_registry_dependencies(
         }
         updated.push_str(&content[cursor..]);
         if updated != content {
-            replace_managed_text(manifest_path, "Package.swift", &content, &updated)?;
+            replace_managed_text(manifest_path, &label, &content, &updated)?;
         }
     }
 
@@ -2437,7 +2822,7 @@ fn insert_into_dependencies_array(
                 find_direct_argument_label(content, package_open, package_close, "targets")
             {
                 let kw_indent = get_line_indent(content, kw_pos);
-                let entry_indent = indent_one_level(&kw_indent);
+                let entry_indent = indent_one_level_from_context(content, &kw_indent);
                 let line_start = content[..kw_pos].rfind('\n').map_or(0, |i| i + 1);
                 let on_own_line = content[line_start..kw_pos].trim().is_empty();
                 let insertion = if on_own_line { line_start } else { kw_pos };
@@ -2545,6 +2930,7 @@ fn insert_into_target_deps(
             target_call_open,
             target_call_close,
             &[entry.to_string()],
+            detect_newline(content),
         )?;
         return Ok(apply_byte_edits(content, vec![edit]));
     };
@@ -2729,24 +3115,7 @@ fn detect_indent(content: &str, bracket_start: usize, bracket_end: usize) -> Str
     }
     // No existing entries: derive from the bracket's line indent + one indent level
     let bracket_indent = get_line_indent(content, bracket_start);
-    indent_one_level(&bracket_indent)
-}
-
-/// Add one level of indentation to the given indent string.
-/// Detects whether the indent uses tabs or spaces, and adds one unit.
-fn indent_one_level(base_indent: &str) -> String {
-    if base_indent.contains('\t') {
-        format!("{}\t", base_indent)
-    } else {
-        // Detect indent unit from the base: if base is e.g. 2 spaces, unit is 2.
-        // If base is empty, default to 4 spaces.
-        let unit = if base_indent.is_empty() {
-            4
-        } else {
-            base_indent.len()
-        };
-        format!("{}{}", base_indent, " ".repeat(unit))
-    }
+    indent_one_level_from_context(content, &bracket_indent)
 }
 
 /// Add one level of indentation, detecting the indent unit from the file content.
@@ -2799,6 +3168,126 @@ pub(crate) fn run_swift_resolve_with_force(
     run_swift_resolve_with_force_cancelable(project_dir, force, None)
 }
 
+fn contains_structured_auth_phrase(lower: &str) -> bool {
+    const AUTH_PHRASES: &[&str] = &[
+        "unauthorized",
+        "forbidden",
+        "authentication failed",
+        "authentication required",
+        "authentication error",
+        "authentication credentials",
+        "missing or invalid authentication credentials",
+        "authentication method not supported",
+        "not authenticated",
+        "unauthenticated",
+        "invalid credentials",
+        "missing credentials",
+        "credentials rejected",
+        "invalid token",
+        "expired token",
+        "access denied",
+        "http 401",
+        "http 403",
+        "status 401",
+        "status 403",
+        "status '401'",
+        "status '403'",
+        "status code 401",
+        "status code 403",
+        "status: 401",
+        "status: 403",
+        "401 unauthorized",
+        "403 forbidden",
+        "(401)",
+        "(403)",
+    ];
+    AUTH_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn contains_registry_not_found_phrase(lower: &str) -> bool {
+    const NOT_FOUND_PHRASES: &[&str] = &[
+        "not found on registry",
+        "package not found",
+        "cannot find package",
+        "could not find package",
+        "404 not found",
+        "http 404",
+        "status 404",
+        "status '404'",
+        "status code 404",
+        "status: 404",
+        "(404)",
+    ];
+    NOT_FOUND_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn is_non_config_failure_line(lower: &str) -> bool {
+    lower.contains("swift-tools-version")
+        || lower.contains("depends on")
+        || lower.contains("version conflict")
+        || lower.contains("cannot satisfy")
+        || lower.contains("checksum")
+        || lower.contains("unsigned")
+        || lower.contains("not signed")
+        || lower.contains("missing signature")
+        || lower.contains("signature verification")
+        || lower.contains("invalid manifest")
+        || lower.contains("error: expected")
+}
+
+fn is_repairable_config_line(lower: &str) -> bool {
+    lower.contains("untrusted")
+        || lower.contains("certificate")
+        || lower.contains("signing root")
+        || lower.contains("registries.json")
+        || lower.contains("registry configuration")
+        || lower.contains("not configured")
+        || lower.contains("no registry configured")
+}
+
+fn classify_diagnostic_line(line: &str, signals: &mut tool_output::DiagnosticSignals) {
+    let lower = line.to_ascii_lowercase();
+    if contains_structured_auth_phrase(&lower) {
+        signals.saw_auth_failure = true;
+    }
+    if contains_registry_not_found_phrase(&lower) {
+        signals.saw_not_found = true;
+    }
+    if is_repairable_config_line(&lower) {
+        signals.saw_repairable_config_error = true;
+    }
+    if is_non_config_failure_line(&lower) {
+        signals.saw_non_config_failure = true;
+    }
+}
+
+fn should_suggest_registry_repair(diagnostic: &str) -> bool {
+    if diagnostic.trim().is_empty() {
+        return true;
+    }
+    let lower = diagnostic.to_ascii_lowercase();
+    if is_non_config_failure_line(&lower) {
+        return false;
+    }
+    contains_structured_auth_phrase(&lower) || is_repairable_config_line(&lower)
+}
+
+/// Whether a Swift or Xcode resolution error is plausibly caused by missing or
+/// stale registry authentication, so retrying `swift package-registry login`
+/// could fix it.
+///
+/// When `allow_not_found_as_auth` is true (credentials exist or cached auth was
+/// skipped), registry 404 / "not found" responses also qualify because private
+/// registry packages mask unauthorized access as 404.
+pub(crate) fn looks_like_auth_failure(error: &LpmError, allow_not_found_as_auth: bool) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    contains_structured_auth_phrase(&lower)
+        || lower.contains("without output")
+        || (allow_not_found_as_auth && contains_registry_not_found_phrase(&lower))
+}
+
 pub(crate) fn run_swift_resolve_with_force_cancelable(
     project_dir: &Path,
     force: bool,
@@ -2814,11 +3303,17 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         command.arg("package");
         paths::append_to(&mut command)?;
         command.arg("reset").current_dir(project_dir);
-        let status = run_forwarding_output(command, cancel, "swift package reset")?;
+        let (status, diagnostic, _signals) =
+            run_forwarding_output_with_diagnostics(command, cancel, "swift package reset")?;
         if !status.success() {
-            return Err(LpmError::Swift(
-                "Swift package reset failed before the forced install".into(),
-            ));
+            let detail = if diagnostic.is_empty() {
+                format!("Swift package reset failed ({status}) before the forced install")
+            } else {
+                format!(
+                    "Swift package reset failed ({status}) before the forced install: {diagnostic}"
+                )
+            };
+            return Err(LpmError::Swift(detail));
         }
     }
     if cancel.is_some_and(ProcessCancellation::is_cancelled) {
@@ -2833,15 +3328,31 @@ pub(crate) fn run_swift_resolve_with_force_cancelable(
         command.arg("--disable-dependency-cache");
     }
     command.arg("resolve").current_dir(project_dir);
-    let status = run_forwarding_output(command, cancel, "swift package resolve")?;
+    let (status, diagnostic, signals) =
+        run_forwarding_output_with_diagnostics(command, cancel, "swift package resolve")?;
 
     if !status.success() {
-        return Err(LpmError::Swift(
-            "swift package resolve failed after automatic Registry setup. See the Swift output \
-             above for the actual cause. If Registry configuration or the signing roots are \
-             stale or corrupt, repair them with `lpm swift-registry --force`."
-                .into(),
-        ));
+        let mut message = if diagnostic.is_empty() {
+            format!("swift package resolve failed ({status}).")
+        } else {
+            format!("swift package resolve failed: {diagnostic}")
+        };
+        let lower_diag = diagnostic.to_ascii_lowercase();
+        if signals.saw_auth_failure && !contains_structured_auth_phrase(&lower_diag) {
+            message.push_str(" (registry authentication failed)");
+        } else if signals.saw_not_found && !contains_registry_not_found_phrase(&lower_diag) {
+            message.push_str(" (package not found on registry)");
+        }
+        let suggest_repair = !signals.saw_non_config_failure
+            && (signals.saw_auth_failure
+                || signals.saw_repairable_config_error
+                || should_suggest_registry_repair(&diagnostic));
+        if suggest_repair {
+            message.push_str(
+                "\nIf Registry configuration or the signing roots are stale or corrupt, repair them with `lpm swift-registry --force`.",
+            );
+        }
+        return Err(LpmError::Swift(message));
     }
 
     Ok(())
@@ -4537,8 +5048,7 @@ let package = Package(
             "1.0.0",
             "SwiftLogger; @_exported import Foundation",
         )
-        .err()
-        .expect("source-injecting module metadata must be rejected");
+        .expect_err("source-injecting module metadata must be rejected");
 
         assert!(error.to_string().contains("module"));
         assert_eq!(
@@ -4636,8 +5146,7 @@ let package = Package(name: "App", dependencies: [], targets: [.target(name: "Ap
             "SwiftLogger",
             "App",
         )
-        .err()
-        .expect("oversized manifests must be rejected");
+        .expect_err("oversized manifests must be rejected");
 
         assert!(error.to_string().contains("limit"));
     }
@@ -4794,7 +5303,7 @@ let package = Package(
                 },
                 RegistryDependency {
                     se0292_id: "lpmdev.acme_gamma",
-                    requirement: SwiftRequirement::UpToNextMinor {
+                    requirement: SwiftRequirement::Range {
                         lower: "3.1.0".into(),
                         upper: "3.2.0".into(),
                     },
@@ -4948,6 +5457,167 @@ let package = Package(
         assert_eq!(edits.len(), 1);
         let content = std::fs::read_to_string(&manifest_path).unwrap();
         assert!(content.contains("lpmdev.acme_beta"));
+    }
+
+    #[test]
+    fn swift_dependency_insertion_preserves_crlf_and_closing_bracket_indentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        let original = "// swift-tools-version: 5.9\r\n\
+            import PackageDescription\r\n\r\n\
+            let package = Package(\r\n    \
+                name: \"App\",\r\n    \
+                dependencies: [],\r\n    \
+                targets: [\r\n        \
+                    .target(name: \"App\", dependencies: [\"Util\"]),\r\n    \
+                ]\r\n\
+            )\r\n";
+        std::fs::write(&manifest_path, original).unwrap();
+
+        reconcile_registry_dependencies(
+            &manifest_path,
+            "App",
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_kit",
+                requirement: SwiftRequirement::UpToNextMajor("1.0.0".into()),
+                product_name: "AcmeKit",
+                module_names: &[],
+            }],
+        )
+        .unwrap();
+
+        let updated = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            updated.contains("\r\n"),
+            "CRLF line endings must be preserved"
+        );
+        assert!(
+            !updated.replace("\r\n", "").contains('\n'),
+            "must not mix bare LF into a CRLF manifest:\n{updated:?}"
+        );
+        assert!(
+            updated.contains("\r\n        ]),\r\n"),
+            "closing bracket of compact target dependencies array must align with owning line:\n{updated:?}"
+        );
+    }
+
+    #[test]
+    fn computed_swift_targets_receive_manual_edit_guidance_without_manifest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let computed_array = dir.path().join("Package.swift");
+        let original_array = r#"// swift-tools-version: 5.9
+import PackageDescription
+let appTargets: [Target] = [.target(name: "App")]
+let package = Package(
+    name: "App",
+    dependencies: [],
+    targets: appTargets
+)
+"#;
+        std::fs::write(&computed_array, original_array).unwrap();
+        let err = reconcile_registry_dependencies_preserving_consumers(
+            &computed_array,
+            Some("App"),
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_kit",
+                requirement: SwiftRequirement::UpToNextMajor("1.0.0".into()),
+                product_name: "AcmeKit",
+                module_names: &[],
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "swift");
+        assert!(
+            err.to_string().contains("computed or conditional")
+                && err.to_string().contains("manually"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&computed_array).unwrap(),
+            original_array
+        );
+
+        let computed_name = dir.path().join("PackageName.swift");
+        let original_name = r#"// swift-tools-version: 5.9
+import PackageDescription
+let appName = "App"
+let package = Package(
+    name: "App",
+    dependencies: [],
+    targets: [
+        .target(name: appName, dependencies: []),
+    ]
+)
+"#;
+        std::fs::write(&computed_name, original_name).unwrap();
+        let err = reconcile_registry_dependencies_preserving_consumers(
+            &computed_name,
+            Some("App"),
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_kit",
+                requirement: SwiftRequirement::UpToNextMajor("1.0.0".into()),
+                product_name: "AcmeKit",
+                module_names: &[],
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "swift");
+        assert!(err.to_string().contains("manually"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&computed_name).unwrap(),
+            original_name
+        );
+    }
+
+    #[test]
+    fn swift_version_update_preserves_existing_target_and_product_and_tracks_edit_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest_path,
+            r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_multi", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "Core", dependencies: []),
+        .target(name: "Api", dependencies: [
+            .product(name: "MultiB", package: "lpmdev.acme_multi"),
+        ]),
+    ]
+)
+"#,
+        )
+        .unwrap();
+
+        let edits = reconcile_registry_dependencies_preserving_consumers(
+            &manifest_path,
+            None,
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_multi",
+                requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                product_name: "MultiA",
+                module_names: &[],
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(edits.len(), 1);
+        assert!(!edits[0].already_exists);
+        assert!(!edits[0].package_added);
+        assert!(edits[0].requirement_updated);
+        assert!(!edits[0].product_added);
+        assert_eq!(edits[0].target_name, "Api");
+        assert_eq!(edits[0].product_name, "MultiB");
+
+        let updated = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(updated.contains(r#".package(id: "lpmdev.acme_multi", from: "2.0.0")"#));
+        assert!(updated.contains(r#".target(name: "Core", dependencies: [])"#));
+        assert!(!updated.contains("MultiA"), "{updated}");
+        assert_eq!(updated.matches("MultiB").count(), 1, "{updated}");
     }
 
     #[cfg(unix)]
@@ -5758,6 +6428,274 @@ let package = Package(
             updated_comma.contains("capability: .buildTool(), // déjà vu\n")
                 && !updated_comma.contains("capability: .buildTool(),,"),
             "existing comma before trailing UTF-8 comment must not be duplicated:\n{updated_comma}"
+        );
+    }
+
+    #[test]
+    fn matches_version_rejects_prerelease_for_stable_ranges_and_allows_when_bound_is_prerelease() {
+        let up_to = SwiftRequirement::UpToNextMajor("1.0.0".into());
+        assert!(
+            up_to
+                .matches_version(&lpm_semver::Version::parse("1.2.0").unwrap())
+                .unwrap()
+        );
+        assert!(
+            !up_to
+                .matches_version(&lpm_semver::Version::parse("1.2.0-beta.1").unwrap())
+                .unwrap(),
+            "stable UpToNextMajor must not accept prerelease versions"
+        );
+
+        let stable_range = SwiftRequirement::Range {
+            lower: "1.0.0".into(),
+            upper: "2.0.0".into(),
+        };
+        assert!(
+            !stable_range
+                .matches_version(&lpm_semver::Version::parse("1.5.0-rc.1").unwrap())
+                .unwrap(),
+            "stable half-open range must not accept prerelease versions"
+        );
+
+        let pre_range = SwiftRequirement::Range {
+            lower: "1.2.0-alpha.1".into(),
+            upper: "2.0.0".into(),
+        };
+        assert!(
+            pre_range
+                .matches_version(&lpm_semver::Version::parse("1.2.0-beta.1").unwrap())
+                .unwrap(),
+            "range with prerelease lower bound may accept prerelease versions"
+        );
+
+        let exact_pre = SwiftRequirement::Exact("1.2.0-alpha.1".into());
+        assert!(
+            exact_pre
+                .matches_version(&lpm_semver::Version::parse("1.2.0-alpha.1").unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn reconcile_preserving_consumers_keeps_computed_target_dependencies_unmodified_on_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Package.swift");
+        let original = r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let sharedDeps: [Target.Dependency] = [
+    .product(name: "Core", package: "lpmdev.acme_kit"),
+]
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "FirstTarget", dependencies: []),
+        .target(name: "SecondTarget", dependencies: sharedDeps),
+    ]
+)
+"#;
+        std::fs::write(&manifest, original).unwrap();
+
+        let index = index_registry_consumers(&manifest).unwrap();
+        assert!(index.consumer_index_incomplete);
+        assert!(index.existing_packages.contains("lpmdev.acme_kit"));
+
+        let edits = reconcile_registry_dependencies_preserving_consumers(
+            &manifest,
+            Some("FirstTarget"),
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_kit",
+                requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                product_name: "Kit",
+                module_names: &["Kit".into()],
+            }],
+        )
+        .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].requirement_updated);
+        assert!(!edits[0].product_added);
+        let updated = std::fs::read_to_string(&manifest).unwrap();
+        assert!(
+            updated.contains(r#".package(id: "lpmdev.acme_kit", from: "2.0.0")"#),
+            "{updated}"
+        );
+        assert!(
+            updated.contains(r#".target(name: "FirstTarget", dependencies: []),"#),
+            "must not add a new product binding to FirstTarget when another target uses computed dependencies:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn looks_like_auth_failure_avoids_false_positives_and_recognizes_structured_auth_and_404() {
+        let token_kit = LpmError::Swift(
+            "swift package resolve failed: error: package TokenKit failed to compile checksum 40199".into(),
+        );
+        assert!(!looks_like_auth_failure(&token_kit, false));
+        assert!(!looks_like_auth_failure(&token_kit, true));
+
+        let login_app = LpmError::Swift(
+            "swift package resolve failed: error: target LoginApp missing module Auth403Helper"
+                .into(),
+        );
+        assert!(!looks_like_auth_failure(&login_app, true));
+
+        let http_401 = LpmError::Swift(
+            "swift package resolve failed: error: failed downloading registry metadata: HTTP 401"
+                .into(),
+        );
+        assert!(looks_like_auth_failure(&http_401, false));
+
+        let status_403 = LpmError::Swift(
+            "swift package resolve failed: error: registry returned status code 403".into(),
+        );
+        assert!(looks_like_auth_failure(&status_403, false));
+
+        let masked_private_404 = LpmError::Swift(
+            "swift package resolve failed: error: package lpmdev.acme_private not found on registry".into(),
+        );
+        assert!(!looks_like_auth_failure(&masked_private_404, false));
+        assert!(looks_like_auth_failure(&masked_private_404, true));
+
+        let swiftpm_missing_creds = LpmError::Swift(
+            "swift package resolve failed: error: failed fetching lpmdev.acme_kit releases list: missing or invalid authentication credentials".into(),
+        );
+        assert!(looks_like_auth_failure(&swiftpm_missing_creds, false));
+        assert!(should_suggest_registry_repair(
+            "error: failed fetching lpmdev.acme_kit releases list: missing or invalid authentication credentials"
+        ));
+
+        let swiftpm_status_401 = LpmError::Swift(
+            "swift package resolve failed: error: invalid registry response status '401', expected '[200]'".into(),
+        );
+        assert!(looks_like_auth_failure(&swiftpm_status_401, false));
+        assert!(should_suggest_registry_repair(
+            "error: invalid registry response status '401', expected '[200]'"
+        ));
+
+        let swiftpm_status_403 = LpmError::Swift(
+            "swift package resolve failed: error: invalid registry response status '403', expected '[200]'".into(),
+        );
+        assert!(looks_like_auth_failure(&swiftpm_status_403, false));
+
+        let swiftpm_auth_method = LpmError::Swift(
+            "swift package resolve failed: error: authentication method not supported".into(),
+        );
+        assert!(looks_like_auth_failure(&swiftpm_auth_method, false));
+        assert!(should_suggest_registry_repair(
+            "error: authentication method not supported"
+        ));
+        assert!(should_suggest_registry_repair(
+            "error: no registry configured for scope lpmdev"
+        ));
+    }
+
+    #[test]
+    fn concatenated_string_arguments_mark_consumer_index_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Package.swift");
+        std::fs::write(
+            &manifest,
+            r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let suffix = "kit"
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ],
+    targets: [
+        .target(
+            name: "FirstTarget",
+            dependencies: [.product(name: "Kit", package: "lpmdev.acme_" + suffix)]
+        ),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        let index = index_registry_consumers(&manifest).unwrap();
+        assert!(
+            index.consumer_index_incomplete,
+            "concatenated string argument must mark consumer index incomplete"
+        );
+        assert!(
+            !index.existing_consumers.contains_key("lpmdev.acme_"),
+            "partial string prefix before `+` must never be recorded as a literal package identity"
+        );
+    }
+
+    #[test]
+    fn computed_elements_inside_target_dependencies_literal_mark_consumer_index_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_ident = dir.path().join("Package.swift");
+        let with_ident = r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let sharedProduct: Target.Dependency = .product(name: "Core", package: "lpmdev.acme_kit")
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "FirstTarget", dependencies: []),
+        .target(name: "SecondTarget", dependencies: [sharedProduct]),
+    ]
+)
+"#;
+        std::fs::write(&manifest_ident, with_ident).unwrap();
+        let index = index_registry_consumers(&manifest_ident).unwrap();
+        assert!(
+            index.consumer_index_incomplete,
+            "identifier inside dependencies array must mark consumer index incomplete"
+        );
+
+        let edits = reconcile_registry_dependencies_preserving_consumers(
+            &manifest_ident,
+            Some("FirstTarget"),
+            &[RegistryDependency {
+                se0292_id: "lpmdev.acme_kit",
+                requirement: SwiftRequirement::UpToNextMajor("2.0.0".into()),
+                product_name: "Kit",
+                module_names: &["Kit".into()],
+            }],
+        )
+        .unwrap();
+        assert!(edits[0].requirement_updated);
+        assert!(!edits[0].product_added);
+        assert!(edits[0].target_name.is_empty());
+        let updated = std::fs::read_to_string(&manifest_ident).unwrap();
+        assert!(
+            updated.contains(r#".target(name: "FirstTarget", dependencies: []),"#),
+            "must not auto-add a duplicate product to FirstTarget:\n{updated}"
+        );
+
+        let manifest_dynamic_product = dir.path().join("PackageDynamic.swift");
+        let with_dynamic_product = r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ],
+    targets: [
+        .target(name: "FirstTarget", dependencies: [.product(name: prodVar, package: pkgVar)]),
+    ]
+)
+"#;
+        std::fs::write(&manifest_dynamic_product, with_dynamic_product).unwrap();
+        let dynamic_index = index_registry_consumers(&manifest_dynamic_product).unwrap();
+        assert!(
+            dynamic_index.consumer_index_incomplete,
+            ".product with non-literal args must mark consumer index incomplete"
         );
     }
 }

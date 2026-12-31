@@ -1854,14 +1854,23 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed_with_hoo
                     ));
                     written_doc = Some(current_doc);
                     baseline_doc = Some(pre_merge_baseline_doc);
-                    crate::install_recovery::write_manifest_with_verified_hook(
+                    crate::install_recovery::write_manifest_merging_concurrent_edit(
                         &staged.pkg_json_path,
                         &current_content,
-                        updated,
+                        &current_content,
+                        Some(updated.as_bytes()),
                         || {
                             on_rebase(current_content.as_bytes());
                             on_before_write();
                         },
+                    )?;
+                } else if crate::install_recovery::has_active_record(&staged.pkg_json_path) {
+                    crate::install_recovery::write_manifest_merging_concurrent_edit(
+                        &staged.pkg_json_path,
+                        &current_content,
+                        &current_content,
+                        None,
+                        || on_rebase(current_content.as_bytes()),
                     )?;
                 }
                 return Ok(FinalizeManifestResult {
@@ -3136,6 +3145,50 @@ async fn route_explicit_packages(
     Ok((javascript, swift))
 }
 
+const MINIMAL_PACKAGE_JSON: &str = "{\n  \"dependencies\": {}\n}\n";
+
+fn map_swift_interrupted_error(
+    error: LpmError,
+    swift_phase_active: &std::sync::atomic::AtomicBool,
+) -> LpmError {
+    if swift_phase_active.load(std::sync::atomic::Ordering::Acquire)
+        && matches!(&error, LpmError::Io(io_err) if io_err.kind() == std::io::ErrorKind::Interrupted)
+    {
+        return LpmError::Swift(
+            "Swift install interrupted. Project manifests were restored.".into(),
+        );
+    }
+    error
+}
+
+/// Pre-validates the JavaScript manifest destination before a mixed JS+Swift
+/// install mutates Swift manifests.
+fn validate_js_destination_for_add(pkg_json_path: &Path) -> Result<(), LpmError> {
+    match std::fs::symlink_metadata(pkg_json_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(LpmError::PackageJson(format!(
+                    "{} exists but is not a regular file",
+                    pkg_json_path.display()
+                )));
+            }
+            let content = read_manifest_text(pkg_json_path)?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+                    .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+            if !parsed.is_object() {
+                return Err(LpmError::PackageJson(format!(
+                    "{} root must be a JSON object",
+                    pkg_json_path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(LpmError::Io(error)),
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct AddInstallOptions {
     pub strict_integrity: bool,
@@ -3259,6 +3312,7 @@ pub fn run_add_packages<'fut>(
             )
             .await?;
 
+            let swift_phase_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mutation = async {
                 validate_source_targets(
                     &packages,
@@ -3267,11 +3321,16 @@ pub fn run_add_packages<'fut>(
                     save_flags,
                     &source_targets,
                 )?;
+                let pkg_json_path = project_dir.join("package.json");
+                if !js_packages.is_empty() && !swift_packages.is_empty() {
+                    validate_js_destination_for_add(&pkg_json_path)?;
+                }
                 let mut completion = InstallCompletion::confirmed();
                 let mut swift_transaction = None;
                 let swift_report = if swift_packages.is_empty() {
                     None
                 } else {
+                    swift_phase_active.store(true, std::sync::atomic::Ordering::Release);
                     let installed = super::host::install_host()
                         .install_swift_in_project(
                             project_dir,
@@ -3311,41 +3370,34 @@ pub fn run_add_packages<'fut>(
                 // both back together, and invalidate `.lpm/install-hash` so the next
                 // install re-resolves and reconciles `node_modules/` (which we don't
                 // snapshot — too large). ──────────────────────────────────────────
-                let pkg_json_path = project_dir.join("package.json");
                 let lockfile_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
                 let lockfile_bin_path = lockfile_path.with_extension("lockb");
                 let install_hash_path = project_dir.join(".lpm").join("install-hash");
                 let pnpm_workspace_path = project_dir.join("pnpm-workspace.yaml");
+                let created_minimal_manifest = !pkg_json_path.is_file();
 
-                // ** fix.** Wrap the entire snapshot → stage → install
-                // → finalize → commit window in a per-project exclusive lock so
-                // concurrent `lpm install <pkg>` invocations on the same project
-                // serialize. Previously, both processes would snapshot the same
-                // pre-edit `package.json`, both stage their own dep on top, and
-                // the second-to-commit silently overwrote the first's edits
-                // (data-loss-grade). The lock is per-project (no cross-project
-                // contention) and held across all `?` early-exits via the async
-                // block's return.
-                //
-                // `run_with_options` (called below) does NOT acquire this lock
-                // itself — wrapping it would deadlock when called from inside
-                // this block. The lock surface is the OUTER transaction; the
-                // inner install pipeline runs under the assumption that the
-                // caller has serialized the snapshot+commit window.
+                swift_phase_active.store(false, std::sync::atomic::Ordering::Release);
+
                 let javascript_capture = json_output.then(report_capture::new_capture);
                 let reconciles_skills = !super::dependency_skills_deferred();
                 let javascript_install = super::defer_dependency_skills(async {
-                    // 1. Snapshot the install state surface. Manifest is required (must
-                    // exist by precondition); lockfile + binary lockfile are optional
-                    // (absent on a fresh project); install-hash is invalidate-only
-                    // (cache file, deleted on rollback regardless of pre-state).
-                    let optional_refs = [
+                    // 1. Snapshot the install state surface. When package.json does not yet
+                    // exist (e.g., fresh folder or Swift-only project installing its first JS
+                    // dependency), snapshot it as optional and gate rollback removal behind
+                    // `manifest_written` so a concurrently created package.json is never deleted.
+                    let mut required_refs: Vec<&Path> = Vec::new();
+                    let mut optional_refs = vec![
                         lockfile_path.as_path(),
                         lockfile_bin_path.as_path(),
                         pnpm_workspace_path.as_path(),
                     ];
+                    if created_minimal_manifest {
+                        optional_refs.push(pkg_json_path.as_path());
+                    } else {
+                        required_refs.push(pkg_json_path.as_path());
+                    }
                     let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
-                        &[&pkg_json_path],
+                        &required_refs,
                         &optional_refs,
                         &[&install_hash_path],
                     )?;
@@ -3359,6 +3411,25 @@ pub fn run_add_packages<'fut>(
                         Arc::clone(&manifest_written),
                         Arc::clone(&rebased_original),
                     )?;
+                    if created_minimal_manifest {
+                        match crate::install_recovery::create_originally_absent_manifest(
+                            &pkg_json_path,
+                            MINIMAL_PACKAGE_JSON.as_bytes(),
+                            || {
+                                manifest_written.store(true, std::sync::atomic::Ordering::Release);
+                                disk_mutated.store(true, std::sync::atomic::Ordering::Release);
+                            },
+                        ) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                return Err(LpmError::PackageJson(format!(
+                                    "{} was created concurrently while preparing the install; retry the command",
+                                    pkg_json_path.display()
+                                )));
+                            }
+                            Err(error) => return Err(LpmError::Io(error)),
+                        }
+                    }
                     maybe_test_panic("after-snapshot");
 
                     // 2. Stage the new entries in memory. Resolution validates
@@ -3552,6 +3623,12 @@ pub fn run_add_packages<'fut>(
                         lpm_skills_preference,
                     );
                 }
+                if completion.is_confirmed() && !json_output && created_minimal_manifest {
+                    crate::install_ui::phase_untrusted(&format!(
+                        "No package.json found in {}. Created a new one.",
+                        project_dir.display(),
+                    ));
+                }
                 if let Some(transaction) = swift_transaction.take() {
                     workspace_lockfile::commit_manifest_transaction(transaction);
                 }
@@ -3566,13 +3643,17 @@ pub fn run_add_packages<'fut>(
                     }
                     let report = match (swift_report, javascript_report) {
                         (Some(swift), Some(javascript)) => serde_json::json!({
+                            "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                             "success": true,
                             "swift": swift,
                             "javascript": javascript,
                         }),
                         (Some(swift), None) => swift,
                         (None, Some(javascript)) => javascript,
-                        (None, None) => serde_json::json!({"success": true}),
+                        (None, None) => serde_json::json!({
+                            "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+                            "success": true,
+                        }),
                     };
                     report_capture::emit_install_json(&report);
                 }
@@ -3583,7 +3664,8 @@ pub fn run_add_packages<'fut>(
                 force,
                 workspace_lockfile::scope_member_project_mutation(project_dir, mutation),
             )
-            .await?
+            .await
+            .map_err(|error| map_swift_interrupted_error(error, &swift_phase_active))?
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
         },
     ))
@@ -3833,6 +3915,7 @@ pub fn run_install_filtered_add<'fut>(
         }
 
         let requires_workspace_lockfile = !js_packages.is_empty();
+        let swift_phase_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mutation = async {
             validate_source_targets(
                 &requested_packages,
@@ -3841,10 +3924,16 @@ pub fn run_install_filtered_add<'fut>(
                 save_flags,
                 &source_targets,
             )?;
+            if !js_packages.is_empty() && !swift_packages.is_empty() {
+                for manifest_path in &targets.member_manifests {
+                    validate_js_destination_for_add(manifest_path)?;
+                }
+            }
             let mut completion = InstallCompletion::confirmed();
             let mut swift_transaction = None;
             let mut swift_reports = Vec::new();
             if !swift_packages.is_empty() {
+                swift_phase_active.store(true, std::sync::atomic::Ordering::Release);
                 let installed = super::host::install_host()
                     .install_swift_in_workspace_targets(
                         cwd,
@@ -3874,8 +3963,14 @@ pub fn run_install_filtered_add<'fut>(
                     let report = if swift_reports.len() == 1 {
                         swift_reports.remove(0)
                     } else {
+                        let count: u64 = swift_reports
+                            .iter()
+                            .filter_map(|r| r.get("count").and_then(serde_json::Value::as_u64))
+                            .sum();
                         serde_json::json!({
+                            "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                             "success": true,
+                            "count": count,
                             "targets": swift_reports,
                         })
                     };
@@ -3883,6 +3978,7 @@ pub fn run_install_filtered_add<'fut>(
                 }
                 return Ok(completion);
             }
+            swift_phase_active.store(false, std::sync::atomic::Ordering::Release);
             let packages = js_packages;
 
             // 4. Iterate per target. For each targeted manifest:
@@ -4698,6 +4794,7 @@ pub fn run_install_filtered_add<'fut>(
             if completion.is_confirmed() {
                 if json_output {
                     let mut report = serde_json::json!({
+                        "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                         "success": true,
                         "swift": swift_reports,
                         "javascript": javascript_reports,
@@ -4726,7 +4823,8 @@ pub fn run_install_filtered_add<'fut>(
                     ),
                 ),
             )
-            .await?
+            .await
+            .map_err(|error| map_swift_interrupted_error(error, &swift_phase_active))?
         } else {
             super::scope_lockfile_libc_verification(
                 client,
@@ -4741,7 +4839,8 @@ pub fn run_install_filtered_add<'fut>(
                     ),
                 ),
             )
-            .await?
+            .await
+            .map_err(|error| map_swift_interrupted_error(error, &swift_phase_active))?
         };
         completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
         })

@@ -100,10 +100,9 @@ fn main() {
             if exit_code != 0 {
                 eprintln!("requested product not found in dependency");
             }
-            println!(
-                "{}",
-                std::env::var("LPM_TEST_SWIFT_GRAPH").unwrap_or_else(|_| "{}".into())
-            );
+            let graph = std::env::var("LPM_TEST_SWIFT_GRAPH")
+                .unwrap_or_else(|_| synthesize_graph_from_active_manifest());
+            println!("{graph}");
             std::process::exit(exit_code);
         }
         (Some("package"), Some("dump-package")) => {
@@ -144,6 +143,20 @@ fn main() {
             println!("{manifest}");
         }
         (Some("package"), Some("resolve")) => {
+            if let Ok(delay_ms) = std::env::var("LPM_TEST_SWIFT_RESOLVE_SLEEP_MS")
+                && let Ok(ms) = delay_ms.parse::<u64>()
+            {
+                if let Ok(marker) = std::env::var("LPM_TEST_SWIFT_RESOLVE_READY_FILE") {
+                    let _ = std::fs::write(marker, "ready");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_CREATE_BUILD_DIR").is_some() {
+                let _ = std::fs::create_dir_all(".build/checkouts/sample");
+                let _ = std::fs::write(".build/workspace-state.json", "{}");
+                let _ = std::fs::create_dir_all(".swiftpm/cache");
+                let _ = std::fs::write(".swiftpm/cache/state.json", "{}");
+            }
             if let Ok(content) = std::env::var("LPM_TEST_SWIFT_PACKAGE_RESOLVED") {
                 std::fs::write("Package.resolved", content)
                     .expect("write Package.resolved fixture");
@@ -153,8 +166,12 @@ fn main() {
                 .parse::<i32>()
                 .expect("LPM_TEST_SWIFT_RESOLVE_EXIT_CODE must be an integer");
             if exit_code != 0 {
-                println!("Swift resolve stdout");
-                eprintln!("Swift resolve stderr");
+                if let Ok(custom_stderr) = std::env::var("LPM_TEST_SWIFT_RESOLVE_STDERR") {
+                    eprintln!("{custom_stderr}");
+                } else {
+                    println!("Swift resolve stdout");
+                    eprintln!("Swift resolve stderr");
+                }
                 if std::env::var_os("LPM_TEST_SWIFT_RESOLVE_PRINTS_CREDENTIALS").is_some() {
                     println!(
                         "Fetching https://x-access-token:RESOLVE-STDOUT-SECRET@github.com/org/private.git?token=STDOUT-QUERY-SECRET"
@@ -254,6 +271,11 @@ fn main() {
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .unwrap_or(0);
+            if exit_code != 0
+                && let Ok(custom_stderr) = std::env::var("LPM_TEST_SWIFT_LOGIN_STDERR")
+            {
+                eprintln!("{custom_stderr}");
+            }
             if exit_code == 0
                 && std::env::var_os("LPM_TEST_SWIFT_LOGIN_SKIPS_AUTHENTICATION").is_none()
                 && let Some(config_path) = remaining
@@ -322,4 +344,64 @@ fn xcode() {
     } else {
         std::process::exit(64);
     }
+}
+
+/// Synthesizes a `swift package show-dependencies --format json` payload from
+/// the active Swift manifest in the current directory so tests without an
+/// explicit `LPM_TEST_SWIFT_GRAPH` override get realistic direct registry roots.
+fn synthesize_graph_from_active_manifest() -> String {
+    let tools_version =
+        std::env::var("LPM_TEST_SWIFT_TOOLS_VERSION").unwrap_or_else(|_| "6.4.0".to_owned());
+    let parts: Vec<&str> = tools_version.split('.').collect();
+    let major = parts.first().copied().unwrap_or("6");
+    let minor = parts.get(1).copied().unwrap_or("4");
+    let patch = parts.get(2).copied().unwrap_or("0");
+    let candidates = [
+        format!("Package@swift-{major}.{minor}.{patch}.swift"),
+        format!("Package@swift-{major}.{minor}.swift"),
+        format!("Package@swift-{major}.swift"),
+        "Package.swift".to_owned(),
+    ];
+    let Some(content) = candidates
+        .iter()
+        .find_map(|name| std::fs::read_to_string(name).ok())
+    else {
+        return serde_json::json!({"identity": "consumer", "dependencies": []}).to_string();
+    };
+    let mut deps = Vec::new();
+    let mut rest = content.as_str();
+    while let Some(pos) = rest.find(".package(") {
+        rest = &rest[pos + ".package(".len()..];
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let args = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(id_pos) = args.find("id:") else {
+            continue;
+        };
+        let after_id = &args[id_pos + 3..];
+        let Some(id) = extract_first_quoted(after_id) else {
+            continue;
+        };
+        let after_id_str = &after_id[after_id.find(&id).unwrap_or(0) + id.len() + 1..];
+        let version = extract_first_quoted(after_id_str).unwrap_or_else(|| "1.0.0".to_owned());
+        deps.push(serde_json::json!({
+            "identity": id,
+            "url": id,
+            "version": version,
+            "dependencies": [],
+        }));
+    }
+    serde_json::json!({
+        "identity": "consumer",
+        "dependencies": deps,
+    })
+    .to_string()
+}
+
+fn extract_first_quoted(text: &str) -> Option<String> {
+    let start = text.find('"')? + 1;
+    let end = text[start..].find('"')?;
+    Some(text[start..start + end].to_owned())
 }

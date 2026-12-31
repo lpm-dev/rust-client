@@ -77,6 +77,7 @@ async fn resolve_lpm_bearer_optional(
 #[derive(Clone, Copy)]
 enum SwiftLoginOutput {
     Inherit,
+    CaptureOnly,
     Suppress,
 }
 
@@ -434,8 +435,55 @@ fn invalidate_cached_auth_within(
 #[derive(Debug)]
 struct SwiftLogin {
     status: std::process::ExitStatus,
+    /// Bounded, credential-scrubbed diagnostic excerpt printed by SwiftPM.
+    diagnostic: String,
     /// Why the token file couldn't be removed, when it couldn't.
     token_file_left: Option<String>,
+}
+
+fn scrub_login_diagnostic(stdout: &[u8], stderr: &[u8], token: &str) -> String {
+    let mut combined = String::new();
+    let stderr_str = String::from_utf8_lossy(stderr);
+    let stdout_str = String::from_utf8_lossy(stdout);
+    if !stderr_str.trim().is_empty() {
+        combined.push_str(stderr_str.trim());
+    }
+    if !stdout_str.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stdout_str.trim());
+    }
+    if !token.is_empty() {
+        combined = combined.replace(token, "[REDACTED]");
+    }
+    // Strip ANSI escapes and invisible/control characters before a second
+    // token pass so escape-sequence or zero-width smuggling inside an echoed
+    // token cannot bypass scrubbing.
+    let mut visible = lpm_common::untrusted_text_for_redaction(&combined).into_owned();
+    if !token.is_empty() {
+        visible = visible.replace(token, "[REDACTED]");
+    }
+    crate::swift_manifest::extract_diagnostic_excerpt(&visible)
+}
+
+fn format_swift_login_failure(
+    status: &std::process::ExitStatus,
+    diagnostic: &str,
+    after_refresh: bool,
+) -> String {
+    let refresh_note = if after_refresh {
+        " after refreshing the LPM session"
+    } else {
+        ""
+    };
+    if diagnostic.trim().is_empty() {
+        format!(
+            "swift package-registry login failed ({status}){refresh_note}: the registry rejected the credentials or could not be reached. Verify your token or run `lpm login`."
+        )
+    } else {
+        format!("swift package-registry login failed ({status}){refresh_note}: {diagnostic}")
+    }
 }
 
 impl SwiftLogin {
@@ -518,18 +566,6 @@ async fn run_swift_login(
     if let Some(package_dir) = package_dir {
         command.current_dir(package_dir);
     }
-    match output {
-        SwiftLoginOutput::Inherit => {
-            command
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit());
-        }
-        SwiftLoginOutput::Suppress => {
-            command
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-        }
-    }
     let security_dir = crate::swift_manifest::paths::security_dir()?;
     command.arg("--security-path").arg(&security_dir);
     let endpoint = reqwest::Url::parse(swift_registry_url)
@@ -540,6 +576,7 @@ async fn run_swift_login(
 
         let mut command = command.into_std();
         let mut status = None;
+        let mut diagnostic = String::new();
         let host = swiftpm_registry_host(&endpoint);
         let authority = swiftpm_registry_authority(&endpoint);
         let global_path = configuration::global_path()?;
@@ -558,11 +595,29 @@ async fn run_swift_login(
                     staged.path().join("registries.json"),
                     serde_json::to_vec(&native_config)?,
                 )?;
-                let login_status = command
-                    .arg("--config-path")
-                    .arg(staged.path())
-                    .status()
-                    .map_err(|error| LpmError::Swift(format!("swift login failed: {error}")))?;
+                command.arg("--config-path").arg(staged.path());
+                let login_status = if matches!(output, SwiftLoginOutput::Suppress) {
+                    command
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map_err(|error| LpmError::Swift(format!("swift login failed: {error}")))?
+                } else {
+                    let captured = crate::swift_manifest::run_bounded_swift_output(
+                        command,
+                        "swift package-registry login",
+                    )?;
+                    let scrubbed = scrub_login_diagnostic(
+                        &captured.stdout,
+                        &captured.stderr,
+                        token_for_cache.expose_secret(),
+                    );
+                    if matches!(output, SwiftLoginOutput::Inherit) && !scrubbed.is_empty() {
+                        let _ = writeln!(std::io::stderr().lock(), "{scrubbed}");
+                    }
+                    diagnostic = scrubbed;
+                    captured.status
+                };
                 if login_status.success() {
                     let native_config =
                         configuration::load(&staged.path().join("registries.json"), host)?;
@@ -625,6 +680,7 @@ async fn run_swift_login(
             (Ok(_), cleanup) => Ok(SwiftLogin {
                 status: status
                     .ok_or_else(|| LpmError::Internal("Swift login did not run".into()))?,
+                diagnostic,
                 token_file_left: cleanup.err().map(|error| error.to_string()),
             }),
         }
@@ -708,10 +764,13 @@ async fn configure_swift_authentication_with_cache(
     // A rejected login that left its token file behind is reported before
     // a refresh, whose own failure would otherwise take its place.
     if !can_refresh || first.token_file_left.is_some() {
-        return Err(first.reported_with(LpmError::Swift(format!(
-            "swift package-registry login failed with status {}",
-            first.status
-        ))));
+        return Err(
+            first.reported_with(LpmError::Swift(format_swift_login_failure(
+                &first.status,
+                &first.diagnostic,
+                false,
+            ))),
+        );
     }
 
     let refreshed = async {
@@ -728,10 +787,13 @@ async fn configure_swift_authentication_with_cache(
             secrecy::SecretString::from(refreshed),
         ));
     }
-    Err(retry.reported_with(LpmError::Swift(format!(
-        "swift package-registry login failed with status {} after refreshing the LPM session",
-        retry.status
-    ))))
+    Err(
+        retry.reported_with(LpmError::Swift(format_swift_login_failure(
+            &retry.status,
+            &retry.diagnostic,
+            true,
+        ))),
+    )
 }
 
 /// Whether `configure_signing_trust` changed the configuration.
@@ -851,7 +913,7 @@ async fn run_in_directory(
     let mut authenticated_token: Option<secrecy::SecretString> = None;
     let authentication_outcome = if is_https {
         let output = if json_output {
-            SwiftLoginOutput::Suppress
+            SwiftLoginOutput::CaptureOnly
         } else {
             SwiftLoginOutput::Inherit
         };
@@ -1144,7 +1206,7 @@ async fn ensure_configured_inner(
             session,
             &swift_registry_url,
             Some(package_dir),
-            SwiftLoginOutput::Suppress,
+            SwiftLoginOutput::CaptureOnly,
             false,
             cached_ctx,
         )
@@ -3831,6 +3893,33 @@ printf '%s' '{"version":1,"registries":{},"authentication":{"lpm.dev":{"type":"t
         assert!(
             !config_path.exists(),
             "registries.json must not be written after pre-commit cancellation"
+        );
+    }
+
+    #[test]
+    fn scrub_login_diagnostic_redacts_token_even_when_split_by_ansi_or_zero_width_chars() {
+        let secret = "lpm_secret_token_xyz";
+        let smuggled_ansi = b"error: invalid token lpm_secret_\x1b[31mtoken_xyz\x1b[0m rejected";
+        let scrubbed_ansi = scrub_login_diagnostic(b"", smuggled_ansi, secret);
+        assert!(
+            !scrubbed_ansi.contains(secret) && !scrubbed_ansi.contains("lpm_secret_"),
+            "ANSI-smuggled token must be redacted: {scrubbed_ansi}"
+        );
+        assert!(scrubbed_ansi.contains("[REDACTED]"), "{scrubbed_ansi}");
+
+        let smuggled_zw = "error: invalid token lpm_secret_\u{200B}token_xyz rejected";
+        let scrubbed_zw = scrub_login_diagnostic(b"", smuggled_zw.as_bytes(), secret);
+        assert!(
+            !scrubbed_zw.contains(secret) && !scrubbed_zw.contains("lpm_secret_"),
+            "zero-width-smuggled token must be redacted: {scrubbed_zw}"
+        );
+        assert!(scrubbed_zw.contains("[REDACTED]"), "{scrubbed_zw}");
+
+        let header_leak = b"error: Authorization: Bearer another_secret_value failed";
+        let scrubbed_header = scrub_login_diagnostic(b"", header_leak, secret);
+        assert!(
+            !scrubbed_header.contains("another_secret_value"),
+            "Authorization header secret must be redacted: {scrubbed_header}"
         );
     }
 }

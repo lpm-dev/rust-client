@@ -70,6 +70,11 @@ impl SwiftToolsVersion {
         (count > 0).then_some(Self(parts))
     }
 
+    #[inline]
+    pub const fn components(self) -> [u32; 3] {
+        self.0
+    }
+
     fn supported_by(self, current: Self) -> bool {
         self >= Self([4, 0, 0]) && self <= current
     }

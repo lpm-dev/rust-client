@@ -40,11 +40,14 @@ struct Record {
     written: Vec<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     staged_placeholders: Vec<StagedPlaceholder>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    originally_absent: bool,
 }
 
 impl Record {
     fn accepts(&self, bytes: &[u8]) -> bool {
-        bytes == self.original.as_bytes() || self.written.contains(&digest(bytes))
+        (!self.originally_absent && bytes == self.original.as_bytes())
+            || self.written.contains(&digest(bytes))
     }
 
     fn name(&self) -> String {
@@ -338,6 +341,9 @@ impl Recovery {
             if !allow_manifest_discard {
                 for (record, parent) in &records {
                     let Some(parent) = parent else {
+                        if record.originally_absent {
+                            continue;
+                        }
                         return Err(self.conflict(&record.path, manifest_only));
                     };
                     let current = match read_regular(
@@ -347,11 +353,20 @@ impl Recovery {
                     ) {
                         Ok(bytes) => bytes,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            if record.originally_absent {
+                                continue;
+                            }
                             return Err(self.conflict(&record.path, manifest_only));
                         }
                         Err(error) => return Err(error),
                     };
                     if !record.accepts(&current) {
+                        // A manifest created during this install had no prior
+                        // baseline; if the user edited it before a pre-finalize
+                        // failure, preserve their edits without blocking rollback.
+                        if record.originally_absent {
+                            continue;
+                        }
                         return Err(self.conflict(&record.path, manifest_only));
                     }
                 }
@@ -388,7 +403,7 @@ impl Recovery {
             }
             for (record, parent) in &records {
                 let Some(parent) = parent else {
-                    if allow_manifest_discard {
+                    if allow_manifest_discard || record.originally_absent {
                         continue;
                     }
                     return Err(self.conflict(&record.path, manifest_only));
@@ -400,7 +415,7 @@ impl Recovery {
                 ) {
                     Ok(bytes) => bytes,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        if allow_manifest_discard {
+                        if allow_manifest_discard || record.originally_absent {
                             invalidate_hash(parent)?;
                             continue;
                         }
@@ -429,9 +444,19 @@ impl Recovery {
                         invalidate_hash(parent)?;
                         continue;
                     }
+                    if record.originally_absent {
+                        invalidate_hash(parent)?;
+                        continue;
+                    }
                     return Err(self.conflict(&record.path, manifest_only));
                 }
-                if current != record.original.as_bytes() {
+                if record.originally_absent {
+                    match parent.remove_file(OsStr::new("package.json")) {
+                        Ok(()) => sync_directory(parent)?,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                } else if current != record.original.as_bytes() {
                     lpm_common::write_file_atomic_in_dir_with(
                         parent,
                         OsStr::new("package.json"),
@@ -478,6 +503,88 @@ impl Recovery {
             ));
         }
         Ok(())
+    }
+
+    fn create_originally_absent(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        on_created: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.create_originally_absent_with_before_open(path, contents, || {}, on_created)
+    }
+
+    fn create_originally_absent_with_before_open(
+        &mut self,
+        path: &Path,
+        contents: &[u8],
+        on_before_open: impl FnOnce(),
+        on_created: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.ensure_not_finished()?;
+        let canonical_parent = path
+            .parent()
+            .ok_or_else(|| invalid("manifest has no parent"))?
+            .canonicalize()?;
+        let canonical_path = canonical_parent.join("package.json");
+        let relative = canonical_path
+            .strip_prefix(&self.root)
+            .map_err(|_| invalid("install manifest is outside the locked project"))?
+            .to_path_buf();
+        let parent = open_parent(&self.directory, &relative)?;
+        if !matches!(
+            parent.symlink_metadata(OsStr::new("package.json")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        let record = Record {
+            schema_version: 1,
+            path: relative.clone(),
+            original: String::new(),
+            // Accept both an empty file (crash between `create_new` and `write_all`)
+            // and the intended minimal manifest contents during recovery.
+            written: vec![digest(b""), digest(contents)],
+            staged_placeholders: Vec::new(),
+            originally_absent: true,
+        };
+        let name = record.name();
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(invalid("install recovery record exceeds its size limit"));
+        }
+        let state = self
+            .state_directory(true)?
+            .ok_or_else(|| invalid("missing install recovery directory"))?;
+        write_record(&state, OsStr::new(&name), &bytes)?;
+
+        on_before_open();
+
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut file = match parent.open_with(OsStr::new("package.json"), &options) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = state.remove_file(&name);
+                let _ = sync_directory(&state);
+                if self.records.is_empty() && self.sources.is_none() && self.moves.is_none() {
+                    let _ = state.remove_open_dir();
+                    if let Ok(lpm) = self.directory.open_dir_nofollow(".lpm") {
+                        let _ = sync_directory(&lpm);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        self.records.insert(relative, record);
+        on_created();
+        file.write_all(contents)
     }
 
     fn write_with_verified_hook(
@@ -527,6 +634,7 @@ impl Recovery {
                     original: expected.to_owned(),
                     written: Vec::with_capacity(3),
                     staged_placeholders: Vec::new(),
+                    originally_absent: false,
                 },
             );
         }
@@ -603,6 +711,7 @@ impl Recovery {
             let mut updated = existing.clone();
             let old_len = updated.original.len();
             updated.original = rollback_baseline.to_owned();
+            updated.originally_absent = false;
             let next_total = self
                 .total_bytes
                 .saturating_sub(old_len)
@@ -630,6 +739,7 @@ impl Recovery {
                 original: rollback_baseline.to_owned(),
                 written: required_digests,
                 staged_placeholders: Vec::new(),
+                originally_absent: false,
             };
             (fresh, next_total)
         };
@@ -694,6 +804,56 @@ pub fn is_manifest_within_active_scope(path: &Path) -> bool {
             canonical.strip_prefix(&recovery.root).is_ok()
         })
         .unwrap_or(true)
+}
+
+/// Returns `true` when an active install recovery scope already tracks `path`.
+pub fn has_active_record(path: &Path) -> bool {
+    ACTIVE
+        .try_with(|recovery| {
+            let recovery = recovery.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+                return false;
+            };
+            let canonical = parent.join(path.file_name().unwrap_or_default());
+            canonical
+                .strip_prefix(&recovery.root)
+                .ok()
+                .is_some_and(|relative| recovery.records.contains_key(relative))
+        })
+        .unwrap_or(false)
+}
+
+/// Exclusively creates a new `package.json` in a directory that had none and
+/// records it with active install recovery as originally absent so rollback or
+/// crash recovery removes it cleanly without raising a missing-file conflict.
+pub fn create_originally_absent_manifest(
+    path: &Path,
+    contents: &[u8],
+    on_created: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_created);
+    match ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .create_originally_absent(path, contents, || {
+                if let Some(callback) = hook.take() {
+                    callback();
+                }
+            })
+    }) {
+        Ok(result) => result,
+        Err(_) => {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            file.write_all(contents)
+        }
+    }
 }
 
 pub fn write_manifest(path: &Path, expected: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -1505,6 +1665,7 @@ mod tests {
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
             staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1559,6 +1720,7 @@ mod tests {
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
             staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1608,6 +1770,7 @@ mod tests {
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
             staged_placeholders: Vec::new(),
+            originally_absent: false,
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -2145,5 +2308,178 @@ mod tests {
             matches!(promoted, ScopeOutcome::Cancelled { exit_code: 143 }),
             "recorded triggering signal exit code must take precedence over select branch"
         );
+    }
+
+    #[tokio::test]
+    async fn originally_absent_manifest_rolls_back_without_missing_file_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let pkg_path = root.join("package.json");
+        let minimal = "{\n  \"dependencies\": {}\n}\n";
+        let finalized = "{\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+
+        // Case 1: ManifestTransaction removes newly created package.json before recovery finishes.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let err = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            write_manifest(&pkg_path, minimal, finalized.as_bytes()).unwrap();
+            // Simulate ManifestTransaction::Drop removing the newly created package.json.
+            std::fs::remove_file(&pkg_path).unwrap();
+            Err::<(), LpmError>(LpmError::Registry("damaged tarball".into()))
+        })
+        .await
+        .expect_err("original install error must be returned");
+        assert!(
+            err.to_string().contains("damaged tarball"),
+            "original error must not be masked by a recovery conflict: {err}"
+        );
+        assert!(!pkg_path.exists());
+        assert!(
+            !pending(&root),
+            "recovery directory must be cleaned up after absent-manifest rollback"
+        );
+
+        // Case 2: Process crashes leaving finalized package.json on disk; next scope removes it cleanly.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let crash_err = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            write_manifest(&pkg_path, minimal, finalized.as_bytes()).unwrap();
+            Err::<(), LpmError>(LpmError::Registry("simulated crash".into()))
+        })
+        .await
+        .expect_err("simulated crash error must surface");
+        assert!(crash_err.to_string().contains("simulated crash"));
+        assert!(
+            !pkg_path.exists(),
+            "recovery must delete the originally absent package.json"
+        );
+        assert!(!pending(&root));
+
+        // Case 3: Crash between `create_new` and `write_all` leaves an empty 0-byte file;
+        // recovery must accept empty bytes and delete it instead of wedging.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let empty_crash = scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {}).unwrap();
+            std::fs::write(&pkg_path, b"").unwrap();
+            Err::<(), LpmError>(LpmError::Registry("power loss before write_all".into()))
+        })
+        .await
+        .expect_err("simulated crash error must surface");
+        assert!(empty_crash.to_string().contains("power loss"));
+        assert!(!pkg_path.exists());
+        assert!(!pending(&root));
+
+        // Case 4: Concurrent creation racing between recovery record persistence and
+        // `open_with(create_new)` must clean up BOTH the record and empty `.lpm/install-recovery`.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let pkg_for_race = pkg_path.clone();
+        let already_exists = scope(&root, root_dir, async {
+            ACTIVE
+                .try_with(|recovery| {
+                    recovery
+                        .lock()
+                        .unwrap()
+                        .create_originally_absent_with_before_open(
+                            &pkg_path,
+                            minimal.as_bytes(),
+                            || {
+                                std::fs::write(&pkg_for_race, "{\"name\":\"concurrent\"}\n")
+                                    .unwrap();
+                            },
+                            || panic!("on_created must not run on AlreadyExists"),
+                        )
+                })
+                .unwrap()
+                .map_err(LpmError::Io)
+        })
+        .await
+        .expect_err("raced package.json must fail with AlreadyExists");
+        assert!(
+            matches!(already_exists, LpmError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(
+            !pending(&root),
+            "empty .lpm/install-recovery must be removed when create_new hits AlreadyExists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pkg_path).unwrap(),
+            "{\"name\":\"concurrent\"}\n"
+        );
+        std::fs::remove_file(&pkg_path).unwrap();
+
+        // Case 4b: Concurrent edit to a newly created package.json during resolution
+        // merges cleanly via `write_manifest_merging_concurrent_edit` on success and leaves
+        // no pending recovery state.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let user_edited_ok =
+            "{\n  \"description\": \"added during resolve\",\n  \"dependencies\": {}\n}\n";
+        let merged_ok = "{\n  \"description\": \"added during resolve\",\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+        scope(&root, root_dir, async {
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {})?;
+            std::fs::write(&pkg_path, user_edited_ok)?;
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited_ok,
+                user_edited_ok,
+                Some(merged_ok.as_bytes()),
+                || {},
+            )?;
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .expect("concurrent edit to newly created package.json must merge cleanly");
+        assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), merged_ok);
+        assert!(!pending(&root));
+        std::fs::remove_file(&pkg_path).unwrap();
+
+        // Case 5: Concurrent user edit merged into newly created package.json followed by
+        // install failure must preserve user edits across BOTH ManifestTransaction and recovery.
+        let user_edited = "{\n  \"description\": \"keep me\",\n  \"dependencies\": {}\n}\n";
+        let merged = "{\n  \"description\": \"keep me\",\n  \"dependencies\": {\n    \"foo\": \"^1.0.0\"\n  }\n}\n";
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let merged_err = scope(&root, root_dir, async {
+            let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
+                &[],
+                &[pkg_path.as_path()],
+                &[],
+            )?;
+            let manifest_written = Arc::new(AtomicBool::new(false));
+            let rebased_original: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+            tx.defer_restore_until_written_with_rebase(
+                &pkg_path,
+                Arc::clone(&manifest_written),
+                Arc::clone(&rebased_original),
+            )?;
+            create_originally_absent_manifest(&pkg_path, minimal.as_bytes(), || {
+                manifest_written.store(true, std::sync::atomic::Ordering::Release);
+            })?;
+            // User edits the newly created package.json concurrently, then finalizer merges it.
+            std::fs::write(&pkg_path, user_edited)?;
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited,
+                user_edited,
+                Some(merged.as_bytes()),
+                || {
+                    *rebased_original.lock().unwrap() = Some(user_edited.as_bytes().to_vec());
+                },
+            )?;
+            // Install fails; tx drops first, then recovery finishes.
+            drop(tx);
+            Err::<(), LpmError>(LpmError::Registry("tarball failed".into()))
+        })
+        .await
+        .expect_err("install failure must surface");
+        assert!(
+            merged_err.to_string().contains("tarball failed"),
+            "must not mask original error with recovery conflict: {merged_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pkg_path).unwrap(),
+            user_edited,
+            "concurrent user edits on newly created package.json must survive rollback"
+        );
+        assert!(!pending(&root));
     }
 }

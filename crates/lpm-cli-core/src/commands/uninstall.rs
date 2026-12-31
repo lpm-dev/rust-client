@@ -1987,30 +1987,228 @@ struct SwiftUninstallProject {
     wrapper: bool,
 }
 
-fn swift_uninstall_projects(member_roots: &[PathBuf]) -> Vec<SwiftUninstallProject> {
-    let mut projects = Vec::new();
-    for root in member_roots {
-        let manifest_path = root.join("Package.swift");
-        if manifest_path.is_file() {
-            projects.push(SwiftUninstallProject {
-                manifest_path,
-                resolve_dir: root.clone(),
-                wrapper: false,
-            });
+struct PartitionedUninstallTargets {
+    js_manifests: Vec<PathBuf>,
+    js_roots: Vec<PathBuf>,
+    swift_projects: Vec<SwiftUninstallProject>,
+    reported_manifests: Vec<PathBuf>,
+}
+
+fn manifest_contains_swift_identity_literal(content: &str, identities: &[(usize, String)]) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
-        let wrapper_manifest = root
-            .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
-            .join("Package.swift");
-        if wrapper_manifest.is_file() {
-            projects.push(SwiftUninstallProject {
-                resolve_dir: wrapper_manifest.parent().unwrap_or(root).to_path_buf(),
-                manifest_path: wrapper_manifest,
-                wrapper: true,
-            });
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    let literal = &content[start..i];
+                    if identities
+                        .iter()
+                        .any(|(_, se0292_id)| literal == se0292_id.as_str())
+                    {
+                        return true;
+                    }
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dir_swift_manifests_mention_any_identity(dir: &Path, identities: &[(usize, String)]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_manifest = name_str == "Package.swift"
+            || (name_str.starts_with("Package@swift-") && name_str.ends_with(".swift"));
+        if !is_manifest {
+            continue;
+        }
+        if let Ok(content) = crate::swift_manifest::read_managed_text(&entry.path(), name_str)
+            && manifest_contains_swift_identity_literal(&content, identities)
+        {
+            return true;
         }
     }
-    projects
+    false
+}
+
+fn package_json_declares_all_packages(manifest_path: &Path, packages: &[String]) -> bool {
+    let Ok(content) =
+        lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return false;
+    };
+    let Ok(doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&content))
+    else {
+        return false;
+    };
+    let sections = ["dependencies", "devDependencies"];
+    packages.iter().all(|pkg| {
+        sections.iter().any(|section| {
+            doc.get(section)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|map| map.contains_key(pkg))
+        })
+    })
+}
+
+fn partition_uninstall_targets(
+    member_manifests: &[PathBuf],
+    packages: &[String],
+) -> Result<PartitionedUninstallTargets, LpmError> {
+    let swift_identities = swift_uninstall_identities(packages);
+    let has_swift_request = !swift_identities.is_empty();
+    let mut cached_tools: Option<lpm_registry::SwiftToolsVersion> = None;
+    let mut js_manifests = Vec::new();
+    let mut js_roots = Vec::new();
+    let mut swift_projects = Vec::new();
+    let mut reported_manifests = Vec::new();
+
+    for manifest in member_manifests {
+        let root = crate::commands::install_targets::install_root_for(manifest).to_path_buf();
+        let has_js = manifest.is_file();
+        let mut swift_project: Option<SwiftUninstallProject> = None;
+
+        if has_swift_request {
+            if crate::swift_manifest::project::has_swift_manifest_in_dir(&root) {
+                // In mixed JS+Swift repos, only probe the Swift toolchain when at least
+                // one Swift manifest actually references a requested identity so uninstalling
+                // a JS `@lpm.dev/` package never requires `swift` to be installed.
+                let should_probe_swift =
+                    !has_js || dir_swift_manifests_mention_any_identity(&root, &swift_identities);
+                if should_probe_swift {
+                    let active_manifest =
+                        crate::swift_manifest::project::select_active_manifest_in_dir_with_tools(
+                            &root,
+                            || {
+                                if let Some(version) = cached_tools {
+                                    return Ok(version);
+                                }
+                                let version =
+                                    crate::swift_manifest::project::swift_tools_version(false)?;
+                                cached_tools = Some(version);
+                                Ok(version)
+                            },
+                        )?;
+                    if let Some(manifest_path) = active_manifest {
+                        swift_project = Some(SwiftUninstallProject {
+                            manifest_path,
+                            resolve_dir: root.clone(),
+                            wrapper: false,
+                        });
+                    }
+                }
+            } else {
+                let direct_wrapper = root
+                    .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
+                    .join("Package.swift");
+                let wrapper_manifest = if direct_wrapper.is_file() {
+                    Some(direct_wrapper)
+                } else {
+                    let xcodeproj = match crate::xcode_project::find_xcodeproj_in_directory(&root) {
+                        Ok(found) => found,
+                        Err(error) => {
+                            let requested_lpm: Vec<String> = swift_identities
+                                .iter()
+                                .map(|(idx, _)| packages[*idx].clone())
+                                .collect();
+                            if !has_js
+                                || !package_json_declares_all_packages(manifest, &requested_lpm)
+                            {
+                                return Err(error);
+                            }
+                            None
+                        }
+                    };
+                    xcodeproj
+                        .map(|xcodeproj| {
+                            xcodeproj
+                                .parent()
+                                .unwrap_or(&root)
+                                .join(crate::swift_manifest::LPM_DEPS_REL_PATH)
+                                .join("Package.swift")
+                        })
+                        .filter(|path| path.is_file())
+                };
+                if let Some(wrapper_manifest) = wrapper_manifest {
+                    swift_project = Some(SwiftUninstallProject {
+                        resolve_dir: wrapper_manifest.parent().unwrap_or(&root).to_path_buf(),
+                        manifest_path: wrapper_manifest,
+                        wrapper: true,
+                    });
+                }
+            }
+        }
+
+        let is_swift_dir = swift_project.is_some()
+            || (has_swift_request
+                && !has_js
+                && crate::swift_manifest::project::has_swift_project_in_dir_best_effort(&root));
+
+        if has_js || !is_swift_dir {
+            // Preserve the hard missing-package.json error for ordinary JS projects.
+            js_manifests.push(manifest.clone());
+            js_roots.push(root.clone());
+            reported_manifests.push(manifest.clone());
+        }
+        if let Some(project) = swift_project {
+            if !has_js {
+                reported_manifests.push(project.manifest_path.clone());
+            }
+            swift_projects.push(project);
+        }
+    }
+
+    Ok(PartitionedUninstallTargets {
+        js_manifests,
+        js_roots,
+        swift_projects,
+        reported_manifests,
+    })
 }
 
 fn swift_uninstall_identities(packages: &[String]) -> Vec<(usize, String)> {
@@ -2172,7 +2370,22 @@ pub async fn run(
         .iter()
         .map(|manifest| crate::commands::install_targets::install_root_for(manifest).to_path_buf())
         .collect::<Vec<_>>();
-    let install_hash_paths = member_roots
+    let partitioned = {
+        let manifests = targets.member_manifests.clone();
+        let pkg_list = packages.to_vec();
+        tokio::task::spawn_blocking(move || partition_uninstall_targets(&manifests, &pkg_list))
+            .await
+            .map_err(|error| {
+                LpmError::Internal(format!("Swift project discovery task failed: {error}"))
+            })??
+    };
+    let PartitionedUninstallTargets {
+        js_manifests,
+        js_roots,
+        swift_projects,
+        reported_manifests,
+    } = partitioned;
+    let install_hash_paths = js_roots
         .iter()
         .map(|root| root.join(".lpm").join("install-hash"))
         .collect::<Vec<_>>();
@@ -2180,8 +2393,7 @@ pub async fn run(
         .iter()
         .map(PathBuf::as_path)
         .collect::<Vec<_>>();
-    let swift_projects = swift_uninstall_projects(&member_roots);
-    let mut required_paths = targets.member_manifests.clone();
+    let mut required_paths = js_manifests.clone();
     let mut optional_paths = Vec::with_capacity(swift_projects.len());
     for project in &swift_projects {
         required_paths.push(project.manifest_path.clone());
@@ -2207,7 +2419,7 @@ pub async fn run(
         .collect::<Vec<_>>();
     let result =
         workspace_lockfile::scope_workspace_mutation_if_present(cwd, &member_roots, async {
-            for root in &member_roots {
+            for root in &js_roots {
                 validate_cleanup_paths(root, packages)?;
                 let lockfile = workspace_lockfile::active_lockfile_path(root);
                 optional_paths.push(lockfile.with_extension("lockb"));
@@ -2224,8 +2436,21 @@ pub async fn run(
                 &optional_refs,
                 &install_hash_refs,
             )?;
-            let mut result =
-                uninstall_selected_targets(&targets.member_manifests, packages, json_output)?;
+            let mut result = if js_manifests.is_empty() {
+                let mut not_found = packages.to_vec();
+                not_found.sort();
+                not_found.dedup();
+                UninstallBatchResult {
+                    removed: Vec::new(),
+                    not_found,
+                    removed_versions: HashMap::new(),
+                    orphaned: Vec::new(),
+                    cleaned_empty_dirs: 0,
+                    freed_bytes: 0,
+                }
+            } else {
+                uninstall_selected_targets(&js_manifests, packages, json_output)?
+            };
             result
                 .removed
                 .extend(uninstall_swift_packages(&swift_projects, packages)?);
@@ -2257,12 +2482,12 @@ pub async fn run(
         return Ok(());
     }
 
-    let dependency_skills = reconcile_dependency_skills(&member_roots, all_removed.is_empty());
+    let dependency_skills = reconcile_dependency_skills(&js_roots, all_removed.is_empty());
     if json_output {
         print_uninstall_json(
             &all_removed,
             &all_not_found,
-            &targets.member_manifests,
+            &reported_manifests,
             &dependency_skills,
         )?;
     } else {
@@ -4592,6 +4817,86 @@ mod tests {
             "foo",
             "1.2.3",
             "npm:bar@^1.0.0"
+        ));
+    }
+
+    #[test]
+    fn swift_manifest_identity_scan_ignores_comments_prefixes_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let identities = vec![(0, "lpmdev.acme_kit".to_string())];
+
+        std::fs::write(
+            dir.path().join("Package.swift"),
+            r#"// swift-tools-version: 5.9
+// .package(id: "lpmdev.acme_kit", from: "1.0.0")
+/* .product(name: "Kit", package: "lpmdev.acme_kit") */
+import PackageDescription
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit-extra", from: "1.0.0"),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        assert!(
+            !dir_swift_manifests_mention_any_identity(dir.path(), &identities),
+            "comments and longer identity prefixes must not trigger Swift manifest probing"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("external.swift");
+            std::fs::write(&target, r#".package(id: "lpmdev.acme_kit", from: "1.0.0")"#).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("Package@swift-6.swift")).unwrap();
+            assert!(
+                !dir_swift_manifests_mention_any_identity(dir.path(), &identities),
+                "symlinked Swift manifest must not be read during uninstall probe"
+            );
+            std::fs::remove_file(dir.path().join("Package@swift-6.swift")).unwrap();
+        }
+
+        std::fs::write(
+            dir.path().join("Package@swift-6.swift"),
+            r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "App",
+    dependencies: [
+        .package(id: "lpmdev.acme_kit", from: "1.0.0"),
+    ]
+)
+"#,
+        )
+        .unwrap();
+        assert!(dir_swift_manifests_mention_any_identity(
+            dir.path(),
+            &identities
+        ));
+    }
+
+    #[test]
+    fn package_json_uninstall_membership_strips_bom_and_ignores_peer_or_optional_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        std::fs::write(
+            &pkg_json,
+            "\u{FEFF}{\"dependencies\":{\"@lpm.dev/acme.a\":\"^1.0.0\"},\"devDependencies\":{\"@lpm.dev/acme.b\":\"^1.0.0\"},\"peerDependencies\":{\"@lpm.dev/acme.peer\":\"^1.0.0\"},\"optionalDependencies\":{\"@lpm.dev/acme.opt\":\"^1.0.0\"}}",
+        )
+        .unwrap();
+
+        assert!(package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.a".into(), "@lpm.dev/acme.b".into()]
+        ));
+        assert!(!package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.peer".into()]
+        ));
+        assert!(!package_json_declares_all_packages(
+            &pkg_json,
+            &["@lpm.dev/acme.opt".into()]
         ));
     }
 }

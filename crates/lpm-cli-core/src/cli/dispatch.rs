@@ -469,7 +469,7 @@ use super::helpers::{
     maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
     project_relative_path, project_root_for, project_root_for_state, remove_created_manifest,
     resolve_install_project_dir, resolve_tunnel_bearer, should_suppress_update_banner,
-    spawn_background_update_check, tunnel_action_auth_mode,
+    spawn_background_update_check, tunnel_action_auth_mode, uninstall_project_root_for,
 };
 
 struct CliEnvHost;
@@ -2432,13 +2432,19 @@ async fn async_main(
             let refuses_frozen_specs = !packages.is_empty()
                 && frozen_lockfile_mode == commands::install::FrozenLockfileMode::Auto
                 && commands::install::install_running_in_ci();
-            let (cwd, created_manifest) =
-                resolve_install_project_dir(&cwd, !packages.is_empty(), cli.json, |dir| {
+            let may_include_swift = packages.iter().any(|p| p.starts_with("@lpm.dev/"));
+            let (cwd, created_manifest) = resolve_install_project_dir(
+                &cwd,
+                !packages.is_empty(),
+                may_include_swift,
+                cli.json,
+                |dir| {
                     if refuses_frozen_specs {
                         commands::install::refuse_package_specs_when_frozen(dir)?;
                     }
                     Ok(())
-                })?;
+                },
+            )?;
             // A manifest this command created changes the answer only when it
             // makes the pnpm-workspace.yaml beside it a workspace.
             if refuses_frozen_specs
@@ -2973,10 +2979,13 @@ async fn async_main(
                     })
                 }
             } else {
-                let cwd = package_root_for(
-                    &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
-                    cli.json,
-                );
+                let raw_cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+                let may_include_swift = packages.iter().any(|p| p.starts_with("@lpm.dev/"));
+                let cwd = if may_include_swift {
+                    uninstall_project_root_for(&raw_cwd, cli.json)
+                } else {
+                    package_root_for(&raw_cwd, cli.json)
+                };
                 if !no_frozen_lockfile && commands::install::install_running_in_ci()
                     && commands::install::package_changes_frozen(&cwd)? {
                     return Err(lpm_common::LpmError::Lockfile(
@@ -5077,7 +5086,7 @@ async fn async_main(
             }
 
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
-            let (cwd, _) = resolve_install_project_dir(&cwd, false, cli.json, |_| Ok(()))?;
+            let (cwd, _) = resolve_install_project_dir(&cwd, false, false, cli.json, |_| Ok(()))?;
             let mut committed_scope = build_committed_approval_scope(
                 &cwd,
                 trust_committed_approvals,

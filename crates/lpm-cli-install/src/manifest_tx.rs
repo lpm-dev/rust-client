@@ -75,9 +75,22 @@ pub struct ManifestTransaction {
     /// Cache files where stale data is worse than no data.
     invalidate: Vec<PathBuf>,
     rollback_dirs: Vec<PathBuf>,
+    /// Anchored directory trees that did not exist at snapshot time and may be
+    /// removed recursively on rollback without following symlinks or junctions.
+    rollback_created_trees: Vec<AnchoredRollbackPath>,
+    /// Anchored empty directories that did not exist at snapshot time and may
+    /// be pruned on rollback without following symlinks or junctions.
+    rollback_created_dirs: Vec<AnchoredRollbackPath>,
     rollback_actions: Vec<Box<dyn FnOnce() + Send>>,
+    commit_actions: Vec<Box<dyn FnOnce() + Send>>,
     invalidation_armed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     committed: bool,
+}
+
+struct AnchoredRollbackPath {
+    anchor_path: PathBuf,
+    anchor_dir: cap_std::fs::Dir,
+    relative: PathBuf,
 }
 
 struct SnapshotEntry {
@@ -565,7 +578,10 @@ impl ManifestTransaction {
             in_memory_snapshot_bytes,
             invalidate,
             rollback_dirs: Vec::new(),
+            rollback_created_trees: Vec::new(),
+            rollback_created_dirs: Vec::new(),
             rollback_actions: Vec::new(),
+            commit_actions: Vec::new(),
             invalidation_armed: None,
             committed: false,
         })
@@ -594,7 +610,10 @@ impl ManifestTransaction {
             in_memory_snapshot_bytes,
             invalidate: invalidate.iter().map(|p| p.to_path_buf()).collect(),
             rollback_dirs: Vec::new(),
+            rollback_created_trees: Vec::new(),
+            rollback_created_dirs: Vec::new(),
             rollback_actions: Vec::new(),
+            commit_actions: Vec::new(),
             invalidation_armed: None,
             committed: false,
         })
@@ -919,8 +938,67 @@ impl ManifestTransaction {
         self.rollback_dirs.extend(directories);
     }
 
+    /// Records relative directories under `anchor` to prune on rollback (if empty),
+    /// skipping any directory that already exists at registration time and
+    /// holding an open capability handle to `anchor` so swapping `anchor` on disk
+    /// before rollback cannot redirect cleanup.
+    pub fn remove_created_dirs_on_rollback(
+        &mut self,
+        anchor: &Path,
+        relative_dirs: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let Ok(anchor_dir) = open_anchor_dir_verified(anchor) else {
+            return;
+        };
+        for relative in relative_dirs {
+            if is_normal_relative_path(&relative)
+                && path_absent_under_nofollow(&anchor_dir, &relative)
+                && let Ok(handle) = anchor_dir.try_clone()
+            {
+                self.rollback_created_dirs.push(AnchoredRollbackPath {
+                    anchor_path: anchor.to_path_buf(),
+                    anchor_dir: handle,
+                    relative,
+                });
+            }
+        }
+    }
+
+    /// Records relative generated directory trees under `anchor` (such as SwiftPM
+    /// `.build` / `.swiftpm` under a newly created Xcode wrapper) to remove
+    /// recursively on rollback without following symlinks or junctions, ONLY when
+    /// the path does not exist at registration time, holding an open capability
+    /// handle to `anchor`.
+    pub fn remove_created_trees_on_rollback(
+        &mut self,
+        anchor: &Path,
+        relative_trees: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let Ok(anchor_dir) = open_anchor_dir_verified(anchor) else {
+            return;
+        };
+        for relative in relative_trees {
+            if is_normal_relative_path(&relative)
+                && path_absent_under_nofollow(&anchor_dir, &relative)
+                && let Ok(handle) = anchor_dir.try_clone()
+            {
+                self.rollback_created_trees.push(AnchoredRollbackPath {
+                    anchor_path: anchor.to_path_buf(),
+                    anchor_dir: handle,
+                    relative,
+                });
+            }
+        }
+    }
+
     pub fn on_rollback(&mut self, action: impl FnOnce() + Send + 'static) {
         self.rollback_actions.push(Box::new(action));
+    }
+
+    /// Registers an action to run only when [`Self::commit`] is called.
+    /// Dropped without running if the transaction rolls back.
+    pub fn on_commit(&mut self, action: impl FnOnce() + Send + 'static) {
+        self.commit_actions.push(Box::new(action));
     }
 
     /// Gate invalidation-file deletion (such as `.lpm/install-hash`) behind
@@ -975,6 +1053,9 @@ impl ManifestTransaction {
     /// `self` so the guard is unambiguously released.
     pub fn commit(mut self) {
         self.committed = true;
+        for action in self.commit_actions.drain(..) {
+            action();
+        }
     }
 }
 
@@ -1098,6 +1179,49 @@ impl Drop for ManifestTransaction {
             }
         }
 
+        self.rollback_created_trees.sort_unstable_by(|left, right| {
+            right
+                .relative
+                .components()
+                .count()
+                .cmp(&left.relative.components().count())
+                .then_with(|| right.anchor_path.cmp(&left.anchor_path))
+                .then_with(|| right.relative.cmp(&left.relative))
+        });
+        self.rollback_created_trees.dedup_by(|left, right| {
+            left.anchor_path == right.anchor_path && left.relative == right.relative
+        });
+        for entry in &self.rollback_created_trees {
+            if let Err(error) = remove_tree_under_nofollow(&entry.anchor_dir, &entry.relative) {
+                tracing::error!(
+                    "manifest transaction rollback: failed to remove generated tree {}: {error}",
+                    entry.anchor_path.join(&entry.relative).display()
+                );
+            }
+        }
+
+        self.rollback_created_dirs.sort_unstable_by(|left, right| {
+            right
+                .relative
+                .components()
+                .count()
+                .cmp(&left.relative.components().count())
+                .then_with(|| right.anchor_path.cmp(&left.anchor_path))
+                .then_with(|| right.relative.cmp(&left.relative))
+        });
+        self.rollback_created_dirs.dedup_by(|left, right| {
+            left.anchor_path == right.anchor_path && left.relative == right.relative
+        });
+        for entry in &self.rollback_created_dirs {
+            if let Err(error) = remove_empty_dir_under_nofollow(&entry.anchor_dir, &entry.relative)
+            {
+                tracing::error!(
+                    "manifest transaction rollback: failed to remove directory {}: {error}",
+                    entry.anchor_path.join(&entry.relative).display()
+                );
+            }
+        }
+
         self.rollback_dirs.sort_unstable_by(|left, right| {
             right
                 .components()
@@ -1122,6 +1246,258 @@ impl Drop for ManifestTransaction {
                 }
             }
         }
+    }
+}
+
+fn is_normal_relative_path(relative: &Path) -> bool {
+    let mut has_component = false;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn open_anchor_dir_verified(anchor: &Path) -> std::io::Result<cap_std::fs::Dir> {
+    let dir = cap_std::fs::Dir::open_ambient_dir(anchor, cap_std::ambient_authority())?;
+    let meta = dir.dir_metadata()?;
+    if lpm_common::symlink::cap_metadata_is_link(&meta) || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "rollback anchor is not a real directory",
+        ));
+    }
+    Ok(dir)
+}
+
+fn open_dir_nofollow_verified(
+    dir: &cap_std::fs::Dir,
+    part: &std::ffi::OsStr,
+) -> std::io::Result<cap_std::fs::Dir> {
+    use cap_fs_ext::DirExt as _;
+
+    let child = dir.open_dir_nofollow(part)?;
+    let meta = child.dir_metadata()?;
+    if lpm_common::symlink::cap_metadata_is_link(&meta) || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "refusing to traverse symlink or reparse point during rollback",
+        ));
+    }
+    Ok(child)
+}
+
+fn path_absent_under_nofollow(anchor_dir: &cap_std::fs::Dir, relative: &Path) -> bool {
+    let Ok(mut dir) = anchor_dir.try_clone() else {
+        return false;
+    };
+    let components: Vec<&std::ffi::OsStr> = relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let Some((leaf, parents)) = components.split_last() else {
+        return false;
+    };
+    for part in parents {
+        match open_dir_nofollow_verified(&dir, part) {
+            Ok(next) => dir = next,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
+    matches!(
+        dir.symlink_metadata(leaf),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+    )
+}
+
+fn open_parent_under_nofollow(
+    anchor_dir: &cap_std::fs::Dir,
+    relative: &Path,
+) -> std::io::Result<Option<(cap_std::fs::Dir, std::ffi::OsString)>> {
+    let mut dir = anchor_dir.try_clone()?;
+    let components: Vec<&std::ffi::OsStr> = relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let Some((leaf, parents)) = components.split_last() else {
+        return Ok(None);
+    };
+    for part in parents {
+        match open_dir_nofollow_verified(&dir, part) {
+            Ok(next) => dir = next,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some((dir, (*leaf).to_os_string())))
+}
+
+fn remove_dir_contents_nofollow(dir: &cap_std::fs::Dir) -> std::io::Result<()> {
+    for entry in dir.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let meta = match dir.symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if lpm_common::symlink::cap_metadata_is_link(&meta) {
+            match lpm_common::symlink::cap_remove_link(dir, &name, &meta) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else if meta.is_dir() {
+            match open_dir_nofollow_verified(dir, &name) {
+                Ok(child) => {
+                    remove_dir_contents_nofollow(&child)?;
+                    drop(child);
+                    match dir.remove_dir(&name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    // Entry turned into a link/reparse point concurrently; remove the link itself.
+                    if let Ok(fresh_meta) = dir.symlink_metadata(&name)
+                        && lpm_common::symlink::cap_metadata_is_link(&fresh_meta)
+                    {
+                        match lpm_common::symlink::cap_remove_link(dir, &name, &fresh_meta) {
+                            Ok(()) => {}
+                            Err(remove_err)
+                                if remove_err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(remove_err) => return Err(remove_err),
+                        }
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        } else {
+            match dir.remove_file(&name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_tree_under_nofollow(
+    anchor_dir: &cap_std::fs::Dir,
+    relative: &Path,
+) -> std::io::Result<()> {
+    let Some((parent, leaf)) = open_parent_under_nofollow(anchor_dir, relative)? else {
+        return Ok(());
+    };
+    let meta = match parent.symlink_metadata(&leaf) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if lpm_common::symlink::cap_metadata_is_link(&meta) {
+        return match lpm_common::symlink::cap_remove_link(&parent, &leaf, &meta) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+    }
+    if meta.is_dir() {
+        match open_dir_nofollow_verified(&parent, &leaf) {
+            Ok(child) => {
+                remove_dir_contents_nofollow(&child)?;
+                drop(child);
+                match parent.remove_dir(&leaf) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                if let Ok(fresh_meta) = parent.symlink_metadata(&leaf)
+                    && lpm_common::symlink::cap_metadata_is_link(&fresh_meta)
+                {
+                    match lpm_common::symlink::cap_remove_link(&parent, &leaf, &fresh_meta) {
+                        Ok(()) => return Ok(()),
+                        Err(remove_err) if remove_err.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(());
+                        }
+                        Err(remove_err) => return Err(remove_err),
+                    }
+                }
+                Err(error)
+            }
+        }
+    } else {
+        match parent.remove_file(&leaf) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn remove_empty_dir_under_nofollow(
+    anchor_dir: &cap_std::fs::Dir,
+    relative: &Path,
+) -> std::io::Result<()> {
+    let Some((parent, leaf)) = open_parent_under_nofollow(anchor_dir, relative)? else {
+        return Ok(());
+    };
+    let meta = match parent.symlink_metadata(&leaf) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if lpm_common::symlink::cap_metadata_is_link(&meta) || !meta.is_dir() {
+        return Ok(());
+    }
+    match open_dir_nofollow_verified(&parent, &leaf) {
+        Ok(child) => drop(child),
+        Err(_) => return Ok(()),
+    }
+    match parent.remove_dir(&leaf) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1150,6 +1526,169 @@ mod tests {
         write(&path, br#"{"name":"corrupted"}"#);
         drop(tx);
         assert_eq!(read(&path), br#"{"name":"original"}"#);
+    }
+
+    #[test]
+    fn rollback_removes_only_newly_created_trees_and_preserves_preexisting_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("project.pbxproj");
+        write(&manifest, b"original pbxproj");
+
+        let wrapper_root = dir.path().join("Packages/LPMDependencies");
+        let existing_build = wrapper_root.join(".build");
+        let new_swiftpm = wrapper_root.join(".swiftpm");
+        fs::create_dir_all(&existing_build).unwrap();
+        write(&existing_build.join("keep.txt"), b"keep");
+
+        let mut tx = ManifestTransaction::snapshot_install_state(&[&manifest], &[], &[]).unwrap();
+        tx.remove_created_trees_on_rollback(
+            dir.path(),
+            [
+                PathBuf::from("Packages/LPMDependencies/.build"),
+                PathBuf::from("Packages/LPMDependencies/.swiftpm"),
+            ],
+        );
+        tx.remove_created_dirs_on_rollback(
+            dir.path(),
+            [
+                PathBuf::from("Packages/LPMDependencies"),
+                PathBuf::from("Packages"),
+            ],
+        );
+
+        fs::create_dir_all(new_swiftpm.join("configuration")).unwrap();
+        write(&new_swiftpm.join("configuration/registries.json"), b"{}");
+        write(&manifest, b"mutated");
+
+        drop(tx);
+
+        assert_eq!(read(&manifest), b"original pbxproj");
+        assert!(
+            !new_swiftpm.exists(),
+            "newly created .swiftpm tree must be removed on rollback"
+        );
+        assert_eq!(
+            read(&existing_build.join("keep.txt")),
+            b"keep",
+            "pre-existing .build tree must be preserved on rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_refuses_to_follow_symlinked_ancestor_outside_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_victim = outside.path().join("victim.txt");
+        write(&outside_victim, b"do not delete");
+
+        let manifest = dir.path().join("project.pbxproj");
+        write(&manifest, b"original");
+
+        let mut tx = ManifestTransaction::snapshot_install_state(&[&manifest], &[], &[]).unwrap();
+        tx.remove_created_trees_on_rollback(
+            dir.path(),
+            [PathBuf::from("Packages/LPMDependencies/.build")],
+        );
+        tx.remove_created_dirs_on_rollback(
+            dir.path(),
+            [
+                PathBuf::from("Packages/LPMDependencies"),
+                PathBuf::from("Packages"),
+            ],
+        );
+
+        // Swap `Packages` for a symlink pointing outside the project before rollback.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("Packages")).unwrap();
+        drop(tx);
+
+        assert_eq!(
+            read(&outside_victim),
+            b"do not delete",
+            "symlinked ancestor must never redirect rollback removal outside the anchor"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_holds_open_anchor_handle_when_anchor_path_is_swapped() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        let moved_project = parent.path().join("project-moved");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(outside.join("Packages/LPMDependencies/.build")).unwrap();
+        let outside_victim = outside.join("Packages/LPMDependencies/.build/victim.txt");
+        write(&outside_victim, b"unrelated target");
+
+        let manifest = project.join("project.pbxproj");
+        write(&manifest, b"original");
+
+        let mut tx = ManifestTransaction::snapshot_install_state(&[&manifest], &[], &[]).unwrap();
+        tx.remove_created_trees_on_rollback(
+            &project,
+            [PathBuf::from("Packages/LPMDependencies/.build")],
+        );
+        tx.remove_created_dirs_on_rollback(
+            &project,
+            [
+                PathBuf::from("Packages/LPMDependencies"),
+                PathBuf::from("Packages"),
+            ],
+        );
+
+        let created_build = project.join("Packages/LPMDependencies/.build");
+        fs::create_dir_all(&created_build).unwrap();
+        write(&created_build.join("artifact.o"), b"generated");
+
+        // Rename the anchor directory and put a symlink to `outside` at the original path.
+        fs::rename(&project, &moved_project).unwrap();
+        std::os::unix::fs::symlink(&outside, &project).unwrap();
+
+        drop(tx);
+
+        assert_eq!(
+            read(&outside_victim),
+            b"unrelated target",
+            "swapping the anchor path must never redirect rollback deletion into an unrelated directory"
+        );
+        assert!(
+            !moved_project.join("Packages").exists(),
+            "held anchor capability must still clean up the original directory tree"
+        );
+    }
+
+    #[test]
+    fn on_commit_runs_only_when_committed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Package.swift");
+        write(&path, b"original");
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        {
+            let mut tx = ManifestTransaction::snapshot(&[&path]).unwrap();
+            let runs_clone = Arc::clone(&runs);
+            tx.on_commit(move || {
+                runs_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            drop(tx);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        {
+            let mut tx = ManifestTransaction::snapshot(&[&path]).unwrap();
+            let runs_clone = Arc::clone(&runs);
+            tx.on_commit(move || {
+                runs_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            tx.commit();
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

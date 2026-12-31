@@ -1038,6 +1038,42 @@ pub(super) fn package_root_for(cwd: &std::path::Path, json_output: bool) -> std:
     package_root_below(cwd, dirs::home_dir().as_deref(), json_output)
 }
 
+/// Nearest JS or Swift project root for `lpm uninstall` when Swift packages may
+/// be targeted, stopping before `home`.
+pub(super) fn uninstall_project_root_for(
+    cwd: &std::path::Path,
+    json_output: bool,
+) -> std::path::PathBuf {
+    uninstall_project_root_below(cwd, dirs::home_dir().as_deref(), json_output)
+}
+
+fn uninstall_project_root_below(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+    json_output: bool,
+) -> std::path::PathBuf {
+    let Some((root, kind)) =
+        crate::swift_manifest::project::find_nearest_project_root_below(cwd, home, false, true)
+    else {
+        return cwd.to_path_buf();
+    };
+    if root != cwd && !json_output {
+        if kind == crate::swift_manifest::project::NearestProjectKind::Swift {
+            crate::install_ui::phase_untrusted(&format!(
+                "Using Swift project at {} (nearest ancestor manifest).",
+                root.display(),
+            ));
+        } else {
+            crate::install_ui::phase_untrusted(&format!(
+                "No package.json in {}; using {} (nearest ancestor manifest).",
+                cwd.display(),
+                root.display(),
+            ));
+        }
+    }
+    root
+}
+
 fn package_root_below(
     cwd: &std::path::Path,
     home: Option<&std::path::Path>,
@@ -1171,36 +1207,43 @@ pub(super) fn remove_created_manifest(dir: &std::path::Path) {
 pub(super) fn resolve_install_project_dir(
     cwd: &std::path::Path,
     adding_packages: bool,
+    allow_swift_discovery: bool,
     json_output: bool,
     before_creating_manifest: impl FnOnce(&std::path::Path) -> Result<(), lpm_common::LpmError>,
 ) -> Result<(std::path::PathBuf, bool), lpm_common::LpmError> {
-    if cwd.join("package.json").is_file()
-        || cwd.join("Package.swift").is_file()
-        || crate::xcode_project::find_xcodeproj_in_directory(cwd)?.is_some()
-    {
-        ensure_install_project_state_not_in_lpm_home(cwd)?;
-        return Ok((cwd.to_path_buf(), false));
-    }
-    if let Some(ancestor) = lpm_workspace::find_project_root(cwd) {
-        ensure_install_project_state_not_in_lpm_home(&ancestor)?;
-        if !json_output {
-            crate::install_ui::phase_untrusted(&format!(
-                "No package.json in {}; using {} (nearest ancestor manifest).",
-                cwd.display(),
-                ancestor.display(),
-            ));
+    if let Some((root, kind)) = crate::swift_manifest::project::find_nearest_project_root_below(
+        cwd,
+        None,
+        true,
+        allow_swift_discovery,
+    ) {
+        ensure_install_project_state_not_in_lpm_home(&root)?;
+        if root != cwd && !json_output {
+            if kind == crate::swift_manifest::project::NearestProjectKind::Swift {
+                crate::install_ui::phase_untrusted(&format!(
+                    "Using Swift project at {} (nearest ancestor manifest).",
+                    root.display(),
+                ));
+            } else {
+                crate::install_ui::phase_untrusted(&format!(
+                    "No package.json in {}; using {} (nearest ancestor manifest).",
+                    cwd.display(),
+                    root.display(),
+                ));
+            }
         }
-        return Ok((ancestor, false));
+        return Ok((root, false));
     }
     ensure_install_project_state_not_in_lpm_home(cwd)?;
     if !adding_packages {
         return Ok((cwd.to_path_buf(), false));
     }
     before_creating_manifest(cwd)?;
-    // Auto-create a minimal manifest so `lpm i <pkg>` mirrors
-    // `npm i <pkg>` in a fresh directory. `create_new` guards against
-    // a TOCTOU race with a parallel writer — if someone else won the
-    // race, we treat the file as already-present.
+    // Defer creating package.json until ecosystem routing confirms JS packages
+    // are being installed, except when pnpm-workspace.yaml marks a JS workspace.
+    if !cwd.join("pnpm-workspace.yaml").is_file() {
+        return Ok((cwd.to_path_buf(), false));
+    }
     let pkg_json_path = cwd.join("package.json");
     let created = match std::fs::OpenOptions::new()
         .write(true)
@@ -1213,10 +1256,7 @@ pub(super) fn resolve_install_project_dir(
                 .map_err(lpm_common::LpmError::Io)?;
             true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lost the race — fall through and use the existing file.
-            false
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(lpm_common::LpmError::Io(e)),
     };
     Ok((cwd.to_path_buf(), created))

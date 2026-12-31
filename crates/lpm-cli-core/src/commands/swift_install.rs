@@ -18,12 +18,13 @@ struct SwiftInstallOptions<'a> {
     before_cutoff_nanos: Option<i128>,
 }
 
-/// A finished Swift install: its JSON report, which the command prints only
-/// when the install's Pool attribution is confirmed.
+/// A finished Swift install: its JSON report, deferred human summary printer,
+/// and Pool attribution completion state.
 #[must_use = "commit the Swift manifest edits, then return the completion's result"]
 struct SwiftInstalled {
     report: serde_json::Value,
     completion: InstallCompletion,
+    on_commit_print: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct SwiftInstallRequest<'a> {
@@ -31,30 +32,86 @@ struct SwiftInstallRequest<'a> {
     version: &'a str,
     ver_meta: &'a lpm_registry::VersionMetadata,
     requirement: crate::swift_manifest::SwiftRequirement,
+    requirement_warning: Option<String>,
 }
 
-enum SwiftInstallLocation {
-    Spm { manifest_path: PathBuf },
-    Xcode { xcodeproj_path: PathBuf },
+/// Resolved Swift manifest requirement plus any disclosure warning (for example
+/// when an unbounded or disjoint npm range had to be pinned).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedSwiftRequirement {
+    pub(crate) requirement: crate::swift_manifest::SwiftRequirement,
+    pub(crate) warning: Option<String>,
 }
 
 fn selected_swift_install_locations(
     member_manifests: &[PathBuf],
-) -> Result<Vec<SwiftInstallLocation>, LpmError> {
-    let locations = member_manifests
-        .iter()
-        .map(|package_json| {
-            let root = crate::commands::install_targets::install_root_for(package_json);
-            let manifest_path = root.join("Package.swift");
-            if manifest_path.is_file() {
-                return Ok(Some(SwiftInstallLocation::Spm { manifest_path }));
+) -> Result<
+    (
+        Vec<crate::swift_manifest::project::SwiftProject>,
+        Option<lpm_registry::SwiftToolsVersion>,
+    ),
+    LpmError,
+> {
+    let mut cached_tools: Option<lpm_registry::SwiftToolsVersion> = None;
+    let mut locations = Vec::new();
+    for package_json in member_manifests {
+        let root = crate::commands::install_targets::install_root_for(package_json);
+        let project = crate::swift_manifest::project::discover_swift_project_in_dir(root, || {
+            if let Some(version) = cached_tools {
+                return Ok(version);
             }
-            crate::xcode_project::find_xcodeproj_in_directory(root).map(|project| {
-                project.map(|xcodeproj_path| SwiftInstallLocation::Xcode { xcodeproj_path })
-            })
-        })
-        .collect::<Result<Vec<_>, LpmError>>()?;
-    Ok(locations.into_iter().flatten().collect())
+            let version = crate::swift_manifest::project::swift_tools_version(false)?;
+            cached_tools = Some(version);
+            Ok(version)
+        })?;
+        if let Some(project) = project {
+            locations.push(project);
+        }
+    }
+    Ok((locations, cached_tools))
+}
+
+fn collect_xcode_snapshot_and_rollback(
+    cwd: &Path,
+    xcodeproj: &Path,
+    required_paths: &mut Vec<PathBuf>,
+    optional_paths: &mut Vec<PathBuf>,
+    rollback_created_trees: &mut Vec<(PathBuf, Vec<PathBuf>)>,
+    rollback_created_dirs: &mut Vec<(PathBuf, Vec<PathBuf>)>,
+) -> Result<(), LpmError> {
+    required_paths.push(xcodeproj.join("project.pbxproj"));
+    optional_paths.extend([
+        crate::xcode_project::project_backup_path(xcodeproj),
+        crate::xcode_project::legacy_project_backup_path(xcodeproj),
+    ]);
+    optional_paths.extend(
+        crate::xcode_project::native::containers(cwd, xcodeproj)?
+            .iter()
+            .map(|container| container.lockfile()),
+    );
+    let project_root = xcodeproj.parent().unwrap_or(cwd);
+    let wrapper_rel = PathBuf::from(crate::swift_manifest::LPM_DEPS_REL_PATH);
+    let wrapper_root = project_root.join(&wrapper_rel);
+    optional_paths.extend([
+        wrapper_root.join("Package.swift"),
+        wrapper_root.join("Package.resolved"),
+        wrapper_root.join("Sources/LPMDependencies/Exports.swift"),
+        wrapper_root.join(".swiftpm/configuration/registries.json"),
+    ]);
+    rollback_created_trees.push((
+        project_root.to_path_buf(),
+        vec![wrapper_rel.join(".build"), wrapper_rel.join(".swiftpm")],
+    ));
+    rollback_created_dirs.push((
+        project_root.to_path_buf(),
+        vec![
+            wrapper_rel.join("Sources/LPMDependencies"),
+            wrapper_rel.join("Sources"),
+            wrapper_rel,
+            PathBuf::from("Packages"),
+        ],
+    ));
+    Ok(())
 }
 
 pub(crate) async fn install_swift_in_project(
@@ -62,40 +119,51 @@ pub(crate) async fn install_swift_in_project(
     swift_packages: &[RoutedSwiftPackage],
     options: SwiftBatchInstallOptions<'_>,
 ) -> Result<SwiftSingleInstallOutcome, LpmError> {
-    let manifest_path = crate::swift_manifest::find_package_swift(project_dir);
-    let xcodeproj_path = crate::xcode_project::find_xcodeproj(project_dir)?;
-    let mut required_paths = Vec::new();
-    let mut optional_paths = Vec::new();
-    let mut rollback_dirs = Vec::new();
-    if let Some(manifest) = manifest_path.as_ref() {
-        required_paths.push(manifest.clone());
-        optional_paths.push(manifest.with_file_name("Package.resolved"));
-    } else if let Some(xcodeproj) = xcodeproj_path.as_ref() {
-        required_paths.push(xcodeproj.join("project.pbxproj"));
-        optional_paths.extend([
-            crate::xcode_project::project_backup_path(xcodeproj),
-            crate::xcode_project::legacy_project_backup_path(xcodeproj),
-        ]);
-        optional_paths.extend(
-            crate::xcode_project::native::containers(project_dir, xcodeproj)?
-                .iter()
-                .map(|container| container.lockfile()),
-        );
-        let project_root = xcodeproj.parent().unwrap_or(project_dir);
-        let wrapper_root = project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH);
-        optional_paths.push(wrapper_root.join("Package.swift"));
-        optional_paths.push(wrapper_root.join("Package.resolved"));
-        optional_paths.push(wrapper_root.join("Sources/LPMDependencies/Exports.swift"));
-        rollback_dirs.extend([
-            wrapper_root.join("Sources/LPMDependencies"),
-            wrapper_root.join("Sources"),
-            wrapper_root.clone(),
-            project_root.join("Packages"),
-        ]);
-    } else {
+    let (project, mut cached_tools) = {
+        let dir = project_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut cached = None;
+            let project =
+                crate::swift_manifest::project::discover_swift_project(&dir, &mut cached, || {
+                    crate::swift_manifest::project::swift_tools_version(false)
+                })?;
+            Ok::<_, LpmError>((project, cached))
+        })
+        .await
+        .map_err(|error| LpmError::Internal(format!("Swift project discovery failed: {error}")))??
+    };
+    let Some(project) = project else {
         return Err(LpmError::ProjectFile(
             "No Package.swift or .xcodeproj found. Initialize a Swift project first.".into(),
         ));
+    };
+
+    let mut required_paths = Vec::new();
+    let mut optional_paths = Vec::new();
+    let mut rollback_created_trees = Vec::new();
+    let mut rollback_created_dirs = Vec::new();
+    match &project {
+        crate::swift_manifest::project::SwiftProject::Spm {
+            active_manifest,
+            resolved,
+            ..
+        } => {
+            crate::swift_manifest::project::ensure_manifest_supports_registry(active_manifest)?;
+            required_paths.push(active_manifest.clone());
+            optional_paths.push(resolved.clone());
+        }
+        crate::swift_manifest::project::SwiftProject::Xcode {
+            project: xcodeproj, ..
+        } => {
+            collect_xcode_snapshot_and_rollback(
+                project_dir,
+                xcodeproj,
+                &mut required_paths,
+                &mut optional_paths,
+                &mut rollback_created_trees,
+                &mut rollback_created_dirs,
+            )?;
+        }
     }
     let required_refs = required_paths
         .iter()
@@ -110,11 +178,17 @@ pub(crate) async fn install_swift_in_project(
         &optional_refs,
         &[],
     )?;
-    transaction.remove_dirs_on_rollback(rollback_dirs);
+    for (anchor, trees) in rollback_created_trees {
+        transaction.remove_created_trees_on_rollback(&anchor, trees);
+    }
+    for (anchor, dirs) in rollback_created_dirs {
+        transaction.remove_created_dirs_on_rollback(&anchor, dirs);
+    }
+
     let requests = swift_packages
         .iter()
         .map(|package| {
-            let requirement = swift_requirement_for_install(
+            let resolved_req = swift_requirement_for_install(
                 &package.intent,
                 &package.version,
                 options.save_flags,
@@ -124,12 +198,14 @@ pub(crate) async fn install_swift_in_project(
                 name: &package.name,
                 version: &package.version,
                 ver_meta: &package.metadata,
-                requirement,
+                requirement: resolved_req.requirement,
+                requirement_warning: resolved_req.warning,
             })
         })
         .collect::<Result<Vec<_>, LpmError>>()?;
-    let installed = run_swift_install_batch(
+    let installed = run_swift_install_batch_in_project(
         project_dir,
+        &project,
         &requests,
         SwiftInstallOptions {
             yes: options.yes,
@@ -139,8 +215,12 @@ pub(crate) async fn install_swift_in_project(
             client: options.client,
             before_cutoff_nanos: options.before_cutoff_nanos,
         },
+        &mut cached_tools,
     )
     .await?;
+    if let Some(printer) = installed.on_commit_print {
+        transaction.on_commit(printer);
+    }
     Ok(SwiftSingleInstallOutcome {
         transaction,
         report: installed.report,
@@ -154,7 +234,14 @@ pub(crate) async fn install_swift_in_workspace_targets(
     swift_packages: &[RoutedSwiftPackage],
     options: SwiftBatchInstallOptions<'_>,
 ) -> Result<SwiftWorkspaceInstallOutcome, LpmError> {
-    let swift_locations = selected_swift_install_locations(member_manifests)?;
+    let (swift_locations, mut cached_tools) = {
+        let manifests = member_manifests.to_vec();
+        tokio::task::spawn_blocking(move || selected_swift_install_locations(&manifests))
+            .await
+            .map_err(|error| {
+                LpmError::Internal(format!("Swift workspace target discovery failed: {error}"))
+            })??
+    };
     if swift_locations.is_empty() {
         return Err(LpmError::ProjectFile(
             "the selected workspace targets do not contain a Package.swift or .xcodeproj for the requested Swift package"
@@ -164,58 +251,57 @@ pub(crate) async fn install_swift_in_workspace_targets(
 
     for location in &swift_locations {
         match location {
-            SwiftInstallLocation::Spm { manifest_path } => {
+            crate::swift_manifest::project::SwiftProject::Spm {
+                root,
+                active_manifest,
+                ..
+            } => {
+                crate::swift_manifest::project::ensure_manifest_supports_registry(active_manifest)?;
                 crate::commands::swift_registry::preflight_configuration(
                     options.client.base_url(),
-                    manifest_path.parent().unwrap_or(cwd),
-                )?
+                    root,
+                )?;
             }
-            SwiftInstallLocation::Xcode { xcodeproj_path } => {
+            crate::swift_manifest::project::SwiftProject::Xcode {
+                project: xcodeproj_path,
+                wrapper_root,
+                ..
+            } => {
                 crate::commands::swift_registry::preflight_xcode_configuration(
                     options.client.base_url(),
-                    &xcodeproj_path
-                        .parent()
-                        .unwrap_or(cwd)
-                        .join(crate::swift_manifest::LPM_DEPS_REL_PATH),
+                    wrapper_root,
                     &crate::xcode_project::native::containers(cwd, xcodeproj_path)?,
-                )?
+                )?;
             }
         }
     }
 
     let mut required_paths = Vec::new();
     let mut optional_paths = Vec::new();
-    let mut rollback_dirs = Vec::new();
+    let mut rollback_created_trees = Vec::new();
+    let mut rollback_created_dirs = Vec::new();
     for location in &swift_locations {
         match location {
-            SwiftInstallLocation::Spm { manifest_path } => {
-                required_paths.push(manifest_path.clone());
-                optional_paths.push(manifest_path.with_file_name("Package.resolved"));
+            crate::swift_manifest::project::SwiftProject::Spm {
+                active_manifest,
+                resolved,
+                ..
+            } => {
+                required_paths.push(active_manifest.clone());
+                optional_paths.push(resolved.clone());
             }
-            SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                required_paths.push(xcodeproj_path.join("project.pbxproj"));
-                optional_paths.extend([
-                    crate::xcode_project::project_backup_path(xcodeproj_path),
-                    crate::xcode_project::legacy_project_backup_path(xcodeproj_path),
-                ]);
-                optional_paths.extend(
-                    crate::xcode_project::native::containers(cwd, xcodeproj_path)?
-                        .iter()
-                        .map(|container| container.lockfile()),
-                );
-                let project_root = xcodeproj_path.parent().unwrap_or(cwd);
-                let wrapper_root = project_root.join(crate::swift_manifest::LPM_DEPS_REL_PATH);
-                optional_paths.extend([
-                    wrapper_root.join("Package.swift"),
-                    wrapper_root.join("Package.resolved"),
-                    wrapper_root.join("Sources/LPMDependencies/Exports.swift"),
-                ]);
-                rollback_dirs.extend([
-                    wrapper_root.join("Sources/LPMDependencies"),
-                    wrapper_root.join("Sources"),
-                    wrapper_root,
-                    project_root.join("Packages"),
-                ]);
+            crate::swift_manifest::project::SwiftProject::Xcode {
+                project: xcodeproj_path,
+                ..
+            } => {
+                collect_xcode_snapshot_and_rollback(
+                    cwd,
+                    xcodeproj_path,
+                    &mut required_paths,
+                    &mut optional_paths,
+                    &mut rollback_created_trees,
+                    &mut rollback_created_dirs,
+                )?;
             }
         }
     }
@@ -233,12 +319,17 @@ pub(crate) async fn install_swift_in_workspace_targets(
         .collect::<Vec<_>>();
     let mut transaction =
         crate::manifest_tx::ManifestTransaction::snapshot_install_state(&required, &optional, &[])?;
-    transaction.remove_dirs_on_rollback(rollback_dirs);
+    for (anchor, trees) in rollback_created_trees {
+        transaction.remove_created_trees_on_rollback(&anchor, trees);
+    }
+    for (anchor, dirs) in rollback_created_dirs {
+        transaction.remove_created_dirs_on_rollback(&anchor, dirs);
+    }
 
     let requests = swift_packages
         .iter()
         .map(|package| {
-            let requirement = swift_requirement_for_install(
+            let resolved_req = swift_requirement_for_install(
                 &package.intent,
                 &package.version,
                 options.save_flags,
@@ -248,7 +339,8 @@ pub(crate) async fn install_swift_in_workspace_targets(
                 name: &package.name,
                 version: &package.version,
                 ver_meta: &package.metadata,
-                requirement,
+                requirement: resolved_req.requirement,
+                requirement_warning: resolved_req.warning,
             })
         })
         .collect::<Result<Vec<_>, LpmError>>()?;
@@ -263,21 +355,17 @@ pub(crate) async fn install_swift_in_workspace_targets(
     let mut completion = InstallCompletion::confirmed();
     let mut swift_reports = Vec::with_capacity(swift_locations.len());
     for location in &swift_locations {
-        let installed = match location {
-            SwiftInstallLocation::Spm { manifest_path } => {
-                let manifest_dir = manifest_path.parent().ok_or_else(|| {
-                    LpmError::Internal(format!(
-                        "selected Swift manifest has no parent directory: {}",
-                        manifest_path.display()
-                    ))
-                })?;
-                run_swift_install_spm_batch(manifest_dir, manifest_path, &requests, swift_options)
-                    .await?
-            }
-            SwiftInstallLocation::Xcode { xcodeproj_path } => {
-                run_swift_install_xcode_batch(cwd, xcodeproj_path, &requests, swift_options).await?
-            }
-        };
+        let installed = run_swift_install_batch_in_project(
+            cwd,
+            location,
+            &requests,
+            swift_options,
+            &mut cached_tools,
+        )
+        .await?;
+        if let Some(printer) = installed.on_commit_print {
+            transaction.on_commit(printer);
+        }
         completion.merge(installed.completion);
         swift_reports.push(installed.report);
     }
@@ -300,26 +388,35 @@ struct PreparedSwiftInstall<'a> {
     request: &'a SwiftInstallRequest<'a>,
     se0292_id: String,
     product: &'a lpm_registry::SwiftProduct,
+    all_products: &'a [lpm_registry::SwiftProduct],
     platforms: &'a [lpm_registry::SwiftPlatform],
 }
 
 async fn resolve_swift_tools_version(
+    cached_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
     xcode: bool,
 ) -> Result<lpm_registry::SwiftToolsVersion, LpmError> {
-    tokio::task::spawn_blocking(move || {
-        let tools = swift_tools_version(false)?;
-        if xcode && tools != swift_tools_version(true)? {
+    let existing = *cached_tools;
+    let tools = tokio::task::spawn_blocking(move || {
+        let tools = match existing {
+            Some(version) => version,
+            None => crate::swift_manifest::project::swift_tools_version(false)?,
+        };
+        if xcode && tools != crate::swift_manifest::project::swift_tools_version(true)? {
             return Err(LpmError::Swift("SwiftPM and Xcode use different tools versions. Select the same Swift toolchain before installing this package.".into()));
         }
         Ok(tools)
     })
     .await
-    .map_err(|error| LpmError::Internal(format!("Swift tools version check failed: {error}")))?
+    .map_err(|error| LpmError::Internal(format!("Swift tools version check failed: {error}")))??;
+    *cached_tools = Some(tools);
+    Ok(tools)
 }
 
 async fn prepare_swift_installs<'a>(
     requests: &'a [SwiftInstallRequest<'a>],
     xcode: bool,
+    cached_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
 ) -> Result<Vec<PreparedSwiftInstall<'a>>, LpmError> {
     let needs_tools = requests.iter().any(|request| {
         request
@@ -329,7 +426,7 @@ async fn prepare_swift_installs<'a>(
             .is_some_and(|meta| meta.manifest_set.is_some())
     });
     let current = if needs_tools {
-        Some(resolve_swift_tools_version(xcode).await?)
+        Some(resolve_swift_tools_version(cached_tools, xcode).await?)
     } else {
         None
     };
@@ -360,71 +457,51 @@ async fn prepare_swift_installs<'a>(
                     request.version
                 )));
             }
+            let (all_products, platforms) = selected.map_or((&[][..], &[][..]), |manifest| {
+                (manifest.products, manifest.platforms)
+            });
             Ok(PreparedSwiftInstall {
                 request,
                 se0292_id: crate::swift_manifest::lpm_to_se0292_id(request.name),
                 product,
-                platforms: selected.map_or(&[], |manifest| manifest.platforms),
+                all_products,
+                platforms,
             })
         })
         .collect()
 }
 
-fn swift_tools_version(xcode: bool) -> Result<lpm_registry::SwiftToolsVersion, LpmError> {
-    let mut command = if xcode {
-        let mut command = std::process::Command::new("xcrun");
-        crate::swift_manifest::sanitize_swift_environment(&mut command);
-        command.arg("swift");
-        command
-    } else {
-        crate::swift_manifest::swift_command()
-    };
-    command.args(["package", "--version"]);
-    let output = crate::swift_manifest::run_bounded_swift_output(command, "SwiftPM tools version")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if output.status.success()
-        && let Some(version) = text
-            .trim()
-            .split_once("Swift Package Manager - Swift ")
-            .filter(|(vendor, _)| {
-                vendor.len() <= 64
-                    && vendor
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '.'))
-            })
-            .map(|(_, version)| version)
-            .and_then(|value| value.split_whitespace().next())
-            .and_then(|value| value.split('-').next())
-            .and_then(lpm_registry::SwiftToolsVersion::parse)
-    {
-        return Ok(version);
-    }
-    Err(LpmError::Swift("Cannot determine the SwiftPM tools version. Check that the selected Swift toolchain is installed.".into()))
-}
-
-async fn run_swift_install_batch(
-    project_dir: &Path,
+async fn run_swift_install_batch_in_project(
+    cwd: &Path,
+    project: &crate::swift_manifest::project::SwiftProject,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
+    cached_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
 ) -> Result<SwiftInstalled, LpmError> {
     if requests.is_empty() {
         return Ok(SwiftInstalled {
-            report: serde_json::json!({"packages": []}),
+            report: serde_json::json!({
+                "schema_version": lpm_cli_ui::json_contract::INSTALL_JSON_SCHEMA_VERSION,
+                "success": true,
+                "count": 0,
+                "packages": [],
+            }),
             completion: InstallCompletion::confirmed(),
+            on_commit_print: None,
         });
     }
-    let manifest_path = crate::swift_manifest::find_package_swift(project_dir);
-    let xcodeproj_path = crate::xcode_project::find_xcodeproj(project_dir)?;
-    match (manifest_path, xcodeproj_path) {
-        (Some(manifest), _) => {
-            run_swift_install_spm_batch(project_dir, &manifest, requests, options).await
+    match project {
+        crate::swift_manifest::project::SwiftProject::Spm {
+            root,
+            active_manifest,
+            ..
+        } => {
+            run_swift_install_spm_batch(root, active_manifest, requests, options, cached_tools)
+                .await
         }
-        (None, Some(xcodeproj)) => {
-            run_swift_install_xcode_batch(project_dir, &xcodeproj, requests, options).await
-        }
-        (None, None) => Err(LpmError::ProjectFile(
-            "No Package.swift or .xcodeproj found. Initialize a Swift project first.".into(),
-        )),
+        crate::swift_manifest::project::SwiftProject::Xcode {
+            project: xcodeproj, ..
+        } => run_swift_install_xcode_batch(cwd, xcodeproj, requests, options, cached_tools).await,
     }
 }
 
@@ -433,8 +510,10 @@ async fn run_swift_install_spm_batch(
     manifest_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
+    cached_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
 ) -> Result<SwiftInstalled, LpmError> {
     let manifest_dir = manifest_path.parent().unwrap_or(project_dir);
+    crate::swift_manifest::project::ensure_manifest_supports_registry(manifest_path)?;
     {
         let base_url = options.client.base_url().to_owned();
         let dir = manifest_dir.to_path_buf();
@@ -444,16 +523,32 @@ async fn run_swift_install_spm_batch(
         .await
         .map_err(|error| LpmError::Internal(format!("Swift preflight task failed: {error}")))??;
     }
-    let prepared = prepare_swift_installs(requests, false).await?;
-    let targets = {
-        let dir = manifest_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::swift_manifest::get_spm_targets(&dir))
-            .await
-            .map_err(|error| {
-                LpmError::Internal(format!("Swift target discovery failed: {error}"))
-            })?
-    }?;
-    let target_name = select_spm_target(&targets, options.yes, options.json_output)?;
+    let prepared = prepare_swift_installs(requests, false, cached_tools).await?;
+    let consumers = crate::swift_manifest::index_registry_consumers(manifest_path)?;
+    let needs_target_selection = prepared.iter().any(|package| {
+        !consumers
+            .existing_consumers
+            .contains_key(&package.se0292_id)
+            && !(consumers.consumer_index_incomplete
+                && consumers.existing_packages.contains(&package.se0292_id))
+    });
+    let selected_target = if needs_target_selection {
+        let targets = {
+            let dir = manifest_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::swift_manifest::get_spm_targets(&dir))
+                .await
+                .map_err(|error| {
+                    LpmError::Internal(format!("Swift target discovery failed: {error}"))
+                })?
+        }?;
+        Some(select_spm_target(
+            &targets,
+            options.yes,
+            options.json_output,
+        )?)
+    } else {
+        None
+    };
     let dependencies = prepared
         .iter()
         .map(|package| crate::swift_manifest::RegistryDependency {
@@ -463,12 +558,12 @@ async fn run_swift_install_spm_batch(
             module_names: &package.product.targets,
         })
         .collect::<Vec<_>>();
-    let edits = crate::swift_manifest::reconcile_registry_dependencies(
+    let edits = crate::swift_manifest::reconcile_registry_dependencies_preserving_consumers(
         manifest_path,
-        &target_name,
+        selected_target.as_deref(),
         &dependencies,
     )?;
-    finish_swift_batch(manifest_dir, &prepared, &edits, &target_name, None, options).await
+    finish_swift_batch(manifest_dir, &prepared, &edits, None, cached_tools, options).await
 }
 
 fn select_spm_target(targets: &[String], yes: bool, json_output: bool) -> Result<String, LpmError> {
@@ -515,6 +610,7 @@ async fn run_swift_install_xcode_batch(
     xcodeproj_path: &Path,
     requests: &[SwiftInstallRequest<'_>],
     options: SwiftInstallOptions<'_>,
+    cached_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
 ) -> Result<SwiftInstalled, LpmError> {
     let project_root = xcodeproj_path.parent().unwrap_or(project_dir);
     let (containers, wrapper) = run_xcode_preflight_and_wrapper_blocking(
@@ -525,7 +621,7 @@ async fn run_swift_install_xcode_batch(
         |_| {},
     )
     .await?;
-    let prepared = prepare_swift_installs(requests, true).await?;
+    let prepared = prepare_swift_installs(requests, true, cached_tools).await?;
     let wrapper_dir = wrapper.manifest_path.parent().unwrap_or(project_root);
     let coordinates = requests
         .iter()
@@ -615,19 +711,16 @@ async fn run_swift_install_xcode_batch(
         wrapper_dir,
         &prepared,
         &edits,
-        &link_result.target_name,
         Some(XcodeInstallContext {
             link: &link_result,
             containers: &containers,
             setup,
             anonymous,
         }),
+        cached_tools,
         options,
     )
     .await?;
-    if link_result.package_ref_added && !options.json_output {
-        output::warn("If Xcode is open, close and reopen the project to pick up changes.");
-    }
     Ok(installed)
 }
 
@@ -777,8 +870,8 @@ async fn finish_swift_batch(
     resolve_dir: &Path,
     packages: &[PreparedSwiftInstall<'_>],
     edits: &[crate::swift_manifest::ManifestEdit],
-    target_name: &str,
     xcode: Option<XcodeInstallContext<'_>>,
+    resolved_tools: &mut Option<lpm_registry::SwiftToolsVersion>,
     options: SwiftInstallOptions<'_>,
 ) -> Result<SwiftInstalled, LpmError> {
     let coordinates = packages
@@ -800,6 +893,15 @@ async fn finish_swift_batch(
     };
     // Printed as they come, or listed in the JSON report under `--json`.
     let mut report_warnings = Vec::new();
+    for package in packages {
+        if let Some(warning) = &package.request.requirement_warning {
+            if options.json_output {
+                report_warnings.push(warning.clone());
+            } else {
+                output::warn(warning);
+            }
+        }
+    }
     let access_warnings = options.client.check_install_access(&coordinates).await?;
     if options.json_output {
         report_warnings.extend(access_warnings);
@@ -835,8 +937,10 @@ async fn finish_swift_batch(
             .transpose()?
             .flatten()
             .is_some();
-        let should_retry_auth =
+        let can_retry_auth =
             (anonymous && has_credential) || registry_setup.auth_skipped_from_cache();
+        let should_retry_auth =
+            can_retry_auth && crate::swift_manifest::looks_like_auth_failure(&error, true);
         if !should_retry_auth {
             return Err(error);
         }
@@ -863,8 +967,11 @@ async fn finish_swift_batch(
             .transpose()?
             .flatten()
             .is_some();
+        let can_retry_auth =
+            (anonymous && has_credential) || registry_setup.auth_skipped_from_cache();
         let should_retry_auth = !auth_was_refreshed
-            && ((anonymous && has_credential) || registry_setup.auth_skipped_from_cache());
+            && can_retry_auth
+            && crate::swift_manifest::looks_like_auth_failure(&error, true);
         if !should_retry_auth {
             return Err(error);
         }
@@ -890,6 +997,35 @@ async fn finish_swift_batch(
             LpmError::Internal(format!("Swift dependency graph validation failed: {error}"))
         })??
     };
+    let resolved_versions = verify_requested_direct_registry_dependencies(&resolved, packages)?;
+    let mut resolved_ver_metas: Vec<Option<lpm_registry::VersionMetadata>> =
+        Vec::with_capacity(packages.len());
+    for (package, resolved_version) in packages.iter().zip(&resolved_versions) {
+        let ver_meta = if resolved_version == package.request.version {
+            Some(package.request.ver_meta.clone())
+        } else {
+            let loaded = options
+                .client
+                .get_package_metadata(package.request.name)
+                .await
+                .ok()
+                .and_then(|meta| meta.versions.get(resolved_version).cloned());
+            if loaded.is_none() {
+                let note = format!(
+                    "Could not load registry metadata for resolved {}@{}; omitting registry audit summary and security warnings for that version.",
+                    package.request.name.scoped(),
+                    resolved_version
+                );
+                if options.json_output {
+                    report_warnings.push(note);
+                } else {
+                    output::warn(&note);
+                }
+            }
+            loaded
+        };
+        resolved_ver_metas.push(ver_meta);
+    }
     let coordinates = resolved
         .nodes
         .iter()
@@ -939,25 +1075,111 @@ async fn finish_swift_batch(
         attribution.completion
     };
 
+    let needs_resolved_tools = resolved_tools.is_none()
+        && packages
+            .iter()
+            .zip(&resolved_versions)
+            .zip(&resolved_ver_metas)
+            .any(|((package, resolved_version), ver_meta)| {
+                resolved_version != package.request.version
+                    && ver_meta
+                        .as_ref()
+                        .and_then(|meta| meta.swift_meta.as_ref())
+                        .is_some_and(|swift_meta| swift_meta.manifest_set.is_some())
+            });
+    if needs_resolved_tools
+        && let Err(error) = resolve_swift_tools_version(resolved_tools, xcode_link.is_some()).await
+    {
+        let note = format!(
+            "Could not determine Swift tools version to inspect resolved manifest variants ({error}); omitting guessed module names."
+        );
+        if options.json_output {
+            report_warnings.push(note);
+        } else {
+            output::warn(&note);
+        }
+    }
+
+    let current_tools = *resolved_tools;
+    let effective_items = packages
+        .iter()
+        .enumerate()
+        .map(|(idx, package)| {
+            let edit = &edits[idx];
+            let effective_target = if let Some(link) = xcode_link {
+                Some(link.target_name.clone())
+            } else if !edit.target_name.is_empty() {
+                Some(edit.target_name.clone())
+            } else {
+                None
+            };
+            let effective_product = if edit.product_name.is_empty() {
+                package.product.name.clone()
+            } else {
+                edit.product_name.clone()
+            };
+            let resolved_matches_requested = resolved_versions[idx] == package.request.version;
+            let resolved_modules = resolved_ver_metas[idx]
+                .as_ref()
+                .and_then(|meta| meta.swift_meta.as_ref())
+                .and_then(|swift_meta| {
+                    let products = swift_meta.select_manifest(current_tools).ok()?.products;
+                    products
+                        .iter()
+                        .find(|prod| prod.name == effective_product && !prod.targets.is_empty())
+                        .map(|prod| prod.targets.clone())
+                });
+            let effective_modules = if let Some(modules) = resolved_modules {
+                modules
+            } else if resolved_matches_requested {
+                package
+                    .all_products
+                    .iter()
+                    .find(|prod| prod.name == effective_product && !prod.targets.is_empty())
+                    .map_or_else(
+                        || {
+                            if effective_product == package.product.name {
+                                package.product.targets.clone()
+                            } else {
+                                vec![effective_product.clone()]
+                            }
+                        },
+                        |prod| prod.targets.clone(),
+                    )
+            } else {
+                Vec::new()
+            };
+            (effective_target, effective_product, effective_modules)
+        })
+        .collect::<Vec<_>>();
+
     let package_reports = packages
         .iter()
-        .zip(edits)
-        .map(|(package, edit)| {
-            let audit_summary = options.audit_after_install.then(|| {
-                crate::commands::audit::summarize_registry_install(
-                    &package.request.name.scoped(),
-                    package.request.version,
-                    package.request.ver_meta,
-                )
-            });
+        .enumerate()
+        .map(|(idx, package)| {
+            let edit = &edits[idx];
+            let (eff_target, eff_product, eff_modules) = &effective_items[idx];
+            let resolved_version = &resolved_versions[idx];
+            let audit_summary = options
+                .audit_after_install
+                .then(|| {
+                    resolved_ver_metas[idx].as_ref().map(|ver_meta| {
+                        crate::commands::audit::summarize_registry_install(
+                            &package.request.name.scoped(),
+                            resolved_version,
+                            ver_meta,
+                        )
+                    })
+                })
+                .flatten();
             let mut report = serde_json::json!({
                 "package": package.request.name.scoped(),
-                "version": package.request.version,
+                "version": resolved_version,
                 "mode": "registry",
                 "se0292_id": package.se0292_id,
-                "product_name": package.product.name,
-                "modules": package.product.targets,
-                "target": target_name,
+                "product_name": eff_product,
+                "modules": eff_modules,
+                "target": eff_target,
                 "already_existed": edit.already_exists,
             });
             if let Some(summary) = audit_summary {
@@ -968,54 +1190,115 @@ async fn finish_swift_batch(
         })
         .collect::<Vec<_>>();
 
-    if !options.json_output && completion.is_confirmed() {
-        for (package, edit) in packages.iter().zip(edits) {
-            if edit.already_exists {
-                output::info_line(crate::install_ui::terminal_line!(
-                    "{} is already installed",
-                    install_ui::dim(&package.se0292_id)
-                ));
-                continue;
-            }
-            output::success_line(crate::install_ui::terminal_line!(
-                "Installed {}@{} via SE-0292 registry",
-                install_ui::bold(&package.request.name.scoped()),
-                package.request.version,
-            ));
-            output::success_line(crate::install_ui::terminal_line!(
-                "Added {} to target {}",
-                install_ui::bold(&package.product.name),
-                install_ui::bold(target_name),
-            ));
-            for module in &package.product.targets {
-                println!("  import {}", install_ui::bold(module));
-            }
-            if package.request.ver_meta.has_security_issues() {
-                crate::commands::add::print_install_security_warnings(
-                    &package.request.name.scoped(),
-                    package.request.version,
-                    package.request.ver_meta,
-                );
-            }
-            if options.audit_after_install {
-                let summary = crate::commands::audit::summarize_registry_install(
-                    &package.request.name.scoped(),
-                    package.request.version,
-                    package.request.ver_meta,
-                );
-                crate::commands::audit::print_install_summary(&summary, false);
-            }
+    let on_commit_print: Option<Box<dyn FnOnce() + Send>> = if !options.json_output
+        && completion.is_confirmed()
+    {
+        struct DeferredSwiftItem {
+            scoped_name: String,
+            version: String,
+            se0292_id: String,
+            edit: crate::swift_manifest::ManifestEdit,
+            target_name: Option<String>,
+            product_name: String,
+            modules: Vec<String>,
+            ver_meta: Option<lpm_registry::VersionMetadata>,
+            audit_after_install: bool,
         }
-    }
+        let deferred_items = packages
+            .iter()
+            .enumerate()
+            .map(|(idx, package)| {
+                let edit = &edits[idx];
+                let (eff_target, eff_product, eff_modules) = &effective_items[idx];
+                DeferredSwiftItem {
+                    scoped_name: package.request.name.scoped(),
+                    version: resolved_versions[idx].clone(),
+                    se0292_id: package.se0292_id.clone(),
+                    edit: edit.clone(),
+                    target_name: eff_target.clone(),
+                    product_name: eff_product.clone(),
+                    modules: eff_modules.clone(),
+                    ver_meta: resolved_ver_metas[idx].clone(),
+                    audit_after_install: options.audit_after_install,
+                }
+            })
+            .collect::<Vec<_>>();
+        let xcode_reopen_hint = xcode_link.is_some_and(|link| link.package_ref_added);
+        Some(Box::new(move || {
+            for item in deferred_items {
+                if item.edit.already_exists {
+                    output::info_line(crate::install_ui::terminal_line!(
+                        "{} is already installed",
+                        install_ui::dim(&item.se0292_id)
+                    ));
+                    continue;
+                }
+                if item.edit.requirement_updated
+                    && !item.edit.package_added
+                    && !item.edit.product_added
+                {
+                    output::success_line(crate::install_ui::terminal_line!(
+                        "Updated {}@{} via SE-0292 registry",
+                        install_ui::bold(&item.scoped_name),
+                        item.version,
+                    ));
+                } else {
+                    output::success_line(crate::install_ui::terminal_line!(
+                        "Installed {}@{} via SE-0292 registry",
+                        install_ui::bold(&item.scoped_name),
+                        item.version,
+                    ));
+                }
+                if item.edit.product_added
+                    && let Some(target_name) = &item.target_name
+                {
+                    output::success_line(crate::install_ui::terminal_line!(
+                        "Added {} to target {}",
+                        install_ui::bold(&item.product_name),
+                        install_ui::bold(target_name),
+                    ));
+                    for module in &item.modules {
+                        println!("  import {}", install_ui::bold(module));
+                    }
+                }
+                if let Some(ver_meta) = &item.ver_meta {
+                    if ver_meta.has_security_issues() {
+                        crate::commands::add::print_install_security_warnings(
+                            &item.scoped_name,
+                            &item.version,
+                            ver_meta,
+                        );
+                    }
+                    if item.audit_after_install {
+                        let summary = crate::commands::audit::summarize_registry_install(
+                            &item.scoped_name,
+                            &item.version,
+                            ver_meta,
+                        );
+                        crate::commands::audit::print_install_summary(&summary, false);
+                    }
+                }
+            }
+            if xcode_reopen_hint {
+                output::warn("If Xcode is open, close and reopen the project to pick up changes.");
+            }
+        }))
+    } else {
+        None
+    };
 
-    let mut report = if package_reports.len() == 1 {
+    let count = package_reports.len();
+    let mut report = if count == 1 {
         package_reports[0].clone()
     } else {
         serde_json::json!({
-            "success": true,
             "mode": "registry",
         })
     };
+    report["schema_version"] =
+        serde_json::json!(lpm_cli_ui::json_contract::INSTALL_JSON_SCHEMA_VERSION);
+    report["success"] = serde_json::json!(true);
+    report["count"] = serde_json::json!(count);
     report["packages"] = serde_json::Value::Array(package_reports);
     report["registry_setup"] = registry_setup.to_json();
     report["warnings"] = serde_json::json!(report_warnings);
@@ -1024,7 +1307,51 @@ async fn finish_swift_batch(
         report["wrapper_package"] = serde_json::json!("Packages/LPMDependencies");
         report["xcode_target"] = serde_json::json!(link.target_name);
     }
-    Ok(SwiftInstalled { report, completion })
+    Ok(SwiftInstalled {
+        report,
+        completion,
+        on_commit_print,
+    })
+}
+
+/// Verifies that every requested Swift package resolved as a direct SE-0292
+/// registry dependency in SwiftPM's dependency graph and satisfies the
+/// requirement written to the active manifest. Returns the actual resolved
+/// version for each requested package in request order.
+fn verify_requested_direct_registry_dependencies(
+    resolved: &lpm_registry::ManagedInstallGraph,
+    packages: &[PreparedSwiftInstall<'_>],
+) -> Result<Vec<String>, LpmError> {
+    let mut resolved_versions = Vec::with_capacity(packages.len());
+    for package in packages {
+        let expected_scoped = package.request.name.scoped();
+        let direct_node = resolved
+            .roots
+            .iter()
+            .filter_map(|&idx| resolved.nodes.get(idx))
+            .find(|node| node.name == expected_scoped);
+        let Some(node) = direct_node else {
+            return Err(LpmError::Swift(format!(
+                "SwiftPM resolved the package graph without direct SE-0292 registry dependency `{}` (`{}`). Check that the active Swift manifest declares it as a registry dependency (not a Git URL or inactive manifest variant).",
+                expected_scoped, package.se0292_id
+            )));
+        };
+        let resolved_ver = lpm_semver::Version::parse(&node.version).map_err(|error| {
+            LpmError::Swift(format!(
+                "SwiftPM resolved `{expected_scoped}` to non-semver version `{}`: {error}",
+                node.version
+            ))
+        })?;
+        if !package.request.requirement.matches_version(&resolved_ver)? {
+            return Err(LpmError::Swift(format!(
+                "SwiftPM resolved `{expected_scoped}` to version `{}`, which does not satisfy the requested requirement `{}`.",
+                node.version,
+                package.request.requirement.render_requirement_expr()
+            )));
+        }
+        resolved_versions.push(node.version.clone());
+    }
+    Ok(resolved_versions)
 }
 
 fn extract_lpm_registry_pins_from_package_resolved(
@@ -1197,52 +1524,559 @@ pub(crate) fn swift_requirement_for_install(
     resolved_version: &str,
     save_flags: crate::save_spec::SaveFlags,
     before_cutoff_nanos: Option<i128>,
-) -> Result<crate::swift_manifest::SwiftRequirement, LpmError> {
+) -> Result<ResolvedSwiftRequirement, LpmError> {
     if before_cutoff_nanos.is_some() {
-        return Ok(crate::swift_manifest::SwiftRequirement::Exact(
-            resolved_version.to_string(),
-        ));
+        return Ok(ResolvedSwiftRequirement {
+            requirement: crate::swift_manifest::SwiftRequirement::Exact(
+                resolved_version.to_string(),
+            ),
+            warning: None,
+        });
     }
     swift_requirement_from_intent(intent, resolved_version, save_flags)
+}
+
+#[derive(Clone, Debug)]
+struct PartialVersion {
+    major: u64,
+    minor: Option<u64>,
+    patch: Option<u64>,
+    prerelease: Option<String>,
+}
+
+impl PartialVersion {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        let trimmed = trimmed.strip_prefix('V').unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Strip build metadata (`+...`) since semver ignores it in range bounds.
+        let without_build = trimmed.split('+').next()?;
+        let (core, prerelease) = match without_build.split_once('-') {
+            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_owned())),
+            Some(_) => return None,
+            None => (without_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return None;
+        }
+        let parse_num = |s: &str| -> Option<Option<u64>> {
+            if matches!(s, "*" | "x" | "X") {
+                Some(None)
+            } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                Some(Some(s.parse::<u64>().ok()?))
+            } else {
+                None
+            }
+        };
+        let major = parse_num(parts[0])??;
+        let minor = match parts.get(1) {
+            Some(p) => parse_num(p)?,
+            None => None,
+        };
+        let patch = match parts.get(2) {
+            Some(p) => parse_num(p)?,
+            None => None,
+        };
+        if minor.is_none() && patch.is_some() {
+            return None;
+        }
+        if prerelease.is_some() && (minor.is_none() || patch.is_none()) {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+
+    fn as_lower_version(&self) -> Result<lpm_semver::Version, LpmError> {
+        let minor = self.minor.unwrap_or(0);
+        let patch = self.patch.unwrap_or(0);
+        let text = match &self.prerelease {
+            Some(pre) => format!("{}.{}.{}-{pre}", self.major, minor, patch),
+            None => format!("{}.{}.{}", self.major, minor, patch),
+        };
+        lpm_semver::Version::parse(&text)
+    }
+
+    fn next_major(&self) -> Result<lpm_semver::Version, LpmError> {
+        let next = self.major.checked_add(1).ok_or_else(|| {
+            LpmError::InvalidVersionRange(format!(
+                "version range upper bound overflows major version `{}`",
+                self.major
+            ))
+        })?;
+        lpm_semver::Version::parse(&format!("{next}.0.0"))
+    }
+
+    fn next_minor(&self) -> Result<lpm_semver::Version, LpmError> {
+        let minor = self.minor.unwrap_or(0);
+        let next = minor.checked_add(1).ok_or_else(|| {
+            LpmError::InvalidVersionRange(format!(
+                "version range upper bound overflows minor version `{}.{}`",
+                self.major, minor
+            ))
+        })?;
+        lpm_semver::Version::parse(&format!("{}.{next}.0", self.major))
+    }
+
+    fn next_patch(&self) -> Result<lpm_semver::Version, LpmError> {
+        let minor = self.minor.unwrap_or(0);
+        let patch = self.patch.unwrap_or(0);
+        let next = patch.checked_add(1).ok_or_else(|| {
+            LpmError::InvalidVersionRange(format!(
+                "version range upper bound overflows patch version `{}.{}.{}`",
+                self.major, minor, patch
+            ))
+        })?;
+        lpm_semver::Version::parse(&format!("{}.{minor}.{next}", self.major))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Bound {
+    version: lpm_semver::Version,
+    inclusive: bool,
+}
+
+fn tighten_lower(slot: &mut Option<Bound>, candidate: Bound) {
+    match slot {
+        None => *slot = Some(candidate),
+        Some(existing) => {
+            if candidate.version > existing.version
+                || (candidate.version == existing.version
+                    && existing.inclusive
+                    && !candidate.inclusive)
+            {
+                *existing = candidate;
+            }
+        }
+    }
+}
+
+fn tighten_upper(slot: &mut Option<Bound>, candidate: Bound) {
+    match slot {
+        None => *slot = Some(candidate),
+        Some(existing) => {
+            if candidate.version < existing.version
+                || (candidate.version == existing.version
+                    && existing.inclusive
+                    && !candidate.inclusive)
+            {
+                *existing = candidate;
+            }
+        }
+    }
+}
+
+fn parse_comparator_tokens(set: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut iter = set.split_whitespace().peekable();
+    while let Some(part) = iter.next() {
+        if matches!(part, "^" | "~" | ">=" | "<=" | ">" | "<" | "=")
+            && let Some(next) = iter.next()
+        {
+            tokens.push(format!("{part}{next}"));
+        } else {
+            tokens.push(part.to_owned());
+        }
+    }
+    tokens
+}
+
+type ParsedRangeBounds = (Option<Bound>, Option<Bound>);
+
+fn parse_single_range_bounds(set: &str) -> Result<Option<ParsedRangeBounds>, LpmError> {
+    let trimmed = set.trim();
+    if trimmed.is_empty() || matches!(trimmed, "*" | "x" | "X") {
+        return Ok(Some((None, None)));
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(" - ") {
+        let Some(lhs_ver) = PartialVersion::parse(lhs) else {
+            return Ok(None);
+        };
+        let Some(rhs_ver) = PartialVersion::parse(rhs) else {
+            return Ok(None);
+        };
+        let lower = Bound {
+            version: lhs_ver.as_lower_version()?,
+            inclusive: true,
+        };
+        let upper = match (rhs_ver.minor, rhs_ver.patch) {
+            (Some(_), Some(_)) => Bound {
+                version: rhs_ver.as_lower_version()?,
+                inclusive: true,
+            },
+            (Some(_), None) => Bound {
+                version: rhs_ver.next_minor()?,
+                inclusive: false,
+            },
+            (None, _) => Bound {
+                version: rhs_ver.next_major()?,
+                inclusive: false,
+            },
+        };
+        return Ok(Some((Some(lower), Some(upper))));
+    }
+
+    let mut lower: Option<Bound> = None;
+    let mut upper: Option<Bound> = None;
+    for token in parse_comparator_tokens(trimmed) {
+        if matches!(token.as_str(), "*" | "x" | "X") {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix(">=") {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            tighten_lower(
+                &mut lower,
+                Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: true,
+                },
+            );
+        } else if let Some(rest) = token.strip_prefix("<=") {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            let candidate = match (pv.minor, pv.patch) {
+                (Some(_), Some(_)) => Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: true,
+                },
+                (Some(_), None) => Bound {
+                    version: pv.next_minor()?,
+                    inclusive: false,
+                },
+                (None, _) => Bound {
+                    version: pv.next_major()?,
+                    inclusive: false,
+                },
+            };
+            tighten_upper(&mut upper, candidate);
+        } else if let Some(rest) = token.strip_prefix('>') {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            let candidate = match (pv.minor, pv.patch) {
+                (Some(_), Some(_)) => Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: false,
+                },
+                (Some(_), None) => Bound {
+                    version: pv.next_minor()?,
+                    inclusive: true,
+                },
+                (None, _) => Bound {
+                    version: pv.next_major()?,
+                    inclusive: true,
+                },
+            };
+            tighten_lower(&mut lower, candidate);
+        } else if let Some(rest) = token.strip_prefix('<') {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            tighten_upper(
+                &mut upper,
+                Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: false,
+                },
+            );
+        } else if let Some(rest) = token.strip_prefix('^') {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            tighten_lower(
+                &mut lower,
+                Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: true,
+                },
+            );
+            let upper_ver = if pv.major > 0 {
+                pv.next_major()?
+            } else if let Some(minor) = pv.minor {
+                if minor > 0 || pv.patch.is_none() {
+                    pv.next_minor()?
+                } else {
+                    pv.next_patch()?
+                }
+            } else {
+                pv.next_major()?
+            };
+            tighten_upper(
+                &mut upper,
+                Bound {
+                    version: upper_ver,
+                    inclusive: false,
+                },
+            );
+        } else if let Some(rest) = token.strip_prefix('~') {
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            tighten_lower(
+                &mut lower,
+                Bound {
+                    version: pv.as_lower_version()?,
+                    inclusive: true,
+                },
+            );
+            let upper_ver = if pv.minor.is_some() {
+                pv.next_minor()?
+            } else {
+                pv.next_major()?
+            };
+            tighten_upper(
+                &mut upper,
+                Bound {
+                    version: upper_ver,
+                    inclusive: false,
+                },
+            );
+        } else {
+            let rest = token.strip_prefix('=').unwrap_or(&token);
+            let Some(pv) = PartialVersion::parse(rest) else {
+                return Ok(None);
+            };
+            match (pv.minor, pv.patch) {
+                (Some(_), Some(_)) => {
+                    let v = pv.as_lower_version()?;
+                    tighten_lower(
+                        &mut lower,
+                        Bound {
+                            version: v.clone(),
+                            inclusive: true,
+                        },
+                    );
+                    tighten_upper(
+                        &mut upper,
+                        Bound {
+                            version: v,
+                            inclusive: true,
+                        },
+                    );
+                }
+                (Some(_), None) => {
+                    tighten_lower(
+                        &mut lower,
+                        Bound {
+                            version: pv.as_lower_version()?,
+                            inclusive: true,
+                        },
+                    );
+                    tighten_upper(
+                        &mut upper,
+                        Bound {
+                            version: pv.next_minor()?,
+                            inclusive: false,
+                        },
+                    );
+                }
+                (None, _) => {
+                    tighten_lower(
+                        &mut lower,
+                        Bound {
+                            version: pv.as_lower_version()?,
+                            inclusive: true,
+                        },
+                    );
+                    tighten_upper(
+                        &mut upper,
+                        Bound {
+                            version: pv.next_major()?,
+                            inclusive: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(Some((lower, upper)))
 }
 
 fn swift_requirement_from_intent(
     intent: &crate::save_spec::UserSaveIntent,
     resolved_version: &str,
     save_flags: crate::save_spec::SaveFlags,
-) -> Result<crate::swift_manifest::SwiftRequirement, LpmError> {
+) -> Result<ResolvedSwiftRequirement, LpmError> {
     use crate::save_spec::{SavePrefix, UserSaveIntent};
     use crate::swift_manifest::SwiftRequirement;
 
     let parsed = lpm_semver::Version::parse(resolved_version)?;
-    let exact = matches!(intent, UserSaveIntent::Exact(_))
-        || (!matches!(intent, UserSaveIntent::Range(_) | UserSaveIntent::Wildcard)
-            && (save_flags.exact
+
+    match intent {
+        UserSaveIntent::Exact(_) => Ok(ResolvedSwiftRequirement {
+            requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+            warning: None,
+        }),
+        UserSaveIntent::Bare | UserSaveIntent::DistTag(_) => {
+            if save_flags.exact
                 || save_flags.save_prefix == Some(SavePrefix::Empty)
-                || parsed.is_prerelease()));
-    if exact {
-        return Ok(SwiftRequirement::Exact(resolved_version.to_string()));
+                || parsed.is_prerelease()
+            {
+                return Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                    warning: None,
+                });
+            }
+            if save_flags.tilde || save_flags.save_prefix == Some(SavePrefix::Tilde) {
+                let next_minor = parsed.minor().checked_add(1).ok_or_else(|| {
+                    LpmError::InvalidVersionRange(format!(
+                        "tilde range upper bound overflows minor version for `{resolved_version}`"
+                    ))
+                })?;
+                return Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Range {
+                        lower: resolved_version.to_string(),
+                        upper: format!("{}.{next_minor}.0", parsed.major()),
+                    },
+                    warning: None,
+                });
+            }
+            if parsed.major() == 0 {
+                if parsed.minor() == 0 {
+                    return Ok(ResolvedSwiftRequirement {
+                        requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                        warning: None,
+                    });
+                }
+                let next_minor = parsed.minor().checked_add(1).ok_or_else(|| {
+                    LpmError::InvalidVersionRange(format!(
+                        "caret range upper bound overflows minor version for `{resolved_version}`"
+                    ))
+                })?;
+                return Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Range {
+                        lower: resolved_version.to_string(),
+                        upper: format!("0.{next_minor}.0"),
+                    },
+                    warning: None,
+                });
+            }
+            Ok(ResolvedSwiftRequirement {
+                requirement: SwiftRequirement::UpToNextMajor(resolved_version.to_string()),
+                warning: None,
+            })
+        }
+        UserSaveIntent::Wildcard => Ok(ResolvedSwiftRequirement {
+            requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+            warning: Some(format!(
+                "Swift Package.swift cannot represent unbounded wildcard range `*`; pinned to exact version {resolved_version}. Use a bounded range (for example `^1.0.0`) or edit Package.swift directly if you want automatic updates."
+            )),
+        }),
+        UserSaveIntent::Range(raw) => {
+            let trimmed = raw.trim();
+            lpm_semver::VersionReq::parse(trimmed)?;
+            let disjuncts: Vec<&str> = trimmed.split("||").map(str::trim).collect();
+            if disjuncts.len() > 1 {
+                return Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                    warning: Some(format!(
+                        "Swift Package.swift cannot represent disjoint version range `{trimmed}`; pinned to exact version {resolved_version}. Use a single bounded range or edit Package.swift directly."
+                    )),
+                });
+            }
+            let Some((lower, upper)) = parse_single_range_bounds(disjuncts[0])? else {
+                return Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                    warning: Some(format!(
+                        "Swift Package.swift cannot faithfully represent version range `{trimmed}`; pinned to exact version {resolved_version}. Use a bounded range (for example `^1.0.0` or `>=1.0.0 <2.0.0`) or edit Package.swift directly."
+                    )),
+                });
+            };
+            match (lower, upper) {
+                (Some(low), Some(high)) if low.inclusive => {
+                    if (!high.inclusive && low.version >= high.version)
+                        || (high.inclusive && low.version > high.version)
+                    {
+                        return Err(LpmError::InvalidVersionRange(format!(
+                            "version range `{trimmed}` is empty (lower bound {} is not less than upper bound {})",
+                            low.version, high.version
+                        )));
+                    }
+                    if low.version == high.version && high.inclusive {
+                        return Ok(ResolvedSwiftRequirement {
+                            requirement: SwiftRequirement::Exact(low.version.to_string()),
+                            warning: None,
+                        });
+                    }
+                    if parsed.is_prerelease()
+                        && !low.version.is_prerelease()
+                        && !high.version.is_prerelease()
+                    {
+                        return Ok(ResolvedSwiftRequirement {
+                            requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                            warning: Some(format!(
+                                "Resolved prerelease {resolved_version} cannot be matched by a stable SwiftPM range for `{trimmed}`; pinned to exact version {resolved_version}."
+                            )),
+                        });
+                    }
+                    if !high.inclusive {
+                        let is_pure_caret = trimmed.starts_with('^')
+                            && !trimmed.contains(char::is_whitespace)
+                            && low.version.major() >= 1
+                            && !low.version.is_prerelease()
+                            && low
+                                .version
+                                .major()
+                                .checked_add(1)
+                                .is_some_and(|next_major| {
+                                    high.version.major() == next_major
+                                        && high.version.minor() == 0
+                                        && high.version.patch() == 0
+                                        && !high.version.is_prerelease()
+                                });
+                        if is_pure_caret {
+                            return Ok(ResolvedSwiftRequirement {
+                                requirement: SwiftRequirement::UpToNextMajor(
+                                    low.version.to_string(),
+                                ),
+                                warning: None,
+                            });
+                        }
+                        let warning = low.version.is_prerelease().then(|| {
+                            format!(
+                                "SwiftPM range `\"{}\"..<\"{}\"` for `{trimmed}` also matches prereleases on newer versions below {}; pin an exact version if you only want prereleases of {}.",
+                                low.version, high.version, high.version, low.version
+                            )
+                        });
+                        return Ok(ResolvedSwiftRequirement {
+                            requirement: SwiftRequirement::Range {
+                                lower: low.version.to_string(),
+                                upper: high.version.to_string(),
+                            },
+                            warning,
+                        });
+                    }
+                    Ok(ResolvedSwiftRequirement {
+                        requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                        warning: Some(format!(
+                            "Swift Package.swift cannot faithfully represent closed-upper range `{trimmed}` without rewriting into a half-open range; pinned to exact version {resolved_version}. Use a half-open range (for example `>=1.0.0 <2.0.0`) or edit Package.swift directly."
+                        )),
+                    })
+                }
+                _ => Ok(ResolvedSwiftRequirement {
+                    requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+                    warning: Some(format!(
+                        "Swift Package.swift cannot faithfully represent unbounded or open-lower range `{trimmed}`; pinned to exact version {resolved_version}. Use a bounded range (for example `^1.0.0` or `>=1.0.0 <2.0.0`) or edit Package.swift directly."
+                    )),
+                }),
+            }
+        }
+        UserSaveIntent::Workspace(_) | UserSaveIntent::Source(_) => Ok(ResolvedSwiftRequirement {
+            requirement: SwiftRequirement::Exact(resolved_version.to_string()),
+            warning: None,
+        }),
     }
-
-    let tilde = matches!(intent, UserSaveIntent::Range(range) if range.starts_with('~'))
-        || (!matches!(intent, UserSaveIntent::Range(_) | UserSaveIntent::Wildcard)
-            && (save_flags.tilde || save_flags.save_prefix == Some(SavePrefix::Tilde)));
-    if tilde {
-        return Ok(SwiftRequirement::UpToNextMinor {
-            lower: resolved_version.to_string(),
-            upper: format!("{}.{}.0", parsed.major(), parsed.minor().saturating_add(1)),
-        });
-    }
-
-    if matches!(intent, UserSaveIntent::Range(range) if !range.starts_with('^'))
-        || matches!(intent, UserSaveIntent::Wildcard)
-    {
-        return Ok(SwiftRequirement::Exact(resolved_version.to_string()));
-    }
-
-    Ok(SwiftRequirement::UpToNextMajor(
-        resolved_version.to_string(),
-    ))
 }
 
 #[cfg(test)]
@@ -1275,19 +2109,23 @@ mod tests {
 
     #[test]
     fn explicit_swift_version_uses_an_exact_requirement() {
-        let requirement = swift_requirement_from_intent(
+        let resolved = swift_requirement_from_intent(
             &UserSaveIntent::Exact("1.2.3".into()),
             "1.2.3",
             SaveFlags::default(),
         )
         .unwrap();
 
-        assert_eq!(requirement, SwiftRequirement::Exact("1.2.3".into()));
+        assert_eq!(
+            resolved.requirement,
+            SwiftRequirement::Exact("1.2.3".into())
+        );
+        assert!(resolved.warning.is_none());
     }
 
     #[test]
     fn swift_tilde_flag_uses_a_next_minor_requirement() {
-        let requirement = swift_requirement_from_intent(
+        let resolved = swift_requirement_from_intent(
             &UserSaveIntent::Bare,
             "1.2.3",
             SaveFlags {
@@ -1298,24 +2136,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            requirement,
-            SwiftRequirement::UpToNextMinor {
+            resolved.requirement,
+            SwiftRequirement::Range {
                 lower: "1.2.3".into(),
                 upper: "1.3.0".into(),
             }
         );
+        assert!(resolved.warning.is_none());
     }
 
     #[test]
     fn swift_prerelease_dist_tag_is_pinned_exactly() {
-        let requirement = swift_requirement_from_intent(
+        let resolved = swift_requirement_from_intent(
             &UserSaveIntent::DistTag("beta".into()),
             "2.0.0-beta.1",
             SaveFlags::default(),
         )
         .unwrap();
 
-        assert_eq!(requirement, SwiftRequirement::Exact("2.0.0-beta.1".into()));
+        assert_eq!(
+            resolved.requirement,
+            SwiftRequirement::Exact("2.0.0-beta.1".into())
+        );
+        assert!(resolved.warning.is_none());
     }
 
     #[cfg(unix)]
@@ -1525,17 +2368,18 @@ exit 0
             before_cutoff_nanos: None,
         };
 
+        let mut cached_tools = None;
         let installed = finish_swift_batch(
             &wrapper_dir,
             &[],
             &[],
-            "MyApp",
             Some(XcodeInstallContext {
                 link: &link,
                 containers: &containers,
                 setup: cached_setup,
                 anonymous: false,
             }),
+            &mut cached_tools,
             options,
         )
         .await
@@ -1913,7 +2757,11 @@ exit 0
             Some(cutoff),
         )
         .unwrap();
-        assert_eq!(bare, SwiftRequirement::Exact("1.2.0".to_string()));
+        assert_eq!(
+            bare.requirement,
+            SwiftRequirement::Exact("1.2.0".to_string())
+        );
+        assert!(bare.warning.is_none());
 
         let caret = swift_requirement_for_install(
             &UserSaveIntent::Range("^1.0.0".to_string()),
@@ -1922,7 +2770,11 @@ exit 0
             Some(cutoff),
         )
         .unwrap();
-        assert_eq!(caret, SwiftRequirement::Exact("1.2.0".to_string()));
+        assert_eq!(
+            caret.requirement,
+            SwiftRequirement::Exact("1.2.0".to_string())
+        );
+        assert!(caret.warning.is_none());
 
         let normal_bare = swift_requirement_for_install(
             &UserSaveIntent::Bare,
@@ -1932,8 +2784,188 @@ exit 0
         )
         .unwrap();
         assert_eq!(
-            normal_bare,
+            normal_bare.requirement,
             SwiftRequirement::UpToNextMajor("1.2.0".to_string())
+        );
+        assert!(normal_bare.warning.is_none());
+    }
+
+    #[test]
+    fn swift_requirements_preserve_representable_ranges_and_disclose_unsupported_ones() {
+        let major_bare = swift_requirement_from_intent(
+            &UserSaveIntent::Range("1".into()),
+            "1.2.0",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            major_bare.requirement,
+            SwiftRequirement::Range {
+                lower: "1.0.0".into(),
+                upper: "2.0.0".into(),
+            }
+        );
+        assert!(major_bare.warning.is_none());
+
+        let major_x = swift_requirement_from_intent(
+            &UserSaveIntent::Range("1.x".into()),
+            "1.2.0",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(major_x.requirement, major_bare.requirement);
+        assert!(major_x.warning.is_none());
+
+        let minor_x = swift_requirement_from_intent(
+            &UserSaveIntent::Range("1.2.x".into()),
+            "1.2.3",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            minor_x.requirement,
+            SwiftRequirement::Range {
+                lower: "1.2.0".into(),
+                upper: "1.3.0".into(),
+            }
+        );
+        assert!(minor_x.warning.is_none());
+
+        let bounded = swift_requirement_from_intent(
+            &UserSaveIntent::Range(">=1.0.0 <2".into()),
+            "1.2.0",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bounded.requirement,
+            SwiftRequirement::Range {
+                lower: "1.0.0".into(),
+                upper: "2.0.0".into(),
+            }
+        );
+        assert!(bounded.warning.is_none());
+
+        let zero_major_caret = swift_requirement_from_intent(
+            &UserSaveIntent::Range("^0.2.3".into()),
+            "0.2.5",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            zero_major_caret.requirement,
+            SwiftRequirement::Range {
+                lower: "0.2.3".into(),
+                upper: "0.3.0".into(),
+            }
+        );
+        assert!(zero_major_caret.warning.is_none());
+
+        let zero_minor_caret = swift_requirement_from_intent(
+            &UserSaveIntent::Range("^0.0.3".into()),
+            "0.0.3",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            zero_minor_caret.requirement,
+            SwiftRequirement::Range {
+                lower: "0.0.3".into(),
+                upper: "0.0.4".into(),
+            }
+        );
+        assert!(zero_minor_caret.warning.is_none());
+
+        let wildcard =
+            swift_requirement_from_intent(&UserSaveIntent::Wildcard, "2.0.0", SaveFlags::default())
+                .unwrap();
+        assert_eq!(
+            wildcard.requirement,
+            SwiftRequirement::Exact("2.0.0".into())
+        );
+        assert!(
+            wildcard
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("pinned to exact version 2.0.0")),
+            "{wildcard:?}"
+        );
+
+        let disjoint = swift_requirement_from_intent(
+            &UserSaveIntent::Range("^1.0.0 || ^2.0.0".into()),
+            "2.0.0",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            disjoint.requirement,
+            SwiftRequirement::Exact("2.0.0".into())
+        );
+        assert!(
+            disjoint
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("disjoint")),
+            "{disjoint:?}"
+        );
+
+        let overflow = swift_requirement_from_intent(
+            &UserSaveIntent::Range("18446744073709551615.x".into()),
+            "1.0.0",
+            SaveFlags::default(),
+        );
+        assert!(
+            overflow.is_err(),
+            "overflowing upper bound must fail cleanly"
+        );
+    }
+
+    #[test]
+    fn swift_requirement_rejects_inverted_and_empty_ranges() {
+        let inverted = swift_requirement_from_intent(
+            &UserSaveIntent::Range(">=2.0.0 <1.0.0".into()),
+            "1.5.0",
+            SaveFlags::default(),
+        )
+        .expect_err("inverted exclusive range must fail");
+        assert!(
+            matches!(inverted, LpmError::InvalidVersionRange(_)),
+            "expected InvalidVersionRange, got {inverted:?}"
+        );
+
+        let empty_equal = swift_requirement_from_intent(
+            &UserSaveIntent::Range(">=2.0.0 <2.0.0".into()),
+            "2.0.0",
+            SaveFlags::default(),
+        )
+        .expect_err("empty exclusive range must fail");
+        assert!(
+            matches!(empty_equal, LpmError::InvalidVersionRange(_)),
+            "expected InvalidVersionRange, got {empty_equal:?}"
+        );
+    }
+
+    #[test]
+    fn swift_requirement_discloses_prerelease_range_widening_for_prerelease_lower_bound() {
+        let pre_caret = swift_requirement_from_intent(
+            &UserSaveIntent::Range("^1.2.3-alpha.1".into()),
+            "1.2.3-alpha.2",
+            SaveFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            pre_caret.requirement,
+            SwiftRequirement::Range {
+                lower: "1.2.3-alpha.1".into(),
+                upper: "2.0.0".into(),
+            }
+        );
+        assert!(
+            pre_caret
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("prereleases on newer versions")),
+            "expected prerelease widening disclosure, got {pre_caret:?}"
         );
     }
 }

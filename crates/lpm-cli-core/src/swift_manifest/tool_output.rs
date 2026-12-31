@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 /// The longest stretch of a failed Swift command's diagnostics a message shows.
 const SWIFT_DIAGNOSTIC_CHARS: usize = 4096;
 
+/// Maximum buffered diagnostic bytes kept in memory while streaming tool output.
+const SWIFT_DIAGNOSTIC_CAPTURE_BYTES: usize = 64 * 1024;
+const SWIFT_DIAGNOSTIC_CAPTURE_LINES: usize = 256;
+
 /// The longest line of a Swift command's own output LPM passes on, counting
 /// an escape sequence still open in it. A longer line is left out whole:
 /// cutting it could split a URL ahead of the `@` that ends its credentials.
@@ -61,39 +65,456 @@ struct DrainLimits {
     after_exit: Duration,
 }
 
-/// What `swift` or `xcodebuild` printed, with each URL's userinfo and query
-/// removed, since SwiftPM quotes dependency URLs as `Package.swift` and
-/// `Package.resolved` spell them, token and all. Escape sequences, controls
-/// and invisible characters go before the redactor runs, tabs and line
-/// breaks aside: one inside a URL could hide it from the redactor, and the
-/// `?` the display sanitizer would put in its place reads to the redactor
-/// as a query. The caller sanitizes the redacted text for display.
-fn redacted_tool_text(output: &str) -> String {
-    let visible = lpm_common::untrusted_text_for_redaction(output);
-    lpm_http::redact_urls_in_text(&visible).into_owned()
+fn starts_with_ignore_ascii_case(bytes: &[u8], pos: usize, needle_lower: &[u8]) -> bool {
+    bytes
+        .get(pos..pos + needle_lower.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
 }
 
-/// Why a Swift command failed: how it ended (an exit status, or the signal
-/// that killed it), then its diagnostics made safe for one terminal line, or
-/// that it printed none.
-pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
-    let diagnostic = lpm_common::sanitize_terminal_inline(&redacted_tool_text(stderr.trim()))
-        .chars()
-        .take(SWIFT_DIAGNOSTIC_CHARS)
-        .collect::<String>();
-    if diagnostic.trim().is_empty() {
-        format!("{status}, without output")
-    } else {
-        format!("{status}: {}", diagnostic.trim())
+fn is_auth_token_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b'&' | b')' | b']' | b'}'
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct DiagnosticSignals {
+    pub(super) saw_auth_failure: bool,
+    pub(super) saw_not_found: bool,
+    pub(super) saw_repairable_config_error: bool,
+    pub(super) saw_non_config_failure: bool,
+}
+
+impl DiagnosticSignals {
+    fn merge(&mut self, other: Self) {
+        self.saw_auth_failure |= other.saw_auth_failure;
+        self.saw_not_found |= other.saw_not_found;
+        self.saw_repairable_config_error |= other.saw_repairable_config_error;
+        self.saw_non_config_failure |= other.saw_non_config_failure;
     }
 }
 
-/// What `swift` or `xcodebuild` printed, as one line of an error message
-/// made safe as [`redacted_tool_text`] makes it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QuoteKind {
+    Plain(u8),
+    Escaped(u8),
+}
+
+fn match_quote(bytes: &[u8], idx: usize) -> Option<(QuoteKind, usize)> {
+    match bytes.get(idx) {
+        Some(&q @ (b'"' | b'\'')) => Some((QuoteKind::Plain(q), 1)),
+        Some(b'\\') => match bytes.get(idx + 1) {
+            Some(&q @ (b'"' | b'\'')) => Some((QuoteKind::Escaped(q), 2)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn scan_quoted_value_end(bytes: &[u8], start: usize, quote: QuoteKind) -> usize {
+    let mut idx = start;
+    match quote {
+        QuoteKind::Plain(q) => {
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if bytes[idx] == q || matches!(bytes[idx], b'\r' | b'\n') {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        QuoteKind::Escaped(q) => {
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    let mut bs = 0usize;
+                    while idx + bs < bytes.len() && bytes[idx + bs] == b'\\' {
+                        bs += 1;
+                    }
+                    if bytes.get(idx + bs) == Some(&q) {
+                        match bs % 4 {
+                            // `\\\"` (3, 7, ...): escaped inner quote; keep scanning.
+                            3 => {
+                                idx += bs + 1;
+                                continue;
+                            }
+                            // `\"`, `\\\\\"` (1, 5, ...): closing escaped quote.
+                            1 => {
+                                idx += bs - 1;
+                                break;
+                            }
+                            // Even backslashes before bare `q`: closing outer quote.
+                            _ => {
+                                idx += bs;
+                                break;
+                            }
+                        }
+                    }
+                    idx += bs;
+                    continue;
+                }
+                if bytes[idx] == q || matches!(bytes[idx], b'\r' | b'\n') {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+    }
+    idx
+}
+
+fn is_header_value_delimiter(byte: u8) -> bool {
+    matches!(byte, b'\r' | b'\n' | b']' | b'}' | b')')
+}
+
+fn is_query_value_delimiter(byte: u8) -> bool {
+    matches!(byte, b'\r' | b'\n' | b'&' | b';' | b')' | b']' | b'}')
+}
+
+fn trim_trailing_hws(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    end
+}
+
+/// Redacts `Authorization` / `Proxy-Authorization` headers (HTTP header,
+/// `authorization=...`, Swift dictionary `["Authorization": "..."]`, and
+/// JSON-escaped `\"Authorization\":\"...\"` forms across `Bearer`, `Basic`,
+/// `Token`, `Digest`, unrecognized/multi-token schemes, and raw values) plus
+/// bare `Bearer <secret>` tokens in a single O(n) forward scan.
+///
+/// Allocates lazily on the first redaction so ordinary tool output returns
+/// `Cow::Borrowed(text)` with zero allocations.
+fn redact_auth_headers_in_text(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+
+    let mut push_redaction = |start: usize, end: usize| {
+        if end <= start || text[start..].starts_with("[REDACTED]") {
+            return;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(bytes.len()));
+        buf.push_str(&text[copied..start]);
+        buf.push_str("[REDACTED]");
+        copied = end;
+    };
+
+    while i < bytes.len() {
+        let lower_first = bytes[i] | 0x20;
+        let at_word_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+
+        if lower_first == b'a'
+            && at_word_boundary
+            && starts_with_ignore_ascii_case(bytes, i, b"authorization")
+        {
+            let mut idx = i + b"authorization".len();
+            if let Some((_, qlen)) = match_quote(bytes, idx) {
+                idx += qlen;
+            }
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+            let sep = match bytes.get(idx) {
+                Some(&s @ (b':' | b'=')) => s,
+                _ => {
+                    i += b"authorization".len();
+                    continue;
+                }
+            };
+            idx += 1;
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+            let opening_quote = if let Some((q, qlen)) = match_quote(bytes, idx) {
+                idx += qlen;
+                Some(q)
+            } else {
+                None
+            };
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+
+            let matched_scheme = [
+                (&b"bearer"[..], false),
+                (&b"basic"[..], false),
+                (&b"token"[..], false),
+                (&b"digest"[..], true),
+            ]
+            .into_iter()
+            .find(|(scheme, _)| {
+                starts_with_ignore_ascii_case(bytes, idx, scheme)
+                    && bytes
+                        .get(idx + scheme.len())
+                        .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            });
+
+            if let Some((scheme, is_digest)) = matched_scheme {
+                idx += scheme.len();
+                while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                    idx += 1;
+                }
+                let value_quote = if opening_quote.is_some() {
+                    opening_quote
+                } else if let Some((q, qlen)) = match_quote(bytes, idx) {
+                    idx += qlen;
+                    Some(q)
+                } else {
+                    None
+                };
+                let secret_start = idx;
+                if let Some(q) = value_quote {
+                    idx = scan_quoted_value_end(bytes, idx, q);
+                    push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+                } else if is_digest {
+                    while idx < bytes.len() && !is_header_value_delimiter(bytes[idx]) {
+                        idx += 1;
+                    }
+                    push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+                } else {
+                    while idx < bytes.len() && !is_auth_token_delimiter(bytes[idx]) {
+                        idx += 1;
+                    }
+                    push_redaction(secret_start, idx);
+                }
+                i = idx;
+                continue;
+            }
+
+            let secret_start = idx;
+            if let Some(q) = opening_quote {
+                idx = scan_quoted_value_end(bytes, idx, q);
+                push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+            } else if sep == b':' {
+                while idx < bytes.len() && !is_header_value_delimiter(bytes[idx]) {
+                    idx += 1;
+                }
+                push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+            } else {
+                while idx < bytes.len() && !is_query_value_delimiter(bytes[idx]) {
+                    idx += 1;
+                }
+                push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+            }
+            i = idx;
+            continue;
+        }
+
+        if lower_first == b'b'
+            && at_word_boundary
+            && (i == 0 || bytes[i - 1] != b'_')
+            && starts_with_ignore_ascii_case(bytes, i, b"bearer")
+            && bytes
+                .get(i + b"bearer".len())
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            let mut idx = i + b"bearer".len();
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+            let value_quote = if let Some((q, qlen)) = match_quote(bytes, idx) {
+                idx += qlen;
+                Some(q)
+            } else {
+                None
+            };
+            let secret_start = idx;
+            if let Some(q) = value_quote {
+                idx = scan_quoted_value_end(bytes, idx, q);
+                push_redaction(secret_start, trim_trailing_hws(bytes, secret_start, idx));
+            } else {
+                while idx < bytes.len() && !is_auth_token_delimiter(bytes[idx]) {
+                    idx += 1;
+                }
+                push_redaction(secret_start, idx);
+            }
+            i = idx;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+/// What `swift` or `xcodebuild` printed, with each URL's userinfo and query
+/// removed, and `Authorization:` bearer/basic headers redacted, since SwiftPM
+/// quotes dependency URLs and HTTP headers. Escape sequences, controls and
+/// invisible characters go before the redactor runs, tabs and line breaks
+/// aside: one inside a URL or token could hide it from the redactor.
+fn redacted_tool_text(output: &str) -> String {
+    let visible = lpm_common::untrusted_text_for_redaction(output);
+    let url_redacted = lpm_http::redact_urls_in_text(&visible);
+    redact_auth_headers_in_text(&url_redacted).into_owned()
+}
+
+fn looks_like_compiler_invocation(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 80 {
+        return false;
+    }
+    (trimmed.contains("swiftc") || trimmed.contains("swift-frontend"))
+        && (trimmed.contains("-module-name")
+            || trimmed.contains("PackageDescription")
+            || trimmed.contains("-frontend")
+            || trimmed.contains("-sdk "))
+}
+
+fn should_classify_diagnostic_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || looks_like_compiler_invocation(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("warning:")
+        || lower.starts_with("note:")
+        || lower.starts_with("fetching ")
+        || lower.starts_with("computing ")
+        || lower.starts_with("working copy ")
+        || lower.contains(": warning:")
+        || lower.contains(": note:")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_primary_error_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    if lower.starts_with("warning:")
+        || lower.starts_with("note:")
+        || lower.starts_with("fetching ")
+        || lower.starts_with("computing ")
+        || lower.starts_with("working copy ")
+    {
+        return false;
+    }
+    lower.contains("error:")
+        || lower.contains("fatal error:")
+        || lower.starts_with("error ")
+        || lower.contains("depends on")
+        || lower.contains("version conflict")
+        || lower.contains("invalid manifest")
+        || lower.contains("checksum")
+        || lower.contains("signature")
+        || lower.contains("unsigned")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+        || lower.contains("status '401'")
+        || lower.contains("status '403'")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("not found on registry")
+        || lower.contains("no registry configured")
+        || lower.contains("swift-tools-version")
+}
+
+/// Selects a bounded, multiline-preserving diagnostic excerpt from already
+/// credential-redacted and display-sanitized line slices without allocating
+/// owned strings for blank or unchosen lines.
+pub(crate) fn format_diagnostic_excerpt<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
+    let mut prioritized: Vec<&'a str> = Vec::new();
+    let mut prioritized_chars = 0usize;
+    let mut context_remaining = 0usize;
+    let mut tail_non_invocation: VecDeque<&'a str> = VecDeque::new();
+    let mut tail_all: VecDeque<&'a str> = VecDeque::new();
+
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let is_invocation = looks_like_compiler_invocation(line);
+        if tail_all.len() >= SWIFT_DIAGNOSTIC_CAPTURE_LINES {
+            tail_all.pop_front();
+        }
+        tail_all.push_back(line);
+        if !is_invocation {
+            if tail_non_invocation.len() >= SWIFT_DIAGNOSTIC_CAPTURE_LINES {
+                tail_non_invocation.pop_front();
+            }
+            tail_non_invocation.push_back(line);
+        }
+
+        if prioritized_chars <= SWIFT_DIAGNOSTIC_CHARS {
+            if !is_invocation && is_primary_error_line(line) {
+                prioritized_chars += line.chars().count() + 1;
+                prioritized.push(line);
+                context_remaining = 2;
+            } else if context_remaining > 0 && !is_invocation {
+                prioritized_chars += line.chars().count() + 1;
+                prioritized.push(line);
+                context_remaining -= 1;
+            } else {
+                context_remaining = 0;
+            }
+        }
+    }
+
+    let joined = if !prioritized.is_empty() {
+        prioritized.join("\n")
+    } else if !tail_non_invocation.is_empty() {
+        tail_non_invocation
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else if !tail_all.is_empty() {
+        tail_all.into_iter().collect::<Vec<_>>().join("\n")
+    } else {
+        return String::new();
+    };
+
+    if joined.chars().count() <= SWIFT_DIAGNOSTIC_CHARS {
+        return joined.trim().to_owned();
+    }
+    joined
+        .chars()
+        .take(SWIFT_DIAGNOSTIC_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Extracts a bounded, credential-redacted, multiline-preserving diagnostic
+/// excerpt from raw `swift` or `xcodebuild` output.
+pub(crate) fn extract_diagnostic_excerpt(raw: &str) -> String {
+    let redacted = redacted_tool_text(raw);
+    let sanitized = lpm_common::sanitize_terminal_multiline(&redacted);
+    format_diagnostic_excerpt(sanitized.lines())
+}
+
+/// Why a Swift command failed: how it ended (an exit status, or the signal
+/// that killed it), then its redacted diagnostics with line structure preserved
+/// and error lines prioritized over compiler arguments, or that it printed none.
+pub(crate) fn swift_failure_reason(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let diagnostic = extract_diagnostic_excerpt(stderr.trim());
+    if diagnostic.is_empty() {
+        format!("{status}, without output")
+    } else {
+        format!("{status}: {diagnostic}")
+    }
+}
+
+/// What `swift` or `xcodebuild` printed, credential-redacted and sanitized
+/// while preserving multiline structure and prioritizing concrete errors.
 pub(crate) fn tool_diagnostic(output: &[u8]) -> String {
     let output = String::from_utf8_lossy(output);
-    lpm_common::sanitize_terminal_inline(&redacted_tool_text(&output)).into_owned()
+    extract_diagnostic_excerpt(&output)
 }
 
 /// One line of a Swift command's output, its escape sequences already
@@ -124,6 +545,7 @@ struct ToolOutputLines {
     escapes: lpm_common::TerminalEscapeStripper,
     line: String,
     too_long: bool,
+    signals: DiagnosticSignals,
 }
 
 impl ToolOutputLines {
@@ -263,7 +685,15 @@ impl ToolOutputLines {
         } else {
             let line = self.line.strip_suffix('\r').unwrap_or(&self.line);
             let visible = visible_line(line);
-            let redacted = lpm_http::redact_urls_in_text(&visible);
+            // Classify auth/repair signals BEFORE credential redaction on all
+            // non-noise lines (excluding warnings, notes, progress lines, and
+            // compiler invocations) so continuation error lines keep accurate
+            // classification without progress/warning lines skewing retries.
+            if should_classify_diagnostic_line(&visible) {
+                super::classify_diagnostic_line(&visible, &mut self.signals);
+            }
+            let url_redacted = lpm_http::redact_urls_in_text(&visible);
+            let redacted = redact_auth_headers_in_text(&url_redacted);
             lpm_common::sanitize_terminal_multiline(&redacted).into_owned()
         };
         rendered.push('\n');
@@ -318,6 +748,10 @@ struct ForwardingState {
     queued_bytes: usize,
     /// Lines left out since the last entry queued.
     dropped: usize,
+    /// Bounded redacted diagnostic lines retained for structured error messages.
+    diagnostic_lines: VecDeque<String>,
+    diagnostic_bytes: usize,
+    diagnostic_signals: DiagnosticSignals,
     reader_done: bool,
     writer_done: bool,
     /// Set once nothing more is written but a note of what was left out:
@@ -417,6 +851,7 @@ impl ToolOutputForwarding {
 
     fn queue_line(&self, line: String) {
         let mut state = self.lock();
+        Self::record_diagnostic_line(&mut state, &line);
         if state.abandoned {
             return;
         }
@@ -430,6 +865,40 @@ impl ToolOutputForwarding {
         state.queue.push_back(Forwarded::Line(line));
         drop(state);
         self.queued.notify_one();
+    }
+
+    fn record_diagnostic_line(state: &mut ForwardingState, line: &str) {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            return;
+        }
+        if trimmed.len() > SWIFT_DIAGNOSTIC_CAPTURE_BYTES {
+            return;
+        }
+        while state.diagnostic_lines.len() >= SWIFT_DIAGNOSTIC_CAPTURE_LINES
+            || state.diagnostic_bytes + trimmed.len() > SWIFT_DIAGNOSTIC_CAPTURE_BYTES
+        {
+            if let Some(evicted) = state.diagnostic_lines.pop_front() {
+                state.diagnostic_bytes = state.diagnostic_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        state.diagnostic_bytes += trimmed.len();
+        state.diagnostic_lines.push_back(trimmed.to_owned());
+    }
+
+    fn record_diagnostic_signals(&self, signals: DiagnosticSignals) {
+        let mut state = self.lock();
+        state.diagnostic_signals.merge(signals);
+    }
+
+    fn diagnostic_excerpt(&self) -> (String, DiagnosticSignals) {
+        let state = self.lock();
+        let excerpt = format_diagnostic_excerpt(state.diagnostic_lines.iter().map(String::as_str));
+        let signals = state.diagnostic_signals;
+        drop(state);
+        (excerpt, signals)
     }
 
     /// Queues the count of lines left out since the last entry, if any.
@@ -664,6 +1133,7 @@ fn read_tool_output(
             forwarding.cut_short();
         }
     }
+    forwarding.record_diagnostic_signals(lines.signals);
 }
 
 /// How a write of one entry ended.
@@ -784,17 +1254,15 @@ impl Drop for ForwardingChild<'_, '_> {
     }
 }
 
-/// Runs `command` and returns how it exited, passing what it prints to
-/// LPM's stderr while it runs, each line made safe as [`ToolOutputLines`]
-/// makes it. Its stdout and stderr share one pipe, so their lines keep the
-/// order the command wrote them in, and both go to stderr, so `--json`
-/// output keeps stdout for its envelope.
-pub(super) fn run_forwarding_output(
+/// Runs `command` and returns how it exited along with a bounded, redacted
+/// diagnostic excerpt and pre-redaction failure classification signals,
+/// passing what it prints to LPM's stderr while it runs.
+pub(super) fn run_forwarding_output_with_diagnostics(
     command: std::process::Command,
     cancel: Option<&ProcessCancellation>,
     display_name: &str,
-) -> Result<std::process::ExitStatus, LpmError> {
-    run_forwarding_output_to(
+) -> Result<(std::process::ExitStatus, String, DiagnosticSignals), LpmError> {
+    run_forwarding_output_to_with_diagnostics(
         command,
         cancel,
         display_name,
@@ -803,19 +1271,26 @@ pub(super) fn run_forwarding_output(
     )
 }
 
-/// [`run_forwarding_output`], writing to `sink`. Once the command exits,
-/// its output is read while it keeps coming, until the pipe goes
-/// `limits.grace` without any or `limits.after_exit` has passed, and LPM
-/// waits for `sink` to take the lines queued by then while its writes take
-/// some at least every `limits.grace`. A cancelled command's queued output
-/// is left out.
+#[cfg(test)]
 fn run_forwarding_output_to(
-    mut command: std::process::Command,
+    command: std::process::Command,
     cancel: Option<&ProcessCancellation>,
     display_name: &str,
     sink: impl Write + Send + 'static,
     limits: DrainLimits,
 ) -> Result<std::process::ExitStatus, LpmError> {
+    run_forwarding_output_to_with_diagnostics(command, cancel, display_name, sink, limits)
+        .map(|(status, _, _)| status)
+}
+
+/// [`run_forwarding_output_with_diagnostics`], writing to `sink`.
+fn run_forwarding_output_to_with_diagnostics(
+    mut command: std::process::Command,
+    cancel: Option<&ProcessCancellation>,
+    display_name: &str,
+    sink: impl Write + Send + 'static,
+    limits: DrainLimits,
+) -> Result<(std::process::ExitStatus, String, DiagnosticSignals), LpmError> {
     let forwarding_failed = |error: std::io::Error| {
         LpmError::Io(std::io::Error::new(
             error.kind(),
@@ -844,7 +1319,9 @@ fn run_forwarding_output_to(
         forwarding.wait_until_written(limits.grace, cancel);
     }
     child.armed = false;
-    reap_spawned_child(&mut child.spawned, cancel, already_reaped, display_name)
+    let status = reap_spawned_child(&mut child.spawned, cancel, already_reaped, display_name)?;
+    let (diagnostic, signals) = forwarding.diagnostic_excerpt();
+    Ok((status, diagnostic, signals))
 }
 
 #[cfg(test)]
@@ -884,6 +1361,57 @@ mod tests {
             "x".repeat(10_000).as_bytes(),
         );
         assert!(long.chars().count() < 4_200, "{}", long.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_compiler_diagnostics_prioritize_error_lines_over_compiler_arguments() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let compiler_cmd = format!(
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -frontend -module-name PackageDescription -sdk /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk {}",
+            "-I /very/long/path/segment ".repeat(40)
+        );
+        let raw = format!(
+            "{compiler_cmd}\nPackage.swift:12:9: error: expected expression\nlet x = \n        ^\nerror: failed to fetch https://user:SUPER-SECRET@example.com/repo.git?token=QUERY-SECRET\n"
+        );
+        let reason =
+            swift_failure_reason(&std::process::ExitStatus::from_raw(1 << 8), raw.as_bytes());
+        assert!(
+            reason.contains("Package.swift:12:9: error: expected expression"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("\nlet x ="),
+            "line structure must be preserved instead of replaced with '?': {reason}"
+        );
+        assert!(
+            !reason.contains("-module-name PackageDescription"),
+            "compiler invocation must be omitted when concrete error lines exist: {reason}"
+        );
+        assert!(
+            !reason.contains("SUPER-SECRET") && !reason.contains("QUERY-SECRET"),
+            "credentials must remain redacted: {reason}"
+        );
+    }
+
+    #[test]
+    fn authorization_headers_are_redacted_and_blank_lines_do_not_hide_errors() {
+        let mut raw = "\n".repeat(10_000);
+        raw.push_str(
+            "error: HTTP 401 with Authorization: Bearer lpm_live_secret_987 and Proxy-Authorization: Basic dXNlcjpwYXNz\n",
+        );
+        let excerpt = extract_diagnostic_excerpt(&raw);
+        assert!(
+            excerpt.contains("Authorization: Bearer [REDACTED]"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("Proxy-Authorization: Basic [REDACTED]"),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("lpm_live_secret_987"), "{excerpt}");
+        assert!(!excerpt.contains("dXNlcjpwYXNz"), "{excerpt}");
     }
 
     fn exited_with_code_one() -> std::process::ExitStatus {
@@ -1848,5 +2376,171 @@ mod tests {
                 && text.ends_with("tick\n[Swift output after it exited was cut short]\n"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn auth_header_redaction_is_zero_alloc_on_ordinary_lines_and_handles_all_header_forms() {
+        // Zero-alloc fast path on ordinary text, including prose containing `basic ` or `authorization`.
+        for benign in [
+            "Compiling SwiftLogger (1.0.0)",
+            "basic usage of swift package resolve",
+            "error: authorization failed while contacting registry",
+        ] {
+            assert!(
+                matches!(redact_auth_headers_in_text(benign), Cow::Borrowed(_)),
+                "expected zero-alloc Cow::Borrowed for {benign:?}"
+            );
+        }
+
+        // Swift dictionary form
+        let swift_dict = r#"headers: ["Authorization": "Bearer super_secret_99"]"#;
+        assert_eq!(
+            redact_auth_headers_in_text(swift_dict),
+            r#"headers: ["Authorization": "Bearer [REDACTED]"]"#
+        );
+
+        // Token, Digest, Proxy-Authorization, query-style, raw values, and bare Bearer
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: token ghp_secret123"),
+            "Authorization: token [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text(
+                r#"Authorization: Digest username="alice", response="deadbeef""#
+            ),
+            "Authorization: Digest [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "Proxy-Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: raw_secret_token"),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("authorization=raw_query_secret&foo=bar"),
+            "authorization=[REDACTED]&foo=bar"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("request used Bearer bare_secret_xyz"),
+            "request used Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: Bearer [REDACTED]"),
+            "Authorization: Bearer [REDACTED]"
+        );
+
+        // Escaped JSON / Swift dictionary quotes inside Digest and Basic headers
+        assert_eq!(
+            redact_auth_headers_in_text(
+                r#"["Authorization": "Digest username=\"alice\", response=\"deadbeef\""]"#
+            ),
+            r#"["Authorization": "Digest [REDACTED]"]"#
+        );
+        assert_eq!(
+            redact_auth_headers_in_text(r#"\"Authorization\":\"Basic dXNlcjpwYXNz\""#),
+            r#"\"Authorization\":\"Basic [REDACTED]\""#
+        );
+
+        // Post-scheme quoted tokens
+        assert_eq!(
+            redact_auth_headers_in_text(r#"Authorization: Bearer "quoted_secret""#),
+            r#"Authorization: Bearer "[REDACTED]""#
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: Basic 'dXNlcjpwYXNz'"),
+            "Authorization: Basic '[REDACTED]'"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text(r#"using Bearer "quoted_bare_secret""#),
+            r#"using Bearer "[REDACTED]""#
+        );
+
+        // Unrecognized / multi-token Authorization schemes redact the full header value
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: ApiKey sk_live_secret_123"),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("Authorization: Negotiate YIIabc=="),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text(
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/us-east-1, Signature=deadbeef"
+            ),
+            "Authorization: [REDACTED]"
+        );
+
+        // Escaped JSON Digest with triple-backslash inner quotes and `=` unknown scheme
+        assert_eq!(
+            redact_auth_headers_in_text(
+                r#"\"Authorization\":\"Digest username=\\\"alice\\\", response=\\\"deadbeef\\\"\""#
+            ),
+            r#"\"Authorization\":\"Digest [REDACTED]\""#
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("authorization=ApiKey sk_live_secret"),
+            "authorization=[REDACTED]"
+        );
+        assert_eq!(
+            redact_auth_headers_in_text("authorization=ApiKey sk_live_secret&foo=bar"),
+            "authorization=[REDACTED]&foo=bar"
+        );
+    }
+
+    #[test]
+    fn raw_line_classification_preserves_auth_signals_and_ignores_progress_or_warnings() {
+        let mut lines = ToolOutputLines::default();
+        let mut emitted = Vec::new();
+        lines.push(
+            b"Fetching https://github.com/apple/swift-certificates.git\n\
+              warning: package lpmdev.acme_kit is unsigned\n",
+            &mut |line| emitted.push(line),
+        );
+        lines.finish(&mut |line| emitted.push(line));
+        assert_eq!(
+            lines.signals,
+            DiagnosticSignals::default(),
+            "progress and warning lines must not set failure classification signals"
+        );
+
+        let mut lines_auth = ToolOutputLines::default();
+        let mut emitted_auth = Vec::new();
+        lines_auth.push(b"error: Bearer authentication required\n", &mut |line| {
+            emitted_auth.push(line)
+        });
+        lines_auth.finish(&mut |line| emitted_auth.push(line));
+        assert!(lines_auth.signals.saw_auth_failure);
+        assert_eq!(emitted_auth, vec!["error: Bearer [REDACTED] required\n"]);
+
+        let mut lines2 = ToolOutputLines::default();
+        let mut emitted2 = Vec::new();
+        lines2.push(b"error: authorization: unauthorized\n", &mut |line| {
+            emitted2.push(line)
+        });
+        lines2.finish(&mut |line| emitted2.push(line));
+        assert!(lines2.signals.saw_auth_failure);
+        assert_eq!(emitted2, vec!["error: authorization: [REDACTED]\n"]);
+    }
+
+    #[test]
+    fn auth_header_redaction_stays_linear_on_one_megabyte_of_repeated_headers() {
+        let unit = "Authorization: Bearer secret_token_123456\n";
+        let repeated = unit.repeat((1024 * 1024) / unit.len() + 1);
+        assert!(repeated.len() >= 1024 * 1024);
+
+        let started = Instant::now();
+        let redacted = redact_auth_headers_in_text(&repeated);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "1 MiB repeated Authorization redaction took {:?}, expected linear time",
+            elapsed
+        );
+        assert!(!redacted.contains("secret_token_123456"));
+        assert!(redacted.starts_with("Authorization: Bearer [REDACTED]\n"));
     }
 }
