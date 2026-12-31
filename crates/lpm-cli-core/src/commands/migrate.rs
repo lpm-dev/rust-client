@@ -949,6 +949,9 @@ async fn migrate_and_install(
     for path in patches_plan.member_yarn_rewrites.keys() {
         backup_paths.push(path.as_path());
     }
+    for path in &nested_workspaces_plan.flattened_source_manifests {
+        backup_paths.push(path.as_path());
+    }
     for path in bun_platform_plan.manifest_paths() {
         backup_paths.push(path);
     }

@@ -21,6 +21,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub(crate) struct NestedWorkspacesPlan {
     pub(crate) globs_to_add: Vec<String>,
+    /// Nested member `package.json` manifests whose `workspaces` field was
+    /// flattened into the root manifest and should be cleared so member
+    /// resolution and virtual-store linking walk up to the single root.
+    pub(crate) flattened_source_manifests: Vec<PathBuf>,
     /// Newly discovered nested workspace member directories whose lockfiles
     /// must be backed up before recursive install runs.
     pub(crate) nested_member_dirs: Vec<PathBuf>,
@@ -144,6 +148,12 @@ pub(crate) fn plan_nested_yarn_workspaces(
                 added_for_member.join(", ")
             ));
         }
+        if !flattened_safe_globs.is_empty() {
+            let nested_manifest = member_dir.join("package.json");
+            if !plan.flattened_source_manifests.contains(&nested_manifest) {
+                plan.flattened_source_manifests.push(nested_manifest);
+            }
+        }
 
         // Apply root negative exclusions inside glob discovery so excluded
         // directories are skipped before opening/parsing their manifests.
@@ -264,7 +274,27 @@ pub(crate) fn apply_nested_workspaces(
             arr.push(serde_json::Value::String(glob.clone()));
         }
     }
-    write_json_preserving_format(root_pkg_path, &raw, &value)
+    write_json_preserving_format(root_pkg_path, &raw, &value)?;
+    for nested_manifest in &plan.flattened_source_manifests {
+        let nested_raw = lpm_common::read_text_file_capped(
+            nested_manifest,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .map_err(|e| {
+            lpm_migrate::bounded_read_error(
+                format_args!("package.json at {} unreadable", nested_manifest.display()),
+                e,
+            )
+        })?;
+        let mut nested_val: serde_json::Value =
+            serde_json::from_str(nested_raw.strip_prefix('\u{feff}').unwrap_or(&nested_raw))?;
+        if let Some(obj) = nested_val.as_object_mut()
+            && obj.remove("workspaces").is_some()
+        {
+            write_json_preserving_format(nested_manifest, &nested_raw, &nested_val)?;
+        }
+    }
+    Ok(())
 }
 
 /// Plan moving platform-specific direct runtime `dependencies` (as recorded

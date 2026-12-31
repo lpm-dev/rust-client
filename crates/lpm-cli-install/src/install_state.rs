@@ -306,6 +306,264 @@ pub fn refresh_install_hash_after_manifest_and_lockfile_sync(
     Ok(true)
 }
 
+/// Refresh `.lpm/install-hash` from a pre-uninstall snapshot after a clean
+/// `lpm uninstall` updates `package.json`, `lpm.lock`, `node_modules`, and the
+/// v2 ownership manifest in `linked` or `isolated` mode.
+///
+/// Fails closed (returns `Ok(false)` and leaves `.lpm/install-hash` absent) if
+/// the pre-uninstall snapshot did not match `pre_pkg_content` + `pre_lock_content`,
+/// used hoisted mode, or was missing required metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_install_hash_from_snapshot_after_uninstall(
+    project_dir: &Path,
+    original: &str,
+    lockfile_path: &Path,
+    pre_pkg_content: &str,
+    pre_lock_content: &str,
+    post_pkg_content: &str,
+    post_lock_content: &str,
+) -> std::io::Result<bool> {
+    let mut lines = original.lines();
+    let Some(recorded_hash) = lines.next().map(str::trim) else {
+        return Ok(false);
+    };
+    let mut linker_str = None;
+    let mut integrity_str = None;
+    let mut platform_str = None;
+    let mut security_analysis_str = None;
+    let mut dependency_engine_key = None;
+    let mut recorded_pf = None;
+    for line in lines {
+        if let Some(v) = line.strip_prefix("l:") {
+            linker_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("i:") {
+            integrity_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("p:") {
+            platform_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("a:") {
+            security_analysis_str = Some(v);
+        } else if let Some(v) = line.strip_prefix("e:") {
+            dependency_engine_key = Some(v);
+        } else if let Some(v) = line.strip_prefix("pf:") {
+            recorded_pf = Some(v);
+        }
+    }
+    let Some(linker_mode) = linker_str.and_then(|s| lpm_linker::LinkerMode::parse_str(s).ok())
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        linker_mode,
+        lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Isolated
+    ) {
+        return Ok(false);
+    }
+    let Some(integrity_policy) = integrity_str.and_then(ObjectIntegrityPolicy::parse) else {
+        return Ok(false);
+    };
+    let Some(platform_raw) = platform_str else {
+        return Ok(false);
+    };
+    let mut platform_parts = platform_raw.split('/');
+    let (Some(os), Some(cpu), Some(libc), None) = (
+        platform_parts.next(),
+        platform_parts.next(),
+        platform_parts.next(),
+        platform_parts.next(),
+    ) else {
+        return Ok(false);
+    };
+    let platform = PlatformTuple {
+        os: os.to_string(),
+        cpu: cpu.to_string(),
+        libc: (libc != "none").then(|| libc.to_string()),
+    };
+    let security_analysis_policy = match security_analysis_str {
+        Some("enabled") => SecurityAnalysisPolicy::Enabled,
+        Some("disabled") | None => SecurityAnalysisPolicy::Disabled,
+        Some(_) => return Ok(false),
+    };
+    let Some(dependency_engine_key) = dependency_engine_key else {
+        return Ok(false);
+    };
+    let store_version = lpm_store::StoreVersion::from_env();
+    let pre_file_link_input = collect_file_link_manifest_input(
+        project_dir,
+        pre_pkg_content,
+        store_version,
+        LockRootPeerHint::FromContent(pre_lock_content),
+    );
+    let context = InstallHashContext {
+        dependency_engine_key,
+        security_analysis_policy,
+    };
+    let expected_old_hash = compute_install_hash_v10_streamed_with_manifests(
+        pre_pkg_content,
+        |hasher| hasher.update(pre_lock_content.as_bytes()),
+        |hasher| pre_file_link_input.feed_to_hasher(hasher),
+        linker_mode,
+        integrity_policy,
+        &platform,
+        context,
+    );
+    if recorded_hash != expected_old_hash {
+        return Ok(false);
+    }
+    let expected_old_pf =
+        match effective_patched_dependencies_with_base(project_dir, pre_pkg_content) {
+            EffectivePatchedDeps::None => None,
+            EffectivePatchedDeps::InvalidManifest => return Ok(false),
+            EffectivePatchedDeps::Entries(entries) => {
+                let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
+                    return Ok(false);
+                };
+                Some(hash)
+            }
+        };
+    if recorded_pf != expected_old_pf.as_deref() {
+        return Ok(false);
+    }
+    let post_file_link_input = collect_file_link_manifest_input(
+        project_dir,
+        post_pkg_content,
+        store_version,
+        LockRootPeerHint::FromContent(post_lock_content),
+    );
+    let new_hash = compute_install_hash_v10_streamed_with_manifests(
+        post_pkg_content,
+        |hasher| hasher.update(post_lock_content.as_bytes()),
+        |hasher| post_file_link_input.feed_to_hasher(hasher),
+        linker_mode,
+        integrity_policy,
+        &platform,
+        context,
+    );
+    let pkg_path = project_dir.join("package.json");
+    let (post_pkg_ns, _) = mtime_ns_and_len(&pkg_path).unwrap_or((0, 0));
+    let post_pkg_compact = SyncNoopFileStamp::from_path(&pkg_path)
+        .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
+    let (post_lock_ns, _) = mtime_ns_and_len(lockfile_path).unwrap_or((0, 0));
+    let post_lock_compact = SyncNoopFileStamp::from_path(lockfile_path)
+        .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
+    let next_pf = match effective_patched_dependencies_with_base(project_dir, post_pkg_content) {
+        EffectivePatchedDeps::None => None,
+        EffectivePatchedDeps::InvalidManifest => return Ok(false),
+        EffectivePatchedDeps::Entries(entries) => {
+            let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
+                return Ok(false);
+            };
+            Some(hash)
+        }
+    };
+
+    let tracked_store =
+        tracked_virtual_store_dir(project_dir, original, linker_mode, store_version);
+    let project_nm = project_dir.join("node_modules");
+    let next_dir_stamp = capture_install_dir_stamp(&project_nm, tracked_store.as_deref());
+    let next_om_stamp = capture_ownership_manifest_stamp(project_dir, linker_mode);
+    let next_sd_stamp =
+        capture_install_subdir_stamp(project_dir, &project_nm, Some(post_pkg_content));
+
+    let mut updated = String::with_capacity(original.len() + 128);
+    let mut wrote_pf = false;
+    let mut wrote_d = false;
+    let mut wrote_om = false;
+    let mut wrote_sd = false;
+    for (idx, line) in original.lines().enumerate() {
+        if idx == 0 {
+            updated.push_str(&new_hash);
+            updated.push('\n');
+            continue;
+        }
+        if line.starts_with("f:") || line.starts_with("s:") {
+            continue;
+        }
+        if line.starts_with("pf:") {
+            if let Some(pf) = &next_pf {
+                updated.push_str("pf:");
+                updated.push_str(pf);
+                updated.push('\n');
+                wrote_pf = true;
+            }
+            continue;
+        }
+        if line.starts_with("d:") {
+            if let Some(stamp) = &next_dir_stamp {
+                updated.push_str("d:");
+                updated.push_str(&stamp.format_value());
+                updated.push('\n');
+                wrote_d = true;
+            }
+            continue;
+        }
+        if line.starts_with("om:") {
+            if let Some(stamp) = &next_om_stamp {
+                updated.push_str("om:");
+                updated.push_str(&stamp.format_value());
+                updated.push('\n');
+                wrote_om = true;
+            }
+            continue;
+        }
+        if line.starts_with("sd:") {
+            if let Some(stamp) = &next_sd_stamp {
+                updated.push_str("sd:");
+                updated.push_str(&stamp.format_value());
+                updated.push('\n');
+                wrote_sd = true;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("m:")
+            && let Some((pkg_ns, _)) = rest.split_once(':')
+            && pkg_ns != "stale"
+        {
+            updated.push_str("m:");
+            updated.push_str(&post_pkg_ns.to_string());
+            updated.push(':');
+            updated.push_str(&post_lock_ns.to_string());
+            updated.push('\n');
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("t:")
+            && rest.contains(':')
+        {
+            updated.push_str("t:");
+            updated.push_str(&post_pkg_compact);
+            updated.push(':');
+            updated.push_str(&post_lock_compact);
+            updated.push('\n');
+            continue;
+        }
+        updated.push_str(line);
+        updated.push('\n');
+    }
+    if !wrote_pf && let Some(pf) = &next_pf {
+        updated.push_str("pf:");
+        updated.push_str(pf);
+        updated.push('\n');
+    }
+    if !wrote_d && let Some(stamp) = &next_dir_stamp {
+        updated.push_str("d:");
+        updated.push_str(&stamp.format_value());
+        updated.push('\n');
+    }
+    if !wrote_om && let Some(stamp) = &next_om_stamp {
+        updated.push_str("om:");
+        updated.push_str(&stamp.format_value());
+        updated.push('\n');
+    }
+    if !wrote_sd && let Some(stamp) = &next_sd_stamp {
+        updated.push_str("sd:");
+        updated.push_str(&stamp.format_value());
+        updated.push('\n');
+    }
+    let hash_dir = project_dir.join(".lpm");
+    std::fs::create_dir_all(&hash_dir)?;
+    write_state_file_owner_only(&hash_dir.join("install-hash"), updated.as_bytes())?;
+    Ok(true)
+}
+
 fn refresh_omit_install_state_after_manifest_and_lockfile_sync(
     project_dir: &Path,
     pre_pkg_content: &str,

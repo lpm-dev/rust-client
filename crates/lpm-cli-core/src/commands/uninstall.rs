@@ -25,6 +25,7 @@ struct UninstallBatchResult {
     cleaned_empty_dirs: usize,
     freed_bytes: u64,
     pending_patch_file_deletions: Vec<(PathBuf, PathBuf)>,
+    freshness_snapshots: Vec<PreUninstallFreshness>,
 }
 
 #[derive(Debug, Default)]
@@ -2600,6 +2601,111 @@ fn uninstall_from_project(
     Ok(result)
 }
 
+struct PreUninstallFreshness {
+    member_dir: PathBuf,
+    manifest_path: PathBuf,
+    lockfile_path: PathBuf,
+    original_install_hash: String,
+    pre_pkg_content: String,
+    pre_lock_content: String,
+}
+
+fn read_lockfile_content_for_install_hash(
+    project_dir: &Path,
+    lockfile_path: &Path,
+) -> Option<String> {
+    let raw = lpm_common::read_text_file_capped(
+        lockfile_path,
+        lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let lockfile_dir = lockfile_path.parent()?;
+    if let Ok(lockfile) = lpm_lockfile::Lockfile::from_toml(&raw)
+        && lockfile.has_workspace_projections()
+    {
+        let importer = if lpm_workspace::is_same_directory(project_dir, lockfile_dir) {
+            ".".to_string()
+        } else {
+            let canon_proj = std::fs::canonicalize(project_dir).ok()?;
+            let canon_root = std::fs::canonicalize(lockfile_dir).ok()?;
+            canon_proj
+                .strip_prefix(&canon_root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        if let Ok(projected) = lockfile.project_importer(&importer)
+            && let Ok(toml) = projected.to_toml()
+        {
+            return Some(toml);
+        }
+    }
+    Some(raw)
+}
+
+fn capture_pre_uninstall_freshness(
+    member_dir: &Path,
+    manifest_path: &Path,
+) -> Option<PreUninstallFreshness> {
+    let original_install_hash = lpm_common::read_text_file_capped(
+        &member_dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    let pre_pkg_content =
+        lpm_common::read_text_file_capped(manifest_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            .ok()?;
+    let lockfile_path = workspace_lockfile::active_lockfile_path(member_dir);
+    let pre_lock_content = read_lockfile_content_for_install_hash(member_dir, &lockfile_path)?;
+    Some(PreUninstallFreshness {
+        member_dir: member_dir.to_path_buf(),
+        manifest_path: manifest_path.to_path_buf(),
+        lockfile_path,
+        original_install_hash,
+        pre_pkg_content,
+        pre_lock_content,
+    })
+}
+
+fn try_refresh_untouched_workspace_dir_after_uninstall(dir: &Path) {
+    let manifest_path = dir.join("package.json");
+    let Some(snapshot) = capture_pre_uninstall_freshness(dir, &manifest_path) else {
+        return;
+    };
+    let _ = lpm_cli_install::install_state::refresh_install_hash_from_snapshot_after_uninstall(
+        &snapshot.member_dir,
+        &snapshot.original_install_hash,
+        &snapshot.lockfile_path,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+    );
+}
+
+fn try_refresh_install_hash_after_uninstall(snapshot: &PreUninstallFreshness) {
+    let Ok(post_pkg_content) = lpm_common::read_text_file_capped(
+        &snapshot.manifest_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return;
+    };
+    let Some(post_lock_content) =
+        read_lockfile_content_for_install_hash(&snapshot.member_dir, &snapshot.lockfile_path)
+    else {
+        return;
+    };
+    let _ = lpm_cli_install::install_state::refresh_install_hash_from_snapshot_after_uninstall(
+        &snapshot.member_dir,
+        &snapshot.original_install_hash,
+        &snapshot.lockfile_path,
+        &snapshot.pre_pkg_content,
+        &snapshot.pre_lock_content,
+        &post_pkg_content,
+        &post_lock_content,
+    );
+}
+
 fn uninstall_selected_targets(
     member_manifests: &[PathBuf],
     packages: &[String],
@@ -2615,6 +2721,7 @@ fn uninstall_selected_targets(
     let mut pending_patch_file_deletions = Vec::new();
     let mut deferred_shared_prunes: HashMap<PathBuf, (Vec<PathBuf>, Vec<String>, bool)> =
         HashMap::new();
+    let mut freshness_snapshots: Vec<PreUninstallFreshness> = Vec::new();
 
     // Process workspace members before the workspace root so that when the
     // workspace root evaluates root-owned `lpm.patchedDependencies`, every
@@ -2634,11 +2741,12 @@ fn uninstall_selected_targets(
     }
 
     for manifest_path in ordered_manifests {
+        let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
+        let pre_freshness = capture_pre_uninstall_freshness(member_dir, manifest_path);
         let (per_member, updated_doc) =
             uninstall_from_manifest(manifest_path, packages, json_output)?;
 
         if !per_member.removed.is_empty() {
-            let member_dir = crate::commands::install_targets::install_root_for(manifest_path);
             let lockfile = workspace_lockfile::read_project(member_dir).ok();
             let mut manifest_cache = InstalledManifestCache::new(member_dir);
             let per_member_versions = locked_package_versions_from_lockfile(
@@ -2668,6 +2776,9 @@ fn uninstall_selected_targets(
                 entry.0.push(member_dir.to_path_buf());
                 entry.1.extend(shared.dropped_keys);
                 entry.2 |= shared.strict_hoist;
+            }
+            if let Some(snapshot) = pre_freshness {
+                freshness_snapshots.push(snapshot);
             }
         }
 
@@ -2715,6 +2826,7 @@ fn uninstall_selected_targets(
         cleaned_empty_dirs,
         freed_bytes,
         pending_patch_file_deletions,
+        freshness_snapshots,
     })
 }
 
@@ -3198,6 +3310,7 @@ pub async fn run(
                     cleaned_empty_dirs: 0,
                     freed_bytes: 0,
                     pending_patch_file_deletions: Vec::new(),
+                    freshness_snapshots: Vec::new(),
                 }
             } else {
                 uninstall_selected_targets(&js_manifests, packages, json_output)?
@@ -3228,10 +3341,38 @@ pub async fn run(
         cleaned_empty_dirs,
         freed_bytes,
         pending_patch_file_deletions,
+        freshness_snapshots,
     } = result;
-    if !pending_patch_file_deletions.is_empty() {
+    if !pending_patch_file_deletions.is_empty() || !freshness_snapshots.is_empty() {
         let workspace = lpm_workspace::discover_workspace(cwd).ok().flatten();
-        delete_unreferenced_patch_files(&pending_patch_file_deletions, workspace.as_ref());
+        if !pending_patch_file_deletions.is_empty() {
+            delete_unreferenced_patch_files(&pending_patch_file_deletions, workspace.as_ref());
+        }
+        if !freshness_snapshots.is_empty() {
+            let mut refreshed_dirs: HashSet<PathBuf> = HashSet::new();
+            for snapshot in &freshness_snapshots {
+                try_refresh_install_hash_after_uninstall(snapshot);
+                refreshed_dirs.insert(snapshot.member_dir.clone());
+            }
+            if let Some(ws) = workspace.as_ref() {
+                let sync_noop = ws.root.join(".lpm").join("workspace-sync-noop.json");
+                let _ = std::fs::remove_file(sync_noop);
+                if !refreshed_dirs
+                    .iter()
+                    .any(|d| lpm_workspace::is_same_directory(d, &ws.root))
+                {
+                    try_refresh_untouched_workspace_dir_after_uninstall(&ws.root);
+                }
+                for member in &ws.members {
+                    if !refreshed_dirs
+                        .iter()
+                        .any(|d| lpm_workspace::is_same_directory(d, &member.path))
+                    {
+                        try_refresh_untouched_workspace_dir_after_uninstall(&member.path);
+                    }
+                }
+            }
+        }
     }
 
     if all_removed.is_empty() && !json_output {
